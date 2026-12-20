@@ -11,8 +11,9 @@
 #
 # No stage has a theorem: there is no model of AArch64 or of macOS.
 #
-# bootstrap/darwin/setup-host.sh installs the GNU tools and Rust that this needs. With --stage0-only it
-# stops after stage 0, which is all that runs until the A64 backend exists.
+# bootstrap/darwin/setup-host.sh installs the GNU tools and Rust that this needs. With --stage0-only or
+# --stage1-only it stops after that stage. Stages 2 to 4 need the A64 code generator, which isn't written
+# yet: until then stage 1 is a compiler that runs on the Mac but writes x86-64 code.
 
 if [ -z "${RATTLE_DARWIN_SHELL:-}" ]; then
   # The steps need Bash 4.4 or later and the GNU tools, which macOS lacks.
@@ -22,8 +23,11 @@ fi
 
 set -euo pipefail
 
-stage0_only=
-[ "${1:-}" != --stage0-only ] || { stage0_only=yes; shift; }
+stop_after=
+case ${1:-} in
+  --stage0-only) stop_after=0; shift ;;
+  --stage1-only) stop_after=1; shift ;;
+esac
 given=${1:+$(realpath "$1")}
 cd "$(dirname "$0")"
 source bootstrap/steps.sh
@@ -41,15 +45,23 @@ generate_sources
 bootstrap/mounts/generate.sh
 antt --version
 
-if [ "$stage0_only" ]; then
+if [ "$stop_after" = 0 ]; then
   echo "Stopped after stage 0, as asked."
   exit 0
 fi
 
-if [ ! -e bootstrap/backend-a64/src/A64.antt ]; then
-  echo "error: stage 1 needs the A64 backend (bootstrap/backend-a64/src/A64.antt)" >&2
+echo "Stage 1"
+if [ "$given" ]; then
+  echo "error: a given compiler can't build stage 1 yet: it would write x86-64 code" >&2
   exit 1
 fi
+BOOTSTRAP_TARGET=a64 compile_with_antt build/stage1/bootstrap.image
+bootstrap/darwin/link-image.sh build/stage1/bootstrap.image build/stage1/bootstrap
 
-echo "error: stages 1 to 4 aren't written yet" >&2
+if [ "$stop_after" = 1 ]; then
+  echo "Stopped after stage 1, as asked."
+  exit 0
+fi
+
+echo "error: stages 2 to 4 need the A64 code generator, which isn't written yet" >&2
 exit 1
