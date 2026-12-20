@@ -16,6 +16,12 @@ musl=x86_64-unknown-linux-musl
 workspace=build/cargo/image
 image=build/cargo/$musl/release/image
 
+# KiB of memory that the machine has available. darwin/host.sh, sourced at the end, replaces this and
+# the other steps that only Linux can run.
+available_kib() {
+  awk '/^MemAvailable/ { print $2 }' /proc/meminfo
+}
+
 name() {
   echo "${1##*[/:]}"
 }
@@ -136,7 +142,7 @@ compile_with_antt() {
     echo "$(name "$crate") $PWD/$(root "$crate")" $(for dependency in $(dependencies "$crate"); do name "$dependency"; done)
   done > "$1.crates"
 
-  fit=$(awk '/^MemAvailable/ { print ($2 < 4.3e6 ? 1 : int($2 / 4.3e6)) }' /proc/meminfo)
+  fit=$(available_kib | awk '{ print ($1 < 4.3e6 ? 1 : int($1 / 4.3e6)) }')
   JOBS=${JOBS:-$((fit < $(nproc) ? fit : $(nproc)))} WORK=$PWD/$1.work SKIPPED=$PWD/bootstrap/skipped UNCOMPILED=$PWD/bootstrap/uncompiled \
     reference/stage0/stage0.sh --unproved "$1.crates" "$1"
 }
@@ -238,3 +244,5 @@ link() {
   mv --no-target-directory "$2/$3.link" "$2/$3"
   chmod +x "$2/$3"
 }
+
+[ "$(uname -s)" != Darwin ] || source bootstrap/darwin/host.sh
