@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2026 Anthropic PBC
+# Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
 # harness.sh setup: installs Lima under ~/opt/lima if it is missing, creates and starts the VM of

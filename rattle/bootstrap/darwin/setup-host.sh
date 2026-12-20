@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+
 # Installs what ../../bootstrap-darwin.sh needs on macOS, without sudo:
 # GNU tools under $GNU (default ~/opt/gnu) and rustup under ~/.cargo and ~/.rustup.
 # Running it again skips what is already there.

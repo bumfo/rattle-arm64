@@ -258,6 +258,15 @@ These are not part of this estimate, and the figures are rough.
 | O3 (`codegen/optimizing`, 212,065 `.rt` lines) | Port to A64 | several thousand dollars |
 | Theorems | A formal AArch64 and macOS model the size of `x86-model` (227k lines), plus reproving the backends | Research-scale work; not estimated |
 
+## Licensing
+
+Rattle is under the Apache License 2.0, and the fork follows its section 4:
+
+- A file the fork adds starts with `Copyright 2026 The rattle-arm64 authors` and `SPDX-License-Identifier: Apache-2.0`, in the file's comment syntax. It does not say Anthropic.
+- A file the fork changes keeps every notice it had and gets one more line below them: `Modified by the rattle-arm64 authors, YYYY-MM-DD`, the date of the first change. Upstream marks its own changes to others' files the same way.
+- `NOTICE` keeps Anthropic's notices and says what the fork changed. `LICENSE` stays as it is.
+- Generated files without a header, such as `Cargo.lock`, get no line.
+
 ## Where the code goes
 
 ```
@@ -265,6 +274,7 @@ ARM64-BOOTSTRAP.md                         this document
 rattle/bootstrap-darwin.sh                 D1
 rattle/bootstrap/darwin/sys.c              D2
 rattle/bootstrap/darwin/host.sh            D10 (sourced by steps.sh)
+rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo)
 rattle/bootstrap/backend/src/A64*.antt     D7
 rattle/bootstrap/backend/src/Linker/MachO*.antt
 rattle/compiler/backend/aarch64/           D8 assembler
@@ -272,5 +282,5 @@ rattle/compiler/backend/codegen/baseline/src/target/{x86,a64}/
 rattle/compiler/backend/link/src/macho/
 rattle/compiler/backend/runtime/src/darwin/
 antt/crates/*                              D10 changes, behind cfg(target_os = "macos")
-tools/harness/lima-x86.yaml                D9
+rattle/bootstrap/darwin/harness/          D9 (lima.yaml, harness.sh)
 ```

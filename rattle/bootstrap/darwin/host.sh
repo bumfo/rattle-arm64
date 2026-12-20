@@ -1,4 +1,4 @@
-# Copyright 2026 Anthropic PBC
+# Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
 # Sourced at the end of ../steps.sh on macOS: replaces the variables and steps that only Linux can run.

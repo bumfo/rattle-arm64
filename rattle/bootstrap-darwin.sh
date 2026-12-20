@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2026 Anthropic PBC
+# Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
 # Builds the compiler on macOS on Apple Silicon, as build/rattle. ../ARM64-BOOTSTRAP.md has the design.
