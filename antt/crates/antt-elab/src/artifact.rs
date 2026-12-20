@@ -449,19 +449,63 @@ fn build_stamp() -> &'static (String, Option<String>) {
 }
 
 /// The running executable's build id, in hex: the linker's own hash of the file it wrote, kept in
-/// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
-/// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
-/// there is none to read, and what to do about it.
+/// a note inside the file ([`build_id_of`]), or in the `LC_UUID` load command of a Mach-O file.
+/// On Linux it is read from the file the process was started from: `/proc/self/exe` opens that
+/// file even after a rebuild has put another at its path. On macOS there is no such path, so it is
+/// read from the file now at the executable's path: a rebuild that replaces the file while this
+/// process starts can make it read the new one's id. `Err`: why there is none to read, and what
+/// to do about it.
 fn linker_build_id() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")
     })?;
+    #[cfg(not(target_os = "linux"))]
+    let mut exe = std::env::current_exe().and_then(std::fs::File::open).map_err(|e| {
+        format!("it cannot open its own executable to read the build id ({e}): without it there is no cache")
+    })?;
     build_id_of(&mut exe).ok_or_else(|| {
-        "its executable has no build id that antt can read, which is the one a linker writes into a 64-bit little-endian ELF file. antt's cargo build asks for one on Linux (crates/antt/build.rs); under another build system, pass -Wl,--build-id to the compiler driver that links".to_string()
+        "its executable has no build id that antt can read, which is the one a linker writes into a 64-bit little-endian ELF file, or the LC_UUID of a 64-bit Mach-O file. antt's cargo build asks for one on Linux (crates/antt/build.rs), and Apple's linker writes one by default; under another build system, pass -Wl,--build-id to the compiler driver that links".to_string()
     })
 }
 
-/// The GNU build id of a 64-bit little-endian ELF file, in hex; `None` for any other file, for one
+/// The UUID of a 64-bit little-endian Mach-O file, in hex: the contents of its `LC_UUID` load
+/// command, which Apple's linker computes from the file's contents. `None` for a file without one.
+/// `head` is the file's first 64 bytes, already read.
+fn mach_o_uuid_of(
+    file: &mut (impl std::io::Read + std::io::Seek),
+    head: &[u8; 64],
+) -> Option<String> {
+    use std::io::SeekFrom;
+    const LC_UUID: u32 = 0x1b;
+    let u32_at =
+        |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    // the header of 32 bytes, then `ncmds` load commands taking `sizeofcmds` bytes
+    let (commands, size) = (u32_at(head, 16)?, u32_at(head, 20)? as usize);
+    // (a few dozen commands of a few KiB in all; one past this size is not read)
+    if size > 1 << 20 {
+        return None;
+    }
+    let mut table = vec![0u8; size];
+    file.seek(SeekFrom::Start(32)).ok()?;
+    file.read_exact(&mut table).ok()?;
+    let mut at = 0;
+    for _ in 0..commands {
+        let (command, length) = (u32_at(&table, at)?, u32_at(&table, at + 4)? as usize);
+        if command == LC_UUID && length >= 24 {
+            let uuid = table.get(at + 8..at + 24)?;
+            return Some(uuid.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        if length < 8 {
+            return None;
+        }
+        at = at.checked_add(length)?;
+    }
+    None
+}
+
+/// The GNU build id of a 64-bit little-endian ELF file, or the UUID of a 64-bit Mach-O file
+/// ([`mach_o_uuid_of`]), in hex; `None` for any other file, for one
 /// linked without a build id, and for one whose headers do not hold together. It is the note
 /// named `GNU` of type 3 in a `PT_NOTE` segment. Three reads where the first such segment holds it:
 /// the file header, the table of program headers, the segment.
@@ -476,6 +520,10 @@ fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String
     let mut head = [0u8; 64];
     file.seek(SeekFrom::Start(0)).ok()?;
     file.read_exact(&mut head).ok()?;
+    // MH_MAGIC_64, as a little-endian file has it
+    if head[..4] == *b"\xcf\xfa\xed\xfe" {
+        return mach_o_uuid_of(file, &head);
+    }
     // the magic number, then the class (2: 64-bit) and the byte order (1: little-endian)
     if head[..6] != *b"\x7fELF\x02\x01" {
         return None;
@@ -6491,7 +6539,7 @@ mod header_tests {
     /// The build's stamp joins a hash of the sources with the executable's build id, and
     /// the hash covers this crate and the workspace crates it depends on, as `build.rs` reads
     /// them off the manifests: a new one changes this list, to be renewed knowingly.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_build_stamp_names_sources_and_executable() {
         let (stamp, unidentified) = build_stamp();
