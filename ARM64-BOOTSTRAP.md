@@ -217,6 +217,11 @@ Expected order: M0 → M1 → M2. M3 can be worked on in parallel from M0 onward
 - Fixes found on the way: an item's address had code whose size depended on the address, which made the linker refuse the program; a panic stops the program with SIGILL, as `ud2` does on x86-64; `sys.c` carries out `statx`; and stage 0's file `Uncompiled` was the same file as its `uncompiled` on macOS's file system, which ignores case, so its list of uncompiled functions could come out empty.
 - Programs that stage 0 builds don't buffer standard output, on either target: the compiler calls `std::rt::enter_main` before `main`, and stage 0 doesn't.
 
+**Stage 1 on the Mac, 2026-12-21:**
+
+- `./bootstrap-darwin.sh --stage1-only` built the bootstrap compiler with the A64 backend in 40 minutes on the M5 Max: a 120 MB arm64 program. It leaves 10 functions uncompiled (float rounding, `sqrt`, `mul_add`, `to_u128` and two of the interpreter's float functions), all of which `bootstrap/uncompiled` allows, as for x86-64.
+- That compiler still writes x86-64 code, so its output can be checked against upstream's. Run natively, it compiled the whole `rattle` compiler, as upstream's stage 2 does, in 16 min 45 s (crates in upstream's order and parallelism, without the link). All 628 files it wrote (objects, interfaces, codegen interfaces and shims) are identical, byte for byte, to those of the stage 2 that upstream's x86-64 stage 1 wrote in the harness VM from the same sources.
+
 ## Cost estimate (Claude Opus 5.5)
 
 ### Prices
