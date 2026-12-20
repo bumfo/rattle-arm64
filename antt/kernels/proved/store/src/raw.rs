@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! TRUSTED: nodes in memory. The proof's class `Raw` states what it assumes of this file:
 //! a node reads back as it was made, and a link or a cell holds only what was put there.
@@ -60,14 +61,21 @@ pub struct Cells {
 unsafe extern "C" {
     fn mmap(at: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
     fn munmap(at: usize, len: usize) -> i32;
+    #[cfg(not(target_os = "macos"))]
     fn madvise(at: usize, len: usize, advice: i32) -> i32;
 }
+
+/// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE`, which the systems number differently.
+#[cfg(not(target_os = "macos"))]
+const PRIVATE_ANONYMOUS_UNRESERVED: i32 = 0x4022;
+#[cfg(target_os = "macos")]
+const PRIVATE_ANONYMOUS_UNRESERVED: i32 = 0x1042;
 
 /// Fresh memory at that address, or anywhere if it is 0. It replaces no mapping.
 fn map(at: usize, len: usize) -> Option<usize> {
     // read and write; private, anonymous, not reserved
     // SAFETY: the address is a hint, so nothing that is mapped moves.
-    let base = unsafe { mmap(at, len, 3, 0x4022, -1, 0) };
+    let base = unsafe { mmap(at, len, 3, PRIVATE_ANONYMOUS_UNRESERVED, -1, 0) };
     if base != usize::MAX && (at != 0 && base != at || (base + len) >> 48 != 0) {
         // SAFETY: it was made just now.
         unsafe { munmap(base, len) };
@@ -76,10 +84,15 @@ fn map(at: usize, len: usize) -> Option<usize> {
     (base != usize::MAX).then_some(base)
 }
 
-/// Asks for large pages past the first 8 MiB.
+/// Asks for large pages past the first 8 MiB (`MADV_HUGEPAGE`). macOS has no such advice.
 fn large_pages(a: &Arena) {
+    #[cfg(not(target_os = "macos"))]
     // SAFETY: the range is within the mapping, or empty, and this advice changes no byte.
-    unsafe { madvise(a.base + (1 << 23), a.size.saturating_sub(1 << 23), 14) };
+    unsafe {
+        madvise(a.base + (1 << 23), a.size.saturating_sub(1 << 23), 14)
+    };
+    #[cfg(target_os = "macos")]
+    let _ = a;
 }
 
 /// # Safety
@@ -148,8 +161,26 @@ pub fn reset(a: &mut Arena, c: &mut Cells, bytes: usize) {
     if a.grows && a.size > KEPT && unsafe { munmap(a.base + KEPT, a.size - KEPT) } == 0 {
         a.size = KEPT;
     } else if used(a) > KEPT {
+        // Pages past KEPT have to read as zero again: a cell at or above `clean` is taken as never written.
+        // Linux's MADV_DONTNEED gives that; macOS's advice may leave the old bytes, so there a fixed
+        // mapping replaces the pages with fresh ones.
+        #[cfg(any(not(target_os = "macos"), miri))]
         // SAFETY: the same.
-        unsafe { madvise(a.base + KEPT, used(a) - KEPT, 4) };
+        unsafe {
+            madvise(a.base + KEPT, used(a) - KEPT, 4)
+        };
+        #[cfg(all(target_os = "macos", not(miri)))]
+        // SAFETY: the same; the range lies inside this arena's own mapping, which MAP_FIXED replaces in place.
+        unsafe {
+            mmap(
+                a.base + KEPT,
+                used(a) - KEPT,
+                3,
+                PRIVATE_ANONYMOUS_UNRESERVED | 0x10,
+                -1,
+                0,
+            )
+        };
     }
     a.limit = bytes.min(a.most);
     (a.next, a.end, c.from, c.clean) = (a.base, a.base + bytes.min(a.size), a.base, a.base);

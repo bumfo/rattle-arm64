@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! The walk down a dotted name (`crate::scope`, `scope/means.rs`): each step asks the tree of `mod` lines first. What a name means, and what is said of
 //! it, does not hang on what else the file names. So through a module that another passes on, at the first name, and where the module reached is the file's own.
@@ -22,6 +23,17 @@ use crate::session::{CheckOptions, Status, check_modules};
 
 const LIB: (&str, &str) = ("antt-project.json", r#"{"name":"lib"}"#);
 const X: &str = "abbrev pub x : Type 1\nx = Type 0\n";
+
+/// Whether the temporary folder tells apart two names that differ by case alone. macOS's file systems do
+/// not by default: there `src/r.antt` and `src/R.antt` are one file, and so are `lib.antt` and `Lib.antt`.
+fn names_differ_by_case() -> bool {
+    let lower = std::env::temp_dir().join(format!("antt-case-{}-a", std::process::id()));
+    let upper = lower.with_file_name(format!("antt-case-{}-A", std::process::id()));
+    std::fs::write(&lower, "").expect("the temporary folder takes a file");
+    let differ = !upper.exists();
+    let _ = std::fs::remove_file(&lower);
+    differ
+}
 
 /// The texts of a known fault: `lib.m` passes `lib.p` on as `PP`, and `lib.p` has a child `B`, whose text is `child`. `reader` is the text of `lib.R`.
 fn passed_on_with_a_child(tag: &str, child: &str, reader: &str) -> Tree {

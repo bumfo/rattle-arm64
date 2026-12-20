@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! A child and an item of one spelling, on the way and at the first name; what hides the file's own child.
 
@@ -288,6 +289,10 @@ fn a_globs_row_yields_to_a_child_and_to_a_declaration_of_its_characters() {
 /// from the roots, and is refused. Behind `package` it is one. (Where the child could not be had the first name was the library's.)
 #[test]
 fn a_child_spelled_like_the_library_covers_it_whether_or_not_it_can_be_had() {
+    // (`src/D/K/lib.antt` has to be another file than a `Lib.antt`)
+    if !super::names_differ_by_case() {
+        return;
+    }
     for child in [X, "((((\n"] {
         let tree = |path: &str| {
             Tree::new(

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! Several modules in one session (docs/packaging.md §1; `session::check_with`): qualified
 //! access, `use` groups with renaming, aliases, what is not `pub`, fixities across files, and the loader's
@@ -16145,7 +16146,8 @@ fn a_name_that_cannot_be_read_by_eye_is_an_error_not_a_skip() {
             "a character that does not show is printed: {e:?}"
         );
     }
-    #[cfg(unix)]
+    // (APFS, macOS's file system, refuses a name that is not UTF-8)
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::ffi::OsStrExt;
         let tree = Tree::new("bytes", &[("src/Two.antt", two)]);

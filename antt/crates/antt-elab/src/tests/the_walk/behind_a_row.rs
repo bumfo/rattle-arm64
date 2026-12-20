@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! Down from a module that another passes on: a child behind a row, by whatever else the file names.
 
@@ -100,6 +101,10 @@ fn what_a_path_stands_for_behind_a_row_begins_at_the_libraries() {
 /// A path may go through one row after another, with a child behind each. The walk needs the table of each child, so each is fetched, and not the last alone.
 #[test]
 fn a_path_goes_down_behind_each_of_several_rows() {
+    // (`src/r.antt` and `src/R.antt` have to be two files)
+    if !super::names_differ_by_case() {
+        return;
+    }
     for (n, (header, pp)) in THROUGH_A_ROW.into_iter().enumerate() {
         let reader = format!("{header}abbrev pub t : Type 1\nt = {pp}.B.RR.D.SS.E.x\n");
         let tree = Tree::new(

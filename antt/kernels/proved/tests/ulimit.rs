@@ -1,8 +1,10 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
-//! The test runs again in a process of its own, under a limit of 1 GiB.
-#![cfg(not(miri))]
+//! The test runs again in a process of its own, under a limit of 1 GiB. macOS refuses `ulimit -v` and does not
+//! hold mappings to `ulimit -d`, so it runs elsewhere.
+#![cfg(not(any(miri, target_os = "macos")))]
 
 fn is_limited(test: &str) -> bool {
     let inner = std::env::var("LIMITED").is_ok();
