@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! `antt` — check a file of definitions, in the surface language (`.antt`, `antt-elab`) or the
 //! textual core format (`.core.antt`, `antt-text`; the extension alone decides), optionally
@@ -6921,17 +6922,24 @@ fn quiet_resource_limit_unwinds() {
     }));
 }
 
-/// Peak resident set size of this process in MB (Linux `VmHWM`), 0 where unavailable.
+/// Peak resident set size of this process in MB (Linux `VmHWM`, macOS `resident_size_max`), 0 where unavailable.
 fn peak_rss_mb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|kb| kb.parse::<u64>().ok())
-        })
-        .map_or(0, |kb| kb / 1024)
+    #[cfg(target_os = "macos")]
+    {
+        antt_process_sys::memory::resident_peak().map_or(0, |bytes| bytes >> 20)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<u64>().ok())
+            })
+            .map_or(0, |kb| kb / 1024)
+    }
 }
 
 #[cfg(test)]

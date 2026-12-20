@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! What a check takes from the cache it takes ON TRUST,
 //! and it says so. An unchanged declaration group installed from the cache's
@@ -378,13 +379,23 @@ fn nf_and_type_say_what_their_answer_rests_on() {
             "3 module(s) whose elaboration came from the cache (--no-cache elaborates and checks them afresh)"
         ])
     );
-    // a reader that takes none of the answer still gets the note
-    let full = std::fs::File::options().write(true).open("/dev/full");
+    // a reader that takes none of the answer still gets the note: a device with no room where
+    // there is one (Linux), else a pipe whose reader has gone
+    #[cfg(target_os = "linux")]
+    let nowhere: std::process::Stdio = (std::fs::File::options().write(true).open("/dev/full"))
+        .expect("/dev/full")
+        .into();
+    #[cfg(not(target_os = "linux"))]
+    let nowhere: std::process::Stdio = {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        writer.into()
+    };
     let out = Command::new(common::antt_program())
         .args(["nf", "src/Top.antt", "p"])
         .current_dir(&t.dir)
         .env("ANTT_CACHE_DIR", &t.cache)
-        .stdout(full.expect("/dev/full"))
+        .stdout(nowhere)
         .output()
         .expect("antt runs");
     let said = String::from_utf8_lossy(&out.stderr);

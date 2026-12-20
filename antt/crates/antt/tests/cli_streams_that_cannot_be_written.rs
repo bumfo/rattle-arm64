@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-20
 
 //! What a command does where standard output or standard error cannot be written. It does not panic.
 //!
@@ -23,6 +24,13 @@ enum To {
 }
 
 impl To {
+    /// The ways that this system has: only Linux has a device with no room (`/dev/full`).
+    const EVERY: &[To] = if cfg!(target_os = "linux") {
+        &[To::NoReader, To::NoRoom]
+    } else {
+        &[To::NoReader]
+    };
+
     fn stdio(self) -> Stdio {
         match self {
             To::NoReader => {
@@ -178,6 +186,9 @@ fn no_command_panics_where_standard_output_cannot_be_written() {
         let (gone, _, err) = ended(laid.antt(&args).stdout(To::NoReader.stdio()));
         assert!(!err.contains("panicked"), "{args:?}: {err}");
         assert_eq!(gone, status, "{args:?}: {err}");
+        if !To::EVERY.iter().any(|to| matches!(to, To::NoRoom)) {
+            continue;
+        }
         let (full, _, err) = ended(laid.antt(&args).stdout(To::NoRoom.stdio()));
         assert!(!err.contains("panicked"), "{args:?}: {err}");
         let said = says_that_it_could_not_be_written(&err);
@@ -191,7 +202,7 @@ fn no_command_panics_where_standard_output_cannot_be_written() {
         }
     }
     // (most of these commands do print)
-    assert!(printed >= 20, "{printed}");
+    assert!(printed >= 20 || !cfg!(target_os = "linux"), "{printed}");
 }
 
 /// With standard error gone, full, or closed from the start, a command ends as it would have, and standard output has what it would have had. Where both streams go the same way, the exit
@@ -204,7 +215,7 @@ fn no_command_panics_where_standard_error_cannot_be_written() {
     for args in laid.commands() {
         let (status, out, _) = ended(&mut laid.antt(&args));
         assert_ne!(status, Some(101), "{args:?}");
-        for to in [To::NoReader, To::NoRoom] {
+        for &to in To::EVERY {
             let (ends, written, _) = ended(laid.antt(&args).stderr(to.stdio()));
             assert_eq!(ends, status, "{args:?}, standard error to {to:?}");
             if steady(&args) {
@@ -307,7 +318,7 @@ fn the_language_server_goes_on_where_its_log_cannot_be_written() {
     // (PREMISE: the session writes a line of its log)
     assert!(log.contains("antt lsp: "), "{log}");
     assert_eq!(status, Some(0), "{log}");
-    for to in [To::NoReader, To::NoRoom] {
+    for &to in To::EVERY {
         let (ends, answered, _) = session(to.stdio());
         assert_eq!((ends, answered), (status, answers.clone()), "{to:?}");
     }
