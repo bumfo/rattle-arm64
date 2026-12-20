@@ -131,6 +131,8 @@ Pages are 16 KiB. `runtime`, `heap` and `std` have 44 matches for `4096`, `0x100
 - The image's first page is a descriptor that `start.c` reads, in place of an ELF header, and pages are 16 KiB.
 - `bootstrap/darwin/link-image.sh` makes a Mach-O program of the image with Apple's linker: the image's three parts become segments at fixed distances from each other, which macOS moves together.
 - With `BOOTSTRAP_TARGET=a64`, `stage0.sh` and `assemble.sh` use this backend and check no theorem. The MIR's target stays `x86_64`, so layouts and the library's code paths are those of x86-64 Linux (D2).
+- The layout is computed from sizes that the survey finds with every item at offset 0, so no code may change size with where things are: an item's address takes a fixed three-instruction sequence.
+- A function that stage 0 gives no MIR is a stub that overflows when called, as one whose MIR can't be compiled is, where upstream's backend refuses the program. Stage 0 gives none to a function that it refuses, and to a system call that the reference doesn't know: it knows only `read`, `write`, `open`, `openat`, `exit_group`, `close`, `fstat`, `newfstatat`, `pwrite64`, `renameat2`, `unlinkat`, `getdents64`, `lseek`, `pread64`, `statx` and `report` (`reference/src/Encoding/Lang.antt`), which is what the compiler needs. So `thread::sleep`, clocks and pipes stop a program that stage 0 built, on either target.
 
 ### D8. The Rattle-side A64 backend
 
@@ -206,6 +208,14 @@ Expected order: M0 → M1 → M2. M3 can be worked on in parallel from M0 onward
 
 - `bootstrap/backend-a64` (D7) checks in AnTT with no hole and no error. `A64.antt` translates 103 test instructions to the same words as clang, but for three zero extensions that it writes in an equivalent 64-bit form.
 - `BOOTSTRAP_TARGET=a64 reference/stage0/stage0.sh` compiled the `core`-only program `fn main() -> u8 { 42 }` on the M5 Max in 3 min 53 s (6 jobs, with AnTT's cache from M0). `bootstrap/darwin/link-image.sh` made a 203 KB Mach-O program of the 160 KB image, and it exits with status 42.
+
+**M2, 2026-12-21:**
+
+- `reference/tests/run.sh` with `BOOTSTRAP_TARGET=a64` builds its 105 programs, which use `std`, as one 3.1 MB arm64 program, and all of them print and return what they should on the M5 Max; its 147 verdicts pass too. The build takes 8 minutes, or 2 when stage 0's steps are kept.
+- `bootstrap/darwin/tests/m2.rt` writes, reads, renames, measures (`statx`) and removes files, seeks and reads at offsets, and runs 8 threads that take a mutex and add atomically 8,000 times, and threads that return results. It passes.
+- `bootstrap/darwin/tests/programs.py` builds tests from `tests/` in the same way. Of the 17 that it lists, 7 thread tests pass (atomics, handles, locks, parking, lazy, orphans, timeouts). Each of the other 10 uses a function that stage 0 refused, a system call that it doesn't know (`nanosleep`, `clock_gettime`, `pipe2`, `fcntl`), or a `main` whose result stage 0 can't report, and stops with SIGTRAP where it reaches that stub. Their output up to there matches, but for `io:standard`, whose order depends on buffering (see the last point).
+- Fixes found on the way: an item's address had code whose size depended on the address, which made the linker refuse the program; a panic stops the program with SIGILL, as `ud2` does on x86-64; `sys.c` carries out `statx`; and stage 0's file `Uncompiled` was the same file as its `uncompiled` on macOS's file system, which ignores case, so its list of uncompiled functions could come out empty.
+- Programs that stage 0 builds don't buffer standard output, on either target: the compiler calls `std::rt::enter_main` before `main`, and stage 0 doesn't.
 
 ## Cost estimate (Claude Opus 5.5)
 

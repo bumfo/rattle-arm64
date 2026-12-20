@@ -37,7 +37,9 @@ cases = [
  ("Lea Rsp (record { base = Rbp; offset = pos 8 })", "add x27, x29, #8"),
  ("Lea Rax (record { base = Rsp; offset = negsuc 100000 })", "sub x0, x27, #24, lsl 12\n sub x0, x0, #1697"),
  ("Lea Rax (record { base = Rsp; offset = pos 0 })", "mov x0, x27"),
- ("LeaWide Rax 70000", "add x0, x0, #17, lsl 12\n add x0, x0, #368"),
+ ("LeaWide Rax 70000", "movz x16, #4464\n movk x16, #1, lsl 16\n add x0, x0, w16, sxtw"),
+ ("LeaWide Rcx 4294967295", "movz x16, #0xffff\n movk x16, #0xffff, lsl 16\n add x1, x1, w16, sxtw"),
+ ("LeaWide Rcx 0", "movz x16, #0\n movk x16, #0, lsl 16\n add x1, x1, w16, sxtw"),
  ("Load Rax Bits8 (record { base = Rcx; offset = pos 3 })", "ldurb w0, [x1, #3]"),
  ("Load Rax Bits16 (record { base = Rcx; offset = pos 300 })", "ldrh w0, [x1, #300]"),
  ("Load Rax Bits32 (record { base = Rcx; offset = pos 302 })", "mov x17, #302\n ldr w0, [x1, x17]"),
@@ -116,12 +118,12 @@ cases = [
  ("Relative (JumpIf Less) 8", "b.ge 2f\n b 1f\n2: .word 0\n .word 0\n1:"),
  ("Relative (JumpIf Equal) 4294967288", "1: b.ne 2f\n b 1b\n2:"),
  ("Relative Call 0", "sub x27, x27, #8\n adr x16, 2f\n str x16, [x27]\n b 2f\n2:"),
- ("Relative (LoadAddress Rax) 4294967276", "1: adr x0, 1b\n movz x17, #0\n movk x17, #0, lsl 16\n sxtw x17, w17\n add x0, x0, x17"),
- ("Relative (LoadAddress Rax) 100", "1: adr x0, 1b\n movz x17, #120\n movk x17, #0, lsl 16\n sxtw x17, w17\n add x0, x0, x17"),
+ ("Relative (LoadAddress Rax) 4294967280", "1: adr x0, 1b\n movz x17, #0\n movk x17, #0, lsl 16\n add x0, x0, w17, sxtw"),
+ ("Relative (LoadAddress Rax) 100", "1: adr x0, 1b\n movz x17, #116\n movk x17, #0, lsl 16\n add x0, x0, w17, sxtw"),
  ("CallIndirect Rax", "sub x27, x27, #8\n adr x16, 2f\n str x16, [x27]\n br x0\n2:"),
  ("JumpIndirect Rax", "br x0"),
  ("Ret", "ldr x16, [x27], #8\n br x16"),
- ("Ud2", "brk #1"),
+ ("Ud2", "udf #1"),
 ]
 
 same_meaning = {

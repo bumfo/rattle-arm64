@@ -1,6 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the rattle-arm64 authors, 2026-12-21
 
 # Checks each case against its "//=" lines. README.md says how to run this.
 
@@ -8,13 +9,18 @@ set -euo pipefail
 : "${RUN_UNDER:?has to be a command that runs an unproved program}"
 export LC_ALL=C ANTT=${ANTT:-antt} here
 here=$(dirname "$(realpath "$0")")
-scratch=$(mktemp -d)
-trap 'rm -r "$scratch"' EXIT
+# SCRATCH keeps the work in a folder that a later run goes on from.
+if [ -n "${SCRATCH:-}" ]; then
+  mkdir -p "$SCRATCH" && scratch=$(realpath "$SCRATCH")
+else
+  scratch=$(mktemp -d)
+  trap 'rm -r "$scratch"' EXIT
+fi
 cd "$scratch"
 
 # The programs are the modules of one crate, whose main reads which of them to run.
 programs=("$here"/programs/*/*.rt)
-mkdir cases
+rm -rf cases && mkdir cases
 {
   for i in "${!programs[@]}"; do
     sed -E "s/^fn main/pub fn main/; s/\\bcrate::/&case$i::/g; s/pub\\(crate\\)/pub(in crate::case$i)/g" \
@@ -37,6 +43,10 @@ done > crates
 echo "declared $here/helpers/declared/lib.rt std" >> crates
 echo "cases cases/main.rt os std declared" >> crates
 WORK=$PWD/work "$here/../stage0/stage0.sh" --unproved crates program
+# BOOTSTRAP_TARGET=a64 builds an image for macOS on Apple silicon, which needs a Mach-O program around it.
+if [ "${BOOTSTRAP_TARGET:-x86_64}" = a64 ]; then
+  mv program image && "$here/../../bootstrap/darwin/link-image.sh" image program
+fi
 
 # compare CASE: prints a line unless the standard input is what the case expects, but for spaces.
 compare() {

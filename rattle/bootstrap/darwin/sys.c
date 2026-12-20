@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -189,6 +190,59 @@ static long do_fstatat(long dirfd, const char *path, struct linux_stat *out, lon
         return result(-1);
     }
     to_linux_stat(&it, out);
+    return 0;
+}
+
+// Linux's `struct statx`, of 256 bytes. Its timestamps have a 64-bit second and a 32-bit nanosecond.
+struct linux_statx_time {
+    int64_t sec;
+    uint32_t nsec;
+    int32_t reserved;
+};
+
+struct linux_statx {
+    uint32_t mask, blksize;
+    uint64_t attributes;
+    uint32_t nlink, uid, gid;
+    uint16_t mode, spare0;
+    uint64_t ino, size, blocks, attributes_mask;
+    struct linux_statx_time atime, btime, ctime, mtime;
+    uint32_t rdev_major, rdev_minor, dev_major, dev_minor;
+    uint64_t spare[14];
+};
+
+_Static_assert(sizeof(struct linux_statx) == 256, "struct statx has 256 bytes");
+
+static struct linux_statx_time statx_time(struct timespec it) {
+    return (struct linux_statx_time){ .sec = it.tv_sec, .nsec = (uint32_t)it.tv_nsec };
+}
+
+// The flags AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW count; the ones that ask for a sync don't.
+static long do_statx(long dirfd, const char *path, long flags, struct linux_statx *out) {
+    struct stat it;
+    int r = (flags & 0x1000) && path[0] == 0 ? fstat((int)dirfd, &it)
+                                             : fstatat(directory_of(dirfd), path, &it, at_flags(flags & 0x100));
+    if (r == -1) {
+        return result(-1);
+    }
+    memset(out, 0, sizeof *out);
+    out->mask = 0xfff;  // STATX_BASIC_STATS and STATX_BTIME
+    out->blksize = (uint32_t)it.st_blksize;
+    out->nlink = it.st_nlink;
+    out->uid = it.st_uid;
+    out->gid = it.st_gid;
+    out->mode = it.st_mode;
+    out->ino = it.st_ino;
+    out->size = (uint64_t)it.st_size;
+    out->blocks = (uint64_t)it.st_blocks;
+    out->atime = statx_time(it.st_atimespec);
+    out->btime = statx_time(it.st_birthtimespec);
+    out->ctime = statx_time(it.st_ctimespec);
+    out->mtime = statx_time(it.st_mtimespec);
+    out->rdev_major = major(it.st_rdev);
+    out->rdev_minor = minor(it.st_rdev);
+    out->dev_major = major(it.st_dev);
+    out->dev_minor = minor(it.st_dev);
     return 0;
 }
 
@@ -400,6 +454,7 @@ long rattle_system_call(long number, long a, long b, long c, long d, long e, lon
     case 295: return vectored(0, a, (const struct iovec *)b, c, d);
     case 296: return vectored(1, a, (const struct iovec *)b, c, d);
     case 316: return do_renameat2(a, (const char *)b, c, (const char *)d, e);
+    case 332: return do_statx(a, (const char *)b, c, (struct linux_statx *)e);
     case 318: arc4random_buf((void *)a, (size_t)b); return b;
     case 327: return vectored(0, a, (const struct iovec *)b, c, d);
     case 328: return vectored(1, a, (const struct iovec *)b, c, d);

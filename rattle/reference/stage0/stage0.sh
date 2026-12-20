@@ -215,9 +215,10 @@ echo "program_of $limits BuiltIn Definers $(cat Main) (λ id. $(search 0 $((${#c
 "$here/../../bootstrap/assemble.sh" made
 
 # The functions that weren't compiled. One whose MIR faults would leave the theorem with nothing to say.
-rm -f Uncompiled
-echo "paths_of Every ($(list $(sed -En 's/^function_item \(callee ([0-9]+) .*/\1/p' stubs)))" | evaluate Uncompiled 'List (List ℕ)' Every
-tr -d '\n' < Uncompiled | awk -v RS='[]]' '{ path = ""; for (i = 1; i <= NF; i++) if (sub(/^\(*/, "", $i) && $i ~ /^[0-9]+$/) path = path sprintf("%c", $i + 0) }
+# Not "Uncompiled", which is "uncompiled" on a file system that ignores case, as macOS's does.
+rm -f UncompiledPaths
+echo "paths_of Every ($(list $(sed -En 's/^function_item \(callee ([0-9]+) .*/\1/p' stubs)))" | evaluate UncompiledPaths 'List (List ℕ)' Every
+tr -d '\n' < UncompiledPaths | awk -v RS='[]]' '{ path = ""; for (i = 1; i <= NF; i++) if (sub(/^\(*/, "", $i) && $i ~ /^[0-9]+$/) path = path sprintf("%c", $i + 0) }
   path != "" { print path }' | sort -u > uncompiled
 sed 's/^/not compiled: /' uncompiled >&2
 
