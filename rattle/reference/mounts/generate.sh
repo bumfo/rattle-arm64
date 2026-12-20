@@ -1,6 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the rattle-arm64 authors, 2026-12-20
 
 # generate.sh [--check]: writes the crates' types and constants from the compiler's source, or only checks them.
 

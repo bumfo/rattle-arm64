@@ -1,6 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the rattle-arm64 authors, 2026-12-20
 
 # assemble.sh OUTPUT: compiles the MIR in this folder's module Whole, a `Source`, to an executable.
 #

@@ -18,7 +18,7 @@ set -euo pipefail
 lima_version=2.3.1
 name=rattle-x86
 here=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$here/../../.." && pwd)
+repo=$(cd "$here/../../../.." && pwd)
 export PATH=$HOME/opt/lima/bin:$PATH
 
 in_vm() {
