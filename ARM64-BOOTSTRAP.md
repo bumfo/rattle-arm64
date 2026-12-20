@@ -197,7 +197,8 @@ Expected order: M0 → M1 → M2. M3 can be worked on in parallel from M0 onward
 - AnTT's whole test suite passes: 9,712 passed, 0 failed, 59 ignored by upstream. Tests that need `ulimit -v`, `/dev/full`, a non-UTF-8 file name or a case-sensitive file system are skipped on macOS: 7 are compiled out, 2 return early when names differ only by case, 3 skip their `/dev/full` parts, 1 skips its non-UTF-8 part, and 1 writes to a pipe with no reader in place of `/dev/full`.
 - `./bootstrap-darwin.sh --stage0-only` passes: AnTT, the generated sources and the mounts. The bootstrap's scripts now find Bash through `env`, since macOS's `/bin/bash` is 3.2.
 - Upstream's `stage0.sh`, run by the native AnTT, compiles a `core`-only program in 4 min 56 s (6 jobs, with the harness VM busy alongside). The x86-64 executable it writes exits with the expected status when run in the harness VM under Rosetta.
-- The harness VM (Ubuntu 24.04 arm64, 14 CPUs, 64 GiB, Rosetta) is set up. The Mac's proxy is on the local network, which the VM cannot reach, so the VM does not inherit it. Upstream's `./bootstrap.sh` is running in it.
+- The harness VM (Ubuntu 24.04 arm64, 14 CPUs, 64 GiB, Rosetta) is set up. The Mac's proxy is on the local network, which the VM cannot reach, so the VM does not inherit it.
+- Upstream's `./bootstrap.sh` got through stages 0 to 2 in the VM in 105 minutes (AnTT's stage 1 about 70, stage 2 about 32). Stage 2's compiler then crashed with SIGSEGV at once under Rosetta, even for `--version`, though AnTT and the stage-1 compiler ran there. Under `qemu-x86_64` (user mode) it runs. The likely cause is the Rattle runtime's start-up: it finds the top of the stack and probes a large range below it with system calls that Rosetta handles itself, but this is not confirmed. The harness therefore runs Rattle-built compilers under QEMU (`harness.sh stage3`), which is slower than Rosetta.
 
 ## Cost estimate (Claude Opus 5.5)
 
@@ -256,7 +257,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 3. **Debugging without proofs.** Upstream's backends are proved; the ported ones are not. A miscompile shows up as a crash deep in a multi-hour build. The harness's differential tests (D9) and running stage 2 on small crates before a full self-build are the defenses.
 4. **Plain accesses and ordering (D5).** If MIR's semantics give meaning to some races on plain accesses, those accesses need barriers on A64.
 5. **Reproducible linking.** The fixpoint needs `ld`'s output (UUID, signature, load-command order) to depend only on its inputs.
-6. **Rosetta's future.** It affects only the harness.
+6. **Rosetta.** Rattle-built x86-64 compilers crash under it (see Progress), so the harness runs them under QEMU, which is slower. Rosetta's future after macOS 27 affects only the harness.
 7. **The estimate itself.** It is based on line counts and on how many turns porting work of this kind usually takes, not on measured progress. After M1 the estimate should be redone from real numbers.
 
 ## Later phases
