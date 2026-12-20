@@ -11,6 +11,10 @@
 #
 # The VM clones the repository from the Mac's remote `origin`, so the Mac's commit has to be pushed there.
 #
+# harness.sh stage3: builds upstream's stage 3 from the stage 2 that `bootstrap` left, running each
+# compiler under QEMU. A compiler that Rattle built crashes at once under Rosetta, though AnTT and the
+# stage-1 compiler run there; under qemu-x86_64 it runs. The log is ~/misc/harness-share/stage3.log.
+#
 # harness.sh shell: a shell in the VM.
 
 set -euo pipefail
@@ -44,6 +48,7 @@ setup() {
     [ -x ~/.cargo/bin/rustup ] || curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
     source ~/.cargo/env
     rustup toolchain install $toolchain --profile minimal --target x86_64-unknown-linux-musl
+    command -v qemu-x86_64 > /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-user > /dev/null
     [ -d ~/rattle ] || git clone -q $origin ~/rattle
     git -C ~/rattle fetch -q origin
     git -C ~/rattle checkout -q $commit
@@ -56,9 +61,22 @@ bootstrap() {
   in_vm "source ~/.cargo/env && cd ~/rattle/rattle && (time ./bootstrap.sh) > $HOME/misc/harness-share/bootstrap.log 2>&1"
 }
 
+stage3() {
+  in_vm "source ~/.cargo/env && cd ~/rattle/rattle && (time bash -c '
+    set -euo pipefail
+    source bootstrap/steps.sh
+    export RUN_UNDER=qemu-x86_64
+    rm -rf build/stage3 && mkdir -p build/stage3
+    optimize build/stage2/rattle build/stage3
+    link build/stage2/rattle build/stage3 rattle --image \$image
+    qemu-x86_64 build/stage3/rattle --version | head -1
+  ') > $HOME/misc/harness-share/stage3.log 2>&1"
+}
+
 case ${1:-} in
   setup) setup ;;
   bootstrap) bootstrap ;;
+  stage3) stage3 ;;
   shell) limactl shell "$name" ;;
-  *) echo "usage: harness.sh setup|bootstrap|shell" >&2; exit 2 ;;
+  *) echo "usage: harness.sh setup|bootstrap|stage3|shell" >&2; exit 2 ;;
 esac
