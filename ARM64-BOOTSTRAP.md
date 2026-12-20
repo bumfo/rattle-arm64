@@ -199,6 +199,7 @@ Expected order: M0 → M1 → M2. M3 can be worked on in parallel from M0 onward
 - Upstream's `stage0.sh`, run by the native AnTT, compiles a `core`-only program in 4 min 56 s (6 jobs, with the harness VM busy alongside). The x86-64 executable it writes exits with the expected status when run in the harness VM under Rosetta.
 - The harness VM (Ubuntu 24.04 arm64, 14 CPUs, 64 GiB, Rosetta) is set up. The Mac's proxy is on the local network, which the VM cannot reach, so the VM does not inherit it.
 - Upstream's `./bootstrap.sh` got through stages 0 to 2 in the VM in 105 minutes (stages 0 and 1 about 72, stage 2 about 32, by the files' times). Stage 2's compiler then crashed with SIGSEGV at once under Rosetta, even for `--version`, though AnTT and the stage-1 compiler ran there. Under `qemu-x86_64` (user mode) it runs. The likely cause is the Rattle runtime's start-up: it finds the top of the stack and probes a large range below it with system calls that Rosetta handles itself, but this is not confirmed. The harness therefore runs Rattle-built compilers under QEMU (`harness.sh stage3`), which is slower than Rosetta.
+- `harness.sh stage3` built upstream's stage 3 (the dev build of the compiler) from stage 2 under QEMU in 63 minutes. It runs under QEMU and, like stage 2, crashes under Rosetta. The O3 stages 4 and 5 were not built; the harness doesn't need them.
 
 ## Cost estimate (Claude Opus 5.5)
 
