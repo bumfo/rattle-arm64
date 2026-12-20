@@ -9,6 +9,9 @@
 # The first is core, and the last has main. antt reads no files, and frees no memory while it
 # evaluates. So each step is a process, which prints a module for later ones.
 # A run goes on from where the last one with the same WORK stopped.
+#
+# With BOOTSTRAP_TARGET=a64 the backend is bootstrap/backend-a64, whose image bootstrap/darwin/link-image.sh
+# makes a macOS program of. No theorem covers that backend, so its proof isn't checked.
 
 set -euo pipefail
 shopt -s inherit_errexit
@@ -20,22 +23,37 @@ fi
 shift
 
 here=$(dirname "$(realpath "$0")") manifest=$(realpath "$1") output=$(realpath "$2")
+case ${BOOTSTRAP_TARGET:=x86_64} in
+  x86_64) backend=backend ;;
+  a64) backend=backend-a64 ;;
+  *) echo "error: BOOTSTRAP_TARGET is x86_64 or a64, not $BOOTSTRAP_TARGET" >&2; exit 2 ;;
+esac
+export BOOTSTRAP_TARGET
 rm -f "$output"
 for list in ${SKIPPED:-} ${UNCOMPILED:-}; do [ -f "$list" ] || { echo "error: there is no file $list" >&2; exit 2; }; done
 "$here/../mounts/generate.sh" --check
 "$here/../../bootstrap/mounts/generate.sh"
 mkdir -p "${WORK:=$(mktemp -d)}/src" && cd "$WORK"
 
+# This folder's project names the backend too, so another backend takes a copy of it that names that one.
+stage0=$here proof="\"RattleMiniProof\": \"$here/../../bootstrap/proof\","
+if [ "$backend" != backend ]; then
+  proof=
+  stage0=$WORK/stage0 && rm -rf "$stage0" && mkdir -p "$stage0" && cp -R "$here/src" "$stage0/src"
+  sed "s|\": \"\\.\\.|\": \"$here/..|; s|/bootstrap/backend\"|/bootstrap/$backend\"|" "$here/antt-project.json" > "$stage0/antt-project.json"
+fi
+
 sed "s|: \"\\([.m]\\)|: \"$here/../\\1|; s|\"RattleReference\"|\"Build\"|
-  s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$here\",\
- \"RattleMini\": \"$here/../../bootstrap/backend\", \"RattleMiniProof\": \"$here/../../bootstrap/proof\",\
+  s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$stage0\",\
+ \"RattleMini\": \"$here/../../bootstrap/$backend\", $proof\
  $(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
 touch src/Lib.antt
 export imports=$here/imports
 source "$here/../../bootstrap/modules.sh"
 
 # The backend's proof comes first, so that a broken one doesn't wait for the front end.
-"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/proof/src/Theorem.antt" > proof.log 2>&1 ||
+[ "$BOOTSTRAP_TARGET" != x86_64 ] ||
+  "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/proof/src/Theorem.antt" > proof.log 2>&1 ||
   { cat proof.log >&2; exit 1; }
 
 # Writes "104 ∷ 105 ∷" as 'text "hi" ++', which antt checks and loads several times faster.

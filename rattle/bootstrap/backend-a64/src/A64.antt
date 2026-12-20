@@ -1,0 +1,613 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 code for the x86-64 instructions that the rest of this backend writes. Each instruction
+-- becomes a fixed list of A64 instruction words that does to the registers, memory and flags what the
+-- x86-64 one does, as far as this backend's code reads them. No theorem covers it.
+--
+-- Registers. Each x86-64 register has an A64 one: rax x0, rcx x1, rdx x2, rbx x3, rsi x4, rdi x5,
+-- r8 x6, r9 x7, r10 x8, r11 x9, r12 x10, r13 x11, r14 x20, r15 x21, rbp x29. `rsp` is x27, a
+-- register of its own, so that a stack of 8-byte pushes needs no 16-byte alignment, and signal
+-- handlers, which run on `sp`, never write over it. x16 and x17 are scratch, and v16 for counting
+-- bits. x18 is the platform's and is never named. The xmm registers are v0 to v7.
+--
+-- Calls. A call pushes the address after it on x27's stack, and `ret` pops it, as on x86-64, so a
+-- frame looks the same: the saved x29 at [x29] and the return address at [x29 + 8]. x30 is never
+-- written, except by a runtime routine that calls C.
+--
+-- Flags. The carry flag is kept inverted: after each instruction here that sets flags, C is the
+-- opposite of x86-64's CF, as A64's subtractions leave it. So `cmp` and `sbb` map directly, an
+-- addition is followed by CFINV, and each condition maps to the A64 one that reads C that way.
+-- The other flags agree with x86-64's, but after a float comparison, whose unordered case sets Z and
+-- V, which stands for the parity flag.
+--
+-- Jumps count from the end of their own code, as x86-64's do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Adc, Add, Address, Alu, AluOp, And, Below, BelowOrEqual, Bits, Bits16,
+    Bits32, Bits64, Bits8, BitsOp, Call, CallIndirect, Cmov, Cmp, Condition, Cqo, Div, Double,
+    Equal, Float, FloatOp, FloatToFloat, FloatToInt, FromXmm, Greater, GreaterOrEqual, Idiv, Imm,
+    Imul, Instruction, IntToFloat, Jump, JumpIf, JumpIndirect, Lea, LeaWide, Less, LessOrEqual,
+    Load, LoadAddress, Locked, LockedOp, Lzcnt, Mem, Mov, MovAbs, Mul, NoParity, NotEqual, Or,
+    Parity, Popcnt, Precision, R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx,
+    Reg, Register, Relative, RelativeOp, Ret, Rounding, Rsi, Rsp, Sar, Sbb, Set, Shift, ShiftImm,
+    ShiftOp, Shl, Shr, SignExtend, Single, Source, Store, Sub, TiesEven, ToXmm, TowardNegative,
+    TowardPositive, TowardZero, Tzcnt, Ucomis, Ud2, Width, Xmm, Xmm0, Xmm1, Xmm2, Xmm3, Xmm4, Xmm5,
+    Xmm6, Xmm7, Xor, ZeroExtend
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Registers
+
+abbrev pub reg : Register → ℕ
+reg Rax = 0
+reg Rcx = 1
+reg Rdx = 2
+reg Rbx = 3
+reg Rsp = 27
+reg Rbp = 29
+reg Rsi = 4
+reg Rdi = 5
+reg R8 = 6
+reg R9 = 7
+reg R10 = 8
+reg R11 = 9
+reg R12 = 10
+reg R13 = 11
+reg R14 = 20
+reg R15 = 21
+
+abbrev pub vec : Xmm → ℕ
+vec Xmm0 = 0
+vec Xmm1 = 1
+vec Xmm2 = 2
+vec Xmm3 = 3
+vec Xmm4 = 4
+vec Xmm5 = 5
+vec Xmm6 = 6
+vec Xmm7 = 7
+
+-- Scratch registers, the zero register in most places, and the one that holds the stack.
+abbrev pub x16 : ℕ
+x16 = 16
+
+abbrev pub x17 : ℕ
+x17 = 17
+
+abbrev pub xzr : ℕ
+xzr = 31
+
+abbrev pub xsp : ℕ
+xsp = 27
+
+-- ---- Numbers
+
+-- A signed number as 64 bits.
+abbrev pub as_word : ℤ → ℕ
+as_word (pos n) = n % 2 ^ 64
+as_word (negsuc n) = 2 ^ 64 - 1 - n % 2 ^ 64
+
+-- A 32-bit field read as signed, as 64 bits.
+abbrev pub sign_extended : ℕ → ℕ
+sign_extended n = elim (ltb (n % 2 ^ 32) (2 ^ 31)) [
+  | true ↦ n % 2 ^ 32
+  | false ↦ n % 2 ^ 32 + (2 ^ 64 - 2 ^ 32)
+]
+
+-- `a + b` in 64 bits.
+abbrev pub plus : (a b : ℕ) → ℕ
+plus a b = (a + b) % 2 ^ 64
+
+-- ---- Encodings. `d` is the destination, `n` and `m` the sources, as A64 names them.
+
+abbrev pub movz : (d imm hw : ℕ) → ℕ
+movz d imm hw = 0xD280_0000 + hw * 2 ^ 21 + imm * 32 + d
+
+abbrev pub movk : (d imm hw : ℕ) → ℕ
+movk d imm hw = 0xF280_0000 + hw * 2 ^ 21 + imm * 32 + d
+
+abbrev pub movn : (d imm hw : ℕ) → ℕ
+movn d imm hw = 0x9280_0000 + hw * 2 ^ 21 + imm * 32 + d
+
+abbrev pub three : (opcode d n m : ℕ) → ℕ
+three opcode d n m = opcode + m * 65536 + n * 32 + d
+
+abbrev pub add_r : (d n m : ℕ) → ℕ
+add_r = three 0x8B00_0000
+
+abbrev pub adds_r : (d n m : ℕ) → ℕ
+adds_r = three 0xAB00_0000
+
+abbrev pub sub_r : (d n m : ℕ) → ℕ
+sub_r = three 0xCB00_0000
+
+abbrev pub subs_r : (d n m : ℕ) → ℕ
+subs_r = three 0xEB00_0000
+
+abbrev pub ands_r : (d n m : ℕ) → ℕ
+ands_r = three 0xEA00_0000
+
+abbrev pub orr_r : (d n m : ℕ) → ℕ
+orr_r = three 0xAA00_0000
+
+abbrev pub eor_r : (d n m : ℕ) → ℕ
+eor_r = three 0xCA00_0000
+
+abbrev pub adcs_r : (d n m : ℕ) → ℕ
+adcs_r = three 0xBA00_0000
+
+abbrev pub sbcs_r : (d n m : ℕ) → ℕ
+sbcs_r = three 0xFA00_0000
+
+abbrev pub mul_r : (d n m : ℕ) → ℕ
+mul_r = three 0x9B00_7C00
+
+abbrev pub umulh_r : (d n m : ℕ) → ℕ
+umulh_r = three 0x9BC0_7C00
+
+abbrev pub udiv_r : (d n m : ℕ) → ℕ
+udiv_r = three 0x9AC0_0800
+
+abbrev pub sdiv_r : (d n m : ℕ) → ℕ
+sdiv_r = three 0x9AC0_0C00
+
+abbrev pub lslv_r : (d n m : ℕ) → ℕ
+lslv_r = three 0x9AC0_2000
+
+abbrev pub lsrv_r : (d n m : ℕ) → ℕ
+lsrv_r = three 0x9AC0_2400
+
+abbrev pub asrv_r : (d n m : ℕ) → ℕ
+asrv_r = three 0x9AC0_2800
+
+-- `d = a - n * m`.
+abbrev pub msub_r : (d n m a : ℕ) → ℕ
+msub_r d n m a = 0x9B00_8000 + m * 65536 + a * 1024 + n * 32 + d
+
+abbrev pub mov_r : (d m : ℕ) → ℕ
+mov_r d m = orr_r d xzr m
+
+abbrev pub clz_r : (d n : ℕ) → ℕ
+clz_r d n = 0xDAC0_1000 + n * 32 + d
+
+abbrev pub rbit_r : (d n : ℕ) → ℕ
+rbit_r d n = 0xDAC0_0000 + n * 32 + d
+
+-- `d = cond ? n : m`.
+abbrev pub csel_r : (d n m c : ℕ) → ℕ
+csel_r d n m c = 0x9A80_0000 + m * 65536 + c * 4096 + n * 32 + d
+
+-- An immediate of 12 bits, shifted left by 12 if `sh` is 1. A register 31 here is `sp`.
+abbrev pub add_i : (d n imm sh : ℕ) → ℕ
+add_i d n imm sh = 0x9100_0000 + sh * 2 ^ 22 + imm * 1024 + n * 32 + d
+
+abbrev pub sub_i : (d n imm sh : ℕ) → ℕ
+sub_i d n imm sh = 0xD100_0000 + sh * 2 ^ 22 + imm * 1024 + n * 32 + d
+
+abbrev pub adds_i : (d n imm : ℕ) → ℕ
+adds_i d n imm = 0xB100_0000 + imm * 1024 + n * 32 + d
+
+abbrev pub subs_i : (d n imm : ℕ) → ℕ
+subs_i d n imm = 0xF100_0000 + imm * 1024 + n * 32 + d
+
+abbrev pub ubfm : (d n immr imms : ℕ) → ℕ
+ubfm d n immr imms = 0xD340_0000 + immr * 65536 + imms * 1024 + n * 32 + d
+
+abbrev pub sbfm : (d n immr imms : ℕ) → ℕ
+sbfm d n immr imms = 0x9340_0000 + immr * 65536 + imms * 1024 + n * 32 + d
+
+abbrev pub bfm : (d n immr imms : ℕ) → ℕ
+bfm d n immr imms = 0xB340_0000 + immr * 65536 + imms * 1024 + n * 32 + d
+
+-- `w_d = cond ? 1 : 0`, as CSINC of the opposite condition.
+abbrev pub cset_w : (d c : ℕ) → ℕ
+cset_w d c = 0x1A9F_07E0 + c * 4096 + d
+
+abbrev pub cfinv : ℕ
+cfinv = 0xD500_401F
+
+abbrev pub msr_nzcv : (t : ℕ) → ℕ
+msr_nzcv t = 0xD51B_4200 + t
+
+-- Loads and stores. `log` is the log of the width in bytes.
+abbrev pub log_of : Width → ℕ
+log_of Bits8 = 0
+log_of Bits16 = 1
+log_of Bits32 = 2
+log_of Bits64 = 3
+
+abbrev pub bytes_of : Width → ℕ
+bytes_of w = 2 ^ log_of w
+
+abbrev pub ls_uimm : (is_load : Bool) (log t n imm12 : ℕ) → ℕ
+ls_uimm true log t n imm = 0x3940_0000 + log * 2 ^ 30 + imm * 1024 + n * 32 + t
+ls_uimm false log t n imm = 0x3900_0000 + log * 2 ^ 30 + imm * 1024 + n * 32 + t
+
+-- `imm9` is the offset modulo 512.
+abbrev pub ls_unscaled : (is_load : Bool) (log t n imm9 : ℕ) → ℕ
+ls_unscaled true log t n imm = 0x3840_0000 + log * 2 ^ 30 + imm * 4096 + n * 32 + t
+ls_unscaled false log t n imm = 0x3800_0000 + log * 2 ^ 30 + imm * 4096 + n * 32 + t
+
+abbrev pub ls_register : (is_load : Bool) (log t n m : ℕ) → ℕ
+ls_register true log t n m = 0x3860_6800 + log * 2 ^ 30 + m * 65536 + n * 32 + t
+ls_register false log t n m = 0x3820_6800 + log * 2 ^ 30 + m * 65536 + n * 32 + t
+
+-- `t = [n]; n = n + imm9`, for 64 bits.
+abbrev pub ldr_post : (t n imm9 : ℕ) → ℕ
+ldr_post t n imm = 0xF840_0400 + imm * 4096 + n * 32 + t
+
+abbrev pub ldr_x : (t n offset : ℕ) → ℕ
+ldr_x t n offset = ls_uimm true 3 t n (offset / 8)
+
+abbrev pub str_x : (t n offset : ℕ) → ℕ
+str_x t n offset = ls_uimm false 3 t n (offset / 8)
+
+-- Pairs on `sp`, for the routines that C calls. `offset` is a multiple of 8, as a signed 7-bit
+-- count of words modulo 128.
+abbrev pub stp_pre : (t t2 n words : ℕ) → ℕ
+stp_pre t t2 n words = 0xA980_0000 + words * 32768 + t2 * 1024 + n * 32 + t
+
+abbrev pub stp_x : (t t2 n words : ℕ) → ℕ
+stp_x t t2 n words = 0xA900_0000 + words * 32768 + t2 * 1024 + n * 32 + t
+
+abbrev pub ldp_x : (t t2 n words : ℕ) → ℕ
+ldp_x t t2 n words = 0xA940_0000 + words * 32768 + t2 * 1024 + n * 32 + t
+
+abbrev pub ldp_post : (t t2 n words : ℕ) → ℕ
+ldp_post t t2 n words = 0xA8C0_0000 + words * 32768 + t2 * 1024 + n * 32 + t
+
+-- `t = [pc + offset]`, a load of 64 bits from the code.
+abbrev pub ldr_literal : (t offset : ℕ) → ℕ
+ldr_literal t offset = 0x5800_0000 + offset / 4 % 2 ^ 19 * 32 + t
+
+-- Atomics of the large-system extensions, each acquiring and releasing.
+abbrev pub swpal : (log s n t : ℕ) → ℕ
+swpal log s n t = 0x38E0_8000 + log * 2 ^ 30 + s * 65536 + n * 32 + t
+
+abbrev pub ldaddal : (log s n t : ℕ) → ℕ
+ldaddal log s n t = 0x38E0_0000 + log * 2 ^ 30 + s * 65536 + n * 32 + t
+
+abbrev pub casal : (log s n t : ℕ) → ℕ
+casal log s n t = 0x08E0_FC00 + log * 2 ^ 30 + s * 65536 + n * 32 + t
+
+-- Branches, by a 64-bit offset in bytes from their own address.
+abbrev pub b : (offset : ℕ) → ℕ
+b offset = 0x1400_0000 + offset / 4 % 2 ^ 26
+
+abbrev pub b_cond : (c offset : ℕ) → ℕ
+b_cond c offset = 0x5400_0000 + offset / 4 % 2 ^ 19 * 32 + c
+
+abbrev pub br : (n : ℕ) → ℕ
+br n = 0xD61F_0000 + n * 32
+
+abbrev pub blr : (n : ℕ) → ℕ
+blr n = 0xD63F_0000 + n * 32
+
+abbrev pub ret_x30 : ℕ
+ret_x30 = 0xD65F_03C0
+
+abbrev pub brk : (imm : ℕ) → ℕ
+brk imm = 0xD420_0000 + imm * 32
+
+-- `d = pc + offset`, for an offset of less than 1 MiB either way, as 64 bits.
+abbrev pub adr : (d offset : ℕ) → ℕ
+adr d offset = 0x1000_0000 + offset % 4 * 2 ^ 29 + offset / 4 % 2 ^ 19 * 32 + d
+
+-- Floats. `p` adds the bit that makes an operation double.
+abbrev pub double_bit : Precision → ℕ
+double_bit Single = 0
+double_bit Double = 0x40_0000
+
+abbrev pub fmov_from_x : (d n : ℕ) → ℕ
+fmov_from_x d n = 0x9E67_0000 + n * 32 + d
+
+abbrev pub fmov_to_x : (d n : ℕ) → ℕ
+fmov_to_x d n = 0x9E66_0000 + n * 32 + d
+
+abbrev pub fmov_to_w : (d n : ℕ) → ℕ
+fmov_to_w d n = 0x1E26_0000 + n * 32 + d
+
+abbrev pub rounding_opcode : Rounding → ℕ
+rounding_opcode TiesEven = 0x1E24_4000
+rounding_opcode TowardPositive = 0x1E24_C000
+rounding_opcode TowardNegative = 0x1E25_4000
+rounding_opcode TowardZero = 0x1E25_C000
+
+abbrev pub float_op : FloatOp → Precision → (d n m : ℕ) → List ℕ
+float_op FloatOp.Add p d n m = [ three (0x1E20_2800 + double_bit p) d n m ]
+float_op FloatOp.Sub p d n m = [ three (0x1E20_3800 + double_bit p) d n m ]
+float_op FloatOp.Mul p d n m = [ three (0x1E20_0800 + double_bit p) d n m ]
+float_op FloatOp.Div p d n m = [ three (0x1E20_1800 + double_bit p) d n m ]
+float_op FloatOp.Sqrt p d _ m = [ 0x1E21_C000 + double_bit p + m * 32 + d ]
+float_op (FloatOp.Round r) p d _ m = [ rounding_opcode r + double_bit p + m * 32 + d ]
+
+abbrev pub fcmp : Precision → (n m : ℕ) → ℕ
+fcmp p n m = 0x1E20_2000 + double_bit p + m * 65536 + n * 32
+
+-- `d = n` converted to the precision.
+abbrev pub fcvt : (to : Precision) (d n : ℕ) → ℕ
+fcvt Double d n = 0x1E22_C000 + n * 32 + d
+fcvt Single d n = 0x1E62_4000 + n * 32 + d
+
+abbrev pub scvtf : Precision → (d n : ℕ) → ℕ
+scvtf Single d n = 0x9E22_0000 + n * 32 + d
+scvtf Double d n = 0x9E62_0000 + n * 32 + d
+
+abbrev pub fcvtzs : Precision → (d n : ℕ) → ℕ
+fcvtzs Single d n = 0x9E38_0000 + n * 32 + d
+fcvtzs Double d n = 0x9E78_0000 + n * 32 + d
+
+abbrev pub cnt_8b : (d n : ℕ) → ℕ
+cnt_8b d n = 0x0E20_5800 + n * 32 + d
+
+abbrev pub addv_8b : (d n : ℕ) → ℕ
+addv_8b d n = 0x0E31_B800 + n * 32 + d
+
+-- ---- Conditions
+
+abbrev pub condition : Condition → ℕ
+condition Equal = 0
+condition NotEqual = 1
+condition AboveOrEqual = 2
+condition Below = 3
+condition Above = 8
+condition BelowOrEqual = 9
+condition Parity = 6
+condition NoParity = 7
+condition GreaterOrEqual = 10
+condition Less = 11
+condition Greater = 12
+condition LessOrEqual = 13
+
+abbrev pub opposite : ℕ → ℕ
+opposite c = c + 1 - 2 * (c % 2)
+
+-- ---- Common sequences
+
+abbrev pub chunks_of : ℕ → List ℕ
+chunks_of v = [ v % 65536, v / 65536 % 65536, v / 2 ^ 32 % 65536, v / 2 ^ 48 % 65536 ]
+
+unfoldable pub count : (value : ℕ) → List ℕ → ℕ
+count _ [] = 0
+count value (first ∷ rest) = elim (eqb first value) [
+  | true ↦ suc (count value rest)
+  | false ↦ count value rest
+]
+
+-- MOVK for each chunk from index `hw` on that isn't `skip`.
+unfoldable pub keeps : (d hw skip : ℕ) → List ℕ → List ℕ
+keeps _ _ _ [] = []
+keeps d hw skip (first ∷ rest) = elim (eqb first skip) [
+  | true ↦ keeps d (suc hw) skip rest
+  | false ↦ movk d first hw ∷ keeps d (suc hw) skip rest
+]
+
+-- The first chunk that isn't `skip` comes by MOVZ or, when `skip` is all ones, by MOVN.
+unfoldable pub starts : (by_movn : Bool) (d hw skip : ℕ) → List ℕ → List ℕ
+starts true d _ _ [] = [ movn d 0 0 ]
+starts false d _ _ [] = [ movz d 0 0 ]
+starts by_movn d hw skip (first ∷ rest) = elim (eqb first skip) [
+  | true ↦ starts by_movn d (suc hw) skip rest
+  | false ↦ elim by_movn [
+    | true ↦ movn d (65535 - first) hw ∷ keeps d (suc hw) skip rest
+    | false ↦ movz d first hw ∷ keeps d (suc hw) skip rest
+  ]
+]
+
+-- `d = v`, for any 64-bit `v`, in one to four instructions.
+unfoldable pub materialize : (d v : ℕ) → List ℕ
+materialize d v =
+    let parts = chunks_of v in
+    elim (ltb (count 0 parts) (count 65535 parts)) [
+      | true ↦ starts true d 0 65535 parts
+      | false ↦ starts false d 0 0 parts
+    ]
+
+-- `d = n + v`, for a 64-bit `v`.
+unfoldable pub add_any : (d n v : ℕ) → List ℕ
+add_any d n v = elim (eqb v 0) [
+  | true ↦ elim (eqb d n) [ true ↦ [] | false ↦ [ mov_r d n ] ]
+  | false ↦ elim (ltb v 4096) [
+    | true ↦ [ add_i d n v 0 ]
+    | false ↦ elim (ltb v (2 ^ 24)) [
+      | true ↦ [ add_i d n (v / 4096) 1, add_i d d (v % 4096) 0 ]
+      | false ↦ elim (ltb (2 ^ 64 - v) 4096) [
+        | true ↦ [ sub_i d n (2 ^ 64 - v) 0 ]
+        | false ↦ elim (ltb (2 ^ 64 - v) (2 ^ 24)) [
+          | true ↦ [ sub_i d n ((2 ^ 64 - v) / 4096) 1, sub_i d d ((2 ^ 64 - v) % 4096) 0 ]
+          | false ↦ materialize x16 v ++ [ add_r d n x16 ]
+        ]
+      ]
+    ]
+  ]
+]
+
+-- A load or a store of `t` at `n + offset`.
+unfoldable pub access : (is_load : Bool) → Width → (t n : ℕ) (offset : ℤ) → List ℕ
+access is_load w t n (pos offset) = elim (ltb offset 256) [
+  | true ↦ [ ls_unscaled is_load (log_of w) t n offset ]
+  | false ↦ elim (eqb (offset % bytes_of w) 0 && ltb (offset / bytes_of w) 4096) [
+    | true ↦ [ ls_uimm is_load (log_of w) t n (offset / bytes_of w) ]
+    | false ↦ materialize x17 (offset % 2 ^ 64) ++ [ ls_register is_load (log_of w) t n x17 ]
+  ]
+]
+access is_load w t n (negsuc less) = elim (ltb less 256) [
+  | true ↦ [ ls_unscaled is_load (log_of w) t n (511 - less) ]
+  | false ↦ materialize x17 (as_word (negsuc less)) ++ [ ls_register is_load (log_of w) t n x17 ]
+]
+
+abbrev pub at : Bool → Width → (t : ℕ) → Address → List ℕ
+at is_load w t address = access is_load w t (reg address.base) address.offset
+
+-- The second operand of an x86-64 instruction, in a register: its own, or x16.
+unfoldable pub operand : Source → List ℕ × ℕ
+operand (Reg r) = ([], reg r)
+operand (Mem address) = (at true Bits64 x16 address, x16)
+operand (Imm n) = (materialize x16 (as_word n), x16)
+
+-- An operation on two registers that sets the flags as x86-64 does, C inverted.
+abbrev pub on_registers : AluOp → (d m : ℕ) → List ℕ
+on_registers Add d m = [ adds_r d d m, cfinv ]
+on_registers Sub d m = [ subs_r d d m ]
+on_registers Cmp d m = [ subs_r xzr d m ]
+on_registers Adc d m = [ cfinv, adcs_r d d m, cfinv ]
+on_registers Sbb d m = [ sbcs_r d d m ]
+on_registers And d m = [ ands_r d d m, cfinv ]
+on_registers Or d m = [ orr_r d d m, ands_r xzr d d, cfinv ]
+on_registers Xor d m = [ eor_r d d m, ands_r xzr d d, cfinv ]
+
+-- With an immediate that fits A64's own.
+unfoldable pub alu : AluOp → (d : ℕ) → Source → List ℕ
+alu Add d (Imm (pos n)) = elim (ltb n 4096) [
+  | true ↦ [ adds_i d d n, cfinv ]
+  | false ↦ materialize x16 n ++ on_registers Add d x16
+]
+alu Sub d (Imm (pos n)) = elim (ltb n 4096) [
+  | true ↦ [ subs_i d d n ]
+  | false ↦ materialize x16 n ++ on_registers Sub d x16
+]
+alu Cmp d (Imm (pos n)) = elim (ltb n 4096) [
+  | true ↦ [ subs_i xzr d n ]
+  | false ↦ materialize x16 n ++ on_registers Cmp d x16
+]
+alu op d from = let it = operand from in it.0 ++ on_registers op d it.1
+
+abbrev pub shift_by : ShiftOp → (d n : ℕ) → ℕ
+shift_by Shl d m = lslv_r d d m
+shift_by Shr d m = lsrv_r d d m
+shift_by Sar d m = asrv_r d d m
+
+abbrev pub shift_immediate : ShiftOp → (d s : ℕ) → ℕ
+shift_immediate Shl d s = ubfm d d ((64 - s) % 64) (63 - s)
+shift_immediate Shr d s = ubfm d d s 63
+shift_immediate Sar d s = sbfm d d s 63
+
+abbrev pub zero_extended : Width → (d : ℕ) → List ℕ
+zero_extended Bits8 d = [ ubfm d d 0 7 ]
+zero_extended Bits16 d = [ ubfm d d 0 15 ]
+zero_extended Bits32 d = [ ubfm d d 0 31 ]
+zero_extended Bits64 _ = []
+
+abbrev pub sign_extended_from : Width → (d : ℕ) → List ℕ
+sign_extended_from Bits8 d = [ sbfm d d 0 7 ]
+sign_extended_from Bits16 d = [ sbfm d d 0 15 ]
+sign_extended_from Bits32 d = [ sbfm d d 0 31 ]
+sign_extended_from Bits64 _ = []
+
+abbrev pub counted : BitsOp → (d n : ℕ) → List ℕ
+counted Lzcnt d n = [ clz_r d n ]
+counted Tzcnt d n = [ rbit_r x16 n, clz_r d x16 ]
+counted Popcnt d n = [ fmov_from_x 16 n, cnt_8b 16 16, addv_8b 16 16, fmov_to_x d 16 ]
+
+-- The address of a locked operand, in a register.
+unfoldable pub base_of : Address → List ℕ × ℕ
+base_of address = elim address.offset [
+  | pos zero ↦ ([], reg address.base)
+  | _ ↦ (add_any x17 (reg address.base) (as_word address.offset), x17)
+]
+
+abbrev pub locked : LockedOp → (log d n : ℕ) → List ℕ
+locked LockedOp.Swap log d n = [ swpal log d n d ]
+locked LockedOp.Add log d n = [ ldaddal log d n d ]
+locked LockedOp.CompareSwap log d n = [ mov_r x16 0, casal log x16 n d, mov_r 0 x16 ]
+
+-- A call: push the address after the code, then go. `go` is the last instruction.
+abbrev pub pushing : (go : ℕ) → List ℕ
+pushing go = [ sub_i xsp xsp 8 0, adr x16 12, str_x x16 xsp 0, go ]
+
+-- `d` = the address of this code's first instruction, plus a signed 32-bit `delta`, in five words.
+abbrev pub address_from_here : (d delta : ℕ) → List ℕ
+address_from_here d delta =
+    [ adr d 0, movz x17 (delta % 65536) 0, movk x17 (delta / 65536 % 65536) 1, sbfm x17 x17 0 31,
+      add_r d d x17 ]
+
+-- A jump from this code's first instruction to `here + delta`, however far, in six words.
+abbrev pub far_jump : (delta : ℕ) → List ℕ
+far_jump delta = address_from_here x16 delta ++ [ br x16 ]
+
+abbrev pub far_jump_size : ℕ
+far_jump_size = 24
+
+-- The same if the condition holds, in seven words.
+abbrev pub far_jump_if : Condition → (delta : ℕ) → List ℕ
+far_jump_if c delta = b_cond (opposite (condition c)) 28 ∷ far_jump ((delta + 2 ^ 32 - 4) % 2 ^ 32)
+
+abbrev pub far_jump_if_size : ℕ
+far_jump_if_size = 28
+
+abbrev pub address_from_here_size : ℕ
+address_from_here_size = 20
+
+-- `distance` counts from the end of the code, as a 32-bit field. `rest` is how many bytes of the
+-- code follow the branch.
+abbrev pub from_branch : (distance rest : ℕ) → ℕ
+from_branch distance rest = plus (sign_extended distance) (4 + rest)
+
+abbrev pub relative : RelativeOp → (distance : ℕ) → List ℕ
+relative Jump d = [ b (from_branch d 0) ]
+relative (JumpIf c) d = [ b_cond (opposite (condition c)) 8, b (from_branch d 0) ]
+relative Call d = pushing (b (from_branch d 0))
+relative (LoadAddress r) d = address_from_here (reg r) ((d + address_from_here_size) % 2 ^ 32)
+
+-- A float comparison whose flags read as x86-64's do: an unordered result sets Z and V and clears C.
+abbrev pub compare_floats : Precision → (n m : ℕ) → List ℕ
+compare_floats p n m = [ fcmp p n m, b_cond 7 12, movz x16 0x5000 1, msr_nzcv x16 ]
+
+-- ---- Instructions
+
+-- The A64 words for an x86-64 instruction, or none for one that this backend can't translate.
+unfoldable pub translate : Instruction → Option (List ℕ)
+translate (Mov r (Reg other)) = some [ mov_r (reg r) (reg other) ]
+translate (Mov r (Mem address)) = some (at true Bits64 (reg r) address)
+translate (Mov r (Imm n)) = some (materialize (reg r) (as_word n))
+translate (MovAbs r n) = some (materialize (reg r) (n % 2 ^ 64))
+translate (Lea r address) = some (add_any (reg r) (reg address.base) (as_word address.offset))
+translate (LeaWide r n) = some (add_any (reg r) (reg r) (n % 2 ^ 32))
+translate (Load r w address) = some (at true w (reg r) address)
+translate (Store w address r) = some (at false w (reg r) address)
+translate (ZeroExtend r w) = some (zero_extended w (reg r))
+translate (SignExtend r w) = some (sign_extended_from w (reg r))
+translate (Alu op r from) = some (alu op (reg r) from)
+translate (Imul r from) = some (let it = operand from in it.0 ++ [ mul_r (reg r) (reg r) it.1 ])
+translate Cqo = some [ sbfm 2 0 63 63 ]
+translate (Mul r) = some [ umulh_r x16 0 (reg r), mul_r 0 0 (reg r), mov_r 2 x16 ]
+translate (Div r) = some [ udiv_r x16 0 (reg r), msub_r 2 x16 (reg r) 0, mov_r 0 x16 ]
+translate (Idiv r) = some [ sdiv_r x16 0 (reg r), msub_r 2 x16 (reg r) 0, mov_r 0 x16 ]
+translate (Shift op r) = some [ shift_by op (reg r) 1 ]
+translate (ShiftImm op r count) = some [ shift_immediate op (reg r) (count % 64) ]
+translate (Set c r) = some [ cset_w x16 (opposite (condition c)), bfm (reg r) x16 0 7 ]
+translate (Cmov c r other) = some [ csel_r (reg r) (reg other) (reg r) (condition c) ]
+translate (Bits op r other) = some (counted op (reg r) (reg other))
+translate (Locked op w address r) =
+    some (let it = base_of address in it.0 ++ locked op (log_of w) (reg r) it.1)
+translate (ToXmm x r) = some [ fmov_from_x (vec x) (reg r) ]
+translate (FromXmm Double r x) = some [ fmov_to_x (reg r) (vec x) ]
+translate (FromXmm Single r x) = some [ fmov_to_w (reg r) (vec x) ]
+translate (Float op p x y) = some (float_op op p (vec x) (vec x) (vec y))
+translate (Ucomis p x y) = some (compare_floats p (vec x) (vec y))
+translate (IntToFloat p x r) = some [ scvtf p (vec x) (reg r) ]
+translate (FloatToInt p r x) = some [ fcvtzs p (reg r) (vec x) ]
+translate (FloatToFloat p x y) = some [ fcvt p (vec x) (vec y) ]
+translate (Relative op distance) = some (relative op distance)
+translate (CallIndirect r) = some (pushing (br (reg r)))
+translate (JumpIndirect r) = some [ br (reg r) ]
+translate Ret = some [ ldr_post x16 xsp 8, br x16 ]
+translate Ud2 = some [ brk 1 ]
+translate _ = none
+
+-- ---- Sizes that the rest of the backend counts with
+
+abbrev pub jump_size : ℕ
+jump_size = 4
+
+abbrev pub jump_if_size : ℕ
+jump_if_size = 8
+
+-- The code of a list of words: the first word lowest.
+unfoldable pub number_in : List ℕ → ℕ
+number_in [] = 0
+number_in (first ∷ rest) = first + 2 ^ 32 * number_in rest

@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-21
+
+-- The routines that start a program and call the host. On macOS they are A64 code that calls the C
+-- functions of bootstrap/darwin/start.c, whose addresses start.c writes into the first words of
+-- `Settings` before it calls `Start`. Code reaches `Settings` by a 64-bit distance that the linker
+-- writes after the routine's last instruction.
+--
+-- A routine is called as `A64.antt` makes a call: the return address is on x27's stack, and the
+-- arguments are in the registers of rdi, rsi, rdx, rcx, r8 and r9, which are x5, x4, x2, x1, x6 and
+-- x7. It may change any register but x20, x21, x27 and x29, which C keeps too.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.base.specs.Item use item_id
+from Rattle.link.specs.Link use suits
+from Rattle.object.specs.Code use are_inside, little_endian
+from Rattle.object.specs.Contents use align_of, pointers_of, relocations_of, size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Symbol use key_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, Start, UnmapPages, Wait,
+    Wake, WordHigh, WordLow, contents-Contents as Kinds, relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from Rattle.runtime.specs.Object use call_named, ignore_action, routine_for
+from RattleLanguage.Options use all, any, only_if
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Text use codes
+from RattleLinux.SystemCalls use Entry, allowed
+from RattleMini.A64 use
+    add_r, adr, blr, br, brk, ldp_post, ldp_x, ldr_literal, ldr_post, ldr_x, ls_unscaled, mov_r,
+    movz, ret_x30, stp_pre, stp_x, str_x, sub_i, ubfm, x16, x17, xsp
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+
+-- The convention's `reserved_stack`.
+abbrev pub reserve : ℕ
+reserve = 4112
+
+-- Nothing builds a table, but the settings end with room for some.
+abbrev pub table_space : ℕ
+table_space = 4096
+
+abbrev pub definition : Symbol → Contents → Definition
+definition symbol contents = record {
+  declaration = record { symbol = symbol; name = []; interface = [] };
+  contents = contents;
+}
+
+-- ---- The C functions, by their word in `Settings`
+
+abbrev pub system_call_slot : ℕ
+system_call_slot = 0
+
+abbrev pub map_slot : ℕ
+map_slot = 1
+
+abbrev pub unmap_slot : ℕ
+unmap_slot = 2
+
+abbrev pub remap_slot : ℕ
+remap_slot = 3
+
+abbrev pub spawn_slot : ℕ
+spawn_slot = 4
+
+abbrev pub wait_slot : ℕ
+wait_slot = 5
+
+abbrev pub wake_slot : ℕ
+wake_slot = 6
+
+abbrev pub report_slot : ℕ
+report_slot = 7
+
+-- ---- Pieces of routines
+
+abbrev pub bytes_of_words : List ℕ → List ℕ
+bytes_of_words = flat_map (little_endian 4)
+
+-- Code whose last two words are the distance from them to `target`.
+abbrev pub with_distance : (words : List ℕ) (target : Symbol) → Contents
+with_distance words target =
+    let at = 4 * length words - 8 in
+    Kinds.Code (record {
+      bytes = bytes_of_words words;
+      relocations = [
+        record { offset = at; field = WordLow; target = target },
+        record { offset = at + 4; field = WordHigh; target = target } ];
+    })
+
+abbrev pub plain : List ℕ → Contents
+plain words = Kinds.Code (record { bytes = bytes_of_words words; relocations = [] })
+
+-- The arguments of an x86-64 call, moved to C's first six registers.
+abbrev pub to_c : List ℕ
+to_c = [ mov_r 3 1, mov_r 1 4, mov_r 0 5, mov_r 4 6, mov_r 5 7 ]
+
+-- After `before`, calls the C function in this slot and returns its result, as x86-64's `ret` would.
+-- The distance to `Settings` follows.
+abbrev pub calling : (before : List ℕ) (slot : ℕ) → List ℕ
+calling before slot =
+    before
+    ++ [ adr x16 28, ldr_literal x17 24, add_r x16 x16 x17, ldr_x x16 x16 (8 * slot), blr x16,
+         ldr_post x16 xsp 8, br x16, 0, 0 ]
+
+abbrev pub import : (slot : ℕ) → Contents
+import slot = with_distance (calling to_c slot) (Symbol.Runtime Settings)
+
+-- C's callee-saved registers, and x29 and x30, on `sp`, and back.
+abbrev pub save_c : List ℕ
+save_c =
+    [ stp_pre 29 30 31 116, stp_x 19 20 31 2, stp_x 21 22 31 4, stp_x 23 24 31 6, stp_x 25 26 31 8,
+      stp_x 27 28 31 10 ]
+
+abbrev pub restore_c : List ℕ
+restore_c =
+    [ ldp_x 27 28 31 10, ldp_x 25 26 31 8, ldp_x 23 24 31 6, ldp_x 21 22 31 4, ldp_x 19 20 31 2,
+      ldp_post 29 30 31 12, ret_x30 ]
+
+-- `Start`, which C calls with the top of the stack that Rattle code uses in x0 and its lowest usable
+-- address in x1. It calls `main`, and returns its status to C. The 64 bytes below the top are where a
+-- result that isn't a word would go.
+abbrev pub start_words : List ℕ
+start_words =
+    save_c
+    ++ [ sub_i xsp 0 64 0, mov_r 21 1, movz 20 0 0, movz 29 0 0, mov_r 9 xsp,
+         sub_i xsp xsp 8 0, adr x16 24, str_x x16 xsp 0, adr x17 48, ldr_literal x16 44,
+         add_r x17 x17 x16, br x17,
+         ubfm 0 0 0 7 ]
+    ++ restore_c
+    ++ [ 0, 0 ]
+
+-- `Spawn`, which asks C for a thread, and the code that the thread starts with. C calls that with the
+-- top and the lowest address of the thread's stack in x0 and x1, its thread pointer in x2, the
+-- function pointer in x3 and its argument in x4.
+abbrev pub spawn_words : List ℕ
+spawn_words =
+    [ mov_r 0 5, mov_r 1 4, adr 3 40, adr x16 28, ldr_literal x17 24, add_r x16 x16 x17,
+      ldr_x x16 x16 (8 * spawn_slot), blr x16, ldr_post x16 xsp 8, br x16, 0, 0 ]
+    ++ save_c
+    ++ [ sub_i xsp 0 64 0, mov_r 21 1, mov_r 20 2, movz 29 0 0, mov_r 5 4, ls_unscaled true 3 x16 3 504,
+         mov_r 9 xsp, sub_i xsp xsp 8 0, adr x17 12, str_x x17 xsp 0, br x16,
+         movz 0 0 0 ]
+    ++ restore_c
+
+-- The two words of the distance to `Settings` in `spawn_words` are its 11th and 12th.
+abbrev pub spawn_contents : Contents
+spawn_contents = Kinds.Code (record {
+  bytes = bytes_of_words spawn_words;
+  relocations = [
+    record { offset = 40; field = WordLow; target = Symbol.Runtime Settings },
+    record { offset = 44; field = WordHigh; target = Symbol.Runtime Settings } ];
+})
+
+-- A system call by Linux's number, which C carries out. A narrow argument's high 32 bits are cleared.
+abbrev pub clear_if : (narrow : ℕ) (r : ℕ) → List ℕ
+clear_if narrow r = elim (eqb (narrow % 2) 1) [ true ↦ [ ubfm r r 0 31 ] | false ↦ [] ]
+
+abbrev pub narrowed : (narrow : ℕ) → List ℕ
+narrowed narrow =
+    clear_if narrow 5 ++ clear_if (narrow / 2) 4 ++ clear_if (narrow / 4) 2
+    ++ clear_if (narrow / 8) 1 ++ clear_if (narrow / 16) 6 ++ clear_if (narrow / 32) 7
+
+-- rdi, rsi, rdx, rcx, r8 and r9 go to C's second to seventh registers, and the number to the first.
+abbrev pub to_system_call : (number : ℕ) → List ℕ
+to_system_call number =
+    [ mov_r 10 5, mov_r 11 4, mov_r 12 2, mov_r 13 1, mov_r 14 6, mov_r 6 7, mov_r 5 14, mov_r 4 13,
+      mov_r 3 12, mov_r 2 11, mov_r 1 10, movz 0 number 0 ]
+
+abbrev pub system_call : (number narrow : ℕ) → Contents
+system_call number narrow =
+    with_distance (calling (narrowed narrow ++ to_system_call number) system_call_slot)
+      (Symbol.Runtime Settings)
+
+abbrev pub Listed : Type 0
+Listed = List Definition
+
+mod _ (wanted : ℕ → Bool) where
+  unfoldable pub calls_among : List Entry → Listed
+  calls_among [] = []
+  calls_among (it ∷ rest) = elim (wanted (item_id [ codes it.0 ])) [
+    | true ↦
+        let call = routine_for it in
+        definition (Symbol.Runtime (call_named call.0)) (system_call call.1 call.2)
+        ∷ calls_among rest
+    | false ↦ calls_among rest
+  ]
+
+  abbrev pub with_report : (is_wanted : Bool) → Listed → Listed
+  with_report true rest =
+      definition (Symbol.Runtime (call_named (codes "report"))) (import report_slot) ∷ rest
+  with_report false rest = rest
+
+  abbrev pub listings : (main : Symbol) → Listed
+  listings main =
+      definition (Symbol.Runtime Start) (with_distance start_words main)
+      ∷ definition (Symbol.Runtime Panic) (plain [ brk 1 ])
+      ∷ definition (Symbol.Runtime MapPages) (import map_slot)
+      ∷ definition (Symbol.Runtime UnmapPages) (import unmap_slot)
+      ∷ definition (Symbol.Runtime RemapPages) (import remap_slot)
+      ∷ definition (Symbol.Runtime Spawn) spawn_contents
+      ∷ definition (Symbol.Runtime Wait) (import wait_slot)
+      ∷ definition (Symbol.Runtime Wake) (import wake_slot)
+      ∷ with_report (wanted (item_id [ codes "report" ])) (calls_among allowed)
+
+abbrev pub with_fixed : List Definition → List Definition
+with_fixed routines =
+    definition (Symbol.Runtime Settings) (Kinds.Zeroed (128 + table_space) 8)
+    ∷ definition bounds_symbol (Kinds.Zeroed 48 8)
+    ∷ definition (Symbol.Runtime Overflow) (plain [ brk 2 ])
+    ∷ definition (Symbol.Runtime IgnoreAction) (Kinds.Code ignore_action)
+    ∷ routines
+
+-- ---- What a linker needs
+
+abbrev pub defines : List Definition → Symbol → Bool
+defines definitions symbol = any (λ it. eqb (key_of (symbol_of it)) (key_of symbol)) definitions
+
+abbrev pub are_distinct : List Definition → Bool
+are_distinct [] = true
+are_distinct (first ∷ rest) = not (defines rest (symbol_of first)) && are_distinct rest
+
+abbrev pub is_own : Symbol → Bool
+is_own (Symbol.Runtime _) = true
+is_own symbol = eqb (key_of symbol) (key_of bounds_symbol)
+
+abbrev pub is_known : (main : Symbol) → List Definition → Symbol → Bool
+is_known _ _ (Symbol.Marker _) = true
+is_known main definitions symbol = eqb (key_of symbol) (key_of main) || defines definitions symbol
+
+abbrev pub is_linkable : (main : Symbol) → List Definition → Definition → Bool
+is_linkable main definitions it =
+    is_own (symbol_of it)
+    && (suits (symbol_of it) it.contents
+        && (eqb (length (pointers_of it.contents)) 0
+            && ((eqb (align_of it.contents) 1 || eqb (align_of it.contents) 8)
+                && (ltb 0 (size_of it.contents)
+                    && (eqb (length it.declaration.name) 0
+                        && (are_inside (relocations_of it.contents) (size_of it.contents)
+                            && all (λ (r : Relocation Symbol). is_known main definitions r.target)
+                                (relocations_of it.contents)))))))
+
+-- `wanted` goes by the id of a system call's name. The stack's size is C's to choose.
+unfoldable pub runtime_definitions :
+    (wanted : ℕ → Bool) (main : Symbol) (stack_size : ℕ) → Option (List Definition)
+runtime_definitions wanted main _ =
+    let definitions = with_fixed (listings wanted main) in
+    only_if (are_distinct definitions && all (is_linkable main definitions) definitions) definitions

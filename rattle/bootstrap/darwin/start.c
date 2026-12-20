@@ -1,0 +1,268 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Runs an image of the A64 backend (bootstrap/backend-a64) as a macOS program. link-image.sh puts the
+// image's first page, pointers and constants in the segment __RATTLE0, its code in __RATTLE1 and its
+// variables and zeros in __RATTLE2, at the distances the image was laid out for. This file finds the
+// image, fills in what it needs from the host, and calls its `Start`.
+//
+// The image's code makes Linux system calls, and calls the functions here for pages, threads and
+// futexes. sys.c carries out the system calls.
+
+#include <errno.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
+#include <os/os_sync_wait_on_address.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+long rattle_system_call(long number, long a, long b, long c, long d, long e, long f);
+
+// The image's first page. Each field is an offset from the image's first byte, but the first two.
+struct descriptor {
+    uint64_t kind;
+    uint64_t version;
+    uint64_t start;
+    uint64_t settings;
+    uint64_t inputs;
+    uint64_t pointers;
+    uint64_t pointers_bytes;
+    uint64_t text;
+    uint64_t variables;
+    uint64_t zeros;
+    uint64_t locals;
+    uint64_t end;
+};
+
+static uint8_t *image;
+static const struct descriptor *about;
+
+// Rattle code checks its stack against a limit, and the runtime's routines may go this far below it.
+static const uint64_t reserve = 64 * 1024;
+
+// The main thread's stack, which nothing commits until it is used.
+static const uint64_t main_stack_bytes = 4ull << 30;
+
+static void fail(const char *why) {
+    fprintf(stderr, "rattle: %s\n", why);
+    _exit(127);
+}
+
+// A stack with a page that no one may touch below it. Gives its top, and its lowest usable address.
+static int new_stack(uint64_t bytes, uint64_t *top, uint64_t *limit) {
+    uint64_t page = (uint64_t)getpagesize();
+    bytes = (bytes + page - 1) / page * page;
+    uint8_t *low = mmap(NULL, bytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (low == MAP_FAILED) {
+        return 0;
+    }
+    mprotect(low, page, PROT_NONE);
+    *top = (uint64_t)(low + page + bytes);
+    *limit = (uint64_t)(low + page + reserve);
+    return 1;
+}
+
+// ---- What the image's routines call. Each slot of `Settings` holds one, in this order.
+
+// The routines of the Linux runtime do the same with mmap, munmap and mremap; their results are the same.
+static void *map_pages(uint64_t size) {
+    void *it = mmap(NULL, size ? size : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return it == MAP_FAILED ? NULL : it;
+}
+
+static long unmap_pages(void *start, uint64_t size) {
+    if (size == 0) {
+        return 0;
+    }
+    return munmap(start, size) == 0 ? 0 : -errno;
+}
+
+// Only grows a mapping. macOS has no mremap, so it takes a new mapping and a copy unless the pages
+// already hold the new size.
+static void *remap_pages(uint8_t *start, uint64_t size, uint64_t new_size) {
+    if (size == 0 || size > new_size) {
+        return NULL;
+    }
+    uint64_t page = (uint64_t)getpagesize();
+    uint64_t old_pages = (size + page - 1) / page * page;
+    if (new_size <= old_pages) {
+        return start;
+    }
+    uint8_t *moved = map_pages(new_size);
+    if (moved == NULL) {
+        return NULL;
+    }
+    memcpy(moved, start, size);
+    munmap(start, old_pages);
+    return moved;
+}
+
+struct thread {
+    void *trampoline;
+    void *entry;
+    void *argument;
+    uint64_t top;
+    uint64_t limit;
+    uint64_t pointer;
+};
+
+typedef void trampoline_fn(uint64_t top, uint64_t limit, uint64_t pointer, void *entry, void *argument);
+
+static void *run_thread(void *it) {
+    struct thread thread = *(struct thread *)it;
+    free(it);
+    ((trampoline_fn *)thread.trampoline)(thread.top, thread.limit, thread.pointer, thread.entry, thread.argument);
+    return NULL;
+}
+
+// A thread with a stack of its own and zeroed thread locals. Its thread pointer is the distance from
+// the image's thread locals to its own copy of them.
+static long spawn(void *entry, void *argument, uint64_t stack_bytes, void *trampoline) {
+    struct thread *thread = malloc(sizeof *thread);
+    if (thread == NULL) {
+        return 0;
+    }
+    uint64_t locals_bytes = about->end - about->locals;
+    uint8_t *locals = locals_bytes ? map_pages(locals_bytes) : image + about->locals;
+    if (locals == NULL || !new_stack(stack_bytes ? stack_bytes : 8 << 20, &thread->top, &thread->limit)) {
+        free(thread);
+        return 0;
+    }
+    thread->trampoline = trampoline;
+    thread->entry = entry;
+    thread->argument = argument;
+    thread->pointer = (uint64_t)locals - (uint64_t)(image + about->locals);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t id;
+    int refused = pthread_create(&id, &attributes, run_thread, thread);
+    pthread_attr_destroy(&attributes);
+    if (refused) {
+        free(thread);
+        return 0;
+    }
+    return 1;
+}
+
+// Sleeps while the word holds `expected`, for at most `nanoseconds` if the low byte of `has_limit` is
+// set. A limit of 0 only yields.
+static long wait_on(uint32_t *word, uint32_t expected, uint64_t has_limit, uint64_t nanoseconds) {
+    int r;
+    if (has_limit & 0xff) {
+        if (nanoseconds == 0) {
+            sched_yield();
+            return 0;
+        }
+        r = os_sync_wait_on_address_with_timeout(word, expected, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                OS_CLOCK_MACH_ABSOLUTE_TIME, nanoseconds);
+    } else {
+        r = os_sync_wait_on_address(word, expected, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+    }
+    return r < 0 ? -errno : r;
+}
+
+// Wakes one waiter, or all of them for a count above 1, as a waiter must check its word anyway.
+static long wake(uint32_t *word, uint32_t count) {
+    if (count == 0) {
+        return 0;
+    }
+    int r = count == 1 ? os_sync_wake_by_address_any(word, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE)
+                       : os_sync_wake_by_address_all(word, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    return r < 0 && errno != ENOENT ? -errno : 0;
+}
+
+static long report(const char *text, uint64_t size) {
+    return write(2, text, size);
+}
+
+// ---- The program's inputs: its arguments' and variables' strings, one after another, then `argv` and
+// `envp`, each ending with null. The six bounds go in the image's static of inputs.
+
+static void record_inputs(int count, char **arguments, char **variables) {
+    size_t strings = 0, pointers = 0;
+    for (int i = 0; i < count; i++) {
+        strings += strlen(arguments[i]) + 1;
+    }
+    size_t variables_count = 0;
+    for (char **it = variables; *it; it++) {
+        strings += strlen(*it) + 1;
+        variables_count++;
+    }
+    pointers = (size_t)count + 1 + variables_count + 1;
+    size_t padded = (strings + 7) / 8 * 8;
+    uint8_t *block = map_pages(padded + 8 * pointers);
+    if (block == NULL) {
+        fail("no memory for the program's inputs");
+    }
+    uint64_t *bounds = (uint64_t *)(image + about->inputs);
+    uint8_t *at = block;
+    uint64_t *argv = (uint64_t *)(block + padded), *envp = argv + count + 1;
+    bounds[0] = (uint64_t)at;
+    for (int i = 0; i < count; i++) {
+        size_t n = strlen(arguments[i]) + 1;
+        memcpy(at, arguments[i], n);
+        argv[i] = (uint64_t)at;
+        at += n;
+    }
+    argv[count] = 0;
+    bounds[1] = (uint64_t)at;
+    for (size_t i = 0; i < variables_count; i++) {
+        size_t n = strlen(variables[i]) + 1;
+        memcpy(at, variables[i], n);
+        envp[i] = (uint64_t)at;
+        at += n;
+    }
+    envp[variables_count] = 0;
+    bounds[2] = (uint64_t)at;
+    bounds[3] = (uint64_t)argv;
+    bounds[4] = (uint64_t)envp;
+    bounds[5] = (uint64_t)(envp + variables_count + 1);
+}
+
+typedef long start_fn(uint64_t top, uint64_t limit);
+
+int main(int count, char **arguments, char **variables) {
+    unsigned long size = 0;
+    image = getsectiondata(&_mh_execute_header, "__RATTLE0", "__image", &size);
+    if (image == NULL || size < sizeof(struct descriptor)) {
+        fail("this program has no image");
+    }
+    about = (const struct descriptor *)image;
+    if (memcmp(&about->kind, "RATTLA64", 8) != 0 || about->version != 1) {
+        fail("this program's image is of another kind");
+    }
+
+    // Each pointer is an offset from the image, until the image's address is added.
+    const uint64_t *pointer = (const uint64_t *)(image + about->pointers);
+    for (uint64_t i = 0; i < about->pointers_bytes / 24; i++, pointer += 3) {
+        *(uint64_t *)(image + pointer[0]) = (uint64_t)image + pointer[2];
+    }
+
+    uint64_t *settings = (uint64_t *)(image + about->settings);
+    settings[0] = (uint64_t)rattle_system_call;
+    settings[1] = (uint64_t)map_pages;
+    settings[2] = (uint64_t)unmap_pages;
+    settings[3] = (uint64_t)remap_pages;
+    settings[4] = (uint64_t)spawn;
+    settings[5] = (uint64_t)wait_on;
+    settings[6] = (uint64_t)wake;
+    settings[7] = (uint64_t)report;
+
+    record_inputs(count, arguments, variables);
+    signal(SIGPIPE, SIG_IGN);
+
+    uint64_t top, limit;
+    if (!new_stack(main_stack_bytes, &top, &limit)) {
+        fail("no memory for the stack");
+    }
+    long status = ((start_fn *)(image + about->start))(top, limit);
+    exit((int)(status & 0xff));
+}

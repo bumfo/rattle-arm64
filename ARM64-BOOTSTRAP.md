@@ -123,13 +123,14 @@ Pages are 16 KiB. `runtime`, `heap` and `std` have 44 matches for `4096`, `0x100
 
 ### D7. The A64 bootstrap backend (AnTT)
 
-This is a copy of `bootstrap/backend` with these changes:
+`bootstrap/backend-a64` is a copy of `bootstrap/backend`. The design first planned a new instruction set and a lowering of the words language to A64; what was built in M1 is simpler, and changes far less of upstream's text:
 
-- `X64.antt` becomes `A64.antt`. It lowers the backend's language of words to A64. Upstream's backend keeps every local in memory, so the code is simple: load, compute, store.
-- A new unproved instruction set and encoder, `A64Instructions`, in AnTT: about 70 instructions (integer arithmetic, logic and shifts; multiply, high multiply and divide; compare and select; branches; `adrp`; loads and stores of each width; LSE atomics; scalar float arithmetic, conversion and comparison; `clz`, `rbit`, and `cnt` for population count).
-- Calls, atomics, floats and runtime pieces, retargeted.
-- The ELF linker becomes a Mach-O object writer. The script then runs `ld` with `sys.c`'s object.
-- Everything `bootstrap/proof` and the proof check in `assemble.sh` need is dropped. `assemble.sh` writes `Target = aarch64_darwin`.
+- `A64.antt` translates each x86-64 instruction that the backend writes to a fixed list of A64 instructions, as `Code.emit` encodes it. All the rest of the backend (words, frames, statements, control flow, data, the linker's layout) is upstream's and still writes x86-64 instructions. Each x86-64 register has an A64 register; `rsp` is x27, a stack of its own, so the hardware `sp` stays C's. Calls push the return address on x27's stack as x86-64 does. The carry flag is kept inverted, as A64's subtractions leave it, so each x86-64 condition has one A64 condition. A test compares the translation of about 100 instructions with what clang assembles.
+- Jumps are 4 bytes and conditional jumps 8. The overflow branch, stubs and the image's own address use sequences that reach anywhere in the image.
+- `Runtime.antt` is new: A64 routines that call C functions in `bootstrap/darwin/start.c` (pages, threads, futex waits) and one that hands Linux system calls to `bootstrap/darwin/sys.c`. They find those functions in `Settings`, which `start.c` fills in.
+- The image's first page is a descriptor that `start.c` reads, in place of an ELF header, and pages are 16 KiB.
+- `bootstrap/darwin/link-image.sh` makes a Mach-O program of the image with Apple's linker: the image's three parts become segments at fixed distances from each other, which macOS moves together.
+- With `BOOTSTRAP_TARGET=a64`, `stage0.sh` and `assemble.sh` use this backend and check no theorem. The MIR's target stays `x86_64`, so layouts and the library's code paths are those of x86-64 Linux (D2).
 
 ### D8. The Rattle-side A64 backend
 
@@ -200,6 +201,11 @@ Expected order: M0 → M1 → M2. M3 can be worked on in parallel from M0 onward
 - The harness VM (Ubuntu 24.04 arm64, 14 CPUs, 64 GiB, Rosetta) is set up. The Mac's proxy is on the local network, which the VM cannot reach, so the VM does not inherit it.
 - Upstream's `./bootstrap.sh` got through stages 0 to 2 in the VM in 105 minutes (stages 0 and 1 about 72, stage 2 about 32, by the files' times). Stage 2's compiler then crashed with SIGSEGV at once under Rosetta, even for `--version`, though AnTT and the stage-1 compiler ran there. Under `qemu-x86_64` (user mode) it runs. The likely cause is the Rattle runtime's start-up: it finds the top of the stack and probes a large range below it with system calls that Rosetta handles itself, but this is not confirmed. The harness therefore runs Rattle-built compilers under QEMU (`harness.sh stage3`), which is slower than Rosetta.
 - `harness.sh stage3` built upstream's stage 3 (the dev build of the compiler) from stage 2 under QEMU in 63 minutes. It runs under QEMU and, like stage 2, crashes under Rosetta. The O3 stages 4 and 5 were not built; the harness doesn't need them.
+
+**M1, 2026-12-21:**
+
+- `bootstrap/backend-a64` (D7) checks in AnTT with no hole and no error. `A64.antt` translates 103 test instructions to the same words as clang, but for three zero extensions that it writes in an equivalent 64-bit form.
+- `BOOTSTRAP_TARGET=a64 reference/stage0/stage0.sh` compiled the `core`-only program `fn main() -> u8 { 42 }` on the M5 Max in 3 min 53 s (6 jobs, with AnTT's cache from M0). `bootstrap/darwin/link-image.sh` made a 203 KB Mach-O program of the 160 KB image, and it exits with status 42.
 
 ## Cost estimate (Claude Opus 5.5)
 
@@ -285,11 +291,12 @@ Rattle is under the Apache License 2.0, and the fork follows its section 4:
 ```
 ARM64-BOOTSTRAP.md                         this document
 rattle/bootstrap-darwin.sh                 D1
-rattle/bootstrap/darwin/sys.c              D2
+rattle/bootstrap/darwin/sys.c              D2 (Linux system calls on macOS)
+rattle/bootstrap/darwin/start.c            D7 (runs an image; pages, threads, futexes)
+rattle/bootstrap/darwin/link-image.sh      D7 (makes a Mach-O program of an image)
 rattle/bootstrap/darwin/host.sh            D10 (sourced by steps.sh)
 rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo)
-rattle/bootstrap/backend/src/A64*.antt     D7
-rattle/bootstrap/backend/src/Linker/MachO*.antt
+rattle/bootstrap/backend-a64/              D7
 rattle/compiler/backend/aarch64/           D8 assembler
 rattle/compiler/backend/codegen/baseline/src/target/{x86,a64}/
 rattle/compiler/backend/link/src/macho/

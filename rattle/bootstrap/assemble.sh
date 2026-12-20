@@ -6,11 +6,13 @@
 # assemble.sh OUTPUT: compiles the MIR in this folder's module Whole, a `Source`, to an executable.
 #
 # The program has the statics that it reaches, or those whose ids are in the file `statics`, in order.
+# With BOOTSTRAP_TARGET=a64 the backend is backend-a64: pages are 16 KiB, and no theorem is checked of it.
 
 set -euo pipefail
 shopt -s inherit_errexit
 
 here=$(dirname "$(realpath "$0")") output=$(realpath "$1")
+[ "${BOOTSTRAP_TARGET:-x86_64}" = a64 ] && page=16384 || page=4096
 export imports=$here/imports
 source "$here/modules.sh"
 rm -f "$output"
@@ -48,8 +50,8 @@ grep '^stub' items | cut -d' ' -f6- > stubs || :
 echo "$(wc -l < stubs) functions aren't compiled, and overflow if they are called; $PWD/stubs lists them" >&2
 
 # Writes a module of entries for each batch, and the term for the hints.
-awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
-  function pages(size) { return (int(size / 4096) + 1) * 4096 }
+awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" -v page="$page" '
+  function pages(size) { return (int(size / page) + 1) * page }
   function entries(low, high,   middle) {
     if (low > high) return "no_entries"
     middle = int((low + high) / 2)
@@ -79,8 +81,8 @@ awk -v batch="$BATCH" -v bytes="${BATCH_BYTES:-300000}" '
   function slot(size, align,   room) { room = int((size + align + 14) / 16) * 16; return room < 16 ? 16 : room }
   { section = $1 == "stub" ? "code" : $1; line[section, ++lines[section]] = $0; size[section] += slot($3, $4); pointers += 24 * $5 }
   END {
-    rodata = 4096 + pages(pointers); text = rodata + pages(size["constant"]); data = text + pages(size["code"])
-    bss = data + pages(size["data"]); locals = bss + pages(size["zeros"]) + 4096
+    rodata = page + pages(pointers); text = rodata + pages(size["constant"]); data = text + pages(size["code"])
+    bss = data + pages(size["data"]); locals = bss + pages(size["zeros"]) + page
     printf "record { sizes = record { pointers = %d; rodata = %d; text = %d; variables = %d; bss = %d; locals = %d };",
       pointers, size["constant"], size["code"], size["data"], size["zeros"], size["local"]
     printf " rodata = %s; text = %s;", lay("constant", rodata), lay("code", text)
@@ -100,9 +102,11 @@ grep -qx 'pub mod Target' src/Lib.antt || echo 'pub mod Target' >> src/Lib.antt
 "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Target.antt > target.log 2>&1 || { cat target.log >&2; exit 1; }
 
 # The theorem, for the modules that the pieces are computed from, in the same cache.
-cp "$here/Compiled.antt" src
-echo 'pub mod Compiled' >> src/Lib.antt
-"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Compiled.antt > proof.log 2>&1 || { cat proof.log >&2; exit 1; }
+if [ "$page" = 4096 ]; then
+  cp "$here/Compiled.antt" src
+  echo 'pub mod Compiled' >> src/Lib.antt
+  "$ANTT" check --step-limit 400000000000 --memory-limit 256GiB src/Compiled.antt > proof.log 2>&1 || { cat proof.log >&2; exit 1; }
+fi
 
 # The executable. The backend's theorem is about these pieces, in order, if each has a value.
 piece() {

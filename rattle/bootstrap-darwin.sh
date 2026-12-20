@@ -46,8 +46,8 @@ if [ "$stage0_only" ]; then
   exit 0
 fi
 
-if [ ! -e bootstrap/backend/src/A64.antt ]; then
-  echo "error: stage 1 needs the A64 backend (bootstrap/backend/src/A64.antt), which isn't written yet" >&2
+if [ ! -e bootstrap/backend-a64/src/A64.antt ]; then
+  echo "error: stage 1 needs the A64 backend (bootstrap/backend-a64/src/A64.antt)" >&2
   exit 1
 fi
 
