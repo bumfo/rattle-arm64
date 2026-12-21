@@ -138,7 +138,28 @@ static int at_flags(long linux) {
     int flags = 0;
     if (linux & 0x100) flags |= AT_SYMLINK_NOFOLLOW;
     if (linux & 0x200) flags |= AT_REMOVEDIR;
+    if (linux & 0x400) flags |= AT_SYMLINK_FOLLOW;
     return flags;
+}
+
+// Linux marks a time to leave or to take from the clock by its nanoseconds, with other numbers.
+static struct timespec darwin_time(struct timespec it) {
+    if (it.tv_nsec == (1l << 30) - 1) it.tv_nsec = UTIME_NOW;
+    else if (it.tv_nsec == (1l << 30) - 2) it.tv_nsec = UTIME_OMIT;
+    return it;
+}
+
+// With no path, or an empty one and AT_EMPTY_PATH, it sets the times of the descriptor itself.
+static long do_utimensat(long dirfd, const char *path, const struct timespec *linux, long flags) {
+    struct timespec times[2];
+    if (linux) {
+        times[0] = darwin_time(linux[0]);
+        times[1] = darwin_time(linux[1]);
+    }
+    if (path == NULL || (path[0] == 0 && (flags & 0x1000))) {
+        return result(futimens((int)dirfd, linux ? times : NULL));
+    }
+    return result(utimensat(directory_of(dirfd), path, linux ? times : NULL, at_flags(flags)));
 }
 
 // ---- Structures
@@ -353,6 +374,8 @@ static long do_fcntl(long fd, long command, long argument) {
         return flags == -1 ? result(-1) : linux_open_flags(flags);
     }
     case 4: return result(fcntl((int)fd, F_SETFL, open_flags(argument) & (O_APPEND | O_NONBLOCK)));
+    case 0: return result(fcntl((int)fd, F_DUPFD, (int)argument));
+    case 1030: return result(fcntl((int)fd, F_DUPFD_CLOEXEC, (int)argument));
     default: return -L_EINVAL;
     }
 }
@@ -416,6 +439,7 @@ long rattle_system_call(long number, long a, long b, long c, long d, long e, lon
     case 21: return result(access((const char *)a, (int)b));
     case 24: return result(sched_yield());
     case 32: return result(dup((int)a));
+    case 35: return result(nanosleep((const struct timespec *)a, (struct timespec *)b));
     case 33: return result(dup2((int)a, (int)b));
     case 39: return getpid();
     case 60: case 231: _exit((int)a);
@@ -429,7 +453,14 @@ long rattle_system_call(long number, long a, long b, long c, long d, long e, lon
     case 82: return result(rename((const char *)a, (const char *)b));
     case 83: return result(mkdir((const char *)a, (mode_t)b));
     case 84: return result(rmdir((const char *)a));
+    case 86: return result(link((const char *)a, (const char *)b));
     case 87: return result(unlink((const char *)a));
+    case 88: return result(symlink((const char *)a, (const char *)b));
+    case 90: return result(chmod((const char *)a, (mode_t)b));
+    case 91: return result(fchmod((int)a, (mode_t)b));
+    case 92: return result(chown((const char *)a, (uid_t)b, (gid_t)c));
+    case 93: return result(fchown((int)a, (uid_t)b, (gid_t)c));
+    case 94: return result(lchown((const char *)a, (uid_t)b, (gid_t)c));
     case 89: return result(readlink((const char *)a, (char *)b, (size_t)c));
     case 102: return getuid();
     case 104: return getgid();
@@ -443,6 +474,11 @@ long rattle_system_call(long number, long a, long b, long c, long d, long e, lon
     case 262: return do_fstatat(a, (const char *)b, (struct linux_stat *)c, d);
     case 263: return result(unlinkat(directory_of(a), (const char *)b, at_flags(c)));
     case 264: return do_renameat2(a, (const char *)b, c, (const char *)d, 0);
+    case 260: return result(fchownat(directory_of(a), (const char *)b, (uid_t)c, (gid_t)d, at_flags(e)));
+    case 265: return result(linkat(directory_of(a), (const char *)b, directory_of(c), (const char *)d, at_flags(e)));
+    case 266: return result(symlinkat((const char *)a, directory_of(b), (const char *)c));
+    case 268: return result(fchmodat(directory_of(a), (const char *)b, (mode_t)c, 0));
+    case 280: return do_utimensat(a, (const char *)b, (const struct timespec *)c, d);
     case 267: return result(readlinkat(directory_of(a), (const char *)b, (char *)c, (size_t)d));
     case 269: return result(faccessat(directory_of(a), (const char *)b, (int)c, (d & 0x200) ? AT_EACCESS : 0));
     case 292: {

@@ -56,10 +56,11 @@ static void fail(const char *why) {
     _exit(127);
 }
 
-// A stack with a page that no one may touch below it. Gives its top, and its lowest usable address.
+// A stack with a page that no one may touch below it, and the reserve above that, so that Rattle code
+// has at least `bytes` above its limit, as on Linux. Gives its top, and its lowest usable address.
 static int new_stack(uint64_t bytes, uint64_t *top, uint64_t *limit) {
     uint64_t page = (uint64_t)getpagesize();
-    bytes = (bytes + page - 1) / page * page;
+    bytes = (bytes + reserve + page - 1) / page * page;
     uint8_t *low = mmap(NULL, bytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (low == MAP_FAILED) {
         return 0;

@@ -8,6 +8,10 @@
 # below. Run it with the GNU tools first on PATH and ANTT set, as
 # bootstrap-darwin.sh does; SCRATCH names the folder to work in.
 #
+# With RATTLE set to a compiler, that compiler builds them instead, with the native code generator
+# (`--target aarch64-darwin`). It keeps the library's files in SCRATCH, and builds them again only with
+# FRESH set.
+#
 # As in reference/tests/run.sh, the programs become modules of one crate, built once. Its `main` runs
 # the one that RATTLE_CASE names, and gives its result to `Termination::report`, since stage 0 only takes
 # a `main` that returns a status. A test that needs a network, a processor feature, a signal or O3, or
@@ -47,40 +51,71 @@ def tests_of(package):
     exec(compile(code, package, 'exec'), names)
     return found
 
-def passed_over(test):
+def passed_over(test, package):
     if test.get('loopback') or test.get('processor') or test.get('signal') or test.get('o3'):
         return 'needs what this run lacks'
     if set(test.get('deps', [])) - {'//library/std', '//library/core'}:
         return 'needs %s' % ', '.join(test['deps'])
+    try:
+        with open(os.path.join(rattle, package, test.get('root', 'src/main.rt'))) as f:
+            text = f.read()
+    except OSError:
+        return 'has no root file'
+    if re.search(r'\basm fn\b|\basm!', text):
+        return 'has x86-64 assembly'
+    if re.search(r'extern\s+"C"', text):
+        return 'calls foreign code, which needs --image'
     return None
 
-labels = sys.argv[1:] or default
-cases, outcomes = [], {}
-for label in labels:
+given = sys.argv[1:] or default
+labels, cases, outcomes = [], [], {}
+for label in given:
     if label.endswith('.rt'):
+        labels.append(label)
         with open(os.path.join(rattle, label)) as f:
             expected = re.findall(r'^//= (.*)$', f.read(), flags=re.M)
         cases.append((label, os.path.dirname(label), {'root': os.path.basename(label), 'expected': expected}))
         continue
-    package, name = label.split(':')
-    test = tests_of(package).get(name)
-    reason = 'no program_test of that name' if test is None else passed_over(test)
-    if reason:
-        outcomes[label] = reason
-    else:
-        cases.append((label, package, test))
+    # A package alone stands for each of its tests.
+    package, _, only = label.partition(':')
+    found = tests_of(package)
+    for name in [only] if only else sorted(found):
+        whole = '%s:%s' % (package, name)
+        if whole in labels:
+            continue
+        labels.append(whole)
+        test = found.get(name)
+        reason = 'no program_test of that name' if test is None else passed_over(test, package)
+        if reason:
+            outcomes[whole] = reason
+        else:
+            cases.append((whole, package, test))
 
 # The crate: a module for each program, and a main that picks one.
 app = os.path.join(scratch, 'app')
 os.makedirs(app, exist_ok=True)
+for old in os.listdir(app):
+    if re.fullmatch(r'case\d+\.r[st]', old):
+        os.remove(os.path.join(app, old))
+# A case keeps its file's extension, since a `.rs` file is read in the Rust dialect.
+extensions = {}
 for i, (label, package, test) in enumerate(cases):
-    with open(os.path.join(rattle, package, test.get('root', 'src/main.rt'))) as f:
+    root = test.get('root', 'src/main.rt')
+    extensions[i] = os.path.splitext(root)[1]
+    with open(os.path.join(rattle, package, root)) as f:
         text = f.read()
     text = re.sub(r'^fn main', 'pub fn main', text, flags=re.M)
     text = re.sub(r'\bcrate::', 'crate::case%d::' % i, text).replace('pub(crate)', 'pub(in crate::case%d)' % i)
     if re.search(r'^\s*mod \w+;', text, flags=re.M):
         outcomes[label] = 'has modules in other files, which this script does not copy'
-    with open(os.path.join(app, 'case%d.rt' % i), 'w') as f:
+    if re.search(r'^pub fn main\(\)\s*->\s*u8\b', text, flags=re.M):
+        test['returns_status'] = True
+    # The crate is in the Rust dialect, as many tests' own crates are, which makes it unconfined by
+    # default: what may print, and how a panic reads, depend on that. A case that picks no dialect
+    # stays in Rattle's.
+    if os.environ.get('RATTLE') and extensions[i] == '.rt' and '#![dialect(' not in text:
+        text = '#![dialect(Rattle)]\n' + text
+    with open(os.path.join(app, 'case%d%s' % (i, extensions[i])), 'w') as f:
         f.write(text)
 crates, earlier = [], ''
 for crate in ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']:
@@ -93,11 +128,14 @@ with open(os.path.join(scratch, 'crates'), 'w') as f:
 # Each case has a function of its own that calls its main, so that a refusal names the case.
 def write_main(included):
     with open(os.path.join(app, 'main.rt'), 'w') as f:
+        if os.environ.get('RATTLE'):
+            f.write('#![dialect(Rust)]\n')
         f.write(''.join('mod case%d;\n' % i for i in included))
         f.write('use std::process::{ExitCode, Termination};\n\n')
         # A file's main gives a status, as in reference/tests.
         for i in included:
-            call = 'ExitCode::from(case%d::main())' if 'expected' in cases[i][2] else 'Termination::report(case%d::main())'
+            gives_status = 'expected' in cases[i][2] or cases[i][2].get('returns_status')
+            call = 'ExitCode::from(case%d::main())' if gives_status else 'Termination::report(case%d::main())'
             f.write('fn run_case%d() -> ExitCode { %s }\n' % (i, call % i))
         f.write('\nfn main() -> ExitCode {\n'
                 '    let mut which = 0usize;\n'
@@ -108,10 +146,52 @@ def write_main(included):
         f.write(''.join('        %d => run_case%d(),\n' % (i, i) for i in included))
         f.write('        _ => ExitCode::from(255),\n    }\n}\n')
 
+library = ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']
+
+# The compiler's steps for one crate, given the crates that it uses.
+def compile_crate(log, name, root, uses):
+    out = os.path.join(scratch, 'rattle')
+    options = ['--library-crates', ','.join(library), '--crate-name', name]
+    for used in uses:
+        options += ['--interface', os.path.join(out, used + '.interface'),
+                    '--codegen-interface', os.path.join(out, used + '.codegen-interface')]
+    for step, more in [('interface', []), ('codegen-interface', []),
+                       ('object', ['--baseline', '--target', 'aarch64-darwin'])]:
+        file = os.path.join(out, '%s.%s' % (name, step))
+        ran = subprocess.run([os.environ['RATTLE'], step, '--output', file] + more + options + [root],
+                             stdout=log, stderr=log)
+        if ran.returncode != 0:
+            return False
+    return True
+
+def build_with_compiler(log):
+    out = os.path.join(scratch, 'rattle')
+    os.makedirs(out, exist_ok=True)
+    for i, crate in enumerate(library):
+        if os.environ.get('FRESH') or not os.path.exists(os.path.join(out, crate + '.object')):
+            if not compile_crate(log, crate, '%s/library/%s/src/lib.rt' % (rattle, crate), library[:i]):
+                return False
+    if not compile_crate(log, 'app', os.path.join(app, 'main.rt'), library):
+        return False
+    objects = [os.path.join(out, crate + '.object') for crate in library + ['app']]
+    image = os.path.join(scratch, 'image')
+    ran = subprocess.run([os.environ['RATTLE'], 'link', '--unproved', '--target', 'aarch64-darwin',
+                          '--library-crates', ','.join(library), '--crate-name', 'app', '--output', image]
+                         + objects, stdout=log, stderr=log)
+    return ran.returncode == 0
+
 def build():
     program = os.path.join(scratch, 'program')
     if os.path.exists(program):
         os.remove(program)
+    if os.environ.get('RATTLE'):
+        with open(os.path.join(scratch, 'build.log'), 'w') as log:
+            built = build_with_compiler(log)
+            if built:
+                built = subprocess.run([os.path.join(rattle, 'bootstrap', 'darwin', 'link-image.sh'),
+                                        os.path.join(scratch, 'image'), program],
+                                       stdout=log, stderr=log).returncode == 0
+        return built
     # Stage 0 goes on from the steps in WORK, which hold the last crate's. With RESUME set, the first
     # build goes on from them, for a crate that hasn't changed since.
     work = os.path.join(scratch, 'work')
@@ -137,6 +217,18 @@ while True:
     write_main(included)
     if build():
         break
+    if os.environ.get('RATTLE'):
+        # The compiler names the files of the cases that it refuses.
+        with open(os.path.join(scratch, 'build.log')) as f:
+            log = f.read()
+        refused = sorted({int(i) for i in re.findall(r'app/case(\d+)\.r[st]:\d+', log)} & set(included))
+        if not refused:
+            sys.exit('not built: see %s/build.log' % scratch)
+        for case in refused:
+            first = re.search(r'error: ([^\n]*)\n\s*--> [^\n]*app/case%d\.r[st]' % case, log)
+            outcomes[cases[case][0]] = 'refused: ' + (first.group(1) if first else 'see build.log')
+            included.remove(case)
+        continue
     with open(os.path.join(scratch, 'work', 'skipped')) as f:
         refusals = f.read()
     refused = {}
@@ -151,7 +243,7 @@ while True:
 program = os.path.join(scratch, 'program')
 
 # Stage 0 skips what it refuses, so a case could pass without the item that it is about.
-skipped = open(os.path.join(scratch, 'work', 'skipped')).read()
+skipped = '' if os.environ.get('RATTLE') else open(os.path.join(scratch, 'work', 'skipped')).read()
 
 def run(i, package, test):
     folder = tempfile.mkdtemp()
