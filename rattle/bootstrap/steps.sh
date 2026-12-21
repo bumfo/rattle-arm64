@@ -162,14 +162,14 @@ step() {
     --crate-name "$(name "$3")" --output "$2/$(name "$3").$4" "${@:5}"
 }
 
-# source_step COMPILER FOLDER CRATE STEP
+# source_step COMPILER FOLDER CRATE STEP. With TARGET set, an object is for that target.
 source_step() {
   local dependency options=()
   for dependency in $(dependencies "$3"); do
     dependency=$2/$(name "$dependency")
     options+=(--interface "$dependency.interface" --codegen-interface "$dependency.codegen-interface")
   done
-  [ "$4" != object ] || options+=(--baseline)
+  [ "$4" != object ] || options+=(--baseline ${TARGET:+--target "$TARGET"})
   step "$@" "${options[@]}" "$(root "$3")"
 }
 

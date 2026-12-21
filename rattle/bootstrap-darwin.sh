@@ -2,18 +2,19 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Builds the compiler on macOS on Apple Silicon, as build/rattle. ../ARM64-BOOTSTRAP.md has the design.
+# Builds the compiler on macOS on Apple Silicon. ../ARM64-BOOTSTRAP.md has the design.
 #
 #   Stage 0 is antt, which Cargo builds for aarch64-apple-darwin.
 #   Stage 1 is a slow compiler with no prover, which antt builds with the reference and the A64 backend.
-#   Stage 2 is the whole compiler, which stage 1 builds with the baseline code generator.
+#   Stage 2 is the compiler in native A64 code, which stage 1 builds with the baseline code generator.
 #   Stages 3 and 4 are the same, each built by the one before. The two have to be equal, byte for byte.
 #
 # No stage has a theorem: there is no model of AArch64 or of macOS.
 #
 # bootstrap/darwin/setup-host.sh installs the GNU tools and Rust that this needs. With --stage0-only or
-# --stage1-only it stops after that stage. Stages 2 to 4 need the A64 code generator, which isn't written
-# yet: until then stage 1 is a compiler that runs on the Mac but writes x86-64 code.
+# --stage1-only it stops after that stage. Stage 1 writes x86-64 code by default, and native A64 code with
+# `--target aarch64-darwin`. Stages 2 to 4 are for now the compiler without the prover (the crate
+# compiler/cli/bootstrap), since linking the prover needs foreign calls on AArch64.
 
 if [ -z "${RATTLE_DARWIN_SHELL:-}" ]; then
   # The steps need Bash 4.4 or later and the GNU tools, which macOS lacks.
@@ -50,18 +51,33 @@ if [ "$stop_after" = 0 ]; then
   exit 0
 fi
 
+# native_stage COMPILER FOLDER: the compiler, without the prover, as a macOS program of native A64 code.
+native_stage() {
+  TARGET=aarch64-darwin compile "$1" "$2" compiler/cli/bootstrap
+  link "$1" "$2" bootstrap --target aarch64-darwin
+  mv --no-target-directory "$2/bootstrap" "$2/bootstrap.image"
+  bootstrap/darwin/link-image.sh "$2/bootstrap.image" "$2/bootstrap"
+}
+
 echo "Stage 1"
 if [ "$given" ]; then
-  echo "error: a given compiler can't build stage 1 yet: it would write x86-64 code" >&2
-  exit 1
+  # A compiler from this source or a later one, which writes A64 code when asked.
+  native_stage "$given" build/stage1
+else
+  BOOTSTRAP_TARGET=a64 compile_with_antt build/stage1/bootstrap.image
+  bootstrap/darwin/link-image.sh build/stage1/bootstrap.image build/stage1/bootstrap
 fi
-BOOTSTRAP_TARGET=a64 compile_with_antt build/stage1/bootstrap.image
-bootstrap/darwin/link-image.sh build/stage1/bootstrap.image build/stage1/bootstrap
 
 if [ "$stop_after" = 1 ]; then
   echo "Stopped after stage 1, as asked."
   exit 0
 fi
 
-echo "error: stages 2 to 4 need the A64 code generator, which isn't written yet" >&2
-exit 1
+for stage in 2 3 4; do
+  echo "Stage $stage"
+  native_stage build/stage$((stage - 1))/bootstrap build/stage$stage
+done
+
+diff --recursive --brief build/stage3 build/stage4
+echo "Stages 3 and 4 are equal. The compiler, without the prover, is build/stage4/bootstrap; no theorem covers it."
+shasum -a 256 build/stage4/bootstrap

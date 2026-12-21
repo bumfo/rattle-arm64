@@ -75,6 +75,8 @@ Code that names x86-64 or Linux (executable code is `.rt`; specs and proofs are 
 
 The dev and O3 stages are skipped, and stage 3 is built with `--baseline`. The script is `rattle/bootstrap-darwin.sh`. It reuses `bootstrap/steps.sh` through a host layer (D10). Like upstream, `./bootstrap-darwin.sh build/rattle` starts from an existing compiler and skips the AnTT stage.
 
+Until foreign calls work on AArch64 (M4), stages 2 to 4 build the compiler without the prover, the crate `compiler/cli/bootstrap`, as `build/stageN/bootstrap`. For AArch64 code it takes the steps that the bootstrap uses: `interface`, `codegen-interface`, `object --baseline` and `link`.
+
 ### D2. Keep Linux semantics in MIR; translate system calls at the edge
 
 `std`, the logic and the MIR stay as they are: programs still make Linux system calls, with Linux numbers, flags, structures and error codes. Generated code does not use `svc`. It calls `rattle_linux_syscall(nr, a0…a5)` in a new C library, `bootstrap/darwin/sys.c`. That library calls libSystem, converts arguments and results, and returns `-ENOSYS` for anything it doesn't handle.
