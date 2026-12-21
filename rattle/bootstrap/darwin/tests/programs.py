@@ -15,7 +15,7 @@
 # As in reference/tests/run.sh, the programs become modules of one crate, built once. Its `main` runs
 # the one that RATTLE_CASE names, and gives its result to `Termination::report`, since stage 0 only takes
 # a `main` that returns a status. A test that needs a network, a processor feature, a signal or O3, or
-# a crate beside std, is passed over.
+# a crate beside std, is passed over. A case with a global allocator is built alone.
 
 import builtins, os, re, shutil, subprocess, sys, tempfile
 
@@ -51,13 +51,28 @@ def tests_of(package):
     exec(compile(code, package, 'exec'), names)
     return found
 
-def passed_over(test, package):
+# The file of a test's root module. With no `root`, it is src/main.rs or src/main.rt, as in
+# bazel/rules.bzl.
+def root_of(test, package):
+    if 'root' in test:
+        return test['root']
+    found = [name for name in ['src/main.rs', 'src/main.rt'] if os.path.exists(os.path.join(rattle, package, name))]
+    return found[0] if found else 'src/main.rt'
+
+def passed_over(test, package, named):
     if test.get('loopback') or test.get('processor') or test.get('signal') or test.get('o3'):
         return 'needs what this run lacks'
+    if 'manual' in test.get('tags', []) and not named:
+        return 'runs only when named, as in Bazel'
+    settings = [name for name in ['ulimits', 'stack_size', 'table_space', 'cc_deps'] if name in test]
+    if settings:
+        return 'needs settings that this script does not make: ' + ', '.join(settings)
     if set(test.get('deps', [])) - {'//library/std', '//library/core'}:
         return 'needs %s' % ', '.join(test['deps'])
+    if test.get('crate_env') or test.get('crate_edition'):
+        return 'needs a crate of its own, for its crate_env or crate_edition'
     try:
-        with open(os.path.join(rattle, package, test.get('root', 'src/main.rt'))) as f:
+        with open(os.path.join(rattle, package, root_of(test, package))) as f:
             text = f.read()
     except OSError:
         return 'has no root file'
@@ -85,7 +100,7 @@ for label in given:
             continue
         labels.append(whole)
         test = found.get(name)
-        reason = 'no program_test of that name' if test is None else passed_over(test, package)
+        reason = 'no program_test of that name' if test is None else passed_over(test, package, bool(only))
         if reason:
             outcomes[whole] = reason
         else:
@@ -97,19 +112,59 @@ os.makedirs(app, exist_ok=True)
 for old in os.listdir(app):
     if re.fullmatch(r'case\d+\.r[st]', old):
         os.remove(os.path.join(app, old))
+    elif re.fullmatch(r'case\d+', old):
+        shutil.rmtree(os.path.join(app, old))
+
+# A case's paths start at its module.
+def rewrite(text, i):
+    text = re.sub(r'\bcrate::', 'crate::case%d::' % i, text)
+    return text.replace('pub(crate)', 'pub(in crate::case%d)' % i)
+
+# Copies the file of the module `name` declared in FOLDER's root, and the folder of its own modules, to
+# TO. It returns whether it found the file.
+def copy_module(folder, name, to, i):
+    for file, folder_of_its_modules in [(name + '.rt', name), (name + '.rs', name),
+                                        (os.path.join(name, 'mod.rt'), name), (os.path.join(name, 'mod.rs'), name)]:
+        if os.path.isfile(os.path.join(folder, file)):
+            break
+    else:
+        return False
+    below = os.path.join(folder, folder_of_its_modules)
+    files = [file] + ([os.path.join(folder_of_its_modules, os.path.relpath(os.path.join(at, other), below))
+                       for at, _, others in os.walk(below) for other in others if re.search(r'\.r[st]$', other)]
+                      if os.path.isdir(below) else [])
+    for each in set(files):
+        os.makedirs(os.path.dirname(os.path.join(to, each)), exist_ok=True)
+        with open(os.path.join(folder, each)) as f:
+            text = rewrite(f.read(), i)
+        with open(os.path.join(to, each), 'w') as f:
+            f.write(text)
+    return True
+
 # A case keeps its file's extension, since a `.rs` file is read in the Rust dialect.
 extensions = {}
 for i, (label, package, test) in enumerate(cases):
-    root = test.get('root', 'src/main.rt')
+    root = root_of(test, package)
     extensions[i] = os.path.splitext(root)[1]
     with open(os.path.join(rattle, package, root)) as f:
         text = f.read()
     text = re.sub(r'^fn main', 'pub fn main', text, flags=re.M)
-    text = re.sub(r'\bcrate::', 'crate::case%d::' % i, text).replace('pub(crate)', 'pub(in crate::case%d)' % i)
-    if re.search(r'^\s*mod \w+;', text, flags=re.M):
-        outcomes[label] = 'has modules in other files, which this script does not copy'
-    if re.search(r'^pub fn main\(\)\s*->\s*u8\b', text, flags=re.M):
-        test['returns_status'] = True
+    text = rewrite(text, i)
+    folder = os.path.dirname(os.path.join(rattle, package, root))
+    for module in re.findall(r'^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;', text, flags=re.M):
+        if not copy_module(folder, module, os.path.join(app, 'case%d' % i), i):
+            outcomes[label] = 'has a module `%s` whose file this script does not find' % module
+    # A main may return a status, perhaps through an alias, or not return.
+    returns = re.search(r'^pub fn main(<[^>]*>)?\(\)\s*->\s*(!|\w+)', text, flags=re.M)
+    if returns:
+        kind = dict(re.findall(r'^type (\w+) = (\w+);', text, flags=re.M)).get(returns.group(2), returns.group(2))
+        test['returns_status'] = kind == 'u8'
+        test['diverges'] = kind == '!'
+    if re.search(r'#\[global_allocator\]', text):
+        test['allocates'] = True
+    # Only a crate takes these marks. They are claims for the prover, which an unproved build doesn't
+    # check, so a case can do without them.
+    text = re.sub(r'^#!\[(total|never_panics)\]\n', '', text, flags=re.M)
     # The crate is in the Rust dialect, as many tests' own crates are, which makes it unconfined by
     # default: what may print, and how a panic reads, depend on that. A case that picks no dialect
     # stays in Rattle's.
@@ -136,6 +191,8 @@ def write_main(included):
         for i in included:
             gives_status = 'expected' in cases[i][2] or cases[i][2].get('returns_status')
             call = 'ExitCode::from(case%d::main())' if gives_status else 'Termination::report(case%d::main())'
+            if cases[i][2].get('diverges'):
+                call = 'case%d::main()'
             f.write('fn run_case%d() -> ExitCode { %s }\n' % (i, call % i))
         f.write('\nfn main() -> ExitCode {\n'
                 '    let mut which = 0usize;\n'
@@ -213,7 +270,10 @@ left_out = [int(i) for i in os.environ.get('LEAVE_OUT', '').split()]
 for i in left_out:
     outcomes[cases[i][0]] = 'left out, as LEAVE_OUT asks'
 included = [i for i, (label, _, _) in enumerate(cases) if label not in outcomes]
-while True:
+# A global allocator would be every case's, so a case that has one is built alone, after the others.
+alone = [i for i in included if cases[i][2].get('allocates')] if len(included) > 1 else []
+included = [i for i in included if i not in alone]
+while included:
     write_main(included)
     if build():
         break
@@ -243,18 +303,22 @@ while True:
 program = os.path.join(scratch, 'program')
 
 # Stage 0 skips what it refuses, so a case could pass without the item that it is about.
-skipped = '' if os.environ.get('RATTLE') else open(os.path.join(scratch, 'work', 'skipped')).read()
+skipped = '' if os.environ.get('RATTLE') or not included else open(os.path.join(scratch, 'work', 'skipped')).read()
 
 def run(i, package, test):
     folder = tempfile.mkdtemp()
     arguments = test.get('arguments') or [folder]
     variables = dict(os.environ, RATTLE_CASE=str(i), **test.get('variables', {}))
     given = open(os.path.join(rattle, package, test['input'])) if test.get('input') else subprocess.DEVNULL
-    try:
-        ran = subprocess.run([program] + arguments, cwd=folder, env=variables, stdin=given,
-                             capture_output=True, timeout=120)
-    except subprocess.TimeoutExpired:
-        return 'took more than 120 s'
+    # Standard output is a file, as in tests/defs.bzl, so that a program may seek in it.
+    with tempfile.TemporaryFile() as output:
+        try:
+            ran = subprocess.run([program] + arguments, cwd=folder, env=variables, stdin=given,
+                                 stdout=output, stderr=subprocess.PIPE, timeout=120)
+        except subprocess.TimeoutExpired:
+            return 'took more than 120 s'
+        output.seek(0)
+        ran.stdout = output.read()
     problems = []
     status = ran.returncode if ran.returncode >= 0 else 128 - ran.returncode
     if 'expected' in test:
@@ -281,6 +345,24 @@ def run(i, package, test):
 
 for i in included:
     outcomes[cases[i][0]] = run(i, cases[i][1], cases[i][2])
+
+# This script again, for one case, in a folder of its own that starts with the library's files.
+def run_alone(label, folder):
+    if os.environ.get('RATTLE') and os.path.isdir(os.path.join(scratch, 'rattle')):
+        os.makedirs(os.path.join(folder, 'rattle'), exist_ok=True)
+        for name in os.listdir(os.path.join(scratch, 'rattle')):
+            if name.split('.')[0] in library:
+                shutil.copy(os.path.join(scratch, 'rattle', name), os.path.join(folder, 'rattle', name))
+    ran = subprocess.run([sys.executable, os.path.realpath(__file__), label], env=dict(os.environ, SCRATCH=folder),
+                         capture_output=True, text=True)
+    for line in ran.stdout.splitlines():
+        if line.startswith(label + ' '):
+            found = line[len(label):].strip()
+            return None if found == 'ok' else found
+    return 'not built alone: see %s' % folder
+
+for i in alone:
+    outcomes[cases[i][0]] = run_alone(cases[i][0], os.path.join(scratch, 'alone%d' % i))
 
 failed = 0
 for label in labels:

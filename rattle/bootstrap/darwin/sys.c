@@ -32,7 +32,7 @@
 int renameatx_np(int, const char *, int, const char *, unsigned int);
 
 enum {
-    L_EPERM = 1, L_ENOENT = 2, L_EBADF = 9, L_EAGAIN = 11, L_EINVAL = 22, L_ERANGE = 34,
+    L_EPERM = 1, L_ENOENT = 2, L_EBADF = 9, L_EAGAIN = 11, L_EFAULT = 14, L_EINVAL = 22, L_ERANGE = 34,
     L_ENAMETOOLONG = 36, L_ENOLCK = 37, L_ENOSYS = 38, L_ENOTEMPTY = 39, L_ELOOP = 40,
     L_ENOMSG = 42, L_EIDRM = 43, L_EOVERFLOW = 75, L_EILSEQ = 84, L_EUSERS = 87, L_ENOTSOCK = 88,
     L_EDESTADDRREQ = 89, L_EMSGSIZE = 90, L_EPROTOTYPE = 91, L_ENOPROTOOPT = 92,
@@ -339,6 +339,30 @@ static long do_clock_gettime(long clock, struct timespec *out) {
     return result(clock_gettime(id, out));
 }
 
+// With TIMER_ABSTIME (1), it sleeps until the clock reads `until`. It doesn't say what is left.
+static long do_clock_nanosleep(long clock, long flags, const struct timespec *until, struct timespec *left) {
+    if (until == NULL) {
+        return -L_EFAULT;
+    }
+    if (!(flags & 1)) {
+        return result(nanosleep(until, left));
+    }
+    struct timespec now;
+    long checked = do_clock_gettime(clock, &now);
+    if (checked != 0) {
+        return checked;
+    }
+    if (now.tv_sec > until->tv_sec || (now.tv_sec == until->tv_sec && now.tv_nsec >= until->tv_nsec)) {
+        return 0;
+    }
+    struct timespec gap = { until->tv_sec - now.tv_sec, until->tv_nsec - now.tv_nsec };
+    if (gap.tv_nsec < 0) {
+        gap.tv_sec -= 1;
+        gap.tv_nsec += 1000000000;
+    }
+    return result(nanosleep(&gap, NULL));
+}
+
 static long do_uname(char *out) {
     struct utsname it;
     if (uname(&it) == -1) {
@@ -390,12 +414,42 @@ static long do_renameat2(long from_dir, const char *from, long to_dir, const cha
     return result(renameatx_np(directory_of(from_dir), from, directory_of(to_dir), to, how));
 }
 
-// An offset of -1 means the file's own position.
+// An offset of -1 means the file's own position. Linux gives 0 for no buffers, where macOS refuses
+// them, once it has checked the descriptor.
 static long vectored(int is_write, long fd, const struct iovec *iov, long count, long offset) {
+    if (count == 0) {
+        return fcntl((int)fd, F_GETFL) == -1 ? result(-1) : 0;
+    }
     if (offset == -1) {
         return result(is_write ? writev((int)fd, iov, (int)count) : readv((int)fd, iov, (int)count));
     }
     return result(is_write ? pwritev((int)fd, iov, (int)count, offset) : preadv((int)fd, iov, (int)count, offset));
+}
+
+// preadv2 and pwritev2. RWF_APPEND writes at the end of the file, whatever the offset, and moves the
+// file's position only if the offset is -1; RWF_DSYNC and RWF_SYNC sync the file after a write.
+static long vectored2(int is_write, long fd, const struct iovec *iov, long count, long offset, long flags) {
+    if (flags & ~0x17L) {
+        return -L_EOPNOTSUPP;  // RWF_NOWAIT, RWF_NOAPPEND and the unknown
+    }
+    if (is_write && (flags & 0x10)) {
+        if (offset == -1) {
+            if (lseek((int)fd, 0, SEEK_END) == -1) {
+                return result(-1);
+            }
+        } else {
+            struct stat status;
+            if (fstat((int)fd, &status) == -1) {
+                return result(-1);
+            }
+            offset = status.st_size;
+        }
+    }
+    long done = vectored(is_write, fd, iov, count, offset);
+    if (is_write && done >= 0 && (flags & 0x6) && fsync((int)fd) == -1) {
+        return result(-1);
+    }
+    return done;
 }
 
 static long do_pipe2(int *fds, long flags) {
@@ -439,7 +493,8 @@ long rattle_system_call(long number, long a, long b, long c, long d, long e, lon
     case 21: return result(access((const char *)a, (int)b));
     case 24: return result(sched_yield());
     case 32: return result(dup((int)a));
-    case 35: return result(nanosleep((const struct timespec *)a, (struct timespec *)b));
+    case 22: return do_pipe2((int *)a, 0);
+    case 35: return a ? result(nanosleep((const struct timespec *)a, (struct timespec *)b)) : -L_EFAULT;
     case 33: return result(dup2((int)a, (int)b));
     case 39: return getpid();
     case 60: case 231: _exit((int)a);
@@ -469,6 +524,7 @@ long rattle_system_call(long number, long a, long b, long c, long d, long e, lon
     case 110: return getppid();
     case 217: return getdents64(a, (uint8_t *)b, c);
     case 228: return do_clock_gettime(a, (struct timespec *)b);
+    case 230: return do_clock_nanosleep(a, b, (const struct timespec *)c, (struct timespec *)d);
     case 257: return result(openat(directory_of(a), (const char *)b, open_flags(c), (int)d));
     case 258: return result(mkdirat(directory_of(a), (const char *)b, (mode_t)c));
     case 262: return do_fstatat(a, (const char *)b, (struct linux_stat *)c, d);
@@ -492,8 +548,8 @@ long rattle_system_call(long number, long a, long b, long c, long d, long e, lon
     case 316: return do_renameat2(a, (const char *)b, c, (const char *)d, e);
     case 332: return do_statx(a, (const char *)b, c, (struct linux_statx *)e);
     case 318: arc4random_buf((void *)a, (size_t)b); return b;
-    case 327: return vectored(0, a, (const struct iovec *)b, c, d);
-    case 328: return vectored(1, a, (const struct iovec *)b, c, d);
+    case 327: return vectored2(0, a, (const struct iovec *)b, c, d, f);
+    case 328: return vectored2(1, a, (const struct iovec *)b, c, d, f);
     default: return unknown(number);
     }
 }

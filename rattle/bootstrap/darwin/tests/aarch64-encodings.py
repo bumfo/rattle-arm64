@@ -180,6 +180,14 @@ cases = [
   " asm.emit(Alu(AluOp::Sub, Rsp, Imm(104))); asm.emit(Alu(AluOp::Add, Rsp, Imm(104))); asm.emit(Ret);",
   "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n sub x17, sp, #8\n ldr x0, [x17]\n sub x17, sp, #16\n"
   " str x1, [x17]\n sub sp, sp, #104\n add sp, sp, #104\n mov x17, sp\n ldr x30, [x17]\n add sp, sp, #8\n ret"),
+ # A jump to a function from there takes the return address back first, as the function returns.
+ ("asm.push_return_address(); asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow));",
+  "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n mov x17, sp\n ldr x30, [x17]\n add sp, sp, #8\n"
+  " .inst 0x90000010\n add x16, x16, #0\n br x16"),
+ ("asm.push_return_address(); asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));"
+  " asm.refer(RelativeOp::JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));",
+  "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n cmp x0, x1\n b.ne 1f\n mov x17, sp\n ldr x30, [x17]\n"
+  " add sp, sp, #8\n .inst 0x90000010\n add x16, x16, #0\n br x16\n1:"),
  ("let l = asm.new_label(); asm.jump(RelativeOp::Jump, l.label()); asm.emit(Ret); asm.bind(l);",
   "b 1f\n ret\n1:"),
  ("let l = asm.new_label(); asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));"
@@ -205,6 +213,9 @@ cases = [
   "nop\n nop\n bl 1f\n .space 0xf4\n1:"),
  ("asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow)); *target = 0x10000;",
   "nop\n nop\n b 1f\n .space 0xfff4\n1:"),
+ ("asm.push_return_address(); asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow)); *target = 0x10000;",
+  "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n mov x17, sp\n ldr x30, [x17]\n add sp, sp, #8\n"
+  " nop\n nop\n b 1f\n .space 0xffdc\n1:"),
  ("asm.refer(RelativeOp::Call, Symbol::Runtime(Runtime::Overflow)); *target = 0x123456789;",
   ".inst 0xd091a2b0\n add x16, x16, #0x789\n blr x16"),
  ("asm.refer(RelativeOp::LoadAddress(Rdi), Symbol::Runtime(Runtime::Overflow)); *target = 0x123456789;",

@@ -60,6 +60,10 @@ static void fail(const char *why) {
 // has at least `bytes` above its limit, as on Linux. Gives its top, and its lowest usable address.
 static int new_stack(uint64_t bytes, uint64_t *top, uint64_t *limit) {
     uint64_t page = (uint64_t)getpagesize();
+    // A size that no mapping could have is refused, as mmap refuses it on Linux.
+    if (bytes > (1ULL << 47) - reserve - 2 * page) {
+        return 0;
+    }
     bytes = (bytes + reserve + page - 1) / page * page;
     uint8_t *low = mmap(NULL, bytes + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (low == MAP_FAILED) {
@@ -86,8 +90,8 @@ static long unmap_pages(void *start, uint64_t size) {
     return munmap(start, size) == 0 ? 0 : -errno;
 }
 
-// Only grows a mapping. macOS has no mremap, so it takes a new mapping and a copy unless the pages
-// already hold the new size.
+// Only grows a mapping. Like Linux's mremap, it grows the mapping where it is if the pages after it
+// are free. macOS has no mremap, so otherwise it takes a new mapping and a copy.
 static void *remap_pages(uint8_t *start, uint64_t size, uint64_t new_size) {
     if (size == 0 || size > new_size) {
         return NULL;
@@ -96,6 +100,15 @@ static void *remap_pages(uint8_t *start, uint64_t size, uint64_t new_size) {
     uint64_t old_pages = (size + page - 1) / page * page;
     if (new_size <= old_pages) {
         return start;
+    }
+    // Without MAP_FIXED, the address is a hint, which macOS takes if that room is free.
+    uint64_t more = (new_size + page - 1) / page * page - old_pages;
+    void *after = mmap(start + old_pages, more, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (after == start + old_pages) {
+        return start;
+    }
+    if (after != MAP_FAILED) {
+        munmap(after, more);
     }
     uint8_t *moved = map_pages(new_size);
     if (moved == NULL) {
