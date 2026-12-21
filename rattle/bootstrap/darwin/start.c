@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 long rattle_system_call(long number, long a, long b, long c, long d, long e, long f);
@@ -227,6 +228,37 @@ static void record_inputs(int count, char **arguments, char **variables) {
     bounds[5] = (uint64_t)(envp + variables_count + 1);
 }
 
+// With RATTLE_CRASH_REPORT set, a fault prints the registers and where in the image it happened, and
+// then kills the process with the same signal.
+static void report_crash(int number, siginfo_t *info, void *context) {
+    const _STRUCT_ARM_THREAD_STATE64 *state = &((ucontext_t *)context)->uc_mcontext->__ss;
+    uint64_t pc = (uint64_t)__darwin_arm_thread_state64_get_pc(*state);
+    uint64_t lr = (uint64_t)__darwin_arm_thread_state64_get_lr(*state);
+    fprintf(stderr, "rattle: signal %d at pc %#llx (image + %#llx), lr image + %#llx, address %p\n", number,
+            pc, pc - (uint64_t)image, lr - (uint64_t)image, info->si_addr);
+    for (int i = 0; i < 29; i++) {
+        fprintf(stderr, "x%-2d %016llx%s", i, state->__x[i], i % 4 == 3 ? "\n" : "  ");
+    }
+    fprintf(stderr, "fp  %016llx  sp  %016llx\n", (uint64_t)__darwin_arm_thread_state64_get_fp(*state),
+            (uint64_t)__darwin_arm_thread_state64_get_sp(*state));
+    signal(number, SIG_DFL);
+    raise(number);
+}
+
+static void catch_crashes(void) {
+    static uint8_t room[64 * 1024];
+    stack_t alternate = { .ss_sp = room, .ss_size = sizeof room, .ss_flags = 0 };
+    sigaltstack(&alternate, NULL);
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_sigaction = report_crash;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    int numbers[] = { SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE };
+    for (size_t i = 0; i < sizeof numbers / sizeof *numbers; i++) {
+        sigaction(numbers[i], &action, NULL);
+    }
+}
+
 typedef long start_fn(uint64_t top, uint64_t limit);
 
 int main(int count, char **arguments, char **variables) {
@@ -258,6 +290,9 @@ int main(int count, char **arguments, char **variables) {
 
     record_inputs(count, arguments, variables);
     signal(SIGPIPE, SIG_IGN);
+    if (getenv("RATTLE_CRASH_REPORT")) {
+        catch_crashes();
+    }
 
     uint64_t top, limit;
     if (!new_stack(main_stack_bytes, &top, &limit)) {

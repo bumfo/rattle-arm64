@@ -94,28 +94,34 @@ Why: macOS has no stable system-call interface below libSystem. Raw numbers and 
 | `exit_group` | `_exit` |
 | error numbers (`EAGAIN` 11, …) | converted from Darwin's (`EAGAIN` 35, …) by a table |
 
-The same object is linked into stage 1 and into every later compiler, so both stages behave the same way.
+The same object is linked into stage 1 and, until M3s, into programs that the native code generator writes. From M3s on, those call libSystem themselves with Darwin's semantics, and only stage 1 uses `sys.c`.
 
-### D3. Link with Apple's `ld`
+### D3. Link through the descriptor image
 
-Our writers produce only relocatable `MH_OBJECT` files: sections, symbols, and the ARM64 relocations `BRANCH26`, `PAGE21`, `PAGEOFF12` and `UNSIGNED`. The Command Line Tools `ld` links them with libSystem. It handles dyld, imports, `LC_MAIN`, the build version, and the ad-hoc code signature that arm64 macOS requires for every executable.
+The plan was a writer of relocatable Mach-O objects for Apple's `ld`. What was built is simpler: for AArch64 code (`--target aarch64-darwin`), Rattle's own linker lays the program out as it does an ELF executable, but on 16 KiB pages, and writes the descriptor image that stage 1 already uses (D7, `compiler/backend/link/src/image.rt`). `bootstrap/darwin/link-image.sh` puts the image and `start.c` into a Mach-O program with `clang` and `ld`, which add dyld's load commands, libSystem and the ad-hoc signature. The image's code reaches everything by distances, so macOS may move it as a whole.
 
-Why: macOS does not support static executables. A complete executable writer would need chained fixups, dyld load commands and a code signature. `ld` is already installed, and it becomes part of the trusted base, as AnTT's Rust toolchain already is.
-
-The stage-2 "image" (AnTT, its facade and the allocator) is built by Cargo for `aarch64-apple-darwin`. The compiler's objects and `rattle.imports` go into a static archive that Cargo links into the image binary. `main.rs` already links `rattle.imports` this way. `ld` is run with `-no_uuid`, or the UUID is checked to depend only on content, so the stage-3 and stage-4 outputs can be compared.
+The stage-2 image (AnTT, its facade and the allocator), which Cargo builds, is still to be designed for this target (M4): either the image's code is joined to the Cargo program in the same way, or `rattle link --image` learns to write it.
 
 ### D4. Registers and calling convention
 
-- `x18` is never used. Apple reserves it.
-- `x29` always points to a valid frame record, as Apple requires. `x30` is the link register.
-- `x28` holds Rattle's thread pointer, which `fs` holds on x86-64. It is callee-saved under AAPCS64, so C and Rust code that Rattle calls preserves it. The thread-start trampoline sets it.
-- Upstream's bootstrap backend keeps temporaries below `rsp`. The A64 version gives them space in the frame instead of relying on a red zone, which a signal handler could overwrite.
-- `sp` stays 16-byte aligned. Foreign calls follow Apple's AAPCS64 variant: variadic arguments go on the stack, and arguments narrower than 32 bits are extended by the caller.
-- Large immediates use `movz`/`movk`. Addresses use `adrp`+`add`. Calls use `bl` with a 26-bit offset; `ld` adds branch islands if needed.
+The baseline generator keeps its x86-64 instruction set, and each instruction has fixed native A64 code (D8). Each x86-64 register has an A64 register:
+
+| x86-64 | rax | rcx | rdx | rsi | rdi | r8 | r9 | r10 | r11 | rbx | r12 | r13 | r14 | r15 | rbp | rsp |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| A64 | x0 | x1 | x2 | x3 | x4 | x5 | x6 | x7 | x8 | x19 | x20 | x21 | x22 | x23 | x29 | sp |
+
+- r14, the thread pointer, is x22, and r15, the stack's limit, is x23. Both are callee-saved under AAPCS64, so C code that the runtime calls keeps them.
+- `x18` is never used; Apple reserves it. x16 and x17 are scratch within one instruction's code, as are v16 and v28 to v31; v30 and v31 hold the 32-byte vector register. xmm0 to xmm7 are v0 to v7.
+- x24 is no register of Rattle code. The runtime keeps C's `sp` there while Rattle code runs on its own stack.
+- A call is `bl` or `blr` and leaves its return address in x30. A function's entry stores x29 and x30 as a pair just below `sp` and points x29 at it, so a frame looks as on x86-64: the saved x29 at `[x29]`, the return address at `[x29 + 8]` and stack arguments from `[x29 + 16]`. `sp` stays 16-byte aligned, and the baseline keeps every value in the frame.
+- The tables' routines (generated listings) pass arguments on the stack where x86-64's `call` leaves its return address. Their A64 code pushes x30 at entry and pops it at `ret`, so they find the same layout. `sp` is then 8 bytes off alignment at times, so no load or store in that code has `sp` as its base.
+- Conditions: the lowering remembers which instruction set the flags last (a comparison, an addition, a test, a float comparison), so each x86-64 condition becomes one A64 condition: after a comparison "below" is `lo`, after an addition it is `hs`. A condition whose setter isn't in sight makes `Assembler::finish` refuse the function.
+- Large immediates use `movz`/`movk`/`movn`. A call or jump to a symbol is `adrp`, `add` and `blr`/`br` through x16, which the linker turns into `nop`, `nop`, `bl`/`b` when the target is within 128 MiB. A symbol's address is `adrp`+`add`, a label's `adr`, and a conditional jump to a label `b.cond` and a `nop`, which becomes an inverted `b.cond` and a `b` beyond 1 MiB.
+- Foreign calls (AAPCS64, with Apple's rules for variadic and narrow arguments) are not done yet; programs that link with `--image` need them (M4).
 
 ### D5. Memory ordering
 
-x86-64 code gets ordering for free from TSO. On A64, every atomic load becomes `LDAR`, every atomic store `STLR`, and every read-modify-write an LSE instruction with acquire and release (`CASAL`, `SWPAL`, `LDADDAL`, `LDSETAL`, `LDCLRAL`, `LDEORAL`). Fences become `DMB ISH`. Plain loads and stores stay plain. This gives atomics at least the ordering they had on x86-64. It assumes MIR gives data races on plain accesses no meaning. That assumption has to be checked against `logic/semantics` before relying on it. Apple's hardware TSO mode is available only to Rosetta, so it is not an option.
+x86-64 code gets ordering for free from TSO. On A64, every atomic load becomes `LDAR`, every atomic store with release ordering `STLR`, and every read-modify-write (and a sequentially consistent store) an LSE instruction with acquire and release (`CASAL`, `SWPAL`, `LDADDAL`). Fences become `DMB ISH`. The baseline asks for these with three instructions that it writes only for AArch64 code: `LoadAcquire`, `StoreRelease` and `Fence`. Plain loads and stores stay plain. This gives atomics at least the ordering they had on x86-64. It assumes MIR gives data races on plain accesses no meaning. That assumption has to be checked against `logic/semantics` before relying on it. Apple's hardware TSO mode is available only to Rosetta, so it is not an option.
 
 ### D6. Pages and memory
 
@@ -134,14 +140,19 @@ Pages are 16 KiB. `runtime`, `heap` and `std` have 44 matches for `4096`, `0x100
 - The layout is computed from sizes that the survey finds with every item at offset 0, so no code may change size with where things are: an item's address takes a fixed three-instruction sequence.
 - A function that stage 0 gives no MIR is a stub that overflows when called, as one whose MIR can't be compiled is, where upstream's backend refuses the program. Stage 0 gives none to a function that it refuses, and to a system call that the reference doesn't know: it knows only `read`, `write`, `open`, `openat`, `exit_group`, `close`, `fstat`, `newfstatat`, `pwrite64`, `renameat2`, `unlinkat`, `getdents64`, `lseek`, `pread64`, `statx` and `report` (`reference/src/Encoding/Lang.antt`), which is what the compiler needs. So `thread::sleep`, clocks and pipes stop a program that stage 0 built, on either target.
 
-### D8. The Rattle-side A64 backend
+### D8. The native A64 code generator
 
-- `compiler/backend/aarch64`: the assembler and encoder, the counterpart of `compiler/backend/x86`, with the same instruction set as D7.
-- `compiler/backend/codegen/baseline`: per-target code behind a small interface for prologues and epilogues, moves, arithmetic, calls, atomics and floats. Code that doesn't depend on the target (frames, scopes, generics, statics, signatures) is shared. The A64 half is new.
-- `compiler/backend/abi`: AAPCS64 foreign calls. Layouts are kept, since x86-64 and AArch64 agree on the sizes and alignments of Rattle's types; a check confirms it.
-- `compiler/backend/link`: a Mach-O object writer next to `elf/`. `rattle link` runs `ld`.
-- `compiler/backend/runtime/darwin`: the entry point (called from libSystem's `main`), thread trampoline, thread pointer, traps (`BRK`) and report. System calls go through `sys.c`. The vDSO module is not used.
-- Target plumbing: `BuildTarget::Arm64Darwin` in `compiler/resolve`, an `aarch64_darwin` value in `RattleLanguage.Target`, and the target added to the 244 `#![targets(…)]` attributes by script.
+As built for M3, which keeps upstream's text far more than the per-target split first planned:
+
+- `compiler/backend/aarch64`: A64 encodings, and the process's choice of target (`aarch64::choose`, which `--target aarch64-darwin` sets).
+- `compiler/backend/x86/assembler/src/a64.rt`: native A64 code for each instruction of the baseline's x86-64 instruction set, chosen by `Assembler` when the target is AArch64. It adds `Enter`, `Leave`, `LoadAcquire`, `StoreRelease` and `Fence` to that set, which have x86-64 encodings too.
+- `compiler/backend/codegen/baseline`: branches for AArch64 where x86-64's `call` and `ret` show through (function entry and exit, thunks, `main`'s thunk), where a jump table's entries are 4 bytes, and for atomics.
+- `compiler/backend/object`: the relocations of D4 (`Page`, `Call`, `Jump`, `Branch`, `Branch19`, `Adr`).
+- `compiler/backend/link`: 16 KiB pages and the descriptor image (D3).
+- `compiler/backend/runtime/src/darwin.rt`: `Start`, which `start.c` calls on the main stack it made, and routines that call `start.c`'s functions (pages, threads, futex waits, the report) and its Linux system calls (`sys.c`, until M3s). Overflow is `brk`, a panic `udf`.
+- `compiler/cli`: `--target aarch64-darwin`, taken by `object --baseline` and by `link` with no `--image`.
+- `cfg` still answers `x86_64` and `linux`, since `std` still makes Linux system calls through `sys.c`. M3s changes that.
+- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. The assembler's contracts describe x86-64 code. Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
 
 ### D9. A development harness outside the trust chain
 
@@ -180,16 +191,17 @@ Lines are new or changed code (`.rt`, `.antt`, C, shell). Turns are agent tool-c
 
 ## Milestones
 
+From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler writes native A64 code with Apple's ABI (D4, D8), and later programs call macOS through libSystem with Darwin's semantics, not through `sys.c`.
+
 | | Done when | Packages |
 |---|---|---|
 | M0 | AnTT builds natively on the M5 Max and passes its tests; the VM harness runs upstream `./bootstrap.sh` | WP0, WP1, start of WP11 |
 | M1 | `stage0.sh` compiles a `core`-only program to arm64, and it runs and exits with the right status | WP2, WP3, WP4 |
 | M2 | `stage0.sh` compiles `std` test programs (files, threads, locks) that run correctly | WP4, WP2 |
-| M3 | The harness's cross compiler builds the baseline test programs for arm64, and their output matches x86-64 | WP5–WP9, WP11 |
-| M4 | A native stage 1 is built and runs; it builds stage 2, and stage 2 compiles programs that run | WP10, WP12 |
+| M3 | The compiler writes native A64 code for `aarch64-darwin` (baseline only). Stage 1, rebuilt from this source, compiles test programs for it on the M5 Max, and their output matches x86-64's. They still make Linux system calls through `sys.c` | WP5–WP9, WP11 |
+| M3s | `std` and the runtime call libSystem with Darwin's numbers, flags, structures and error codes; the file, thread and time tests pass so, and no program contains `rattle_system_call`. Signals and sockets are left out | WP2, WP9 |
+| M4 | Stage 1 builds a native stage 2, with the Darwin `std` and the AnTT image built by Cargo for `aarch64-apple-darwin`; stage 2 compiles programs that run | WP7, WP8, WP10, WP12 |
 | M5 | Stages 3 and 4 are identical; the unproved test programs pass; `bootstrap-darwin.sh` runs start to finish on the M5 Max | WP10, WP12 |
-
-Expected order: M0 → M1 → M2. M3 can be worked on in parallel from M0 onward, because it uses the harness. M4 needs M2 and M3.
 
 ## Progress
 
@@ -221,6 +233,15 @@ Expected order: M0 → M1 → M2. M3 can be worked on in parallel from M0 onward
 
 - `./bootstrap-darwin.sh --stage1-only` built the bootstrap compiler with the A64 backend in 40 minutes on the M5 Max: a 120 MB arm64 program. It leaves 10 functions uncompiled (float rounding, `sqrt`, `mul_add`, `to_u128` and two of the interpreter's float functions), all of which `bootstrap/uncompiled` allows, as for x86-64.
 - That compiler still writes x86-64 code, so its output can be checked against upstream's. Run natively, it compiled the whole `rattle` compiler, as upstream's stage 2 does, in 16 min 45 s (crates in upstream's order and parallelism, without the link). All 628 files it wrote (objects, interfaces, codegen interfaces and shims) are identical, byte for byte, to those of the stage 2 that upstream's x86-64 stage 1 wrote in the harness VM from the same sources.
+
+**M3, in progress, 2026-12-21:**
+
+- The native code generator of D4 and D8 is written. To test it without rebuilding stage 1 each time, the native stage 1 compiles the changed compiler to x86-64 objects, which link into an x86-64 compiler that runs under QEMU in the harness VM. That compiler, with `--target aarch64-darwin`, compiles programs to images, and `link-image.sh` makes macOS programs of them on the M5 Max.
+- Its A64 code for 146 test instructions is the same as clang's (`bootstrap/darwin/tests/aarch64-encodings.py`).
+- `fn main() -> u8 { 42 }` exits with 42; a program that prints and loops prints what it should; `bootstrap/darwin/tests/m2.rt` (files, 8 threads with a mutex and atomics, threads' results) passes; a test of 128-bit arithmetic (comparisons, division, multiplication, parsing, printing) gives the right answers.
+- The bootstrap compiler itself, all 77 crates with the library, compiled for `aarch64-darwin` in the VM in 8 minutes, gives a 22 MB macOS program. Run natively, it compiles the same 77 crates for `aarch64-darwin` in 12 seconds (75 s of processor time), and every object is identical, byte for byte, to what the x86-64 compiler wrote under QEMU. Its link gives the same image too. So the A64 compiler reproduces itself; the interfaces it used came from stage 1.
+- Bugs found on the way: the tables' routines (D4) found their arguments 8 bytes off, since `bl` pushes nothing; and 128-bit division gave wrong quotients, since x86-64's `div` divides all of rdx:rax, which the first lowering didn't. `link-image.sh` now links under one name, since the linker's UUID depends on the output's name, so the same image always gives the same program.
+- Left for M3: rebuilding stage 1 from this source and compiling the test programs with it; comparing more test programs with x86-64; foreign calls (AAPCS64), which `--image` needs.
 
 ## Cost estimate (Claude Opus 5.5)
 
@@ -312,10 +333,11 @@ rattle/bootstrap/darwin/link-image.sh      D7 (makes a Mach-O program of an imag
 rattle/bootstrap/darwin/host.sh            D10 (sourced by steps.sh)
 rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo)
 rattle/bootstrap/backend-a64/              D7
-rattle/compiler/backend/aarch64/           D8 assembler
-rattle/compiler/backend/codegen/baseline/src/target/{x86,a64}/
-rattle/compiler/backend/link/src/macho/
-rattle/compiler/backend/runtime/src/darwin/
+rattle/bootstrap/darwin/tests/             tests of D7 and D8 (encodings against clang, programs)
+rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target)
+rattle/compiler/backend/x86/assembler/src/a64.rt   D8 (native code for each instruction)
+rattle/compiler/backend/link/src/image.rt  D3 (the descriptor image)
+rattle/compiler/backend/runtime/src/darwin.rt      D8 (start, threads, pages, system calls)
 antt/crates/*                              D10 changes, behind cfg(target_os = "macos")
 rattle/bootstrap/darwin/harness/          D9 (lima.yaml, harness.sh)
 ```

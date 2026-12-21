@@ -43,8 +43,13 @@ EOF
 clang -O2 -arch arm64 -mmacosx-version-min=14.4 -c "$here/start.c" -o "$work/start.o"
 clang -O2 -arch arm64 -mmacosx-version-min=14.4 -c "$here/sys.c" -o "$work/sys.o"
 clang -arch arm64 -mmacosx-version-min=14.4 -c "$work/image.s" -o "$work/image.o"
-clang -arch arm64 -mmacosx-version-min=14.4 "$work/start.o" "$work/sys.o" "$work/image.o" -o "$output" \
+# The linker's UUID depends on the output's name as given, so the program is linked under one name
+# everywhere, and the same image always gives the same program.
+(cd "$work" && clang -arch arm64 -mmacosx-version-min=14.4 start.o sys.o image.o -o program \
   -Wl,-segaddr,__RATTLE0,$base \
   -Wl,-segaddr,__RATTLE1,$(printf '0x%x' $((base + text))) \
   -Wl,-segaddr,__RATTLE2,$(printf '0x%x' $((base + variables))) \
-  -Wl,-segprot,__RATTLE0,r,r -Wl,-segprot,__RATTLE1,rx,rx -Wl,-segprot,__RATTLE2,rw,rw
+  -Wl,-segprot,__RATTLE0,r,r -Wl,-segprot,__RATTLE1,rx,rx -Wl,-segprot,__RATTLE2,rw,rw)
+# A new file, since macOS keeps the signature of a program it has run with the file.
+rm -f "$output"
+mv "$work/program" "$output"

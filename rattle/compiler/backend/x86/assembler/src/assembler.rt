@@ -1,7 +1,11 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-21
 
 //! Turns instructions and labels into code.
+//!
+//! The contracts here describe x86-64 code. When `aarch64::choose` chose AArch64, `a64.rt` writes
+//! that code instead, and no contract or theorem covers it: tests do.
 
 ghost {
   from Rattle.assembler.specs.Assembler use Draft, IsValid, draft, field_for, label_offset, shifted
@@ -12,8 +16,9 @@ ghost { from RattleLemmas.Quantifiers use All };
 ghost { from native.List use get_elem? as slice_get };
 ghost { from std.List use map };
 
+use crate::a64::Lowering;
 use crate::instruction::{Instruction, RelativeOp};
-use crate::{encode, fields};
+use crate::{a64, encode, fields};
 use limits::MAX_OFFSET;
 use object::{Code, Field, Relocation, Symbol};
 use std::marker::Model;
@@ -67,6 +72,9 @@ pub struct Assembler {
     relocations: Vec<Relocation<Symbol>>,
     jumps: Vec<Relocation<Label>>,
     labels: Vec<Option<u32>>,
+    /// Whether this writes AArch64 code, which `aarch64::choose` decides for the process.
+    a64: bool,
+    lowering: Lowering,
     ghost invariant: {
         let it = draft bytes relocations jumps labels in
           IsValid it × AreAimed it
@@ -77,7 +85,7 @@ impl Model for Assembler {
     ghost Value = { Draft };
 
     ghost Assembler = {
-        λ bytes relocations jumps labels. draft bytes relocations jumps labels
+        λ bytes relocations jumps labels a64 lowering. draft bytes relocations jumps labels
     };
 }
 
@@ -103,7 +111,30 @@ impl Assembler {
             relocations: Vec::with_capacity(16),
             jumps: Vec::with_capacity(16),
             labels: Vec::with_capacity(16),
+            a64: aarch64::is_chosen(),
+            lowering: Lowering::new(),
         }
+    }
+
+    /// Whether this writes AArch64 code.
+    #[inline(always)]
+    pub fn is_a64(&self) -> bool {
+        self.a64
+    }
+
+    /// For code that, like x86-64's after a `call`, finds its return address at `[rsp]` and its caller's
+    /// stack above it. In AArch64 code this pushes x30 and makes each `Ret` pop it. It comes first.
+    pub fn push_return_address(&mut self) {
+        if self.a64 {
+            a64::push_x30(&mut self.bytes, &mut self.lowering);
+        }
+    }
+
+    /// Writes an AArch64 instruction, which `aarch64` encodes, into AArch64 code. The next condition
+    /// can't depend on the flags that it leaves.
+    pub fn emit_a64(&mut self, word: u32) {
+        self.bytes.extend_from_slice(&word.to_le_bytes());
+        self.lowering.flags = a64::Flags::Unknown;
     }
 
     #[inline(always)]
@@ -112,7 +143,11 @@ impl Assembler {
         ensures labels { Settles self.old self.new }
         ensures size { AddsAtMost self.old self.new 15 }
     {
-        encode::encode(&mut self.bytes, instruction);
+        if self.a64 {
+            a64::lower(&mut self.bytes, &mut self.lowering, instruction);
+        } else {
+            encode::encode(&mut self.bytes, instruction);
+        }
     }
 
     /// Emits an instruction that refers to a symbol. A call, or a jump that is taken, may overwrite
@@ -122,6 +157,14 @@ impl Assembler {
         ensures labels { Settles self.old self.new }
         ensures size { AddsAtMost self.old self.new 15 }
     {
+        if self.a64 {
+            let start = self.bytes.len();
+            let (field, at) = a64::to_symbol(&mut self.bytes, &mut self.lowering, op);
+            if is_short(self.bytes.len()) {
+                self.relocations.push(relocation_at(start + at, field, symbol));
+            }
+            return;
+        }
         encode::relative_opcode(&mut self.bytes, op);
         encode::four_bytes(&mut self.bytes, 0);
 
@@ -139,6 +182,14 @@ impl Assembler {
         ensures labels { Settles self.old self.new }
         ensures size { AddsAtMost self.old self.new 15 }
     {
+        if self.a64 {
+            let start = self.bytes.len();
+            let field = a64::to_label(&mut self.bytes, &mut self.lowering, op);
+            if is_short(self.bytes.len()) {
+                self.jumps.push(relocation_at(start, field, label));
+            }
+            return;
+        }
         encode::relative_opcode(&mut self.bytes, op);
         let offset = self.bytes.len();
         encode::four_bytes(&mut self.bytes, 0);
@@ -168,6 +219,7 @@ impl Assembler {
     {
         let index = self.labels.len();
         self.labels.push(Some(nearest_offset(self.bytes.len())));
+        self.lowering.flags = a64::Flags::Unknown;
         Label { index }
     }
 
@@ -188,6 +240,7 @@ impl Assembler {
         ensures size { AddsAtMost self.old self.new 0 }
     {
         self.labels[label.index] = Some(nearest_offset(self.bytes.len()));
+        self.lowering.flags = a64::Flags::Unknown;
     }
 
     /// Empties it, and keeps its buffers.
@@ -198,6 +251,7 @@ impl Assembler {
         self.relocations.clear();
         self.jumps.clear();
         self.labels.clear();
+        self.lowering = Lowering::new();
     }
 
     /// Copies the code out and fills in its jumps.
@@ -217,7 +271,16 @@ impl Assembler {
         if !is_short(self.bytes.len()) {
             return Err(TooLarge {});
         }
+        // AArch64 code with a condition that it couldn't settle, or an `adr` that doesn't reach.
+        if self.a64 && (self.lowering.unsure || !adrs_reach(&self.jumps, &self.labels)) {
+            return Err(TooLarge {});
+        }
         Ok(self.finish_short())
+    }
+
+    /// Whether some AArch64 condition had no setter in sight, which `finish` refuses.
+    pub fn is_unsure(&self) -> bool {
+        self.a64 && self.lowering.unsure
     }
 
     /// The same for code whose size is known.
@@ -235,6 +298,10 @@ impl Assembler {
     {
         // This brings in the invariant.
         let _ = &self.jumps;
+        // Code of a known size is the runtime's, whose conditions all have their setters in sight.
+        if self.a64 && self.lowering.unsure {
+            panic!("AArch64 code has a condition whose flags it can't tell");
+        }
         self.copy_out()
     }
 
@@ -289,11 +356,26 @@ impl Assembler {
     {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(code.bytes());
+        self.lowering.flags = a64::Flags::Unknown;
 
         if is_short(self.bytes.len()) {
             push_shifted(&mut self.relocations, code.relocations(), start as u32);
         }
     }
+}
+
+/// Whether each `adr` of a label is within 1 MiB of it.
+fn adrs_reach(jumps: &[Relocation<Label>], labels: &[Option<u32>]) -> bool {
+    for jump in jumps {
+        if let Field::Adr = jump.field() {
+            let target = bound_offset(labels, jump.target()) as u64;
+            let distance = target.wrapping_sub(jump.offset() as u64);
+            if distance.wrapping_add(1 << 20) >= 1 << 21 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn with_jumps(mut bytes: Vec<u8>, jumps: &[Relocation<Label>], labels: &[Option<u32>]) -> Vec<u8>

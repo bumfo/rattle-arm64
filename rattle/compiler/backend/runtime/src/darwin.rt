@@ -1,0 +1,244 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The runtime of AArch64 code on macOS. No theorem covers it.
+//!
+//! The program is an image that bootstrap/darwin/link-image.sh puts in a Mach-O program with
+//! bootstrap/darwin/start.c. That fills in the pointers and the program's inputs, writes the
+//! addresses of its functions into `Runtime::Settings` at `aarch64::HOST_SLOTS`, makes the main
+//! thread's stack and calls `Runtime::Start`. The routines here call those functions, which follow
+//! C's convention for AArch64, AAPCS64 as Apple has it.
+//!
+//! Code that the baseline writes calls a routine with its arguments in the registers of `rdi`,
+//! `rsi`, `rdx`, `rcx`, `r8` and `r9`, which are x4, x3, x2, x1, x5 and x6, and takes the result in
+//! that of `rax`, x0. C keeps x19 to x29, which hold `rbx`, `r12` to `r15` and `rbp`, and `sp`.
+//! x24 is no register of that code, so `Start` and a thread's first code keep C's `sp` there.
+
+use crate::{Calls, Fills, RuntimeConfig, at, calls, inputs, thread};
+use aarch64 as a;
+use aarch64::Host;
+use assembler::Instruction::{Lea, Mov, MovAbs, Store, ZeroExtend};
+use assembler::Register::{R11, Rax, Rcx, Rdi, Rsi, Rsp};
+use assembler::RelativeOp::{Call, LoadAddress};
+use assembler::Source::Reg;
+use assembler::{Assembler, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+
+const X0: u32 = 0;
+const X1: u32 = 1;
+const X2: u32 = 2;
+const X3: u32 = 3;
+const X4: u32 = 4;
+const X5: u32 = 5;
+const X6: u32 = 6;
+const X7: u32 = 7;
+const X16: u32 = 16;
+const X19: u32 = 19;
+const X20: u32 = 20;
+const X21: u32 = 21;
+const X22: u32 = 22;
+const X23: u32 = 23;
+const X24: u32 = 24;
+const X29: u32 = 29;
+const X30: u32 = 30;
+const SP: u32 = a::SP;
+
+/// C's registers that Rattle code may change, and x29 and x30, saved below C's `sp`.
+const SAVED_BYTES: u32 = 64;
+
+/// Room at the top of a stack, where a result that isn't a word may go.
+const TOP_BYTES: u32 = 64;
+
+/// The tables start after the host's slots.
+const TABLES_OFFSET: i32 = (a::HOST_SLOTS + 8 * a::HOST_COUNT) as i32;
+
+/// The runtime's object, as `crate::object` makes it for Linux.
+pub fn object(main: Declaration, calls: &Calls, fills: &Fills, defaults: RuntimeConfig) -> Object {
+    let tables = crate::table_bytes(defaults.table_space());
+    let mut definitions = vec![
+        routine(Runtime::Start, "_start", start(main.symbol(), defaults.stack_size(), tables, fills)),
+        routine(Runtime::Overflow, "_overflow", words(&[a::brk(1), a::udf(1)])),
+        routine(Runtime::Panic, "_panic", words(&[a::udf(0)])),
+        routine(Runtime::MapPages, "_map_pages", import(Host::MapPages)),
+        routine(Runtime::UnmapPages, "_unmap_pages", import(Host::UnmapPages)),
+        routine(Runtime::RemapPages, "_remap_pages", import(Host::RemapPages)),
+        routine(Runtime::Spawn, "_spawn", spawn()),
+        routine(Runtime::Wait, "_wait", import(Host::Wait)),
+        routine(Runtime::Wake, "_wake", import(Host::Wake)),
+        routine(Runtime::IgnoreAction, "_ignore_action", crate::ignore_action()),
+        settings(tables),
+        inputs::bounds(),
+    ];
+    let report = ItemId::root("report");
+    if calls.has(report) {
+        definitions.push(routine(Runtime::SystemCall(report), "_report", import(Host::Report)));
+    }
+    for call in calls::CALLS {
+        if calls.has(ItemId::root(call.0)) {
+            let code = system_call(call.1, call.2);
+            definitions.push(routine(
+                Runtime::SystemCall(ItemId::root(call.0)),
+                &format!("_{}", call.0),
+                code,
+            ));
+        }
+    }
+    let mut imports = fills.imports.clone();
+    imports.push(main);
+    Object::new(definitions, imports)
+}
+
+fn routine(symbol: Runtime, name: &str, code: Code) -> Definition {
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+/// The settings that the Linux runtime has, the host's slots and the tables.
+fn settings(tables: u64) -> Definition {
+    let symbol = Symbol::Runtime(Runtime::Settings);
+    let declaration = Declaration::new(symbol, Name::new("_settings"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(TABLES_OFFSET as u64 + tables, 8))
+}
+
+fn words(list: &[u32]) -> Code {
+    let mut asm = Assembler::new();
+    for &word in list {
+        asm.emit_a64(word);
+    }
+    asm.finish_short()
+}
+
+/// `Start`, which C calls with the top of the stack for Rattle code in x0 and its limit in x1. It
+/// records the settings, makes the tables that statics hold, calls `main` and gives C its status.
+fn start(main: Symbol, stack: u64, tables: u64, fills: &Fills) -> Code {
+    let mut asm = Assembler::new();
+    save_c(&mut asm);
+    asm.emit_a64(a::sub_number(SP, X0, TOP_BYTES, false));
+    asm.emit_a64(a::mov(X23, X1));
+    asm.emit_a64(a::movz(X22, 0, 0));
+    asm.emit_a64(a::movz(X29, 0, 0));
+
+    thread::load_settings(&mut asm, Rdi);
+    asm.emit(Lea(Rax, at(Rdi, TABLES_OFFSET)));
+    asm.emit(MovAbs(Rcx, tables));
+    asm.emit(Store(Width::Bits64, at(Rdi, thread::TABLES_START), Rax));
+    asm.emit(Store(Width::Bits64, at(Rdi, thread::TABLES_SIZE), Rcx));
+    asm.emit(MovAbs(Rcx, stack));
+    asm.emit(Store(Width::Bits64, at(Rdi, thread::STACK_SIZE), Rcx));
+    fills.make_tables(&mut asm);
+
+    asm.emit(Mov(R11, Reg(Rsp)));
+    asm.refer(Call, main);
+    asm.emit(ZeroExtend(Rax, Width::Bits8));
+    restore_c(&mut asm);
+    asm.finish_short()
+}
+
+/// Saves C's registers that Rattle code may change, and keeps C's `sp` in x24.
+fn save_c(asm: &mut Assembler) {
+    asm.emit_a64(a::stp_before(X29, X30, SP, (SAVED_BYTES as i32).wrapping_neg().cast_unsigned()));
+    asm.emit_a64(a::stp(X19, X20, SP, 16));
+    asm.emit_a64(a::stp(X21, X22, SP, 32));
+    asm.emit_a64(a::stp(X23, X24, SP, 48));
+    asm.emit_a64(a::add_number(X24, SP, 0, false));
+}
+
+/// Goes back to C's `sp` and registers, and returns to C.
+fn restore_c(asm: &mut Assembler) {
+    asm.emit_a64(a::add_number(SP, X24, 0, false));
+    asm.emit_a64(a::ldp(X23, X24, SP, 48));
+    asm.emit_a64(a::ldp(X21, X22, SP, 32));
+    asm.emit_a64(a::ldp(X19, X20, SP, 16));
+    asm.emit_a64(a::ldp_after(X29, X30, SP, SAVED_BYTES));
+    asm.emit_a64(a::RET);
+}
+
+/// Calls the host's function with `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9` as its arguments.
+fn import(host: Host) -> Code {
+    let mut asm = Assembler::new();
+    open(&mut asm);
+    asm.emit_a64(a::mov(X16, X3));
+    asm.emit_a64(a::mov(X3, X1));
+    asm.emit_a64(a::mov(X1, X16));
+    asm.emit_a64(a::mov(X0, X4));
+    asm.emit_a64(a::mov(X4, X5));
+    asm.emit_a64(a::mov(X5, X6));
+    call_host(&mut asm, host);
+    close(&mut asm);
+    asm.finish_short()
+}
+
+/// Saves x29 and x30, since a call changes x30.
+fn open(asm: &mut Assembler) {
+    asm.emit_a64(a::stp_before(X29, X30, SP, (-16i32).cast_unsigned()));
+    asm.emit_a64(a::add_number(X29, SP, 0, false));
+}
+
+fn close(asm: &mut Assembler) {
+    asm.emit_a64(a::ldp_after(X29, X30, SP, 16));
+    asm.emit_a64(a::RET);
+}
+
+/// Calls the function in the host's slot. Only x16 changes before the call.
+fn call_host(asm: &mut Assembler, host: Host) {
+    thread::load_settings(asm, R11);
+    let slot = (a::HOST_SLOTS + 8 * host as u64) as u32;
+    asm.emit_a64(a::load_scaled(3, X16, assembler::a64::reg(R11), slot / 8));
+    asm.emit_a64(a::blr(X16));
+}
+
+/// A system call by its number for x86-64 Linux, which the host carries out. A narrow argument's high
+/// half is cleared first, as the Linux runtime does.
+fn system_call(number: u16, narrow: u8) -> Code {
+    let mut asm = Assembler::new();
+    open(&mut asm);
+    let registers = [X4, X3, X2, X1, X5, X6];
+    let mut bits = narrow;
+    for register in registers {
+        if bits % 2 == 1 {
+            asm.emit_a64(a::mov_w(register, register));
+        }
+        bits /= 2;
+    }
+    // The number goes first, and `rdi` to `r9` after it.
+    asm.emit_a64(a::mov(X16, X4));
+    asm.emit_a64(a::mov(X4, X1));
+    asm.emit_a64(a::mov(X1, X16));
+    asm.emit_a64(a::mov(X16, X2));
+    asm.emit_a64(a::mov(X2, X3));
+    asm.emit_a64(a::mov(X3, X16));
+    asm.emit_a64(a::movz(X0, number as u32, 0));
+    call_host(&mut asm, Host::SystemCall);
+    close(&mut asm);
+    asm.finish_short()
+}
+
+/// `fn(entry: fn(*mut u8), argument: *mut u8, size: u64) -> bool`, as for Linux. The host makes the
+/// thread, whose first code follows.
+fn spawn() -> Code {
+    let mut asm = Assembler::new();
+    open(&mut asm);
+    asm.emit_a64(a::mov(X0, X4));
+    asm.emit_a64(a::mov(X1, X3));
+    let trampoline = asm.new_label();
+    asm.jump(LoadAddress(Rsi), trampoline.label());
+    call_host(&mut asm, Host::Spawn);
+    close(&mut asm);
+
+    // C calls this with the stack's top and limit in x0 and x1, the thread pointer in x2, the entry in
+    // x3 and its argument in x4, which is where `rdi` goes already.
+    asm.bind(trampoline);
+    save_c(&mut asm);
+    asm.emit_a64(a::sub_number(SP, X0, TOP_BYTES, false));
+    asm.emit_a64(a::mov(X23, X1));
+    asm.emit_a64(a::mov(X22, X2));
+    asm.emit_a64(a::movz(X29, 0, 0));
+    // A function pointer points to a descriptor, just after the address of its code. The callee
+    // finds its generic arguments there, through `r10`, which is x7.
+    asm.emit_a64(a::mov(X7, X3));
+    asm.emit_a64(a::load_unscaled(3, X16, X7, (-8i32).cast_unsigned()));
+    asm.emit_a64(a::blr(X16));
+    restore_c(&mut asm);
+    asm.finish_short()
+}
