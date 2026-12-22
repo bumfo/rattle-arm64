@@ -77,11 +77,19 @@ The dev and O3 stages are skipped, and stage 3 is built with `--baseline`. The s
 
 Until foreign calls work on AArch64 (M4), stages 2 to 4 build the compiler without the prover, the crate `compiler/cli/bootstrap`, as `build/stageN/bootstrap`. For AArch64 code it takes the steps that the bootstrap uses: `interface`, `codegen-interface`, `object --baseline` and `link`.
 
-### D2. Keep Linux semantics in MIR; translate system calls at the edge
+### D2. System calls: libSystem, and a translation layer for stage 1
 
-`std`, the logic and the MIR stay as they are: programs still make Linux system calls, with Linux numbers, flags, structures and error codes. Generated code does not use `svc`. It calls `rattle_linux_syscall(nr, a0…a5)` in a new C library, `bootstrap/darwin/sys.c`. That library calls libSystem, converts arguments and results, and returns `-ENOSYS` for anything it doesn't handle.
+Programs call macOS through libSystem, never with `svc`, since macOS has no stable interface below that library. There are two ways, and only the first is in what the native compiler builds.
 
-Why: macOS has no stable system-call interface below libSystem. Raw numbers and arguments change between releases, and Go moved to libSystem for this reason. Translating at the edge leaves the 302 intrinsics and the `std` code unchanged, and only the calls the compiler makes need handling. Those are file I/O, metadata, directories, time, memory, threads, futexes, random bytes, exit, and a few process queries. That is about 40 calls, plus conversions:
+**From stage 2 on (M3s): `std` for macOS.** [`rattle/library/darwin`](rattle/library/darwin/README.md) makes it from upstream's `std` with a patch and four new files. It declares libSystem's functions with `#[system_call = "openat"]` and the like, and uses Darwin's numbers, flags, structures and error codes. The upstream sources stay as they are, with their proofs. It is a patch because `.rt` files can't choose by operating system: they allow only `cfg(test)`, and so does the reference front end.
+
+- `compiler/backend/runtime/src/system_library.rt` lists the 46 functions that can be named, and how each reports an error. For each one that a program uses, `darwin.rt` writes a routine that moves the arguments to C's registers (and `openat`'s mode and `fcntl`'s argument to the stack, where Apple's ABI has variable arguments), calls the function through a slot, and gives minus `errno` if it failed.
+- The image lists the names. `link-image.sh` writes a table of those symbols, Apple's linker finds them in libSystem, and `start.c` copies their addresses to the slots.
+- Signals, sockets and `std::os::linux` are left out. The README lists every difference.
+
+**Stage 1: Linux system calls, translated.** AnTT builds stage 1 with upstream's `std`, for which the logic and the MIR have only Linux's calls. Stage 1 hands them to `rattle_system_call(nr, a0…a5)` in a C library, `bootstrap/darwin/sys.c`. That library calls libSystem, converts arguments and results, and returns `-ENOSYS` for anything it doesn't handle.
+
+Translating at the edge leaves the 302 intrinsics and the `std` code unchanged, and only the calls the compiler makes need handling. Those are file I/O, metadata, directories, time, memory, threads, futexes, random bytes, exit, and a few process queries. That is about 40 calls, plus conversions:
 
 | Linux | macOS |
 |---|---|
@@ -96,7 +104,7 @@ Why: macOS has no stable system-call interface below libSystem. Raw numbers and 
 | `exit_group` | `_exit` |
 | error numbers (`EAGAIN` 11, …) | converted from Darwin's (`EAGAIN` 35, …) by a table |
 
-The same object is linked into stage 1 and, until M3s, into programs that the native code generator writes. From M3s on, those call libSystem themselves with Darwin's semantics, and only stage 1 uses `sys.c`.
+`link-image.sh` links `sys.c` only into an image of the bootstrap backend (version 1 of the layout in D3). An image of the native code generator (version 2) has the list of names instead.
 
 ### D3. Link through the descriptor image
 
@@ -151,9 +159,9 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/codegen/baseline`: branches for AArch64 where x86-64's `call` and `ret` show through (function entry and exit, thunks, `main`'s thunk), where a jump table's entries are 4 bytes, and for atomics.
 - `compiler/backend/object`: the relocations of D4 (`Page`, `Call`, `Jump`, `Branch`, `Branch19`, `Adr`).
 - `compiler/backend/link`: 16 KiB pages and the descriptor image (D3).
-- `compiler/backend/runtime/src/darwin.rt`: `Start`, which `start.c` calls on the main stack it made, and routines that call `start.c`'s functions (pages, threads, futex waits, the report) and its Linux system calls (`sys.c`, until M3s). Overflow is `brk`, a panic `udf`.
-- `compiler/cli`: `--target aarch64-darwin`, taken by `object --baseline` and by `link` with no `--image`.
-- `cfg` still answers `x86_64` and `linux`, since `std` still makes Linux system calls through `sys.c`. M3s changes that.
+- `compiler/backend/runtime/src/darwin.rt`: `Start`, which `start.c` calls on the main stack it made, and routines that call `start.c`'s functions (pages, threads, futex waits, the report) and libSystem's (D2). Overflow is `brk`, a panic `udf`.
+- `compiler/cli`: `--target aarch64-darwin`, taken by `interface`, `codegen-interface`, `mir`, `object --baseline` and `link` with no `--image`.
+- `cfg` answers for the chosen target: `target_arch = "aarch64"`, `target_os = "macos"`, `target_vendor = "apple"`. So each step of a crate has to be given the same `--target`.
 - No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. The changes to shared code may also have broken upstream's x86-64 proofs, which nobody has run on the fork (see [the follow-up](#follow-up-the-x86-64-proofs)). The assembler's contracts describe x86-64 code. Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
 
 ### D9. A development harness outside the trust chain
@@ -248,6 +256,13 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - With stage 4's compiler, `programs.py` takes the 882 program tests of `tests/` and `library/*/tests`, builds them natively as one program, and checks each one's output and status against its `program_test`. The compiler refuses 1, whose macro is exported at its crate's root, which it isn't when the programs share a crate. 703 of the 708 others pass. Of the 5 that don't, 2 meet differences of the file system (the device number of `/dev/null`; APFS refuses a name that isn't UTF-8), 2 make Linux system calls of their own (`tee`, `sched_getattr`, `gettid`) through `std::os::linux`, which M3s takes away, and 1 prints its crate's name, which is not its own when the programs share a crate. Passed over: 173 that need another crate, a setting that the script doesn't make (`ulimit`, a stack size, C code), x86-64 assembly, a network or O3.
 - Bugs found by the tests: a table routine that jumped to another function on its way out left `sp` 8 bytes low, which macOS stops with SIGBUS at the next access through `sp`; such a jump now takes the return address back first, as x86-64's `jmp` leaves it for the callee's `ret`. A float out of an integer's range converted to that integer's limit, where x86-64's `cvttsd2si` gives 2^63, on which `float_to_u64` relies. A thread with a tiny stack had none above the reserve. The linker refused A64 images of 2 GiB to 4 GiB, which `adrp` reaches without stubs. `sys.c` now carries out `nanosleep`, `clock_nanosleep`, `pipe`, `fcntl`'s `F_DUPFD`, links, modes and owners and their `*at` forms, `utimensat`, and `pwritev2`'s `RWF_APPEND` and `RWF_DSYNC`; it gives 0 for an empty list of buffers, as Linux does, where macOS refuses it. `remap_pages` grows a mapping in place when the pages after it are free, as `mremap` does.
 - Left: foreign calls (AAPCS64), which `--image` and so the prover's stage 2 need (M4).
+
+**M3s, 2026-12-22:**
+
+- `std` for macOS calls libSystem with Darwin's semantics (D2). No program that the native compiler builds contains `rattle_system_call` or `sys.c`, and that includes the compiler's own stages from 2 on. Stage 1 still does, since AnTT builds it with upstream's `std`.
+- `bootstrap/darwin/tests/m3s.rt` checks what differs from Linux: the fields of `struct stat` and `struct dirent`, folders of 3,000 files, links, times, flags, error numbers and their texts, offsets, pipes, clocks and limits of paths. It passes.
+- `programs.py` now has 989 program tests to take, since it covers the packages of `library/std/tests` too: 751 pass and 2 fail, neither because of macOS (one prints its crate's name, one needs a macro at its crate's root; both share a crate with other tests here). It passes over 236: 217 as before, 12 that use sockets, signals or `std::os::linux`, and 7 that expect Linux's numbers or a file name that APFS refuses, for which `m3s.rt` has macOS's version.
+- The compiler that uses this `std` builds itself, and two consecutive builds are the same in every byte. A build of all 77 crates takes 51 seconds when each crate waits only for the crates that it uses.
 
 ## Cost estimate (Claude Opus 5.5)
 
@@ -344,6 +359,7 @@ Rattle is under the Apache License 2.0, and the fork follows its section 4:
 
 - A file the fork adds starts with `Copyright 2026 The rattle-arm64 authors` and `SPDX-License-Identifier: Apache-2.0`, in the file's comment syntax. It does not say Anthropic.
 - A file the fork changes keeps every notice it had and gets one more line below them: `Modified by the rattle-arm64 authors, YYYY-MM-DD`, the date of the first change. Upstream marks its own changes to others' files the same way.
+- `rattle/library/darwin/std.patch` holds parts of upstream's files. The files that it makes keep their notices, and each has the line above.
 - `NOTICE` keeps Anthropic's notices and says what the fork changed. `LICENSE` stays as it is.
 - Generated files without a header, such as `Cargo.lock`, get no line.
 
@@ -352,7 +368,7 @@ Rattle is under the Apache License 2.0, and the fork follows its section 4:
 ```
 ARM64-BOOTSTRAP.md                         this document
 rattle/bootstrap-darwin.sh                 D1
-rattle/bootstrap/darwin/sys.c              D2 (Linux system calls on macOS)
+rattle/bootstrap/darwin/sys.c              D2 (Linux system calls on macOS, for stage 1)
 rattle/bootstrap/darwin/start.c            D7 (runs an image; pages, threads, futexes)
 rattle/bootstrap/darwin/link-image.sh      D7 (makes a Mach-O program of an image)
 rattle/bootstrap/darwin/host.sh            D10 (sourced by steps.sh)
@@ -362,7 +378,9 @@ rattle/bootstrap/darwin/tests/             tests of D7 and D8 (encodings against
 rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target)
 rattle/compiler/backend/x86/assembler/src/a64.rt   D8 (native code for each instruction)
 rattle/compiler/backend/link/src/image.rt  D3 (the descriptor image)
-rattle/compiler/backend/runtime/src/darwin.rt      D8 (start, threads, pages, system calls)
+rattle/compiler/backend/runtime/src/darwin.rt      D8 (start, threads, pages, calls of libSystem)
+rattle/compiler/backend/runtime/src/system_library.rt   D2 (the functions of libSystem that std may call)
+rattle/library/darwin/                     D2 (std for macOS, as a patch of upstream's)
 antt/crates/*                              D10 changes, behind cfg(target_os = "macos")
 rattle/bootstrap/darwin/harness/          D9 (lima.yaml, harness.sh)
 ```

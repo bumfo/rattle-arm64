@@ -6,8 +6,9 @@
 // variables and zeros in __RATTLE2, at the distances the image was laid out for. This file finds the
 // image, fills in what it needs from the host, and calls its `Start`.
 //
-// The image's code makes Linux system calls, and calls the functions here for pages, threads and
-// futexes. sys.c carries out the system calls.
+// The image's code calls the functions here for pages, threads and futexes. For the rest it calls
+// libSystem's functions, whose names it lists, and which link-image.sh links. An image of
+// bootstrap/backend-a64 makes Linux system calls instead, which sys.c carries out.
 
 #include <errno.h>
 #include <mach-o/getsect.h>
@@ -24,7 +25,12 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 
+#ifdef LINUX_CALLS
 long rattle_system_call(long number, long a, long b, long c, long d, long e, long f);
+#else
+// link-image.sh writes this list, of the addresses of the functions that the image names.
+extern void *const rattle_imports[], *const rattle_imports_end[];
+#endif
 
 // The image's first page. Each field is an offset from the image's first byte, but the first two.
 struct descriptor {
@@ -40,7 +46,16 @@ struct descriptor {
     uint64_t zeros;
     uint64_t locals;
     uint64_t end;
+    // Version 1 lacks these.
+    uint64_t names;
+    uint64_t imports;
 };
+
+#ifdef LINUX_CALLS
+#define VERSION 1
+#else
+#define VERSION 2
+#endif
 
 static uint8_t *image;
 static const struct descriptor *about;
@@ -282,7 +297,7 @@ int main(int count, char **arguments, char **variables) {
         fail("this program has no image");
     }
     about = (const struct descriptor *)image;
-    if (memcmp(&about->kind, "RATTLA64", 8) != 0 || about->version != 1) {
+    if (memcmp(&about->kind, "RATTLA64", 8) != 0 || about->version != VERSION) {
         fail("this program's image is of another kind");
     }
 
@@ -293,7 +308,14 @@ int main(int count, char **arguments, char **variables) {
     }
 
     uint64_t *settings = (uint64_t *)(image + about->settings);
+#ifdef LINUX_CALLS
     settings[0] = (uint64_t)rattle_system_call;
+#else
+    uint64_t *imports = (uint64_t *)(image + about->imports);
+    for (void *const *it = rattle_imports; it != rattle_imports_end; it++) {
+        *imports++ = (uint64_t)*it;
+    }
+#endif
     settings[1] = (uint64_t)map_pages;
     settings[2] = (uint64_t)unmap_pages;
     settings[3] = (uint64_t)remap_pages;

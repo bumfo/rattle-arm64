@@ -27,8 +27,12 @@ name() {
   echo "${1##*[/:]}"
 }
 
-# The file of a crate's root module. A generated one is under build/.
+# The file of a crate's root module. A generated one is under build/. For macOS, std is one of those.
 root() {
+  if [ "$1" = library/std ] && [ "${TARGET:-}" = aarch64-darwin ]; then
+    echo build/library/darwin/std/src/lib.rt
+    return
+  fi
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
 }
 
@@ -70,6 +74,7 @@ build_antt() {
 
 # Writes the three crates that are computed from other sources. Their build files do the same.
 generate_sources() {
+  [ "$(uname -s)" != Darwin ] || library/darwin/make-std.sh
   mkdir -p build/compiler/{backend/abi/tables/listings,proving/logic-hashes,cli/source-hash}/src
   {
     cat compiler/backend/abi/tables/listings/line.rt
@@ -85,6 +90,7 @@ hash_compiler() {
   for crate in $(crates compiler/cli/rattle | grep -v cli/source-hash); do
     folders+=("$(dirname "$(root "$crate")")")
   done
+  [ "$(uname -s)" != Darwin ] || folders+=(build/library/darwin/std/src)
   bazel/hash_sources.sh $(find "${folders[@]}" -name '*.rt')
 }
 
@@ -162,14 +168,15 @@ step() {
     --crate-name "$(name "$3")" --output "$2/$(name "$3").$4" "${@:5}"
 }
 
-# source_step COMPILER FOLDER CRATE STEP. With TARGET set, an object is for that target.
+# source_step COMPILER FOLDER CRATE STEP. With TARGET set, it is for that target.
 source_step() {
   local dependency options=()
   for dependency in $(dependencies "$3"); do
     dependency=$2/$(name "$dependency")
     options+=(--interface "$dependency.interface" --codegen-interface "$dependency.codegen-interface")
   done
-  [ "$4" != object ] || options+=(--baseline ${TARGET:+--target "$TARGET"})
+  [ "$4" != object ] || options+=(--baseline)
+  [ -z "${TARGET:-}" ] || options+=(--target "$TARGET")
   step "$@" "${options[@]}" "$(root "$3")"
 }
 

@@ -9,8 +9,8 @@
 # bootstrap-darwin.sh does; SCRATCH names the folder to work in.
 #
 # With RATTLE set to a compiler, that compiler builds them instead, with the native code generator
-# (`--target aarch64-darwin`). It keeps the library's files in SCRATCH, and builds them again only with
-# FRESH set.
+# (`--target aarch64-darwin`) and with std for macOS (library/darwin). It keeps the library's files in
+# SCRATCH, and builds them again only with FRESH set. Without RATTLE, std is the one for Linux.
 #
 # As in reference/tests/run.sh, the programs become modules of one crate, built once. Its `main` runs
 # the one that RATTLE_CASE names, and gives its result to `Termination::report`, since stage 0 only takes
@@ -25,7 +25,7 @@ scratch = os.path.realpath(os.environ.get('SCRATCH') or tempfile.mkdtemp())
 os.makedirs(scratch, exist_ok=True)
 
 default = [
-    'bootstrap/darwin/tests/m2.rt',
+    'bootstrap/darwin/tests/m2.rt', *(['bootstrap/darwin/tests/m3s.rt'] if os.environ.get('RATTLE') else []),
     'tests/files:files',
     'tests/library/io:standard', 'tests/library/io:threads', 'tests/library/io:pipes',
     'tests/library/sync:sync', 'tests/library/locks:shared_guards',
@@ -59,6 +59,17 @@ def root_of(test, package):
     found = [name for name in ['src/main.rs', 'src/main.rt'] if os.path.exists(os.path.join(rattle, package, name))]
     return found[0] if found else 'src/main.rt'
 
+# These can't pass with std for macOS. m3s.rt has what they test, with macOS's numbers.
+for_linux = {
+    'library/std/tests/system/refused_flags:refused_flags': "has Linux's numbers for flags",
+    'tests/buffer_lists/offsets:offsets': 'writes with flags that macOS lacks',
+    'tests/library/io:streams': "has Linux's number for an error",
+    'tests/library/io:unknown_codes': "has numbers that aren't Linux's errors, but are macOS's",
+    'tests/library/paths:flags': "has Linux's numbers for flags",
+    'tests/library/paths:tree': "has a file name that isn't UTF-8, which APFS refuses",
+    'tests/library/process:variables': "prints Linux's name and x86-64's",
+}
+
 def passed_over(test, package, named):
     if test.get('loopback') or test.get('processor') or test.get('signal') or test.get('o3'):
         return 'needs what this run lacks'
@@ -80,6 +91,10 @@ def passed_over(test, package, named):
         return 'has x86-64 assembly'
     if re.search(r'extern\s+"C"', text):
         return 'calls foreign code, which needs --image'
+    if os.environ.get('RATTLE'):
+        if re.search(r'\bos::linux\b|\bos::unix::net\b|\bnet::dns\b|\b(Tcp|Udp|Unix)(Listener|Stream|Socket|Datagram)\b', text):
+            return 'needs sockets, signals or calls of Linux, which std for macOS leaves out'
+        return for_linux.get('%s:%s' % (package, test['name']))
     return None
 
 given = sys.argv[1:] or default
@@ -101,7 +116,9 @@ for label in given:
         labels.append(whole)
         test = found.get(name)
         reason = 'no program_test of that name' if test is None else passed_over(test, package, bool(only))
-        if reason:
+        if test and reason:
+            outcomes[whole] = 'passed over: ' + reason
+        elif reason:
             outcomes[whole] = reason
         else:
             cases.append((whole, package, test))
@@ -162,6 +179,9 @@ for i, (label, package, test) in enumerate(cases):
         test['diverges'] = kind == '!'
     if re.search(r'#\[global_allocator\]', text):
         test['allocates'] = True
+    # Bazel runs a test at the repository's root, where it finds such a file.
+    if re.search(r'"(library|tests)/', text):
+        test['reads_repository'] = True
     # Only a crate takes these marks. They are claims for the prover, which an unproved build doesn't
     # check, so a case can do without them.
     text = re.sub(r'^#!\[(total|never_panics)\]\n', '', text, flags=re.M)
@@ -205,6 +225,13 @@ def write_main(included):
 
 library = ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']
 
+# std for macOS is made of upstream's.
+def root_of_library(crate):
+    if crate != 'std':
+        return '%s/library/%s/src/lib.rt' % (rattle, crate)
+    subprocess.run([os.path.join(rattle, 'library', 'darwin', 'make-std.sh')], check=True)
+    return os.path.join(rattle, 'build', 'library', 'darwin', 'std', 'src', 'lib.rt')
+
 # The compiler's steps for one crate, given the crates that it uses.
 def compile_crate(log, name, root, uses):
     out = os.path.join(scratch, 'rattle')
@@ -212,10 +239,10 @@ def compile_crate(log, name, root, uses):
     for used in uses:
         options += ['--interface', os.path.join(out, used + '.interface'),
                     '--codegen-interface', os.path.join(out, used + '.codegen-interface')]
-    for step, more in [('interface', []), ('codegen-interface', []),
-                       ('object', ['--baseline', '--target', 'aarch64-darwin'])]:
+    for step, more in [('interface', []), ('codegen-interface', []), ('object', ['--baseline'])]:
         file = os.path.join(out, '%s.%s' % (name, step))
-        ran = subprocess.run([os.environ['RATTLE'], step, '--output', file] + more + options + [root],
+        ran = subprocess.run([os.environ['RATTLE'], step, '--target', 'aarch64-darwin', '--output', file]
+                             + more + options + [root],
                              stdout=log, stderr=log)
         if ran.returncode != 0:
             return False
@@ -226,7 +253,7 @@ def build_with_compiler(log):
     os.makedirs(out, exist_ok=True)
     for i, crate in enumerate(library):
         if os.environ.get('FRESH') or not os.path.exists(os.path.join(out, crate + '.object')):
-            if not compile_crate(log, crate, '%s/library/%s/src/lib.rt' % (rattle, crate), library[:i]):
+            if not compile_crate(log, crate, root_of_library(crate), library[:i]):
                 return False
     if not compile_crate(log, 'app', os.path.join(app, 'main.rt'), library):
         return False
@@ -313,7 +340,7 @@ def run(i, package, test):
     # Standard output is a file, as in tests/defs.bzl, so that a program may seek in it.
     with tempfile.TemporaryFile() as output:
         try:
-            ran = subprocess.run([program] + arguments, cwd=folder, env=variables, stdin=given,
+            ran = subprocess.run([program] + arguments, cwd=rattle if test.get('reads_repository') else folder, env=variables, stdin=given,
                                  stdout=output, stderr=subprocess.PIPE, timeout=120)
         except subprocess.TimeoutExpired:
             return 'took more than 120 s'
@@ -364,10 +391,13 @@ def run_alone(label, folder):
 for i in alone:
     outcomes[cases[i][0]] = run_alone(cases[i][0], os.path.join(scratch, 'alone%d' % i))
 
-failed = 0
+failed, passed = 0, 0
 for label in labels:
     problem = outcomes[label]
     print('%-45s %s' % (label, 'ok' if problem is None else problem))
-    failed += problem is not None
-print('%d of %d programs fail' % (failed, len(labels)))
+    if problem and problem.startswith('passed over: '):
+        passed += 1
+    else:
+        failed += problem is not None
+print('%d of %d programs fail, and %d are passed over' % (failed, len(labels), passed))
 sys.exit(1 if failed else 0)

@@ -1,0 +1,340 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What std for macOS says of files, folders, times and errors, where macOS's numbers and structures
+//! differ from Linux's. Its argument is an empty folder to work in. The tests of ../../../tests/library
+//! that expect Linux's numbers have their counterparts here.
+
+//= folders: Some(AlreadyExists) Some(NotFound) Some(NotADirectory) Some(DirectoryNotEmpty) 40700
+//= entries: [("é", false, false, false), ("folder", true, false, false), ("text", false, true, false), ("up", false, false, true)]
+//= many: 3000 3000
+//= links: Ok("folder/inside") "../é" 2 Some(false) true Err(Some(62)) Err(Some(NotFound))
+//= names: true Err(Some(63)) Err(Some(63)) Err(Some(92))
+//= statuses: [4, 100644, 1, true, true, true] [2, 120755, 1, true, true, true] true
+//= devices: true true true
+//= times: true true true true
+//= flags: Err(Some(62)) Ok(()) Ok(()) Err(Some(20)) Err(None) Err(Some(17)) Ok(()) [98, 97, 98]
+//= copies: 9 [110, 101, 120, 116, 32, 97] Some(UnexpectedEof) false true
+//= offsets: [5, 6] [0, 0, 5, 6] Err(Some(45)) 0
+//= removed: false Some(NotADirectory) ["folder/kept"]
+//= places: true true true true
+//= errors: Resource temporarily unavailable (os error 35) WouldBlock, Unknown error: 107 (os error 107) Uncategorized
+//= kinds: [AddrInUse, ConnectionReset, NotConnected, TimedOut, ConnectionRefused, StorageFull, Deadlock, Unsupported]
+//= system: macos aarch64 .dylib false true true true
+//= waits: true true true
+//= returns 0
+
+#![dialect(Rust)]
+
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, IoSlice, IoSliceMut, IsTerminal, Read, Write};
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown, symlink,
+};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn kind<T>(result: io::Result<T>) -> Option<io::ErrorKind> {
+    result.err().map(|error| error.kind())
+}
+
+fn number<T>(result: io::Result<T>) -> Result<T, Option<i32>> {
+    result.map_err(|error| error.raw_os_error())
+}
+
+fn folders() -> io::Result<()> {
+    fs::create_dir_all("a/b/c")?;
+    fs::create_dir_all("a/b")?;
+    DirBuilder::new().mode(0o700).create("folder")?;
+    fs::write("folder/inside", "text")?;
+    println!(
+        "folders: {:?} {:?} {:?} {:?} {:o}",
+        kind(fs::create_dir("a")),
+        kind(fs::create_dir("x/y")),
+        kind(fs::create_dir_all("folder/inside/y")),
+        kind(fs::remove_dir("a")),
+        fs::metadata("folder")?.permissions().mode(),
+    );
+
+    DirBuilder::new().create("list")?;
+    fs::write("list/text", "")?;
+    fs::create_dir("list/folder")?;
+    symlink("nowhere", "list/up")?;
+    fs::write("list/é", "")?;
+    let mut found = Vec::new();
+    for entry in fs::read_dir("list")? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = entry.file_name().into_string().unwrap();
+        found.push((name.clone(), kind.is_dir(), kind.is_file() && name == "text", kind.is_symlink()));
+        assert_eq!(kind.is_symlink(), entry.metadata()?.is_symlink());
+        assert_eq!(entry.metadata()?.ino(), fs::symlink_metadata(entry.path())?.ino());
+    }
+    found.sort_by_key(|entry| (entry.0 != "é", entry.0.clone()));
+    println!("entries: {found:?}");
+
+    // More than one call gives.
+    fs::create_dir("many")?;
+    for i in 0..3000 {
+        File::create(format!("many/a-rather-long-name-of-a-file-{i}"))?;
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir("many")? {
+        names.push(entry?.file_name());
+    }
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    println!("many: {count} {}", names.len());
+    fs::remove_dir_all("many")
+}
+
+fn links() -> io::Result<()> {
+    let here = env::current_dir()?;
+    symlink("../é", "a/accent")?;
+    symlink("../folder", "a/up")?;
+    symlink("loop", "a/loop")?;
+    symlink("nothing", "a/broken")?;
+    fs::hard_link("folder/inside", "a/same")?;
+    println!(
+        "links: {:?} {:?} {} {:?} {} {:?} {:?}",
+        fs::canonicalize("a/./b/../up/inside")?.strip_prefix(&here),
+        fs::read_link("a/accent")?,
+        fs::metadata("a/same")?.nlink(),
+        fs::exists("a/broken").ok(),
+        Path::new("a/broken").is_symlink(),
+        number(fs::canonicalize("a/loop")),
+        fs::metadata("a/broken").map(|_| ()).map_err(|error| Some(error.kind())),
+    );
+
+    // A path has at most 1023 bytes, and a name at most 255. APFS takes no name that isn't UTF-8.
+    let not_text = Path::new(std::ffi::OsStr::from_bytes(b"\xff"));
+    println!(
+        "names: {} {:?} {:?} {:?}",
+        fs::write("n".repeat(255), "").is_ok(),
+        number(fs::write("n".repeat(256), "")),
+        number(fs::metadata("./".repeat(600)).map(|_| ())),
+        number(fs::write(not_text, "")),
+    );
+    Ok(())
+}
+
+/// The parts of a status that `struct stat` has in other places than on Linux.
+fn shown(status: &fs::Metadata) -> String {
+    let now = SystemTime::now();
+    let is_recent = |time: io::Result<SystemTime>| {
+        time.is_ok_and(|time| time <= now && now.duration_since(time).unwrap() < Duration::from_secs(60))
+    };
+    format!(
+        "[{}, {:o}, {}, {}, {}, {}]",
+        status.len(),
+        status.mode(),
+        status.nlink(),
+        is_recent(status.created()) && is_recent(status.modified()) && is_recent(status.accessed()),
+        status.blksize() == 4096 && status.blocks() % 8 == 0,
+        status.ctime() == status.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64,
+    )
+}
+
+fn statuses() -> io::Result<()> {
+    File::create("status")?.write_all(b"four")?;
+    fs::set_permissions("status", fs::Permissions::from_mode(0o644))?;
+    symlink("ab", "status-link")?;
+    let (file, link) = (fs::metadata("status")?, fs::symlink_metadata("status-link")?);
+    chown("status", Some(file.uid()), Some(file.gid()))?;
+    let again = File::open("status")?.metadata()?;
+    let is_same = (file.dev(), file.ino(), file.uid(), file.gid()) == (again.dev(), again.ino(), again.uid(), again.gid());
+    println!("statuses: {} {} {is_same}", shown(&file), shown(&link));
+
+    // `/dev/null` is device 3, 2, which one word of 32 bits holds.
+    let null = fs::metadata("/dev/null")?;
+    println!(
+        "devices: {} {} {}",
+        null.file_type().is_char_device(),
+        null.rdev() == 0x300_0002,
+        null.dev() != file.dev() && file.rdev() == 0,
+    );
+    Ok(())
+}
+
+fn times() -> io::Result<()> {
+    let file = File::create("times")?;
+    let read = |file: &File| -> io::Result<(SystemTime, SystemTime)> {
+        let status = file.metadata()?;
+        Ok((status.accessed()?, status.modified()?))
+    };
+    let (early, late) = (UNIX_EPOCH - Duration::new(5, 250), UNIX_EPOCH + Duration::new(2_000_000_000, 999_999_999));
+    let middle = UNIX_EPOCH + Duration::new(7, 8);
+
+    file.set_times(FileTimes::new().set_accessed(early).set_modified(late))?;
+    let both = read(&file)? == (early, late);
+    file.set_modified(middle)?;
+    let modified = read(&file)? == (early, middle);
+    file.set_times(FileTimes::new().set_accessed(late))?;
+    let accessed = read(&file)? == (late, middle);
+    file.set_times(FileTimes::new())?;
+    println!("times: {both} {modified} {accessed} {}", read(&file)? == (late, middle));
+    Ok(())
+}
+
+const O_WRONLY: i32 = 0x1;
+const O_ASYNC: i32 = 0x40;
+const O_NOFOLLOW: i32 = 0x100;
+const O_DIRECTORY: i32 = 0x10_0000;
+
+fn flags() -> io::Result<()> {
+    let open = |path: &str, flags: i32| {
+        number(OpenOptions::new().read(true).custom_flags(flags).open(path).map(|_| ()))
+    };
+    fs::write("file", "ab")?;
+    symlink("file", "link")?;
+    let mut appended = OpenOptions::new().append(true).open("file")?;
+    appended.write_all(b"b")?;
+    fs::File::options().write(true).open("file")?.write_all(b"ba")?;
+    println!(
+        "flags: {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        open("link", O_NOFOLLOW),
+        open("link", 0),
+        open(".", O_DIRECTORY),
+        open("file", O_DIRECTORY),
+        open("file", O_ASYNC),
+        number(File::create_new("file").map(|_| ())),
+        number(File::create_new("new").map(|_| ())),
+        fs::read("file")?,
+    );
+    // The other flags can't change what the file is open for.
+    let mut only_read = OpenOptions::new().read(true).custom_flags(O_WRONLY).open("file")?;
+    assert_eq!(number(only_read.write(b"b")), Err(Some(9)));
+    Ok(())
+}
+
+fn contents() -> io::Result<()> {
+    fs::write("source", "next and ")?;
+    let count = fs::copy("source", "target")?;
+    let file = File::options().read(true).write(true).open("target")?;
+    file.set_len(8)?;
+    file.write_all_at(b"n", 0)?;
+    file.sync_all()?;
+    file.sync_data()?;
+    let mut part = [0; 6];
+    file.read_exact_at(&mut part, 0)?;
+    let past = kind(file.read_exact_at(&mut [0; 6], 3));
+    file.lock()?;
+    let shares = File::open("target")?.try_lock_shared().is_ok();
+    file.unlock()?;
+    println!("copies: {count} {part:?} {past:?} {shares} {}", File::open("target")?.try_lock().is_ok());
+    Ok(())
+}
+
+/// macOS refuses an empty list of buffers, and has no flags for one read or write.
+fn offsets() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = File::options().read(true).write(true).create(true).open("offsets")?;
+    let number = file.as_raw_fd() as u32;
+    let count = io::write_vectored_at(number, &[IoSlice::new(&[5]), IoSlice::new(&[]), IoSlice::new(&[6])], 2);
+    assert!(matches!(count, Ok(2)));
+    let (mut one, mut two) = ([0; 1], [0; 4]);
+    let count = io::read_vectored_at(number, &mut [IoSliceMut::new(&mut one), IoSliceMut::new(&mut two)], 2);
+    assert!(matches!(count, Ok(2)));
+    let refused = io::write_vectored_with(number, &[IoSlice::new(&[1])], 0, 2).map_err(|error| Some(error.0));
+    let nothing = (&file).write_vectored(&[])?;
+    println!("offsets: {:?} {:?} {refused:?} {nothing}", [one[0], two[0]], fs::read("offsets")?);
+    Ok(())
+}
+
+fn removals() -> io::Result<()> {
+    fs::write("folder/kept", "")?;
+    fs::remove_dir_all("a")?;
+    let refused = kind(fs::remove_dir_all("folder/kept"));
+    fs::remove_file("folder/inside")?;
+    let left: Vec<PathBuf> = fs::read_dir("folder")?.map(|entry| entry.unwrap().path()).collect();
+    println!("removed: {} {refused:?} {left:?}", Path::new("a").exists());
+    Ok(())
+}
+
+fn places(folder: &str) -> io::Result<()> {
+    let program = env::current_exe()?;
+    let home = env::home_dir().unwrap();
+    println!(
+        "places: {} {} {} {}",
+        fs::metadata(&program)?.len() > 100_000,
+        fs::canonicalize(folder)? == env::current_dir()?,
+        home.is_dir(),
+        env::temp_dir().is_dir(),
+    );
+    Ok(())
+}
+
+fn errors() {
+    let (busy, unknown) = (io::Error::from_raw_os_error(35), io::Error::from_raw_os_error(107));
+    println!("errors: {busy} {:?}, {unknown} {:?}", busy.kind(), unknown.kind());
+    let kinds: Vec<_> =
+        [48, 54, 57, 60, 61, 28, 11, 45].map(|code| io::Error::from_raw_os_error(code).kind()).into_iter().collect();
+    println!("kinds: {kinds:?}");
+}
+
+fn system() -> io::Result<()> {
+    let (mut reader, mut writer) = io::pipe()?;
+    writer.write_all(b"through")?;
+    drop(writer);
+    let mut text = String::new();
+    reader.read_to_string(&mut text)?;
+
+    let (first, second) = (RandomState::new(), RandomState::new());
+    let mut map = HashMap::new();
+    map.insert(1, 2);
+    println!(
+        "system: {} {} {} {} {} {} {}",
+        env::consts::OS,
+        env::consts::ARCH,
+        env::consts::DLL_SUFFIX,
+        File::open("file")?.is_terminal(),
+        text == "through",
+        first.hash_one(1) != second.hash_one(2) && map[&1] == 2,
+        thread::available_parallelism()?.get() > 1,
+    );
+    Ok(())
+}
+
+fn waits() {
+    let (start, wall) = (Instant::now(), SystemTime::now());
+    thread::sleep(Duration::from_millis(30));
+    let (passed, by_wall) = (start.elapsed(), wall.elapsed().unwrap());
+    println!(
+        "waits: {} {} {}",
+        passed >= Duration::from_millis(30) && passed < Duration::from_secs(5),
+        by_wall >= Duration::from_millis(29) && by_wall < Duration::from_secs(5),
+        wall.duration_since(UNIX_EPOCH).unwrap() > Duration::from_secs(1_700_000_000),
+    );
+}
+
+fn run(folder: &str) -> io::Result<()> {
+    env::set_current_dir(folder)?;
+    folders()?;
+    links()?;
+    statuses()?;
+    times()?;
+    flags()?;
+    contents()?;
+    offsets()?;
+    removals()?;
+    places(folder)?;
+    errors();
+    system()?;
+    waits();
+    Ok(())
+}
+
+fn main() -> u8 {
+    match run(&env::args().nth(1).unwrap()) {
+        Ok(()) => 0,
+        Err(error) => {
+            println!("failed: {error:?}");
+            1
+        }
+    }
+}
