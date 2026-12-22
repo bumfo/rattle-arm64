@@ -18,6 +18,17 @@ available_kib() {
     END { print int(pages * page / 1024) }'
 }
 
+# std for macOS, and the compiler's crate `aarch64` with the version of its choice that can say yes. The one
+# in compiler/ always says no, which the proofs of x86-64's code need.
+generate_sources_for_mac() {
+  local folder=build/compiler/backend/aarch64
+  library/darwin/make-std.sh
+  rm -rf $folder
+  mkdir -p $folder
+  cp -R compiler/backend/aarch64/src $folder/src
+  cp bootstrap/darwin/choice.rt $folder/src/choice.rt
+}
+
 # antt's own lock file and allocator. Linux's build swaps mimalloc for the image's allocator, which is
 # written for x86-64 Linux (bootstrap/image/allocator.rs, memory.rs).
 build_antt() {

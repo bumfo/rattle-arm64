@@ -8,8 +8,8 @@
 #   aarch64-encodings.py generate FOLDER     writes FOLDER/main.rt, a program that prints each case's words
 #   aarch64-encodings.py check FOLDER OUTPUT compares that program's output with clang's words
 #
-# The program uses the crate `assembler` and those below it. Any compiler that builds it can run it, on
-# any target: the cases choose AArch64 code for themselves. The check needs clang for arm64, and runs on
+# The program uses the crate `assembler` and those below it, as they are for a compiler that is built on a
+# Mac (../choice.rt): the cases choose AArch64 code for themselves. The check needs clang for arm64, and runs on
 # a Mac.
 
 import os, re, subprocess, sys
@@ -169,10 +169,10 @@ cases = [
  ("asm.emit(Ret);", "ret"),
  ("asm.emit(Ud2);", "udf #0"),
  ("asm.emit(Pause);", "isb"),
- ("asm.emit(LoadAcquire(Rax, Bits64, at(Rdi, 0)));", "ldar x0, [x4]"),
- ("asm.emit(LoadAcquire(Rax, Bits8, at(Rdi, 16)));", "add x17, x4, #16\n ldarb w0, [x17]"),
- ("asm.emit(StoreRelease(Bits32, at(Rdi, 0), Rsi));", "stlr w3, [x4]"),
- ("asm.emit(Fence);", "dmb ish"),
+ ("asm.emit_native(Native::LoadAcquire(Rax, Bits64, at(Rdi, 0)));", "ldar x0, [x4]"),
+ ("asm.emit_native(Native::LoadAcquire(Rax, Bits8, at(Rdi, 16)));", "add x17, x4, #16\n ldarb w0, [x17]"),
+ ("asm.emit_native(Native::StoreRelease(Bits32, at(Rdi, 0), Rsi));", "stlr w3, [x4]"),
+ ("asm.emit_native(Native::Fence);", "dmb ish"),
  # Code that counts on x86-64's order of loads and stores.
  ("asm.keep_order(); asm.emit(Mov(Rax, Mem(at(Rdi, 8)))); asm.emit(Mov(Rax, Mem(at(Rsp, 8))));",
   "ldr x0, [x4, #8]\n dmb ishld\n ldr x0, [sp, #8]"),
@@ -181,8 +181,8 @@ cases = [
  ("asm.keep_order(); asm.emit(Alu(AluOp::Add, Rax, Mem(at(Rdi, 0))));", "ldr x17, [x4]\n dmb ishld\n adds x0, x0, x17"),
  ("asm.keep_order(); asm.emit(Locked(LockedOp::CompareSwap, Bits64, at(Rdi, 0), Rcx));",
   "dmb ish\n mov x16, x0\n casal x16, x1, [x4]\n subs xzr, x0, x16\n mov x0, x16\n dmb ish"),
- ("asm.emit(Enter);", "stp x29, x30, [sp, #-16]\n sub x29, sp, #16"),
- ("asm.emit(Leave);", "mov sp, x29\n ldp x29, x30, [sp], #16"),
+ ("asm.emit_native(Native::Enter);", "stp x29, x30, [sp, #-16]\n sub x29, sp, #16"),
+ ("asm.emit_native(Native::Leave);", "mov sp, x29\n ldp x29, x30, [sp], #16"),
  # Code that keeps its return address on the stack, as the tables' routines do.
  ("asm.push_return_address(); asm.emit(Mov(Rax, Mem(at(Rsp, -8)))); asm.emit(Store(Bits64, at(Rsp, -16), Rcx));"
   " asm.emit(Alu(AluOp::Sub, Rsp, Imm(104))); asm.emit(Alu(AluOp::Add, Rsp, Imm(104))); asm.emit(Ret);",
@@ -244,8 +244,8 @@ use assembler::Source::{Imm, Mem, Reg};
 use assembler::Width::{Bits16, Bits32, Bits64, Bits8};
 use assembler::Xmm::{Xmm0, Xmm1, Xmm2, Xmm3};
 use assembler::{
-    Address, Assembler, AluOp, BitsOp, Condition, FloatOp, LockedOp, Precision, Register, RelativeOp,
-    Rounding, ShiftOp,
+    Address, Assembler, AluOp, BitsOp, Condition, FloatOp, LockedOp, Native, Precision, Register,
+    RelativeOp, Rounding, ShiftOp,
 };
 use object::{Runtime, Symbol};
 
@@ -298,7 +298,7 @@ def generate(folder):
         f.write(header)
         for i, (code, _) in enumerate(cases):
             f.write('\n#[allow(unused_variables)]\nfn case_%d(asm: &mut Assembler, target: &mut u64) {\n    %s\n}\n' % (i, code))
-        f.write('\nfn main() -> u8 {\n    aarch64::choose(true);\n')
+        f.write('\nfn main() -> u8 {\n    aarch64::choose();\n')
         for i in range(len(cases)):
             f.write('    let (mut asm, mut target) = (Assembler::new(), 0);\n    case_%d(&mut asm, &mut target);\n    show(%d, &asm, target);\n' % (i, i))
         f.write('    0\n}\n')

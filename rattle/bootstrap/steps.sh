@@ -1,6 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-# Modified by the rattle-arm64 authors, 2026-12-20
+# Modified by the rattle-arm64 authors, 2026-12-22
 
 # The steps of ../bootstrap.sh. A crate is named by its Bazel label, without the leading slashes.
 #
@@ -27,10 +27,14 @@ name() {
   echo "${1##*[/:]}"
 }
 
-# The file of a crate's root module. A generated one is under build/. For macOS, std is one of those.
+# The file of a crate's root module. A generated one is under build/. For macOS, std is one of those, and on a
+# Mac so is the crate that chooses the target.
 root() {
   if [ "$1" = library/std ] && [ "${TARGET:-}" = aarch64-darwin ]; then
     echo build/library/darwin/std/src/lib.rt
+    return
+  elif [ "$1" = compiler/backend/aarch64 ] && [ "$(uname -s)" = Darwin ]; then
+    echo build/compiler/backend/aarch64/src/lib.rt
     return
   fi
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
@@ -74,7 +78,7 @@ build_antt() {
 
 # Writes the three crates that are computed from other sources. Their build files do the same.
 generate_sources() {
-  [ "$(uname -s)" != Darwin ] || library/darwin/make-std.sh
+  [ "$(uname -s)" != Darwin ] || generate_sources_for_mac
   mkdir -p build/compiler/{backend/abi/tables/listings,proving/logic-hashes,cli/source-hash}/src
   {
     cat compiler/backend/abi/tables/listings/line.rt
