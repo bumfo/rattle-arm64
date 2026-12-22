@@ -154,7 +154,7 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/runtime/src/darwin.rt`: `Start`, which `start.c` calls on the main stack it made, and routines that call `start.c`'s functions (pages, threads, futex waits, the report) and its Linux system calls (`sys.c`, until M3s). Overflow is `brk`, a panic `udf`.
 - `compiler/cli`: `--target aarch64-darwin`, taken by `object --baseline` and by `link` with no `--image`.
 - `cfg` still answers `x86_64` and `linux`, since `std` still makes Linux system calls through `sys.c`. M3s changes that.
-- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. The assembler's contracts describe x86-64 code. Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
+- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. The changes to shared code may also have broken upstream's x86-64 proofs, which nobody has run on the fork (see [the follow-up](#follow-up-the-x86-64-proofs)). The assembler's contracts describe x86-64 code. Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
 
 ### D9. A development harness outside the trust chain
 
@@ -308,6 +308,25 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 5. **Reproducible linking.** The fixpoint needs `ld`'s output (UUID, signature, load-command order) to depend only on its inputs.
 6. **Rosetta.** Rattle-built x86-64 compilers crash under it (see Progress), so the harness runs them under QEMU, which is slower. Rosetta's future after macOS 27 affects only the harness.
 7. **The estimate itself.** It is based on line counts and on how many turns porting work of this kind usually takes, not on measured progress. After M1 the estimate should be redone from real numbers.
+
+## Follow-up: the x86-64 proofs
+
+The fork has not run any of Rattle's proofs. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them would notice. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
+
+What is likely to fail, from reading the source:
+
+- `compiler/backend/x86/assembler` has five more instructions (`LoadAcquire`, `StoreRelease`, `Fence`, `Enter`, `Leave`). `specs/Encoding.antt` and `specs/Instructions.antt` have them, but `specs/Machine.antt` doesn't say what they do: its last case takes an instruction that it doesn't list for one that changes nothing. So the proof that an instruction's bytes do what the instruction says can't hold for at least four of them (a fence changes no register or memory).
+- Functions with contracts branch on the target (`aarch64::is_chosen()`, or `is_a64()` of an assembler), in `x86/assembler/src/assembler.rt`, `codegen/baseline`, `codegen/src/output.rt`, `object/src/relocation.rt`, `link` and `runtime`. The contracts describe x86-64 code and know nothing of the choice, so the AArch64 branch breaks them.
+- `reference/mounts/assembler_types` has the new instructions too. Whether a proof depends on it has not been checked.
+
+Steps:
+
+1. Reproduce upstream's proofs, unchanged, at `3237c14`: `bazel test --define checked=off //...`, then `bazel test //compiler:proved //compiler:verdicts` (`rattle/README.md` gives 90 and 45 minutes on 12 cores, 32 GiB of memory and 100 GB of disk), then `bootstrap/recheck`. This shows that the machine and the commands are right.
+2. Run the same on `dev`, and list what fails.
+3. Repair it. Contracts that hold only when AArch64 is not chosen have to say so, and the proved entry points have to show that it isn't. The new instructions need their meaning in `Machine.antt`, or a type of their own that the proved code never makes.
+4. Run step 1's commands again on `dev`, and record the result here.
+
+This needs a machine with x86-64 Linux, AVX2 and that much memory. The harness VM (D9) is no substitute: programs that Rattle built crash there under Rosetta, and QEMU is several times slower.
 
 ## Later phases
 
