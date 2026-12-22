@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-22
 
 //! Adapters between our calling convention and C's, which the link writes for each function at the
 //! border. So MIR and the backends know only our own.
@@ -10,6 +11,7 @@
 #![total]
 #![never_panics]
 
+mod a64;
 mod classes;
 mod code;
 mod plan;
@@ -21,7 +23,7 @@ use foreign::{Crossing, Role};
 use layout::{ItemMap, Types};
 use limits::CompilationConfig;
 use mir::PackedDeclaration;
-use object::{Contents, Declaration, Definition, Object, Symbol, foreign_id};
+use object::{Code, Contents, Declaration, Definition, Object, Symbol, foreign_id};
 use plan::Plan;
 use std::collections::HashSet;
 
@@ -68,6 +70,16 @@ pub fn thread_end(objects: &[Object]) -> Option<ItemId> {
     None
 }
 
+/// Names a function that foreign code can call, if there is one but the library's own.
+pub fn entry_name(objects: &[Object]) -> Option<Name> {
+    for crossing in &crossings(objects) {
+        if let Role::Entry = crossing.role() {
+            return Some(crossing.name().clone());
+        }
+    }
+    None
+}
+
 /// Names a function that calls foreign code, if there is one.
 pub fn needs_image(objects: &[Object]) -> Option<Name> {
     for crossing in &crossings(objects) {
@@ -84,8 +96,13 @@ pub fn add(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object
     let (all, items) = (crossings(&objects), declared_items(&objects, limits));
     let mut types = Types::new(&items);
 
-    let (mut adapters, mut imports) = (Vec::new(), vec![enter()]);
+    // Foreign code can't call AArch64 code, so that has no way in.
+    let is_a64 = aarch64::is_chosen();
+    let (mut adapters, mut imports) = (Vec::new(), if is_a64 { Vec::new() } else { vec![enter()] });
     for crossing in &all {
+        if is_a64 && matches!(crossing.role(), Role::Entry | Role::ThreadEnd) {
+            continue;
+        }
         adapters.push(define(&mut types, crossing)?);
         if let Some(name) = imported_name(crossing) {
             imports.push(Declaration::foreign(name.as_str()));
@@ -126,17 +143,26 @@ pub fn define(types: &mut Types<'_>, crossing: &Crossing) -> Result<Definition, 
 
 #[partial]
 fn adapter(types: &mut Types<'_>, crossing: &Crossing) -> Option<Definition> {
+    let code = if aarch64::is_chosen() {
+        a64::call(types, crossing)?
+    } else {
+        code_of(types, crossing)?
+    };
+
+    let name = foreign::adapter_name(crossing.name().as_str());
+    Some(Definition::new(Declaration::foreign(name.as_str()), Contents::Code(code)))
+}
+
+#[partial]
+fn code_of(types: &mut Types<'_>, crossing: &Crossing) -> Option<Code> {
     let plan = Plan::new(types, crossing)?;
-    let code = match crossing.role() {
+    Some(match crossing.role() {
         Role::Import | Role::ShimImport => {
             code::call(&plan, Some(foreign_id(crossing.symbol()?.as_str())))?
         }
         Role::CallOfPointer => code::call(&plan, None)?,
         Role::Entry | Role::ThreadEnd => code::entry(&plan, crossing.function())?,
-    };
-
-    let name = foreign::adapter_name(crossing.name().as_str());
-    Some(Definition::new(Declaration::foreign(name.as_str()), Contents::Code(code)))
+    })
 }
 
 fn adapter_id(crossing: &Crossing) -> ItemId {

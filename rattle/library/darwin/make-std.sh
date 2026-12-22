@@ -36,7 +36,7 @@ if [ "${1:-}" = --save ]; then
     fi
   done
   # The names alone, with no times, so that the same edits give the same patch.
-  (cd "$work" && diff -ru a b || [ $? = 1 ]) | sed -E '/^diff -ru /d; s/^(---|\+\+\+) ([^\t]*)\t.*/\1 \2/' > "$here/std.patch"
+  (cd "$work" && diff -ru a b || [ $? = 1 ]) | sed -E $'/^diff -ru /d; s/^(---|\\+\\+\\+) ([^\t]*)\t.*/\\1 \\2/' > "$here/std.patch"
   exit
 fi
 

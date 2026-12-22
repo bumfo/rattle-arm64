@@ -6,15 +6,15 @@
 #
 #   Stage 0 is antt, which Cargo builds for aarch64-apple-darwin.
 #   Stage 1 is a slow compiler with no prover, which antt builds with the reference and the A64 backend.
-#   Stage 2 is the compiler in native A64 code, which stage 1 builds with the baseline code generator.
+#   Stage 2 is the whole compiler in native A64 code, which stage 1 builds with the baseline code generator.
 #   Stages 3 and 4 are the same, each built by the one before. The two have to be equal, byte for byte.
 #
 # No stage has a theorem: there is no model of AArch64 or of macOS.
 #
 # bootstrap/darwin/setup-host.sh installs the GNU tools and Rust that this needs. With --stage0-only or
-# --stage1-only it stops after that stage. Stage 1 writes x86-64 code by default, and native A64 code with
-# `--target aarch64-darwin`. Stages 2 to 4 are for now the compiler without the prover (the crate
-# compiler/cli/bootstrap), since linking the prover needs foreign calls on AArch64.
+# --stage1-only it stops after that stage. Given a compiler, as in `./bootstrap-darwin.sh build/rattle`, it has
+# that build stage 1, which is much faster. All of them write x86-64 code by default, and native A64 code with
+# `--target aarch64-darwin`.
 
 if [ -z "${RATTLE_DARWIN_SHELL:-}" ]; then
   # The steps need Bash 4.4 or later and the GNU tools, which macOS lacks.
@@ -51,20 +51,22 @@ if [ "$stop_after" = 0 ]; then
   exit 0
 fi
 
-# native_stage COMPILER FOLDER: the compiler, without the prover, as a macOS program of native A64 code.
-native_stage() {
-  TARGET=aarch64-darwin compile "$1" "$2" compiler/cli/bootstrap
-  link "$1" "$2" bootstrap --target aarch64-darwin
-  mv --no-target-directory "$2/bootstrap" "$2/bootstrap.image"
-  bootstrap/darwin/link-image.sh "$2/bootstrap.image" "$2/bootstrap"
+# Every step is for this Mac, but for AnTT's, which take upstream's std and translate its system calls.
+export TARGET=aarch64-darwin
+
+# link_native COMPILER FOLDER NAME [LIBRARY]: links a macOS program, with what Cargo built if that is given.
+link_native() {
+  link "$1" "$2" "$3" --target $TARGET
+  mv --no-target-directory "$2/$3" "$2/$3.image"
+  bootstrap/darwin/link-image.sh "$2/$3.image" "$2/$3" "${@:4}"
 }
 
 echo "Stage 1"
 if [ "$given" ]; then
-  # A compiler from this source or a later one, which writes A64 code when asked.
-  native_stage "$given" build/stage1
+  compile "$given" build/stage1 compiler/cli/bootstrap
+  link_native "$given" build/stage1 bootstrap
 else
-  BOOTSTRAP_TARGET=a64 compile_with_antt build/stage1/bootstrap.image
+  TARGET='' BOOTSTRAP_TARGET=a64 compile_with_antt build/stage1/bootstrap.image
   bootstrap/darwin/link-image.sh build/stage1/bootstrap.image build/stage1/bootstrap
 fi
 
@@ -73,11 +75,18 @@ if [ "$stop_after" = 1 ]; then
   exit 0
 fi
 
-for stage in 2 3 4; do
+echo "Stage 2"
+compile_with_prover build/stage1/bootstrap build/stage2
+build_image
+link_native build/stage1/bootstrap build/stage2 rattle $image
+
+for stage in 3 4; do
   echo "Stage $stage"
-  native_stage build/stage$((stage - 1))/bootstrap build/stage$stage
+  compile build/stage$((stage - 1))/rattle build/stage$stage compiler/cli/rattle
+  link_native build/stage$((stage - 1))/rattle build/stage$stage rattle $image
 done
 
 diff --recursive --brief build/stage3 build/stage4
-echo "Stages 3 and 4 are equal. The compiler, without the prover, is build/stage4/bootstrap; no theorem covers it."
-shasum -a 256 build/stage4/bootstrap
+install build/stage4/rattle build/rattle
+echo "Stages 3 and 4 are equal. The compiler is build/rattle, and no theorem covers it."
+shasum -a 256 build/rattle

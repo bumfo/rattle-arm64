@@ -15,9 +15,11 @@
 # As in reference/tests/run.sh, the programs become modules of one crate, built once. Its `main` runs
 # the one that RATTLE_CASE names, and gives its result to `Termination::report`, since stage 0 only takes
 # a `main` that returns a status. A test that needs a network, a processor feature, a signal or O3, or
-# a crate beside std, is passed over. A case with a global allocator is built alone.
+# with stage 0 a crate beside std, is passed over. A case with a global allocator is built alone. With
+# RATTLE, so is one that calls C, uses other crates than the library's, or fails in the shared crate: it is
+# built as the crate that it is in Bazel, with the C files of its `cc_deps`.
 
-import builtins, os, re, shutil, subprocess, sys, tempfile
+import builtins, os, pathlib, re, shutil, signal, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.realpath(__file__))
 rattle = os.path.realpath(os.path.join(here, '..', '..', '..'))
@@ -35,20 +37,66 @@ default = [
     'tests/library/time:clocks', 'tests/library/time:seconds',
 ]
 
-# Reads a BUILD.bazel as Python, keeping the arguments of each program_test.
-def tests_of(package):
-    found = {}
+# Reads a BUILD.bazel as Python, keeping the arguments of each program_test and rattle_library. `c_files`
+# becomes the C files that one links with.
+def rules_of(package):
+    found, crates, libraries = {}, {}, {}
     def program_test(**arguments):
         found[arguments['name']] = arguments
+    def rattle_library(**arguments):
+        crates[arguments['name']] = arguments
+    def files_like(patterns, **_):
+        top = pathlib.Path(rattle, package)
+        return sorted({str(it.relative_to(top)) for pattern in patterns for it in top.glob(pattern) if it.is_file()})
+    def cc_library(**arguments):
+        libraries[':' + arguments['name']] = arguments.get('srcs', [])
     def ignored(*_, **__):
         return None
     with open(os.path.join(rattle, package, 'BUILD.bazel')) as f:
         code = f.read()
     # Every other rule that the file calls does nothing.
     names = {name: ignored for name in re.findall(r'\b([A-Za-z_]\w*)\(', code) if not hasattr(builtins, name)}
-    names.update({'__builtins__': builtins, 'program_test': program_test, 'glob': lambda *_, **__: [],
+    names.update({'__builtins__': builtins, 'program_test': program_test, 'rattle_library': rattle_library,
+                  'cc_library': cc_library, 'glob': files_like,
                   'PANICKED': 132, 'OVERFLOWED': 133})
     exec(compile(code, package, 'exec'), names)
+    for test in [*found.values(), *crates.values()]:
+        if all(library in libraries for library in test.get('cc_deps') or []):
+            test['c_files'] = [os.path.join(package, file) for library in test.get('cc_deps') or []
+                               for file in libraries[library] if file.endswith('.c')]
+    return found, crates
+
+def tests_of(package):
+    return rules_of(package)[0]
+
+library = ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']
+
+# Has a crate that this script can't build.
+class Unbuilt(Exception):
+    pass
+
+# The crates beside the library's seven that a test or crate in PACKAGE uses, each after those it uses.
+def crates_below(package, deps, found=None):
+    found = {} if found is None else found
+    for dep in deps:
+        at, _, name = dep.removeprefix('//').partition(':')
+        at = at if dep.startswith('//') else package
+        name = name or os.path.basename(at)
+        if at == 'library/' + name and name in library or name in found:
+            continue
+        crate = rules_of(at)[1].get(name) if os.path.exists(os.path.join(rattle, at, 'BUILD.bazel')) else None
+        roots = [file for file in [(crate or {}).get('root'), 'src/lib.rt', 'src/lib.rs'] if file]
+        roots = [file for file in roots if os.path.exists(os.path.join(rattle, at, file))]
+        settings = {'rust_deps', 'crate_env', 'crate_edition', 'crate_features', 'debug_assertions'} & set(crate or {})
+        if not roots or settings or crate.get('cc_deps') and 'c_files' not in crate:
+            raise Unbuilt(dep)
+        folder = os.path.dirname(os.path.join(rattle, at, roots[0]))
+        for where, _, files in os.walk(folder):
+            for file in files:
+                if re.search(r'\.r[st]$', file) and re.search(r'\basm fn\b|\basm!', open(os.path.join(where, file)).read()):
+                    raise Unbuilt(dep + ', which has x86-64 assembly')
+        crates_below(at, crate.get('deps', []), found)
+        found[name] = {'root': os.path.join(rattle, at, roots[0]), 'c_files': crate.get('c_files', [])}
     return found
 
 # The file of a test's root module. With no `root`, it is src/main.rs or src/main.rt, as in
@@ -63,6 +111,8 @@ def root_of(test, package):
 for_linux = {
     'library/std/tests/system/refused_flags:refused_flags': "has Linux's numbers for flags",
     'tests/buffer_lists/offsets:offsets': 'writes with flags that macOS lacks',
+    'tests/ffi/environment:cleared': 'calls clearenv, which macOS lacks',
+    'tests/ffi/environment:replaced': 'calls clearenv, which macOS lacks',
     'tests/library/io:streams': "has Linux's number for an error",
     'tests/library/io:unknown_codes': "has numbers that aren't Linux's errors, but are macOS's",
     'tests/library/paths:flags': "has Linux's numbers for flags",
@@ -75,12 +125,23 @@ def passed_over(test, package, named):
         return 'needs what this run lacks'
     if 'manual' in test.get('tags', []) and not named:
         return 'runs only when named, as in Bazel'
-    settings = [name for name in ['ulimits', 'stack_size', 'table_space', 'cc_deps'] if name in test]
+    settings = [name for name in ['ulimits', 'stack_size', 'table_space', 'foreign_stack', 'rust_deps'] if name in test]
+    # This is what Bazel sets for a test that names none, and what the runtime takes on macOS.
+    if test.get('ulimits') == ['-s 8192']:
+        settings.remove('ulimits')
+    if test.get('input') and not os.path.exists(os.path.join(rattle, package, test['input'])):
+        settings.append('an input that Bazel generates')
+    if 'cc_deps' in test and not (os.environ.get('RATTLE') and 'c_files' in test):
+        settings.append('cc_deps')
     if settings:
         return 'needs settings that this script does not make: ' + ', '.join(settings)
-    if set(test.get('deps', [])) - {'//library/std', '//library/core'}:
+    if not os.environ.get('RATTLE') and set(test.get('deps', [])) - {'//library/std', '//library/core'}:
         return 'needs %s' % ', '.join(test['deps'])
-    if test.get('crate_env') or test.get('crate_edition'):
+    try:
+        test['crates'] = crates_below(package, test.get('deps', []))
+    except Unbuilt as error:
+        return 'needs %s' % error
+    if (test.get('crate_env') or test.get('crate_edition')) and not os.environ.get('RATTLE'):
         return 'needs a crate of its own, for its crate_env or crate_edition'
     try:
         with open(os.path.join(rattle, package, root_of(test, package))) as f:
@@ -89,8 +150,10 @@ def passed_over(test, package, named):
         return 'has no root file'
     if re.search(r'\basm fn\b|\basm!', text):
         return 'has x86-64 assembly'
-    if re.search(r'extern\s+"C"', text):
-        return 'calls foreign code, which needs --image'
+    if re.search(r'extern\s+"C"', text) and not os.environ.get('RATTLE'):
+        return 'calls foreign code, which stage 0 leaves out'
+    if re.search(r'extern\s+"C"\s+fn\s+\w', text):
+        return 'has a function for C to call, which AArch64 code leaves out'
     if os.environ.get('RATTLE'):
         if re.search(r'\bos::linux\b|\bos::unix::net\b|\bnet::dns\b|\b(Tcp|Udp|Unix)(Listener|Stream|Socket|Datagram)\b', text):
             return 'needs sockets, signals or calls of Linux, which std for macOS leaves out'
@@ -179,6 +242,9 @@ for i, (label, package, test) in enumerate(cases):
         test['diverges'] = kind == '!'
     if re.search(r'#\[global_allocator\]', text):
         test['allocates'] = True
+    # C's names are the whole program's, and the rest are a crate's.
+    if test.get('c_files') or test.get('crates') or test.get('crate_env') or test.get('crate_edition') or re.search(r'extern\s+"C"', text):
+        test['needs_crate'] = True
     # Bazel runs a test at the repository's root, where it finds such a file.
     if re.search(r'"(library|tests)/', text):
         test['reads_repository'] = True
@@ -223,8 +289,6 @@ def write_main(included):
         f.write(''.join('        %d => run_case%d(),\n' % (i, i) for i in included))
         f.write('        _ => ExitCode::from(255),\n    }\n}\n')
 
-library = ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']
-
 # std for macOS is made of upstream's.
 def root_of_library(crate):
     if crate != 'std':
@@ -233,9 +297,17 @@ def root_of_library(crate):
     return os.path.join(rattle, 'build', 'library', 'darwin', 'std', 'src', 'lib.rt')
 
 # The compiler's steps for one crate, given the crates that it uses.
-def compile_crate(log, name, root, uses):
+def compile_crate(log, name, root, uses, settings={}):
     out = os.path.join(scratch, 'rattle')
     options = ['--library-crates', ','.join(library), '--crate-name', name]
+    for variable, value in settings.get('crate_env', {}).items():
+        options += ['--env', '%s/%s=%s' % (name, variable, value)]
+    for feature in settings.get('crate_features', []):
+        options += ['--feature', '%s/%s' % (name, feature)]
+    if not settings.get('debug_assertions', True):
+        options += ['--no-debug-assertions', name]
+    if settings.get('crate_edition'):
+        options += ['--edition', '%s/%s' % (name, settings['crate_edition'])]
     for used in uses:
         options += ['--interface', os.path.join(out, used + '.interface'),
                     '--codegen-interface', os.path.join(out, used + '.codegen-interface')]
@@ -248,21 +320,40 @@ def compile_crate(log, name, root, uses):
             return False
     return True
 
-def build_with_compiler(log):
+# Writes SCRATCH/image, of a crate with `main` and those crates that it uses beside the library's.
+def build_with_compiler(log, name, root, crates, settings={}):
     out = os.path.join(scratch, 'rattle')
     os.makedirs(out, exist_ok=True)
     for i, crate in enumerate(library):
         if os.environ.get('FRESH') or not os.path.exists(os.path.join(out, crate + '.object')):
             if not compile_crate(log, crate, root_of_library(crate), library[:i]):
                 return False
-    if not compile_crate(log, 'app', os.path.join(app, 'main.rt'), library):
+    used = list(library)
+    for below, crate in crates.items():
+        if not compile_crate(log, below, crate['root'], used):
+            return False
+        used.append(below)
+    if not compile_crate(log, name, root, used, settings):
         return False
-    objects = [os.path.join(out, crate + '.object') for crate in library + ['app']]
+    objects = [os.path.join(out, crate + '.object') for crate in used + [name]]
     image = os.path.join(scratch, 'image')
     ran = subprocess.run([os.environ['RATTLE'], 'link', '--unproved', '--target', 'aarch64-darwin',
-                          '--library-crates', ','.join(library), '--crate-name', 'app', '--output', image]
+                          '--library-crates', ','.join(library), '--crate-name', name, '--output', image]
                          + objects, stdout=log, stderr=log)
     return ran.returncode == 0
+
+# Without optimization, as Bazel compiles them by default.
+def compile_c(log, files):
+    objects = []
+    for file in sorted(set(files)):
+        objects.append(os.path.join(scratch, 'c%d.o' % len(objects)))
+        subprocess.run(['clang', '-arch', 'arm64', '-mmacosx-version-min=14.4', '-c', os.path.join(rattle, file),
+                        '-o', objects[-1]], stdout=log, stderr=log, check=True)
+    return objects
+
+def link_image(log, program, more=[]):
+    return subprocess.run([os.path.join(rattle, 'bootstrap', 'darwin', 'link-image.sh'), os.path.join(scratch, 'image'),
+                           program] + more, stdout=log, stderr=log).returncode == 0
 
 def build():
     program = os.path.join(scratch, 'program')
@@ -270,12 +361,7 @@ def build():
         os.remove(program)
     if os.environ.get('RATTLE'):
         with open(os.path.join(scratch, 'build.log'), 'w') as log:
-            built = build_with_compiler(log)
-            if built:
-                built = subprocess.run([os.path.join(rattle, 'bootstrap', 'darwin', 'link-image.sh'),
-                                        os.path.join(scratch, 'image'), program],
-                                       stdout=log, stderr=log).returncode == 0
-        return built
+            return build_with_compiler(log, 'app', os.path.join(app, 'main.rt'), {}) and link_image(log, program)
     # Stage 0 goes on from the steps in WORK, which hold the last crate's. With RESUME set, the first
     # build goes on from them, for a crate that hasn't changed since.
     work = os.path.join(scratch, 'work')
@@ -285,10 +371,24 @@ def build():
     with open(os.path.join(scratch, 'build.log'), 'w') as log:
         built = subprocess.run([os.path.join(rattle, 'reference', 'stage0', 'stage0.sh'), '--unproved', 'crates',
                                 'image'], cwd=scratch, env=environment, stdout=log, stderr=log)
-        if built.returncode == 0:
-            built = subprocess.run([os.path.join(rattle, 'bootstrap', 'darwin', 'link-image.sh'), 'image',
-                                    'program'], cwd=scratch, stdout=log, stderr=log)
-    return built.returncode == 0
+        return built.returncode == 0 and link_image(log, program)
+
+# Builds a case as the crate that it is in Bazel, and runs it.
+def run_own_crate(label, package, test):
+    name = re.split('[:/]', label)[-1].removesuffix('.rt')
+    program, crates = os.path.join(scratch, name + '.program'), test.get('crates', {})
+    log_file = os.path.join(scratch, name + '.log')
+    files = [file for it in [test, *crates.values()] for file in it.get('c_files', [])]
+    with open(log_file, 'w') as log:
+        if not build_with_compiler(log, name, os.path.join(rattle, package, root_of(test, package)), crates, test):
+            with open(log_file) as f:
+                return 'refused: ' + (re.findall(r'error: ([^\n]*)', f.read()) or ['see ' + log_file])[0]
+        try:
+            if not link_image(log, program, compile_c(log, files)):
+                return 'not linked: see ' + log_file
+        except subprocess.CalledProcessError:
+            return 'has C that clang refuses: see ' + log_file
+    return run(program, name, package, test)
 
 # Stage 0 refuses some programs, and a program that needs what it refuses can't be built. Those are
 # left out, and the crate is built again.
@@ -297,8 +397,11 @@ left_out = [int(i) for i in os.environ.get('LEAVE_OUT', '').split()]
 for i in left_out:
     outcomes[cases[i][0]] = 'left out, as LEAVE_OUT asks'
 included = [i for i, (label, _, _) in enumerate(cases) if label not in outcomes]
-# A global allocator would be every case's, so a case that has one is built alone, after the others.
-alone = [i for i in included if cases[i][2].get('allocates')] if len(included) > 1 else []
+# A global allocator would be every case's, so a case that has one is built alone, after the others. So is
+# one that needs a crate of its own.
+alone = [i for i in included if cases[i][2].get('allocates') or cases[i][2].get('needs_crate')]
+if len(included) == 1 and not os.environ.get('RATTLE'):
+    alone = []
 included = [i for i in included if i not in alone]
 while included:
     write_main(included)
@@ -332,7 +435,7 @@ program = os.path.join(scratch, 'program')
 # Stage 0 skips what it refuses, so a case could pass without the item that it is about.
 skipped = '' if os.environ.get('RATTLE') or not included else open(os.path.join(scratch, 'work', 'skipped')).read()
 
-def run(i, package, test):
+def run(program, i, package, test):
     folder = tempfile.mkdtemp()
     arguments = test.get('arguments') or [folder]
     variables = dict(os.environ, RATTLE_CASE=str(i), **test.get('variables', {}))
@@ -353,33 +456,31 @@ def run(i, package, test):
         if re.sub(r'\s', '', found) != re.sub(r'\s', '', ''.join(test['expected'])):
             problems.append('printed and returned %r, not %r' % (found, '\n'.join(test['expected'])))
         test = dict(test, status=status)
+    # The guard page below a stack gives SIGBUS on macOS, and SIGSEGV on Linux.
+    if test.get('status') == 128 + 11 and status == 128 + signal.SIGBUS:
+        status = 128 + 11
     if status != test.get('status', 0):
         problems.append('returned %d, not %d' % (status, test.get('status', 0)))
     if test.get('output'):
         with open(os.path.join(rattle, package, test['output']), 'rb') as f:
             wanted = f.read()
         if ran.stdout != wanted:
-            found = os.path.join(scratch, 'case%d.stdout' % i)
+            found = os.path.join(scratch, 'case%s.stdout' % i)
             with open(found, 'wb') as f:
                 f.write(ran.stdout)
             problems.append('printed other output: diff %s %s/%s' % (found, package, test['output']))
     if problems and ran.stderr:
         problems.append('stderr: ' + ran.stderr.decode(errors='replace')[-500:])
-    refused = re.findall(r' app::case%d::(\S+: [^\n]*)' % i, skipped)
+    refused = re.findall(r' app::case%s::(\S+: [^\n]*)' % i, skipped)
     if refused:
         problems.append('stage 0 skipped ' + '; '.join(refused))
     return '; '.join(problems) or None
 
 for i in included:
-    outcomes[cases[i][0]] = run(i, cases[i][1], cases[i][2])
+    outcomes[cases[i][0]] = run(program, i, cases[i][1], cases[i][2])
 
-# This script again, for one case, in a folder of its own that starts with the library's files.
+# This script again, for one case, in a folder of its own.
 def run_alone(label, folder):
-    if os.environ.get('RATTLE') and os.path.isdir(os.path.join(scratch, 'rattle')):
-        os.makedirs(os.path.join(folder, 'rattle'), exist_ok=True)
-        for name in os.listdir(os.path.join(scratch, 'rattle')):
-            if name.split('.')[0] in library:
-                shutil.copy(os.path.join(scratch, 'rattle', name), os.path.join(folder, 'rattle', name))
     ran = subprocess.run([sys.executable, os.path.realpath(__file__), label], env=dict(os.environ, SCRATCH=folder),
                          capture_output=True, text=True)
     for line in ran.stdout.splitlines():
@@ -388,8 +489,12 @@ def run_alone(label, folder):
             return None if found == 'ok' else found
     return 'not built alone: see %s' % folder
 
-for i in alone:
-    outcomes[cases[i][0]] = run_alone(cases[i][0], os.path.join(scratch, 'alone%d' % i))
+# Sharing a crate changes names and places in the source, so a case that fails there gets one of its own.
+for i, (label, package, test) in enumerate(cases):
+    if os.environ.get('RATTLE') and (i in alone or outcomes.get(label)):
+        outcomes[label] = run_own_crate(label, package, test)
+    elif i in alone:
+        outcomes[label] = run_alone(label, os.path.join(scratch, 'alone%d' % i))
 
 failed, passed = 0, 0
 for label in labels:

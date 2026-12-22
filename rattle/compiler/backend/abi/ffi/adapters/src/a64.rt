@@ -1,0 +1,623 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adapters for AArch64 code on macOS, which call C functions. Foreign code can't call Rattle there yet.
+//!
+//! Our side is as `plan.rt` says, with the A64 register of each x86-64 one. C's is Apple's variant of
+//! AAPCS64:
+//!
+//! | Value | C |
+//! | --- | --- |
+//! | A float | `v0` to `v7`, or else the stack |
+//! | Up to four floats of one size, as a struct | As many float registers, or else all on the stack |
+//! | Another value of up to 16 bytes | One or two of `x0` to `x7`, or else all on the stack |
+//! | More | The address of a copy, as a word |
+//! | A result | The same registers, or for more than 16 bytes, memory that `x8` points to |
+//!
+//! On the stack a number takes only its own size, and a struct a multiple of 8 bytes. C's variable
+//! arguments all go on the stack, so a variadic function can't be called with any.
+//!
+//! An adapter saves what it was given below `x29`, in the order of `SAVED_WORDS` and `SAVED_FLOATS`. From
+//! `sp` up, its frame has C's stack arguments, the result, and copies of large arguments.
+
+use crate::classes::Value;
+use crate::plan::{self, aligned};
+use aarch64 as a;
+use assembler::Instruction::{Alu, MovAbs};
+use assembler::Register::{R15, Rax, Rdi, Rdx, Rsi};
+use assembler::RelativeOp::{Call, JumpIf};
+use assembler::Source::Reg;
+use assembler::{AluOp, Assembler, Condition, Register};
+use base::ItemId;
+use foreign::{Crossing, Role};
+use layout::{Concrete, Types, View};
+use limits::MAX_TYPE_BYTES;
+use mir::{Declaration, Ty};
+use object::{Code, Runtime, Symbol, foreign_id};
+
+const X0: u32 = 0;
+const X1: u32 = 1;
+const X2: u32 = 2;
+const X8: u32 = 8;
+const X16: u32 = 16;
+const X17: u32 = 17;
+const X29: u32 = 29;
+const X30: u32 = 30;
+
+/// Our argument registers, `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`.
+const OUR_WORDS: [u32; 6] = [4, 3, 2, 1, 5, 6];
+const OUR_FLOATS: u32 = 8;
+
+/// The registers of a result of up to 56 bytes: `rax`, `rdx`, `rcx`, `rsi`, `rdi`, `r8` and `r9`.
+const WIDE_RESULT: [u32; 7] = [0, 2, 1, 3, 4, 5, 6];
+const MAX_RETURNED: u64 = 56;
+
+/// C's registers of either kind.
+const THEIRS: u32 = 8;
+const MAX_IN_REGISTERS: u64 = 16;
+const MAX_MEMBERS: u64 = 4;
+
+// Distances from `x29`.
+const RESULT_ADDRESS: i64 = -8;
+const SAVED_WORDS: i64 = -16;
+const SAVED_FLOATS: i64 = -64;
+const SAVED_BYTES: u64 = 128;
+const STACK_ARGUMENTS: i64 = 16;
+
+/// How C passes a value.
+#[derive(Clone, Copy)]
+enum Kind {
+    Nothing,
+    /// An integer or an address.
+    Number,
+    /// A struct in one or two words.
+    Words,
+    /// This many floats, each of this size. A float itself is one.
+    Floats(u64, u64),
+    Memory,
+}
+
+#[derive(Clone, Copy)]
+struct Passed {
+    value: Value,
+    kind: Kind,
+}
+
+/// Where the adapter finds a word that it passes on.
+#[derive(Clone, Copy)]
+enum Home {
+    /// This far from `x29`.
+    Saved(i64),
+    /// This far past the address that is this far from `x29`.
+    Behind(i64, u64),
+    /// It is the address this far above `sp`.
+    Copied(u64),
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Word(u32),
+    Float(u32),
+    /// This many bytes into the arguments on the stack.
+    Stack(u64),
+}
+
+#[derive(Clone, Copy)]
+struct Part {
+    home: Home,
+    place: Place,
+    size: u64,
+    is_signed: bool,
+    is_bool: bool,
+}
+
+/// Rattle calls this, and it calls a C function, or else its own first argument.
+#[partial]
+pub fn call(types: &mut Types<'_>, crossing: &Crossing) -> Option<Code> {
+    let callee = match crossing.role() {
+        Role::Import | Role::ShimImport => Some(foreign_id(crossing.symbol()?.as_str())),
+        Role::CallOfPointer => None,
+        Role::Entry | Role::ThreadEnd => return None,
+    };
+    let (parameters, returned) = values(types, crossing)?;
+    let mut plan = Plan::new();
+    for index in 0..parameters.len() {
+        if index == 0 && matches!(crossing.role(), Role::CallOfPointer) {
+            plan.given_words = 1;
+            continue;
+        }
+        plan.add(parameters[index]);
+        if parameters[index].value.starts_slice {
+            plan.add(Passed {
+                value: Value::word(),
+                kind: Kind::Number,
+            });
+        }
+    }
+    write(&plan, returned, callee)
+}
+
+#[partial]
+fn values(types: &mut Types<'_>, crossing: &Crossing) -> Option<(Vec<Passed>, Passed)> {
+    let header = crossing.header().get();
+    let environment = plan::any_instance(types, &header.generics)?;
+
+    let mut parameters = Vec::new();
+    for ty in header.parameters.clone() {
+        let passed = if crossing.is_slice(parameters.len()) {
+            Passed {
+                value: Value {
+                    starts_slice: true,
+                    ..Value::word()
+                },
+                kind: Kind::Number,
+            }
+        } else {
+            passed(types, environment.resolve(ty).ok()?)?
+        };
+        parameters.push(passed);
+    }
+    Some((
+        parameters,
+        passed(types, environment.resolve(header.result).ok()?)?,
+    ))
+}
+
+#[partial]
+fn passed(types: &mut Types<'_>, ty: Concrete) -> Option<Passed> {
+    let value = Value::of(types, ty)?;
+    let kind = if value.size == 0 {
+        Kind::Nothing
+    } else if let Some((count, size)) = floats(types, ty, value.size)? {
+        Kind::Floats(count, size)
+    } else if value.size > MAX_IN_REGISTERS {
+        Kind::Memory
+    } else if is_struct(types, ty)? {
+        Kind::Words
+    } else {
+        Kind::Number
+    };
+    Some(Passed { value, kind })
+}
+
+/// An enum with an integer `repr` is a number.
+#[partial]
+fn is_struct(types: &mut Types<'_>, ty: Concrete) -> Option<bool> {
+    Some(match types.try_view(ty)? {
+        View::Array(..) => true,
+        View::Instance(id) => match types.declaration(id) {
+            Some(Declaration::Type(definition)) => definition.repr.tag.is_none(),
+            _ => true,
+        },
+        _ => false,
+    })
+}
+
+/// How many floats the value consists of, and their size, if they are all alike and at most four.
+#[partial]
+fn floats(types: &mut Types<'_>, whole: Concrete, bytes: u64) -> Option<Option<(u64, u64)>> {
+    if bytes > MAX_MEMBERS * 8 {
+        return Some(None);
+    }
+    let (mut pending, mut found, mut member) = (vec![(0u64, whole)], Vec::new(), 0);
+    while let Some((offset, ty)) = pending.pop() {
+        let size = types.layout(ty).ok()?.size();
+        if size == 0 {
+            continue;
+        }
+        match types.try_view(ty)? {
+            View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)) => {
+                if member != 0 && member != size {
+                    return Some(None);
+                }
+                member = size;
+                if !found.contains(&offset) {
+                    found.push(offset);
+                }
+            }
+            View::MaybeUninit(inner) => pending.push((offset, inner)),
+            View::Array(..) | View::Instance(_) => {
+                let shape = types.try_shape(ty)?;
+                if shape.tag().size() != 0 {
+                    return Some(None);
+                }
+                for variant in 0..shape.variant_count() {
+                    for index in 0..shape.field_count(variant)? {
+                        let (inner, field) = shape.field(variant, index)?;
+                        pending.push((offset.checked_add(inner)?, field));
+                    }
+                }
+            }
+            _ => return Some(None),
+        }
+    }
+
+    let count = found.len() as u64;
+    let is_full = member != 0 && count.saturating_mul(member) == bytes;
+    Some(if is_full && count <= MAX_MEMBERS { Some((count, member)) } else { None })
+}
+
+/// Which parts go where. Each count is of what the arguments so far have taken.
+#[derive(Drop)]
+struct Plan {
+    parts: Vec<Part>,
+    /// Where large arguments are, their sizes, and where their copies go above the first copy.
+    copies: Vec<(i64, u64, u64)>,
+    copied: u64,
+    given_words: u32,
+    given_floats: u32,
+    given_stack: u64,
+    words: u32,
+    floats: u32,
+    stack: u64,
+}
+
+impl Plan {
+    fn new() -> Plan {
+        Plan {
+            parts: Vec::new(),
+            copies: Vec::new(),
+            copied: 0,
+            given_words: 0,
+            given_floats: 0,
+            given_stack: 0,
+            words: 0,
+            floats: 0,
+            stack: 0,
+        }
+    }
+
+    fn add(&mut self, Passed { value, kind }: Passed) {
+        match kind {
+            Kind::Nothing => {}
+            Kind::Number | Kind::Words => {
+                let first = self.next_given();
+                let second = if value.size > 8 { Some(self.next_given()) } else { None };
+                self.add_words(value, matches!(kind, Kind::Words), first, second);
+            }
+            Kind::Floats(1, size) if value.is_float => {
+                let home = self.next_given_float();
+                self.add_floats(&[Home::Saved(home)], size);
+            }
+            Kind::Floats(count, size) => {
+                let first = self.next_given();
+                let second = if value.size > 8 && value.size <= MAX_IN_REGISTERS {
+                    self.next_given()
+                } else {
+                    first
+                };
+                let mut homes = Vec::new();
+                for index in 0..count {
+                    let offset = index.wrapping_mul(size);
+                    homes.push(if value.size > MAX_IN_REGISTERS {
+                        Home::Behind(first, offset)
+                    } else if offset < 8 {
+                        Home::Saved(first.wrapping_add(offset as i64))
+                    } else {
+                        Home::Saved(second.wrapping_add(offset as i64 - 8))
+                    });
+                }
+                self.add_floats(&homes, size);
+            }
+            Kind::Memory => {
+                let from = self.next_given();
+                self.copies.push((from, value.size, self.copied));
+                let place = self.next_word();
+                self.parts.push(Part {
+                    home: Home::Copied(self.copied),
+                    place,
+                    size: 8,
+                    is_signed: false,
+                    is_bool: false,
+                });
+                self.copied = self.copied.saturating_add(aligned(value.size));
+            }
+        }
+    }
+
+    /// One of up to 8 bytes goes in any register, and one of 16 in any two that follow each other. Only
+    /// the general AAPCS64 wants the first of two to be even for a value that is aligned to 16 bytes.
+    fn add_words(&mut self, value: Value, is_struct: bool, first: i64, second: Option<i64>) {
+        let Some(second) = second else {
+            let (size, align) = if is_struct { (8, 8) } else { (value.size, value.size) };
+            let place = if self.words < THEIRS {
+                self.next_word()
+            } else {
+                self.next_stack(size, align)
+            };
+            // All 8 bytes of a struct go on, since its padding may be anything.
+            return self.parts.push(Part {
+                home: Home::Saved(first),
+                place,
+                size,
+                is_signed: value.is_signed,
+                is_bool: value.is_bool,
+            });
+        };
+
+        let start = self.words;
+        let (one, two) = if start.wrapping_add(2) <= THEIRS {
+            self.words = start.wrapping_add(2);
+            (Place::Word(start), Place::Word(start.wrapping_add(1)))
+        } else {
+            self.words = THEIRS;
+            let one = self.next_stack(8, value.align.max(8));
+            (one, self.next_stack(8, 8))
+        };
+        for (home, place) in [(first, one), (second, two)] {
+            self.parts.push(Part {
+                home: Home::Saved(home),
+                place,
+                size: 8,
+                is_signed: false,
+                is_bool: false,
+            });
+        }
+    }
+
+    fn add_floats(&mut self, homes: &[Home], size: u64) {
+        let count = homes.len() as u32;
+        let fits = self.floats.wrapping_add(count) <= THEIRS;
+        for home in homes {
+            let place = if fits {
+                let index = self.floats;
+                self.floats = index.wrapping_add(1);
+                Place::Float(index)
+            } else {
+                self.next_stack(size, size)
+            };
+            self.parts.push(Part {
+                home: *home,
+                place,
+                size,
+                is_signed: false,
+                is_bool: false,
+            });
+        }
+        if !fits {
+            self.floats = THEIRS;
+        }
+    }
+
+    fn next_word(&mut self) -> Place {
+        let index = self.words;
+        if index >= THEIRS {
+            return self.next_stack(8, 8);
+        }
+        self.words = index.wrapping_add(1);
+        Place::Word(index)
+    }
+
+    fn next_stack(&mut self, size: u64, align: u64) -> Place {
+        let start = self.stack.saturating_add(align.wrapping_sub(1)) & !align.wrapping_sub(1);
+        self.stack = start.saturating_add(size);
+        Place::Stack(start)
+    }
+
+    /// Our next word, by its distance from `x29`.
+    fn next_given(&mut self) -> i64 {
+        let index = self.given_words;
+        if index < OUR_WORDS.len() as u32 {
+            self.given_words = index.wrapping_add(1);
+            return saved_word(index);
+        }
+        let start = self.given_stack;
+        self.given_stack = start.saturating_add(8);
+        STACK_ARGUMENTS.saturating_add(start as i64)
+    }
+
+    fn next_given_float(&mut self) -> i64 {
+        let index = self.given_floats;
+        if index >= OUR_FLOATS {
+            return self.next_given();
+        }
+        self.given_floats = index.wrapping_add(1);
+        saved_float(index)
+    }
+}
+
+fn saved_word(index: u32) -> i64 {
+    SAVED_WORDS - 8 * index as i64
+}
+
+fn saved_float(index: u32) -> i64 {
+    SAVED_FLOATS - 8 * index as i64
+}
+
+/// `None` if the frame is too large.
+fn write(plan: &Plan, returned: Passed, callee: Option<ItemId>) -> Option<Code> {
+    let mut asm = Assembler::new();
+    let result = aligned(plan.stack);
+    let copies = result.saturating_add(if keeps_result(returned) { aligned(returned.value.size) } else { 0 });
+    let size = copies.saturating_add(plan.copied).saturating_add(SAVED_BYTES);
+    if size > MAX_TYPE_BYTES || plan.given_stack > MAX_TYPE_BYTES {
+        return None;
+    }
+
+    asm.emit_a64(a::stp_before(X29, X30, a::SP, (-16i32).cast_unsigned()));
+    asm.emit_a64(a::add_number(X29, a::SP, 0, false));
+    save(&mut asm, plan);
+    open(&mut asm, size);
+
+    // A copy takes argument registers, so these come before any is filled.
+    for &(from, size, at) in &plan.copies {
+        point(&mut asm, X17, X29, from);
+        asm.emit_a64(a::load_scaled(3, register(Rsi), X17, 0));
+        point(&mut asm, register(Rdi), a::SP, copies.wrapping_add(at) as i64);
+        copy(&mut asm, size);
+    }
+    for part in &plan.parts {
+        if let Place::Stack(offset) = part.place {
+            load(&mut asm, X16, *part, copies);
+            point(&mut asm, X17, a::SP, offset as i64);
+            asm.emit_a64(a::store_scaled(log(part.size), X16, X17, 0));
+        }
+    }
+    for part in &plan.parts {
+        match part.place {
+            Place::Word(index) => load(&mut asm, index, *part, copies),
+            Place::Float(index) => {
+                load(&mut asm, X16, *part, copies);
+                asm.emit_a64(a::fmov_to_d(index, X16));
+            }
+            Place::Stack(_) => {}
+        }
+    }
+    if let Kind::Memory = returned.kind {
+        point(&mut asm, X8, a::SP, result as i64);
+    }
+
+    match callee {
+        Some(id) => asm.refer(Call, Symbol::Function(id)),
+        None => {
+            asm.emit_a64(a::load_unscaled(3, X16, X29, (saved_word(0) as i32).cast_unsigned()));
+            asm.emit_a64(a::blr(X16));
+        }
+    }
+
+    give_result(&mut asm, returned, result);
+    asm.emit_a64(a::add_number(a::SP, X29, 0, false));
+    asm.emit_a64(a::ldp_after(X29, X30, a::SP, 16));
+    asm.emit_a64(a::RET);
+    asm.finish().ok()
+}
+
+/// Whether the frame has room for the result.
+fn keeps_result(returned: Passed) -> bool {
+    match returned.kind {
+        Kind::Memory => true,
+        Kind::Floats(..) => !returned.value.is_float,
+        Kind::Nothing | Kind::Number | Kind::Words => false,
+    }
+}
+
+fn save(asm: &mut Assembler, plan: &Plan) {
+    asm.emit_a64(a::store_unscaled(3, X8, X29, (RESULT_ADDRESS as i32).cast_unsigned()));
+    for index in 0..plan.given_words {
+        let place = (saved_word(index) as i32).cast_unsigned();
+        asm.emit_a64(a::store_unscaled(3, OUR_WORDS[index as usize], X29, place));
+    }
+    for index in 0..plan.given_floats {
+        let place = (saved_float(index) as i32).cast_unsigned();
+        asm.emit_a64(a::fmov_from_d(X16, index));
+        asm.emit_a64(a::store_unscaled(3, X16, X29, place));
+    }
+}
+
+/// Checks that the frame fits on the stack.
+fn open(asm: &mut Assembler, size: u64) {
+    asm.emit(MovAbs(Rax, size));
+    asm.emit_a64(a::add_number(X1, a::SP, 0, false));
+    asm.emit_a64(a::sub(X0, X1, X0));
+    // This is signed, so it also catches a frame that would start below address 0.
+    asm.emit(Alu(AluOp::Cmp, Rax, Reg(R15)));
+    asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+    asm.emit_a64(a::add_number(a::SP, X0, 0, false));
+}
+
+/// Our side may leave anything above a narrow number, and C expects it to be extended.
+fn load(asm: &mut Assembler, to: u32, part: Part, copies: u64) {
+    match part.home {
+        Home::Copied(offset) => return point(asm, to, a::SP, copies.wrapping_add(offset) as i64),
+        Home::Saved(offset) => point(asm, X17, X29, offset),
+        Home::Behind(address, offset) => {
+            point(asm, X17, X29, address);
+            asm.emit_a64(a::load_scaled(3, X17, X17, 0));
+            point(asm, X17, X17, offset as i64);
+        }
+    }
+    asm.emit_a64(a::load_scaled(log(part.size), to, X17, 0));
+    extend(asm, to, part.size, part.is_signed, part.is_bool);
+}
+
+/// The bits above the number are zero, or for what C gives back, anything.
+fn extend(asm: &mut Assembler, register: u32, size: u64, is_signed: bool, is_bool: bool) {
+    let top = if is_bool { 0 } else { (8 * size).wrapping_sub(1) as u32 };
+    if size < 8 {
+        asm.emit_a64(if is_signed {
+            a::sbfm(register, register, 0, top)
+        } else {
+            a::ubfm(register, register, 0, top)
+        });
+    }
+}
+
+fn give_result(asm: &mut Assembler, Passed { value, kind }: Passed, result: u64) {
+    match kind {
+        // A float is in `v0` on both sides.
+        Kind::Nothing => return,
+        Kind::Floats(..) if value.is_float => return,
+        Kind::Number | Kind::Words => {
+            // The second word is in `x1`, and we have it in `rdx`.
+            asm.emit_a64(a::mov(X2, X1));
+            if let Kind::Number = kind {
+                extend(asm, X0, value.size, value.is_signed, value.is_bool);
+            }
+            return;
+        }
+        Kind::Floats(count, size) => {
+            for index in 0..count {
+                asm.emit_a64(a::fmov_from_d(X16, index as u32));
+                point(asm, X17, a::SP, result.wrapping_add(index.wrapping_mul(size)) as i64);
+                asm.emit_a64(a::store_scaled(log(size), X16, X17, 0));
+            }
+        }
+        Kind::Memory => {}
+    }
+
+    if value.size <= MAX_RETURNED {
+        point(asm, X17, a::SP, result as i64);
+        for index in 0..WIDE_RESULT.len() {
+            if (index as u64) * 8 < value.size {
+                asm.emit_a64(a::load_scaled(3, WIDE_RESULT[index], X17, index as u32));
+            }
+        }
+        return;
+    }
+    let address = (RESULT_ADDRESS as i32).cast_unsigned();
+    point(asm, register(Rsi), a::SP, result as i64);
+    asm.emit_a64(a::load_unscaled(3, register(Rdi), X29, address));
+    copy(asm, value.size);
+    asm.emit_a64(a::load_unscaled(3, X0, X29, address));
+}
+
+/// From `rsi` to `rdi`.
+fn copy(asm: &mut Assembler, size: u64) {
+    asm.emit(MovAbs(Rdx, size));
+    asm.refer(Call, Symbol::Runtime(Runtime::Copy));
+}
+
+/// `to` becomes the address this far from `base`, which may be `sp`. This may change `x17`, and `to` too.
+fn point(asm: &mut Assembler, to: u32, base: u32, offset: i64) {
+    let distance = offset.unsigned_abs();
+    if distance < 4096 {
+        return asm.emit_a64(if offset < 0 {
+            a::sub_number(to, base, distance as u32, false)
+        } else {
+            a::add_number(to, base, distance as u32, false)
+        });
+    }
+    // `x17` is never the base of so large a distance.
+    asm.emit_a64(a::movz(X17, (distance & 0xffff) as u32, 0));
+    asm.emit_a64(a::movk(X17, (distance >> 16 & 0xffff) as u32, 1));
+    asm.emit_a64(a::movk(X17, (distance >> 32 & 0xffff) as u32, 2));
+    asm.emit_a64(if offset < 0 {
+        a::sub_extended(to, base, X17)
+    } else {
+        a::add_extended(to, base, X17)
+    });
+}
+
+/// The width of an access of 1, 2, 4 or 8 bytes.
+fn log(size: u64) -> u32 {
+    match size {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => 3,
+    }
+}
+
+fn register(name: Register) -> u32 {
+    assembler::a64::reg(name)
+}

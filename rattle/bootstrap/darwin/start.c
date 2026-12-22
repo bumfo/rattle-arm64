@@ -13,6 +13,8 @@
 #include <errno.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <sched.h>
@@ -28,8 +30,9 @@
 #ifdef LINUX_CALLS
 long rattle_system_call(long number, long a, long b, long c, long d, long e, long f);
 #else
-// link-image.sh writes this list, of the addresses of the functions that the image names.
+// link-image.sh writes these lists, of the addresses of the functions that the image names.
 extern void *const rattle_imports[], *const rattle_imports_end[];
+extern void *const rattle_foreign[], *const rattle_foreign_end[];
 #endif
 
 // The image's first page. Each field is an offset from the image's first byte, but the first two.
@@ -49,6 +52,8 @@ struct descriptor {
     // Version 1 lacks these.
     uint64_t names;
     uint64_t imports;
+    uint64_t foreign_names;
+    uint64_t foreign;
 };
 
 #ifdef LINUX_CALLS
@@ -60,8 +65,9 @@ struct descriptor {
 static uint8_t *image;
 static const struct descriptor *about;
 
-// Rattle code checks its stack against a limit, and the runtime's routines may go this far below it.
-static const uint64_t reserve = 64 * 1024;
+// Rattle code checks its stack against a limit, and the runtime's routines and the C functions that the
+// program calls may go this far below it.
+static const uint64_t reserve = 128 * 1024;
 
 // The main thread's stack, which nothing commits until it is used.
 static const uint64_t main_stack_bytes = 4ull << 30;
@@ -93,7 +99,17 @@ static int new_stack(uint64_t bytes, uint64_t *top, uint64_t *limit) {
 // ---- What the image's routines call. Each slot of `Settings` holds one, in this order.
 
 // The routines of the Linux runtime do the same with mmap, munmap and mremap; their results are the same.
+// The heap needs segments of 2 MiB aligned to that, and counts on Linux to give the next one beside the
+// last. macOS wouldn't, so a mapping that large is aligned here.
 static void *map_pages(uint64_t size) {
+    const uint64_t segment = 2 << 20, page = (uint64_t)getpagesize();
+    if (size > segment - page) {
+        mach_vm_address_t start = 0;
+        kern_return_t refused = size > UINT64_MAX - page ? KERN_NO_SPACE
+                : mach_vm_map(mach_task_self(), &start, (size + page - 1) / page * page, segment - 1, VM_FLAGS_ANYWHERE,
+                        MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_DEFAULT);
+        return refused ? NULL : (void *)start;
+    }
     void *it = mmap(NULL, size ? size : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return it == MAP_FAILED ? NULL : it;
 }
@@ -145,9 +161,21 @@ struct thread {
 
 typedef void trampoline_fn(uint64_t top, uint64_t limit, uint64_t pointer, void *entry, void *argument);
 
+static int reports_crashes;
+
+// A fault may be that the stack is full, so its report needs another.
+static void take_crash_stack(uint8_t *room, size_t size) {
+    stack_t alternate = { .ss_sp = room, .ss_size = size, .ss_flags = 0 };
+    sigaltstack(&alternate, NULL);
+}
+
 static void *run_thread(void *it) {
     struct thread thread = *(struct thread *)it;
     free(it);
+    uint8_t *room = reports_crashes ? malloc(64 * 1024) : NULL;
+    if (room) {
+        take_crash_stack(room, 64 * 1024);
+    }
     ((trampoline_fn *)thread.trampoline)(thread.top, thread.limit, thread.pointer, thread.entry, thread.argument);
     return NULL;
 }
@@ -276,8 +304,8 @@ static void report_crash(int number, siginfo_t *info, void *context) {
 
 static void catch_crashes(void) {
     static uint8_t room[64 * 1024];
-    stack_t alternate = { .ss_sp = room, .ss_size = sizeof room, .ss_flags = 0 };
-    sigaltstack(&alternate, NULL);
+    take_crash_stack(room, sizeof room);
+    reports_crashes = 1;
     struct sigaction action;
     memset(&action, 0, sizeof action);
     action.sa_sigaction = report_crash;
@@ -290,7 +318,9 @@ static void catch_crashes(void) {
 
 typedef long start_fn(uint64_t top, uint64_t limit);
 
-int main(int count, char **arguments, char **variables) {
+extern char **environ;
+
+int main(int count, char **arguments) {
     unsigned long size = 0;
     image = getsectiondata(&_mh_execute_header, "__RATTLE0", "__image", &size);
     if (image == NULL || size < sizeof(struct descriptor)) {
@@ -311,10 +341,8 @@ int main(int count, char **arguments, char **variables) {
 #ifdef LINUX_CALLS
     settings[0] = (uint64_t)rattle_system_call;
 #else
-    uint64_t *imports = (uint64_t *)(image + about->imports);
-    for (void *const *it = rattle_imports; it != rattle_imports_end; it++) {
-        *imports++ = (uint64_t)*it;
-    }
+    memcpy(image + about->imports, rattle_imports, (uint8_t *)rattle_imports_end - (uint8_t *)rattle_imports);
+    memcpy(image + about->foreign, rattle_foreign, (uint8_t *)rattle_foreign_end - (uint8_t *)rattle_foreign);
 #endif
     settings[1] = (uint64_t)map_pages;
     settings[2] = (uint64_t)unmap_pages;
@@ -324,7 +352,9 @@ int main(int count, char **arguments, char **variables) {
     settings[6] = (uint64_t)wake;
     settings[7] = (uint64_t)report;
 
-    record_inputs(count, arguments, variables);
+    // Constructors in C may have changed the environment.
+    static char *none[] = { NULL };
+    record_inputs(count, arguments, environ ? environ : none);
     signal(SIGPIPE, SIG_IGN);
     if (getenv("RATTLE_CRASH_REPORT")) {
         catch_crashes();
