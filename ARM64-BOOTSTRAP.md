@@ -292,6 +292,11 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - With that compiler and stage 4's library: of the 1,038 program tests, 921 pass, none fails and 117 are passed over, as in M4. The 20 programs that `programs.py` takes by default pass, but for one that is passed over. 2,000 random signatures of foreign calls pass, and all 153 encodings are right. `build-program.sh` builds a program with a `HashMap`, which runs.
 - So the goal at the top is reached. No theorem covers this compiler or what it writes.
 
+**After the repair of the x86-64 proofs, 2026-12-23** (see [the follow-up](#follow-up-the-x86-64-proofs)):
+
+- The repair changed the source of the Mac's compiler too, so all of M5 ran again. `./bootstrap-darwin.sh` took 76 minutes, with proof runs and tests beside it, from the repaired source (`3aff563b7`; the commits after it change only this document and `cli/specs/Allows.antt`, which no build on a Mac reads). Stages 3 and 4 are equal. The compiler is 110,087,752 bytes, with the SHA-256 `68519cfe9df6d6730c815bc4839627041b25b14139fdd248d88173654669d59e`.
+- With that compiler and stage 4's library, all the tests of M5 give the same results as before: 921 program tests pass, none fails and 117 are passed over; the default programs pass, but for one that is passed over; 2,000 random signatures of foreign calls and all 153 encodings are right; and `build-program.sh` builds a program that runs.
+
 ## Cost estimate (Claude Opus 5.5)
 
 ### Prices
