@@ -284,7 +284,13 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - `rattle build --unproved --baseline --target aarch64-darwin` compiles the library and a program from source in 8 seconds.
 - `programs.py` builds a test as a crate of its own when it calls C, uses crates beside the library's, or fails in the shared crate. Of 1,038 program tests, 921 pass and none fails. It passes over 117: 49 that set a stack size, a table size or limits, 20 that need a network, a signal, a processor feature or O3, 12 that use sockets, signals or `std::os::linux`, 10 with x86-64 assembly, 9 that expect Linux's numbers, functions or file names, 8 with a function for C to call, 4 that link with Rust crates, 4 that Bazel runs only by name, and 1 whose input Bazel makes.
 - `start.c` maps large blocks at multiples of 2 MiB, which the heap's segments need. Before, the heap asked several times for each.
-- The native compiler of `c7f72e505` crashed once in many thousands of runs, as it ran on 11 threads: a function found its table marked as ready and a slot of it still empty. The table routines had no barriers (D5). They have them now; the compiler still builds itself to the same bytes, in the same time, and the test programs and foreign calls pass. The crash itself could not be repeated: `bootstrap/darwin/tests/races.rt`, which has threads meet in half-filled tables, passes with the old compiler too. So the cause is known from the crash report and the code, not from a test that failed before and passes now.
+- The native compiler of `c7f72e505` crashed twice, with SIGSEGV at the same address, in about 560 steps of a proof run: a function found its table marked as ready and a slot of it still empty. The table routines had no barriers (D5). They have them now; the compiler still builds itself to the same bytes, in the same time, and the test programs and foreign calls pass. The crash itself could not be repeated: `bootstrap/darwin/tests/races.rt`, which has threads meet in half-filled tables, passes with the old compiler too. So the cause is known from the crash reports and the code, not from a test that failed before and passes now, and the crash may not be gone. The evidence is that compilers with the barriers have run about 2,850 such steps without a crash. If the barriers had changed nothing, both crashes would fall in the first 560 of those 3,400 steps with a chance of about 3%.
+
+**M5, 2026-12-22:**
+
+- `./bootstrap-darwin.sh` at `a696eabf3` ran from start to finish on the M5 Max in 90 minutes, with proof runs and tests beside it for most of that time. Its stages 1 to 4 were built from nothing; Cargo had built AnTT in an earlier run and found nothing to rebuild. Stages 3 and 4 are equal. The compiler, `build/rattle`, is 110,071,240 bytes, with the SHA-256 `6c67b42d538726150ca7666c5df7e62b70b9589556bcbf0c4ae77e58f25ed28d`.
+- With that compiler and stage 4's library: of the 1,038 program tests, 921 pass, none fails and 117 are passed over, as in M4. The 20 programs that `programs.py` takes by default pass, but for one that is passed over. 2,000 random signatures of foreign calls pass, and all 153 encodings are right. `build-program.sh` builds a program with a `HashMap`, which runs.
+- So the goal at the top is reached. No theorem covers this compiler or what it writes.
 
 ## Cost estimate (Claude Opus 5.5)
 
@@ -341,16 +347,34 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 1. **AnTT's speed and memory on macOS.** Stage 1 is the longest step. It may run slower without the Linux-only kernel or without huge pages, and the cache has to work (D10).
 2. **x86 assumptions outside the backend.** For example: layout corner cases, stack probing, `bootstrap/skipped` and `bootstrap/uncompiled` lists made for x86, and the 16 KiB pages.
 3. **Debugging without proofs.** Upstream's backends are proved; the ported ones are not. A miscompile shows up as a crash deep in a multi-hour build. The harness's differential tests (D9) and running stage 2 on small crates before a full self-build are the defenses.
-4. **Plain accesses and ordering (D5).** If MIR's semantics give meaning to some races on plain accesses, those accesses need barriers on A64. One such place was found in M4, in the table routines, and tests hardly show such faults.
+4. **Plain accesses and ordering (D5).** If MIR's semantics give meaning to some races on plain accesses, those accesses need barriers on A64. One such place was found in M4, in the table routines, and tests hardly show such faults. If the compiler, or a program with threads that it built, crashes at random, save macOS's report from `~/Library/Logs/DiagnosticReports` before running it again: it may not happen a second time.
 5. **Reproducible linking.** The fixpoint needs `ld`'s output (UUID, signature, load-command order) to depend only on its inputs.
 6. **Rosetta.** Rattle-built x86-64 compilers crash under it (see Progress), so the harness runs them under QEMU, which is slower. Rosetta's future after macOS 27 affects only the harness.
 7. **The estimate itself.** It is based on line counts and on how many turns porting work of this kind usually takes, not on measured progress. After M1 the estimate should be redone from real numbers.
 
 ## Follow-up: the x86-64 proofs
 
-The fork has not run Rattle's proofs, but for the theorem of `library/core`, which the port didn't change (M4). Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them would notice. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
+The port breaks some of Rattle's proofs. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
 
-What is likely to fail, from reading the source:
+Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
+
+| Source | Crates proved | What failed |
+|---|---|---|
+| Upstream's `3237c14`, unchanged | 299 of 299 | Nothing, in 997 steps and 37 minutes |
+| The fork's `a696eabf3` | 166 of 299 | The contracts of `backend/aarch64`, whose `BUILD.bazel` lacked `const_eval`. 306 steps wait for them |
+| The same with `const_eval` | Contracts only: 187 of 299 | The contracts of `backend/x86/assembler`: `Enter` takes 16 bytes on x86-64, and `lemmas/Lengths.antt` shows that no instruction takes more than 15. 112 steps wait for them |
+
+These two hide the rest at `dev`. To see it, a trial version, which isn't pushed, has the five new instructions in a type of their own, upstream's files for the x86-64 ones, and an `is_chosen` that always says no. There all 299 crates have contracts and 289 are proved. The theorems of 10 crates fail, with 98 errors: `backend/codegen/baseline` (8), `backend/codegen` (1), `backend/link` (13), `backend/object` (10), `backend/x86/assembler` (31), `backend/abi/tables` (1), `backend/abi/ffi/adapters` (13), `backend/runtime` (17), `syntax/expand` (1) and `cli` (3). Those are the 10 crates of upstream's that the port changed; every crate that it left alone is proved.
+
+What repairs them, as far as the trial went (local branch `x86-proofs`):
+
+- 31 of the errors came from the crate `backend/aarch64` alone, which didn't say that its functions end, don't panic and do no IO. `#![total]`, a `specs/Allows.antt` and a `proofs/Lib.antt` say so, and its theorem holds. That repairs `syntax/expand` and `backend/codegen` too, and leaves 67 errors in 8 crates.
+- A function that only AArch64 code needs can have `requires { ⊥ }`, a condition that never holds. Its body then needs no proof, and the prover checks at each call that it can't be reached, which follows from `is_chosen`'s `ensures { result ≡ false }`. With that on 20 functions, `backend/runtime` went from 10 errors to none, with no proof written by hand.
+- Left are 57 errors in 7 crates. About 24 are in functions that only AArch64 code needs. The others are in functions with contracts that branch on the target, or in the six AArch64 cases of `object::Field`, which its specs don't have. Those branches are probably best moved to an early return, so that upstream's proofs find the names that they expect. That is not tried yet.
+
+The Mac's build then needs its own version of `is_chosen`, without that contract, and the whole bootstrap and its tests have to run again.
+
+What was expected to fail, from reading the source:
 
 - `compiler/backend/x86/assembler` has five more instructions (`LoadAcquire`, `StoreRelease`, `Fence`, `Enter`, `Leave`). `specs/Encoding.antt` and `specs/Instructions.antt` have them, but `specs/Machine.antt` doesn't say what they do: its last case takes an instruction that it doesn't list for one that changes nothing. So the proof that an instruction's bytes do what the instruction says can't hold for at least four of them (a fence changes no register or memory).
 - Functions with contracts branch on the target (`aarch64::is_chosen()`, or `is_a64()` of an assembler), in `x86/assembler/src/assembler.rt`, `codegen/baseline`, `codegen/src/output.rt`, `object/src/relocation.rt`, `link` and `runtime`. The contracts describe x86-64 code and know nothing of the choice, so the AArch64 branch breaks them.
