@@ -85,10 +85,11 @@ def crates_below(package, deps, found=None):
         if at == 'library/' + name and name in library or name in found:
             continue
         crate = rules_of(at)[1].get(name) if os.path.exists(os.path.join(rattle, at, 'BUILD.bazel')) else None
-        roots = [file for file in [(crate or {}).get('root'), 'src/lib.rt', 'src/lib.rs'] if file]
+        if not crate:
+            raise Unbuilt(dep)
+        roots = [file for file in [crate.get('root'), 'src/lib.rt', 'src/lib.rs'] if file]
         roots = [file for file in roots if os.path.exists(os.path.join(rattle, at, file))]
-        settings = {'rust_deps', 'crate_env', 'crate_edition', 'crate_features', 'debug_assertions'} & set(crate or {})
-        if not roots or settings or crate.get('cc_deps') and 'c_files' not in crate:
+        if not roots or 'rust_deps' in crate or crate.get('cc_deps') and 'c_files' not in crate:
             raise Unbuilt(dep)
         folder = os.path.dirname(os.path.join(rattle, at, roots[0]))
         for where, _, files in os.walk(folder):
@@ -96,7 +97,7 @@ def crates_below(package, deps, found=None):
                 if re.search(r'\.r[st]$', file) and re.search(r'\basm fn\b|\basm!', open(os.path.join(where, file)).read()):
                     raise Unbuilt(dep + ', which has x86-64 assembly')
         crates_below(at, crate.get('deps', []), found)
-        found[name] = {'root': os.path.join(rattle, at, roots[0]), 'c_files': crate.get('c_files', [])}
+        found[name] = dict(crate, root=os.path.join(rattle, at, roots[0]))
     return found
 
 # The file of a test's root module. With no `root`, it is src/main.rs or src/main.rt, as in
@@ -330,7 +331,7 @@ def build_with_compiler(log, name, root, crates, settings={}):
                 return False
     used = list(library)
     for below, crate in crates.items():
-        if not compile_crate(log, below, crate['root'], used):
+        if not compile_crate(log, below, crate['root'], used, crate):
             return False
         used.append(below)
     if not compile_crate(log, name, root, used, settings):

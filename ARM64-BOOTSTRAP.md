@@ -272,6 +272,16 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - `bootstrap/darwin/tests/m3s.rt` checks what differs from Linux: the fields of `struct stat` and `struct dirent`, folders of 3,000 files, links, times, flags, error numbers and their texts, offsets, pipes, clocks and limits of paths. It passes.
 - `programs.py` now has 989 program tests to take, since it covers the packages of `library/std/tests` too: 751 pass and 2 fail, neither because of macOS (one prints its crate's name, one needs a macro at its crate's root; both share a crate with other tests here). It passes over 236: 217 as before, 12 that use sockets, signals or `std::os::linux`, and 7 that expect Linux's numbers or a file name that APFS refuses, for which `m3s.rt` has macOS's version.
 - The compiler that uses this `std` builds itself, and two consecutive builds are the same in every byte. A build of all 77 crates takes 51 seconds when each crate waits only for the crates that it uses.
+- `./bootstrap-darwin.sh` at `d298b6cec`, from scratch, took 55 minutes with other builds running beside it. AnTT's reference front end accepts the changed compiler, and stages 3 and 4 are equal.
+
+**M4, 2026-12-22:**
+
+- Rattle code calls C functions (D4). `bootstrap/darwin/tests/foreign-calls.py` writes random signatures of numbers, floats and structs as C functions and as Rattle imports, and each side checks every value that it gets, against clang at `-O2`. 12,000 signatures pass, a third of them called through pointers. The test found two mistakes in the adapters: Apple's ABI doesn't start 16-byte integers at an even register, and a struct on the stack is aligned to at least 8 bytes.
+- The native compiler builds the whole compiler, 210 crates with the prover, in 64 seconds on the M5 Max when each crate waits only for the crates that it uses, and links it with AnTT in 5. The program is 110 MB. Two consecutive builds are the same in every byte.
+- The prover works natively. The compiler checked the logic's libraries in 3 seconds, the contracts of `library/core` in 49, and its theorem, for x86-64 Linux, in 3 minutes, with 6 threads.
+- `rattle build --unproved --baseline --target aarch64-darwin` compiles the library and a program from source in 8 seconds.
+- `programs.py` builds a test as a crate of its own when it calls C, uses crates beside the library's, or fails in the shared crate. Of 1,038 program tests, 921 pass and none fails. It passes over 117: 49 that set a stack size, a table size or limits, 20 that need a network, a signal, a processor feature or O3, 12 that use sockets, signals or `std::os::linux`, 10 with x86-64 assembly, 9 that expect Linux's numbers, functions or file names, 8 with a function for C to call, 4 that link with Rust crates, 4 that Bazel runs only by name, and 1 whose input Bazel makes.
+- `start.c` maps large blocks at multiples of 2 MiB, which the heap's segments need. Before, the heap asked several times for each.
 
 ## Cost estimate (Claude Opus 5.5)
 
@@ -335,7 +345,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 ## Follow-up: the x86-64 proofs
 
-The fork has not run any of Rattle's proofs. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them would notice. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
+The fork has not run Rattle's proofs, but for the theorem of `library/core`, which the port didn't change (M4). Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them would notice. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
 
 What is likely to fail, from reading the source:
 
@@ -350,7 +360,9 @@ Steps:
 3. Repair it. Contracts that hold only when AArch64 is not chosen have to say so, and the proved entry points have to show that it isn't. The new instructions need their meaning in `Machine.antt`, or a type of their own that the proved code never makes.
 4. Run step 1's commands again on `dev`, and record the result here.
 
-This needs a machine with x86-64 Linux, AVX2 and that much memory. The harness VM (D9) is no substitute: programs that Rattle built crash there under Rosetta, and QEMU is several times slower.
+Bazel's rules, and the tests that run x86-64 programs, need a machine with x86-64 Linux, AVX2 and that much memory. The harness VM (D9) is no substitute: programs that Rattle built crash there under Rosetta, and QEMU is several times slower.
+
+Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 and 2 can start there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork is called verified, step 4 should run on x86-64 Linux as upstream does it.
 
 ## Later phases
 
