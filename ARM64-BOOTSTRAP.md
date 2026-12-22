@@ -364,7 +364,15 @@ Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next sect
 | The fork's `a696eabf3` | 166 of 299 | The contracts of `backend/aarch64`, whose `BUILD.bazel` lacked `const_eval`. 306 steps wait for them |
 | The same with `const_eval` | Contracts only: 187 of 299 | The contracts of `backend/x86/assembler`: `Enter` takes 16 bytes on x86-64, and `lemmas/Lengths.antt` shows that no instruction takes more than 15. 112 steps wait for them |
 
-So the full list of what fails at `dev` isn't known: these two hide the rest.
+These two hide the rest at `dev`. To see it, a trial version, which isn't pushed, has the five new instructions in a type of their own, upstream's files for the x86-64 ones, and an `is_chosen` that always says no. There all 299 crates have contracts and 289 are proved. The theorems of 10 crates fail, with 98 errors: `backend/codegen/baseline` (8), `backend/codegen` (1), `backend/link` (13), `backend/object` (10), `backend/x86/assembler` (31), `backend/abi/tables` (1), `backend/abi/ffi/adapters` (13), `backend/runtime` (17), `syntax/expand` (1) and `cli` (3). Those are the 10 crates of upstream's that the port changed; every crate that it left alone is proved.
+
+What repairs them, as far as the trial went (local branch `x86-proofs`):
+
+- 31 of the errors came from the crate `backend/aarch64` alone, which didn't say that its functions end, don't panic and do no IO. `#![total]`, a `specs/Allows.antt` and a `proofs/Lib.antt` say so, and its theorem holds. That repairs `syntax/expand` and `backend/codegen` too, and leaves 67 errors in 8 crates.
+- A function that only AArch64 code needs can have `requires { ⊥ }`, a condition that never holds. Its body then needs no proof, and the prover checks at each call that it can't be reached, which follows from `is_chosen`'s `ensures { result ≡ false }`. With that on 20 functions, `backend/runtime` went from 10 errors to none, with no proof written by hand.
+- Left are 57 errors in 7 crates. About 24 are in functions that only AArch64 code needs. The others are in functions with contracts that branch on the target, or in the six AArch64 cases of `object::Field`, which its specs don't have. Those branches are probably best moved to an early return, so that upstream's proofs find the names that they expect. That is not tried yet.
+
+The Mac's build then needs its own version of `is_chosen`, without that contract, and the whole bootstrap and its tests have to run again.
 
 What was expected to fail, from reading the source:
 
