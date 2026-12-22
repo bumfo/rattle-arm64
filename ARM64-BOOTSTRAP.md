@@ -141,6 +141,8 @@ The baseline generator keeps its x86-64 instruction set, and each instruction ha
 
 x86-64 code gets ordering for free from TSO. On A64, every atomic load becomes `LDAR`, every atomic store with release ordering `STLR`, and every read-modify-write (and a sequentially consistent store) an LSE instruction with acquire and release (`CASAL`, `SWPAL`, `LDADDAL`). Fences become `DMB ISH`. The baseline asks for these with three instructions that it writes only for AArch64 code: `LoadAcquire`, `StoreRelease` and `Fence`. Plain loads and stores stay plain. This gives atomics at least the ordering they had on x86-64. It assumes MIR gives data races on plain accesses no meaning. That assumption has to be checked against `logic/semantics` before relying on it. Apple's hardware TSO mode is available only to Rosetta, so it is not an option.
 
+The tables that generic code builds at run time (`compiler/backend/abi/tables`) are not MIR's memory, and their threads do share it with plain loads and stores: upstream's proof counts on x86-64's order. So in A64 code `Assembler::keep_order` puts a barrier after each load (`DMB ISHLD`), before each store (`DMB ISHST`) and around each atomic instruction (`DMB ISH`) of the routines that build tables, and a function's entry reads the word that says that its table is ready with `LDAR`. M4's first compilers lacked this (see Progress).
+
 ### D6. Pages and memory
 
 Pages are 16 KiB. `runtime`, `heap` and `std` have 44 matches for `4096`, `0x1000` or a page-size name, and each one is audited. Guard pages, `map_pages` and `remap_pages` round to 16 KiB. Stage 1 compiled code and the allocator must not assume 4 KiB alignment.
@@ -171,7 +173,7 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/runtime/src/foreign.rt`: the list of the C functions that a program imports, and a stub for each that goes on to the address that `start.c` filled in.
 - `compiler/cli`: `--target aarch64-darwin` (D1). `src/macos.rt` links a program that calls foreign code.
 - `cfg` answers for the chosen target: `target_arch = "aarch64"`, `target_os = "macos"`, `target_vendor = "apple"`. So each step of a crate has to be given the same `--target`.
-- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. The changes to shared code may also have broken upstream's x86-64 proofs, which nobody has run on the fork (see [the follow-up](#follow-up-the-x86-64-proofs)). The assembler's contracts describe x86-64 code. Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
+- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. The changes to shared code may also have broken upstream's x86-64 proofs, of which only `library/core`'s theorem has been checked on the fork (see [the follow-up](#follow-up-the-x86-64-proofs)). The assembler's contracts describe x86-64 code. Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
 
 ### D9. A development harness outside the trust chain
 
@@ -282,6 +284,7 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - `rattle build --unproved --baseline --target aarch64-darwin` compiles the library and a program from source in 8 seconds.
 - `programs.py` builds a test as a crate of its own when it calls C, uses crates beside the library's, or fails in the shared crate. Of 1,038 program tests, 921 pass and none fails. It passes over 117: 49 that set a stack size, a table size or limits, 20 that need a network, a signal, a processor feature or O3, 12 that use sockets, signals or `std::os::linux`, 10 with x86-64 assembly, 9 that expect Linux's numbers, functions or file names, 8 with a function for C to call, 4 that link with Rust crates, 4 that Bazel runs only by name, and 1 whose input Bazel makes.
 - `start.c` maps large blocks at multiples of 2 MiB, which the heap's segments need. Before, the heap asked several times for each.
+- The native compiler of `c7f72e505` crashed once in many thousands of runs, as it ran on 11 threads: a function found its table marked as ready and a slot of it still empty. The table routines had no barriers (D5). They have them now; the compiler still builds itself to the same bytes, in the same time, and the test programs and foreign calls pass. The crash itself could not be repeated: `bootstrap/darwin/tests/races.rt`, which has threads meet in half-filled tables, passes with the old compiler too. So the cause is known from the crash report and the code, not from a test that failed before and passes now.
 
 ## Cost estimate (Claude Opus 5.5)
 
@@ -338,7 +341,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 1. **AnTT's speed and memory on macOS.** Stage 1 is the longest step. It may run slower without the Linux-only kernel or without huge pages, and the cache has to work (D10).
 2. **x86 assumptions outside the backend.** For example: layout corner cases, stack probing, `bootstrap/skipped` and `bootstrap/uncompiled` lists made for x86, and the 16 KiB pages.
 3. **Debugging without proofs.** Upstream's backends are proved; the ported ones are not. A miscompile shows up as a crash deep in a multi-hour build. The harness's differential tests (D9) and running stage 2 on small crates before a full self-build are the defenses.
-4. **Plain accesses and ordering (D5).** If MIR's semantics give meaning to some races on plain accesses, those accesses need barriers on A64.
+4. **Plain accesses and ordering (D5).** If MIR's semantics give meaning to some races on plain accesses, those accesses need barriers on A64. One such place was found in M4, in the table routines, and tests hardly show such faults.
 5. **Reproducible linking.** The fixpoint needs `ld`'s output (UUID, signature, load-command order) to depend only on its inputs.
 6. **Rosetta.** Rattle-built x86-64 compilers crash under it (see Progress), so the harness runs them under QEMU, which is slower. Rosetta's future after macOS 27 affects only the harness.
 7. **The estimate itself.** It is based on line counts and on how many turns porting work of this kind usually takes, not on measured progress. After M1 the estimate should be redone from real numbers.
@@ -363,6 +366,20 @@ Steps:
 Bazel's rules, and the tests that run x86-64 programs, need a machine with x86-64 Linux, AVX2 and that much memory. The harness VM (D9) is no substitute: programs that Rattle built crash there under Rosetta, and QEMU is several times slower.
 
 Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 and 2 can start there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork is called verified, step 4 should run on x86-64 Linux as upstream does it.
+
+`rattle/bootstrap/darwin/prove.py` is that script. By default it checks the theorems of all the crates in `//compiler:proved` and what they need, and `--tree` has it take another checkout's crates, such as upstream's at `3237c14`. It leaves out verdicts.
+
+## Follow-up: an independent check of the proofs
+
+Not started. A run of `prove.py` that passes on a Mac is weaker evidence than upstream's own run, for two reasons:
+
+- The program that checks the proofs is this fork's native build of Rattle. No theorem covers it, so a fault in it could in principle accept a bad proof. It has had such faults: see the table routines in D5.
+- The script leaves out verdicts, the last step, which ties the crates' theorems to one finished program.
+
+So such a run is good for finding what the port broke, but it doesn't show that the original result is reproduced. Before anyone says that, one or both of these have to pass:
+
+1. Upstream's full run, on x86-64 Linux: step 1 above for upstream's source, and step 4 for the fork's.
+2. Upstream's recheck (`rattle/bootstrap/recheck`), which checks the proofs of `compiler/cli/verified`, the code generators included, with AnTT alone. It trusts neither the compiler that made the proofs nor its caches. Cargo builds AnTT, so on a Mac this fork's code generator has no part in it. It has not been tried there. It needs the caches of that program's verdict, which `prove.py` doesn't make, and about 35 minutes on 16 cores and 33 GB.
 
 ## Later phases
 

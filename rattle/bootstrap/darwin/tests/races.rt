@@ -1,0 +1,122 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Four threads call the same generic function for the first time, all at once, and then do so for 8,000 other
+//! types. So each finds tables that another is still filling (compiler/backend/abi/tables). Code that counts on
+//! x86-64's order of loads and stores can then read a table's slots before they are written. That is rare: this
+//! has passed on an M5 Max for code without that order, so passing doesn't show that the order is right.
+
+//= same: 4 threads, true
+//= returns 0
+
+#![dialect(Rust)]
+
+use std::hint::spin_loop;
+use std::mem::{align_of, size_of};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+const THREADS: usize = 4;
+
+/// Lets nobody on until every thread is there.
+struct Gate {
+    arrived: AtomicUsize,
+    threads: usize,
+}
+
+/// A thread's own way through the gate.
+struct Walker {
+    turn: usize,
+    random: u32,
+}
+
+impl Gate {
+    /// After it, each thread waits for another short time, so that some come while others fill a table.
+    fn pass(&self, walker: &mut Walker) {
+        walker.turn += self.threads;
+        self.arrived.fetch_add(1, Ordering::AcqRel);
+        while self.arrived.load(Ordering::Acquire) < walker.turn {
+            spin_loop();
+        }
+        walker.random = walker.random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        for _ in 0..(walker.random >> 16) % 256 {
+            spin_loop();
+        }
+    }
+}
+
+trait Named {
+    fn weight() -> usize;
+
+    fn weigh(&self) -> usize;
+}
+
+impl Named for u8 {
+    fn weight() -> usize {
+        1
+    }
+
+    fn weigh(&self) -> usize {
+        *self as usize
+    }
+}
+
+impl Named for u32 {
+    fn weight() -> usize {
+        3
+    }
+
+    fn weigh(&self) -> usize {
+        *self as usize + 1
+    }
+}
+
+impl<A: Named, B: Named> Named for (A, B) {
+    fn weight() -> usize {
+        (2 * A::weight() + B::weight()) % 1009
+    }
+
+    fn weigh(&self) -> usize {
+        self.0.weigh() + 2 * self.1.weigh()
+    }
+}
+
+/// Its table has a slot for each type and function that it names, and it reads the last ones first.
+#[inline(never)]
+fn look<T: Named + Copy>(it: T) -> usize {
+    let nested = ((it, 1u8), (2u32, it), [it; 3], Some(it));
+    let sizes = size_of::<([T; 5], u8)>() + size_of::<(u8, [T; 7])>() + align_of::<Option<(T, u32)>>();
+    let weights = <(T, (T, u8))>::weight() + <((u32, T), T)>::weight() + T::weight();
+    sizes + 3 * weights + nested.0.weigh() + nested.1.weigh() + nested.2[1].weigh() + nested.3.map_or(0, |it| it.weigh())
+}
+
+/// Each call has another type, whose tables are new to the program.
+#[inline(never)]
+fn walk<T: Named + Copy>(it: T, left: usize, gate: &Gate, walker: &mut Walker) -> usize {
+    gate.pass(walker);
+    let here = look(it);
+    if left == 0 {
+        return here;
+    }
+    let one = walk((it, 1u8), left - 1, gate, walker);
+    let other = walk((2u32, it), left - 1, gate, walker);
+    here.wrapping_mul(31).wrapping_add(one).wrapping_mul(31).wrapping_add(other)
+}
+
+fn both(gate: &Gate, seed: u32) -> usize {
+    let mut walker = Walker { turn: 0, random: seed };
+    walk(5u8, 11, gate, &mut walker).wrapping_add(walk(7u32, 11, gate, &mut walker))
+}
+
+fn main() {
+    let seed = std::process::id() * 100;
+    let gate = Gate { arrived: AtomicUsize::new(0), threads: THREADS };
+    let found: Vec<usize> = thread::scope(|scope| {
+        let gate = &gate;
+        let threads: Vec<_> = (0..THREADS).map(|it| scope.spawn(move || both(gate, seed + it as u32))).collect();
+        threads.into_iter().map(|it| it.join().unwrap()).collect()
+    });
+    // Now every table is filled.
+    let expected = both(&Gate { arrived: AtomicUsize::new(0), threads: 1 }, 0);
+    println!("same: {} threads, {}", found.len(), found.iter().all(|it| *it == expected));
+}

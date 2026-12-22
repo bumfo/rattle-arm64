@@ -173,6 +173,14 @@ cases = [
  ("asm.emit(LoadAcquire(Rax, Bits8, at(Rdi, 16)));", "add x17, x4, #16\n ldarb w0, [x17]"),
  ("asm.emit(StoreRelease(Bits32, at(Rdi, 0), Rsi));", "stlr w3, [x4]"),
  ("asm.emit(Fence);", "dmb ish"),
+ # Code that counts on x86-64's order of loads and stores.
+ ("asm.keep_order(); asm.emit(Mov(Rax, Mem(at(Rdi, 8)))); asm.emit(Mov(Rax, Mem(at(Rsp, 8))));",
+  "ldr x0, [x4, #8]\n dmb ishld\n ldr x0, [sp, #8]"),
+ ("asm.keep_order(); asm.emit(Store(Bits32, at(Rdi, -4), Rcx)); asm.emit(Store(Bits64, at(Rsp, 0), Rcx));",
+  "dmb ishst\n stur w1, [x4, #-4]\n str x1, [sp]"),
+ ("asm.keep_order(); asm.emit(Alu(AluOp::Add, Rax, Mem(at(Rdi, 0))));", "ldr x17, [x4]\n dmb ishld\n adds x0, x0, x17"),
+ ("asm.keep_order(); asm.emit(Locked(LockedOp::CompareSwap, Bits64, at(Rdi, 0), Rcx));",
+  "dmb ish\n mov x16, x0\n casal x16, x1, [x4]\n subs xzr, x0, x16\n mov x0, x16\n dmb ish"),
  ("asm.emit(Enter);", "stp x29, x30, [sp, #-16]\n sub x29, sp, #16"),
  ("asm.emit(Leave);", "mov sp, x29\n ldp x29, x30, [sp], #16"),
  # Code that keeps its return address on the stack, as the tables' routines do.

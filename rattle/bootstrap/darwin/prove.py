@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+
+# prove.py [OPTION..] [TARGET..]: checks proofs of this repository's crates for x86-64 Linux on this Mac,
+# with the native compiler and without Bazel. A TARGET is a crate, a theorem_test or a test_suite, like
+# //library/core or //compiler:proved. The last is the default: the theorems of all the compiler's crates.
+#
+#   --tree DIR     the `rattle` folder whose crates to prove, if not this one: upstream's, for example
+#   --work DIR     where the results go, by default build/proofs
+#   --list         print the crates and stop
+#   --contracts    stop at each crate's contracts
+#
+# It takes these from the environment: RATTLE, the compiler (build/rattle by default), and ANTT, antt itself
+# (build/cargo/release/antt), which computes the source of one crate. Put the GNU tools first on PATH.
+#
+# It reads each BUILD.bazel as Python and runs the steps of bazel/rules.bzl and bazel/proofs.bzl with the
+# same options: a crate's interface, contracts, theorem and typing, and the checks of the logic. A step whose
+# compiler, options and inputs haven't changed since it last passed is passed over. One that fails stops only
+# what reads its output. Each step's output from the compiler is in its .log, and its time and memory in
+# WORK/times.tsv.
+#
+# A verdict_test needs a whole program's verdict, which this script doesn't get. It names those that it leaves out.
+
+import builtins, collections, hashlib, json, os, pathlib, re, shutil, subprocess, sys, threading, time
+
+here = os.path.dirname(os.path.realpath(__file__))
+own = os.path.realpath(os.path.join(here, '..', '..'))
+
+def usage():
+    sys.exit('usage: prove.py [--tree DIR] [--work DIR] [--list] [--contracts] [TARGET..]')
+
+options, targets = {'tree': own, 'work': os.path.join(own, 'build/proofs')}, []
+words = sys.argv[1:]
+while words:
+    word = words.pop(0)
+    if word in ('--tree', '--work') and words:
+        options[word[2:]] = os.path.realpath(words.pop(0))
+    elif word in ('--list', '--contracts'):
+        options[word[2:]] = True
+    elif word.startswith('-'):
+        usage()
+    else:
+        targets.append(word)
+targets = targets or ['//compiler:proved']
+rattle = os.path.realpath(os.environ.get('RATTLE') or os.path.join(own, 'build/rattle'))
+antt = os.path.realpath(os.environ.get('ANTT') or os.path.join(own, 'build/cargo/release/antt'))
+tree, work = options['tree'], options['work']
+os.makedirs(work, exist_ok=True)
+os.chdir(tree)
+
+# ---- The build files
+
+packages, digests = {}, {}
+
+def rules_of(package):
+    if package in packages:
+        return packages[package]
+    rules = packages[package] = {}
+    path = os.path.join(package, 'BUILD.bazel')
+    if not os.path.exists(path):
+        raise SystemExit('error: there is no %s' % path)
+    code = open(path).read()
+
+    def recorder(kind):
+        def record(*_, **arguments):
+            if 'name' in arguments:
+                rules[arguments['name']] = dict(arguments, kind=kind)
+            return ''
+        return record
+    def files_like(patterns, exclude=(), **_):
+        top = pathlib.Path(package)
+        found = {str(it.relative_to(top)) for pattern in patterns for it in top.glob(pattern) if it.is_file()}
+        return sorted(found - {str(it.relative_to(top)) for pattern in exclude for it in top.glob(pattern)})
+
+    # Constants from a .bzl file matter to no crate that this script proves.
+    names = {name: name for loaded in re.findall(r'^load\((.*?)\)', code, re.M | re.S) for name in re.findall(r'"([A-Z][A-Z_]*)"', loaded)}
+    names.update({name: recorder(name) for name in re.findall(r'\b([A-Za-z_]\w*)\(', code) if not hasattr(builtins, name)})
+    names.update({'__builtins__': builtins, 'glob': files_like, 'LIBRARY': [], 'LIMITS': []})
+    exec(compile(code, path, 'exec'), names)
+    return rules
+
+# A label's package and name.
+def place(label, package=''):
+    at, _, name = label.partition(':')
+    at = at[2:] if at.startswith('//') else package
+    return at, name or os.path.basename(at)
+
+def rule_at(label, package=''):
+    at, name = place(label, package)
+    if at == 'antt':
+        return at, name, None
+    rule = rules_of(at).get(name)
+    if rule and rule['kind'] == 'alias' and rule['actual'].startswith(('/', ':')):
+        return rule_at(rule['actual'], at)
+    return at, name, rule
+
+# ---- Steps
+
+Step = collections.namedtuple('Step', 'name words inputs outputs cpus megabytes needs weight')
+steps = {}
+
+# WORDS are the command, and INPUTS and OUTPUTS paths. NEEDS has the names of the steps that write some of the inputs.
+def add_step(name, words, inputs, outputs, cpus, megabytes, needs, weight=1):
+    steps[name] = Step(name, words, inputs, outputs, cpus, megabytes, needs, weight)
+    return name
+
+def files_below(folder, pattern):
+    return sorted(str(it) for it in pathlib.Path(folder).glob(pattern) if it.is_file())
+
+def output_of(package, name, extension):
+    folder = os.path.join(work, package)
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, name + '.' + extension)
+
+# ---- The logic
+
+# The folder of an antt library's modules. antt's own and the model of x86-64 are beside the tree. The table of
+# system calls, which is taken from that model, is a copy of the one that the bootstrap puts in build/, since a
+# bootstrap that runs meanwhile writes that one again.
+def folder_of(label, package):
+    at, name = place(label, package)
+    if at == 'antt':
+        return {'std': '../antt/lib', 'native': '../antt/lib/native', 'text': '../antt/lib/native-text',
+                'reals': '../antt/lib/reals', 'collections': '../antt/port/collections',
+                'seplogic': '../antt/port/seplogic'}[name] + '/src'
+    if at == 'logic/linux/table':
+        copy = os.path.join(work, 'call-table')
+        if copy not in digests:
+            digests[copy] = None
+            shutil.rmtree(copy, ignore_errors=True)
+            shutil.copytree(os.path.join(own, 'build/call-table'), copy)
+        return copy + '/src'
+    if at == 'compiler/backend/refinement/model/source':
+        return {'x86': '../x86-model/x86/antt/X86', 'x86-user': '../x86-model/x86-user/antt/X86User'}[name]
+    return at + '/src'
+
+Logic = collections.namedtuple('Logic', 'folders hashes checked bases step')
+logics = {}
+
+def quiet(command, **others):
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **others)
+    if done.returncode:
+        raise SystemExit('error: %s: %s' % (' '.join(command[:4]), done.stderr.decode(errors='replace')))
+    return done.stdout
+
+def hash_of_library(name, folder):
+    files = [os.path.relpath(file, folder) for file in files_below(folder, '**/*.antt')]
+    if not files:
+        raise SystemExit('error: the library %s has no module in %s' % (name, folder))
+    return quiet(['bash', 'bazel/hash_library.sh', name, folder, *files]).decode()
+
+# The libraries of a `logic`, and the text of its hashes.
+def sources_of(label, package):
+    at, name, rule = rule_at(label, package)
+    folders, hashes = sources_of(rule['base'], at) if rule.get('base') else ({}, '')
+    folders = dict(folders)
+    for library, known in rule['libraries'].items():
+        folders[known] = folder_of(library, at)
+        hashes += hash_of_library(known, folders[known])
+    return folders, hashes
+
+# A checked_logic or a rattle_logic, with the step that checks it.
+def logic_of(label, package=''):
+    at, name, rule = rule_at(label, package)
+    key = '//%s:%s' % (at, name)
+    if key in logics:
+        return logics[key]
+    if rule['kind'] == 'checked_logic':
+        base = logic_of(rule['base'], at) if rule.get('base') else None
+        folders, hashes = sources_of(rule['logic'], at)
+    else:
+        base = logic_of(rule['base'], at) if rule.get('base') else logic_of('//bazel:checked_linux_logic')
+        folders, hashes = dict(base.folders), open(base.hashes).read()
+        for library, known in rule['libraries'].items():
+            folders[known] = folder_of(library, at)
+            hashes += hash_of_library(known, folders[known])
+
+    listed = output_of(at, name, 'hashes')
+    with open(listed, 'w') as f:
+        f.write(hashes)
+    checked = output_of(at, name, 'checked')
+    words = [rattle, 'logic', '--crate-name', name, '--output', checked, '--threads', '12']
+    words += [word for axiom in rule.get('axioms', []) for word in ['--axiom', axiom]]
+    words += ['--logic-hashes', listed] + [word for known, folder in folders.items() for word in ['--logic', '%s=%s' % (known, folder)]]
+    if base:
+        words = ['bash', '-c', 'set -e; cp -RL "$1"/. "$2"; chmod -R u+w "$2"; shift 2; exec "$@"', 'logic', base.checked, checked] + words
+    step = add_step(key, words, [listed], [checked], 8, 5000, [base.step] if base else [], 50)
+    logics[key] = Logic(folders, listed, checked, base, step)
+    return logics[key]
+
+# ---- Sources that Bazel generates, which need the logic but no proof
+
+def generated(package, name):
+    path = output_of(package, name, 'rt')
+    if package == 'compiler/proving/logic-hashes':
+        text = quiet(['bash', package + '/quote.sh'], input=sources_of('//bazel:stated_logic', '')[1].encode())
+    elif package == 'compiler/cli/source-hash':
+        # Bazel hashes the compiler's own crates. No proof depends on which text it is.
+        files = [file for file in files_below('compiler', '**/*.rt') if '/tests/' not in file]
+        text = quiet(['bash', package + '/quote.sh'], input=quiet(['bash', 'bazel/hash_sources.sh', *files]))
+    elif package == 'compiler/backend/abi/tables/listings':
+        listing = quiet([antt, 'nf', '--whole', '--no-cache', 'compiler/backend/abi/tables/assembly/src/Print.antt', 'text'])
+        text = open(package + '/line.rt', 'rb').read() + listing.replace(b'"', b'')
+    else:
+        raise SystemExit('error: this script cannot generate the source of //%s:%s' % (package, name))
+    if not os.path.exists(path) or open(path, 'rb').read() != text:
+        with open(path, 'wb') as f:
+            f.write(text)
+    return path
+
+# ---- The crates
+
+Crate = collections.namedtuple('Crate', 'label name is_library interface codegen_interface contracts below library compiled stated proof')
+crates = {}
+
+# How much memory each step reserves, and how many processors: the figures of bazel/proofs.bzl.
+def megabytes_for(step, rule, is_library):
+    large = rule.get('large', False)
+    if is_library:
+        figures = {'contracts': 3100, 'theorem': 7900, 'typing': 2500} if large else {'contracts': 1200, 'theorem': 2000, 'typing': 800}
+        return figures[step] * 135 // 100
+    figures = {'contracts': 7500, 'theorem': 12500, 'typing': 3500} if large else {'contracts': 1900, 'theorem': 4400, 'typing': 1100}
+    least = {'contracts': 2400, 'theorem': 3600, 'typing': 2000}[step] if place(rule.get('logic', ''))[0] == 'compiler' else 0
+    return max(figures[step] * 80 // 100, least, rule.get('proof_megabytes', 0))
+
+def size_of(files):
+    return sum(os.path.getsize(file) for file in files) // 10000 + 1
+
+def crate_of(label, package=''):
+    at, name, rule = rule_at(label, package)
+    kept = False
+    if not rule and name.endswith('.tests'):
+        rule, kept = rules_of(at).get(name[:-len('.tests')]), True
+    printed = rule and rule['kind'] == 'printed_crate'
+    if printed:
+        rule = dict(rule, const_eval=True)
+    elif not rule or rule['kind'] != 'rattle_library':
+        raise SystemExit('error: //%s:%s is no crate that this script can prove' % (at, name))
+    key = '//%s:%s' % (at, name)
+    if key in crates:
+        return crates[key]
+    if rule.get('proved') is False:
+        raise SystemExit('error: %s has no proofs' % key)
+
+    short = name.partition('.')[0]
+    deps = (['//library/core'] if rule.get('uses_core', True) else []) + rule.get('deps', []) + (rule.get('test_deps', []) if kept else [])
+    deps = [crate_of(dep, at) for dep in deps]
+    is_library = at == 'library/' + short
+
+    if printed or rules_of(at).get(rule.get('root')):
+        root = generated(at, name)
+        sources = [root]
+    else:
+        roots = [rule['root']] if rule.get('root') else ['src/lib.rs', 'src/lib.rt']
+        root = [os.path.join(at, file) for file in roots if os.path.exists(os.path.join(at, file))][0]
+        sources = files_below(at, 'src/**/*')
+    specs = files_below(at, 'specs/**/*.antt') + files_below(at, 'lemmas/**/*.antt')
+    proofs = files_below(at, 'proofs/**/*.antt')
+    impls = [file for file in proofs if file == at + '/proofs/Impls.antt' or file.startswith(at + '/proofs/Impls/')]
+
+    # The words that name the crate, and its conditions.
+    def named(library):
+        found = ['--crate-name', short] + (['--library-crates', ','.join(library)] if library else [])
+        for feature in rule.get('crate_features', []):
+            found += ['--feature', '%s/%s' % (short, feature)]
+        if rule.get('debug_assertions') is False:
+            found += ['--no-debug-assertions', short]
+        if rule.get('crate_edition'):
+            found += ['--edition', '%s/%s' % (short, rule['crate_edition'])]
+        for variable, value in rule.get('crate_env', {}).items():
+            found += ['--env', '%s/%s=%s' % (short, variable, value)]
+        return found + (['--tests'] if kept else [])
+    itself = [short] if is_library else []
+
+    def each(option, values):
+        return [word for value in values for word in [option, value]]
+
+    interface, layouts = output_of(at, name, 'rti'), output_of(at, name, 'rtc')
+    interfaces, codegen_interfaces = [dep.interface for dep in deps], [dep.codegen_interface for dep in deps]
+    threads = str(rule.get('threads', 1))
+    compiled = add_step(key + ' interface',
+        [rattle, 'interface', *named(itself), '--threads', threads, '--output', interface, *each('--interface', interfaces),
+         *each('--codegen-interface', codegen_interfaces), '--codegen-output', layouts, root],
+        sources + interfaces + codegen_interfaces, [interface, layouts], 1, 1000, [dep.compiled for dep in deps])
+
+    logic = logic_of(rule.get('logic', '//bazel:checked_logic'), at)
+    library = {it: crate for dep in deps for it, crate in dep.library.items()}
+    direct = list({crate.contracts: crate for crate in [*library.values(), *deps]}.values())
+    below = list({crate.contracts: crate for dep in deps for crate in dep.below}.values())
+    for_constants = codegen_interfaces if rule.get('const_eval') else []
+    contracts = output_of(at, name, 'contracts')
+    beside = [contracts + '.below', contracts + '.layouts', contracts + '.records']
+
+    def antt_name(folder, file):
+        inside = os.path.relpath(file, at)
+        if folder == 'specs' and inside.startswith('proofs/'):
+            return '../' + inside
+        return 'Lemmas/' + inside[len('lemmas/'):] if inside.startswith('lemmas/') else inside[len(folder) + 1:]
+    def antt_files(option, folder, files):
+        return each(option, ['%s=%s' % (antt_name(folder, file), file) for file in files])
+
+    # Contracts and theorems both hold from the crate's own depth up.
+    def proving(step, output, more, others, needs, weight, outputs=(), libraries=()):
+        depth = rule.get('needs_type_depth', -1)
+        words = [rattle, step, *named(list(libraries) + itself), '--output', output, '--threads', str(max(int(threads), 12)),
+                 *each('--axiom', rule.get('axioms', [])), '--logic-hashes', logic.hashes,
+                 *each('--logic', ['%s=%s' % it for it in logic.folders.items()]), '--checked-logic', logic.checked,
+                 *(['--max-type-depth', str(depth)] if depth >= 0 and step != 'typing' else []), *more]
+        return add_step('%s %s' % (key, step), words, [logic.hashes, *others], [output, *outputs], {'theorem': 5}.get(step, 2),
+                        megabytes_for(step, rule, is_library), [logic.step, *needs], weight)
+
+    def source_words(read):
+        return [*each('--interface', interfaces), *each('--codegen-interface', for_constants), *each('--contracts', read)]
+    given = [crate.contracts for crate in direct]
+    source_inputs = sources + interfaces + for_constants + given + [path + '.below' for path in given]
+    source_needs = [dep.compiled for dep in deps] + [crate.stated for crate in direct]
+
+    stated = proving('contracts', contracts, source_words(given) + antt_files('--antt', 'specs', specs + impls) + ['--untracked', root],
+                     source_inputs + specs + impls, source_needs, size_of(sources + specs), beside, list(library))
+
+    selection = each('--processor', [rule['processor']] if rule.get('processor') else [])
+    selection += each('--unproved-module', rule.get('unproved', []) + (rule.get('unproved_tests', []) if kept else []))
+    selection += antt_files('--antt', 'proofs', proofs)
+    theorem = output_of(at, name, 'theorem')
+    weight = size_of(sources + specs + proofs) * 3
+    if kept:
+        proof = proving('theorem', theorem, source_words(given) + selection + antt_files('--spec', 'specs', specs + impls) + ['--untracked', root],
+                        source_inputs + specs + proofs, source_needs, weight)
+    else:
+        sliced = ['--sliced'] if rule.get('sliced') else []
+        untyped = proving('theorem', theorem, source_words(given + [contracts]) + selection + sliced + ['--untracked', root],
+                          source_inputs + [contracts, contracts + '.below', contracts + '.records'] + proofs, [*source_needs, stated], weight)
+        proof = proving('typing', output_of(at, name, 'typing'), each('--contracts', [crate.contracts for crate in below]) + [theorem] + sliced,
+                        [theorem] + [path for crate in below for path in [crate.contracts, crate.contracts + '.layouts']],
+                        [untyped, *[crate.stated for crate in below]], size_of(sources))
+
+    crate = Crate(key, short, is_library, interface, layouts, contracts, [], library, compiled, stated, proof)
+    crate.below.extend([*below, crate])
+    if is_library:
+        crate = crate._replace(library=dict(library, **{short: crate}))
+    crates[key] = crate
+    return crate
+
+# The crates whose theorems TARGET checks.
+left_out = []
+
+def proved_by(label, package=''):
+    at, name, rule = rule_at(label, package)
+    kind = rule['kind'] if rule else None
+    if kind == 'test_suite':
+        return [crate for test in rule['tests'] for crate in proved_by(test, at)]
+    if kind == 'theorem_test':
+        return proved_by(rule['crate'], at)
+    if kind in ('verdict_test', 'sh_test', 'rattle_binary'):
+        left_out.append('//%s:%s' % (at, name))
+        return []
+    return [crate_of(label, package)]
+
+# ---- Running the steps
+
+# The hash of a file, or of a checked logic's own, which stands for its folder.
+def digest_of(path):
+    state = os.stat(path)
+    known = (state.st_mtime_ns, state.st_size, state.st_ino)
+    if digests.get(path, [None])[0] != known:
+        found = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for part in iter(lambda: f.read(1 << 22), b''):
+                found.update(part)
+        digests[path] = known, found.hexdigest()
+    return digests[path][1]
+
+def key_of(step, keys):
+    text = [digest_of(rattle), *step.words, *['%s %s' % (path, digest_of(path)) for path in step.inputs]]
+    # A checked logic is a folder that only its own step writes.
+    text += [keys[need] for need in step.needs if need in keys and ' ' not in need]
+    return hashlib.sha256('\0'.join(text).encode()).hexdigest()
+
+def remove(path):
+    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.path.lexists(path) and os.remove(path)
+
+def run(step, keys):
+    key, at = key_of(step, keys), step.outputs[0]
+    keys[step.name] = key
+    try:
+        if open(at + '.key').read() == key and all(os.path.exists(path) for path in step.outputs):
+            return 'kept', 0, 0, 0
+    except FileNotFoundError:
+        pass
+    for path in [at + '.key', at + '.cache', *step.outputs]:
+        remove(path)
+    if ' ' not in step.name:
+        os.makedirs(at)
+    start = time.time()
+    with open(at + '.log', 'wb') as log:
+        process = subprocess.Popen(step.words, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        _, status, used = os.wait4(process.pid, 0)
+        process.returncode = status
+    took = time.time() - start
+    # Nothing else reads antt's cache beside an output.
+    remove(at + '.cache')
+    passed = status == 0 and all(os.path.exists(path) for path in step.outputs)
+    if passed:
+        with open(at + '.key', 'w') as f:
+            f.write(key)
+    return 'passed' if passed else 'FAILED', took, used.ru_utime + used.ru_stime, used.ru_maxrss / 2**20
+
+def run_all(wanted):
+    needed, order = set(), []
+    def visit(name):
+        if name in needed:
+            return
+        needed.add(name)
+        for need in steps[name].needs:
+            visit(need)
+        order.append(name)
+    for name in wanted:
+        visit(name)
+
+    # First comes what the longest chain of steps waits for.
+    readers, height = collections.defaultdict(list), {}
+    for name in order:
+        for need in set(steps[name].needs):
+            readers[need].append(name)
+    for name in reversed(order):
+        height[name] = steps[name].weight + max([height[it] for it in readers[name]], default=0)
+
+    free = {'cpus': os.cpu_count(), 'megabytes': os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // 2**20 * 3 // 4}
+    waiting, state, keys, changed = sorted(order, key=lambda it: -height[it]), {}, {}, threading.Condition()
+    times = open(os.path.join(work, 'times.tsv'), 'a')
+    begin = time.time()
+
+    def work_on(step):
+        try:
+            result = run(step, keys)
+        except Exception as error:
+            result = 'FAILED', 0, 0, 0
+            print('%s: %s' % (step.name, error), flush=True)
+        with changed:
+            state[step.name] = result[0]
+            free['cpus'] += step.cpus
+            free['megabytes'] += step.megabytes
+            if result[0] != 'kept':
+                times.write('%s\t%s\t%.1f\t%.1f\t%.0f\n' % (step.name, *result))
+                times.flush()
+                print('%5d s  %4d/%d  %s  %s  %.0f s, %.1f GB' % (time.time() - begin, len(state), len(order), result[0], step.name, result[1], result[3] / 1024), flush=True)
+            changed.notify()
+
+    with changed:
+        while waiting or any(it == 'runs' for it in state.values()):
+            for name in list(waiting):
+                step = steps[name]
+                if any(state.get(need) in ('FAILED', 'blocked') for need in step.needs):
+                    state[name] = 'blocked'
+                    waiting.remove(name)
+                    break
+                ready = all(state.get(need) in ('passed', 'kept') for need in step.needs)
+                if ready and step.cpus <= free['cpus'] and step.megabytes <= free['megabytes']:
+                    state[name] = 'runs'
+                    waiting.remove(name)
+                    free['cpus'] -= step.cpus
+                    free['megabytes'] -= step.megabytes
+                    threading.Thread(target=work_on, args=[step]).start()
+                    break
+            else:
+                changed.wait()
+    return state, time.time() - begin
+
+def main():
+    wanted = list({crate.label: crate for target in targets for crate in proved_by(target)}.values())
+    if options.get('list'):
+        print('\n'.join(crate.label for crate in wanted))
+        return
+    state, took = run_all([crate.stated if options.get('contracts') else crate.proof for crate in wanted])
+    failed = sorted(name for name, it in state.items() if it == 'FAILED')
+    for name in failed:
+        log = open(steps[name].outputs[0] + '.log', errors='replace').read().strip().splitlines()
+        print('\n%s failed:\n%s' % (name, '\n'.join('  ' + line[:300] for line in log[:12])))
+    blocked = [name for name, it in state.items() if it == 'blocked']
+    proved = [crate for crate in wanted if state[crate.stated if options.get('contracts') else crate.proof] in ('passed', 'kept')]
+    if left_out:
+        print('\nleft out: ' + ' '.join(left_out))
+    print('\n%d of %d crates %s, %d steps failed, %d more wait for them, %d s' % (
+        len(proved), len(wanted), 'have contracts' if options.get('contracts') else 'are proved', len(failed), len(blocked), took))
+    sys.exit(bool(failed))
+
+main()
