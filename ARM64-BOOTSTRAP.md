@@ -139,7 +139,7 @@ The baseline generator keeps its x86-64 instruction set, and each instruction ha
 
 ### D5. Memory ordering
 
-x86-64 code gets ordering for free from TSO. On A64, every atomic load becomes `LDAR`, every atomic store with release ordering `STLR`, and every read-modify-write (and a sequentially consistent store) an LSE instruction with acquire and release (`CASAL`, `SWPAL`, `LDADDAL`). Fences become `DMB ISH`. The baseline asks for these with three instructions that it writes only for AArch64 code: `LoadAcquire`, `StoreRelease` and `Fence`. Plain loads and stores stay plain. This gives atomics at least the ordering they had on x86-64. It assumes MIR gives data races on plain accesses no meaning. That assumption has to be checked against `logic/semantics` before relying on it. Apple's hardware TSO mode is available only to Rosetta, so it is not an option.
+x86-64 code gets ordering for free from TSO. On A64, every atomic load becomes `LDAR`, every atomic store with release ordering `STLR`, and every read-modify-write (and a sequentially consistent store) an LSE instruction with acquire and release (`CASAL`, `SWPAL`, `LDADDAL`). Fences become `DMB ISH`. The baseline asks for these with three instructions that only AArch64 code has (`assembler::Native`): `LoadAcquire`, `StoreRelease` and `Fence`. Plain loads and stores stay plain. This gives atomics at least the ordering they had on x86-64. It assumes MIR gives data races on plain accesses no meaning. That assumption has to be checked against `logic/semantics` before relying on it. Apple's hardware TSO mode is available only to Rosetta, so it is not an option.
 
 The tables that generic code builds at run time (`compiler/backend/abi/tables`) are not MIR's memory, and their threads do share it with plain loads and stores: upstream's proof counts on x86-64's order. So in A64 code `Assembler::keep_order` puts a barrier after each load (`DMB ISHLD`), before each store (`DMB ISHST`) and around each atomic instruction (`DMB ISH`) of the routines that build tables, and a function's entry reads the word that says that its table is ready with `LDAR`. M4's first compilers lacked this (see Progress).
 
@@ -164,8 +164,8 @@ Pages are 16 KiB. `runtime`, `heap` and `std` have 44 matches for `4096`, `0x100
 
 As built for M3, which keeps upstream's text far more than the per-target split first planned:
 
-- `compiler/backend/aarch64`: A64 encodings, and the process's choice of target (`aarch64::choose`, which `--target aarch64-darwin` sets).
-- `compiler/backend/x86/assembler/src/a64.rt`: native A64 code for each instruction of the baseline's x86-64 instruction set, chosen by `Assembler` when the target is AArch64. It adds `Enter`, `Leave`, `LoadAcquire`, `StoreRelease` and `Fence` to that set, which have x86-64 encodings too.
+- `compiler/backend/aarch64`: A64 encodings, and the process's choice of target (`aarch64::choose`, which `--target aarch64-darwin` calls). The choice has two versions. In the crate's own `choice.rt`, which the proofs cover, the answer is always x86-64, so a compiler built from it refuses `--target aarch64-darwin`. A build on a Mac takes `bootstrap/darwin/choice.rt` in its place, from stage 1 on (`generate_sources_for_mac` in `host.sh`).
+- `compiler/backend/x86/assembler/src/a64.rt`: native A64 code for each instruction of the baseline's x86-64 instruction set, chosen by `Assembler` when the target is AArch64. `Enter`, `Leave`, `LoadAcquire`, `StoreRelease` and `Fence` are instructions of AArch64 code alone, in a type of their own (`Native`), so the x86-64 instruction set and its specs are upstream's.
 - `compiler/backend/codegen/baseline`: branches for AArch64 where x86-64's `call` and `ret` show through (function entry and exit, thunks, `main`'s thunk), where a jump table's entries are 4 bytes, and for atomics.
 - `compiler/backend/object`: the relocations of D4 (`Page`, `Call`, `Jump`, `Branch`, `Branch19`, `Adr`).
 - `compiler/backend/link`: 16 KiB pages and the descriptor image (D3).
@@ -173,7 +173,7 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/runtime/src/foreign.rt`: the list of the C functions that a program imports, and a stub for each that goes on to the address that `start.c` filled in.
 - `compiler/cli`: `--target aarch64-darwin` (D1). `src/macos.rt` links a program that calls foreign code.
 - `cfg` answers for the chosen target: `target_arch = "aarch64"`, `target_os = "macos"`, `target_vendor = "apple"`. So each step of a crate has to be given the same `--target`.
-- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. The changes to shared code may also have broken upstream's x86-64 proofs, of which only `library/core`'s theorem has been checked on the fork (see [the follow-up](#follow-up-the-x86-64-proofs)). The assembler's contracts describe x86-64 code. Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
+- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. Each function that only AArch64 code needs has `requires { ⊥ }`, a condition that never holds, so the proofs of the x86-64 compiler show that it is never called there, and say nothing about what it does (see [the follow-up](#follow-up-the-x86-64-proofs)). Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
 
 ### D9. A development harness outside the trust chain
 
@@ -439,7 +439,8 @@ rattle/bootstrap/backend-a64/              D7
 rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static library, built by Cargo)
 rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
 rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs)
-rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target)
+rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target as the proofs have it)
+rattle/bootstrap/darwin/choice.rt          D8 (the choice of target in a compiler that is built on a Mac)
 rattle/compiler/backend/x86/assembler/src/a64.rt   D8 (native code for each instruction)
 rattle/compiler/backend/link/src/image.rt  D3 (the descriptor image)
 rattle/compiler/backend/runtime/src/darwin.rt      D8 (start, threads, pages, calls of libSystem)
