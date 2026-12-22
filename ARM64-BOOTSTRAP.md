@@ -286,6 +286,12 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - `start.c` maps large blocks at multiples of 2 MiB, which the heap's segments need. Before, the heap asked several times for each.
 - The native compiler of `c7f72e505` crashed once in many thousands of runs, as it ran on 11 threads: a function found its table marked as ready and a slot of it still empty. The table routines had no barriers (D5). They have them now; the compiler still builds itself to the same bytes, in the same time, and the test programs and foreign calls pass. The crash itself could not be repeated: `bootstrap/darwin/tests/races.rt`, which has threads meet in half-filled tables, passes with the old compiler too. So the cause is known from the crash report and the code, not from a test that failed before and passes now.
 
+**M5, 2026-12-22:**
+
+- `./bootstrap-darwin.sh` at `a696eabf3` ran from start to finish on the M5 Max in 90 minutes, with proof runs and tests beside it for most of that time. Its stages 1 to 4 were built from nothing; Cargo had built AnTT in an earlier run and found nothing to rebuild. Stages 3 and 4 are equal. The compiler, `build/rattle`, is 110,071,240 bytes, with the SHA-256 `6c67b42d538726150ca7666c5df7e62b70b9589556bcbf0c4ae77e58f25ed28d`.
+- With that compiler and stage 4's library: of the 1,038 program tests, 921 pass, none fails and 117 are passed over, as in M4. The 20 programs that `programs.py` takes by default pass, but for one that is passed over. 2,000 random signatures of foreign calls pass, and all 153 encodings are right. `build-program.sh` builds a program with a `HashMap`, which runs.
+- So the goal at the top is reached. No theorem covers this compiler or what it writes.
+
 ## Cost estimate (Claude Opus 5.5)
 
 ### Prices
@@ -348,9 +354,19 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 ## Follow-up: the x86-64 proofs
 
-The fork has not run Rattle's proofs, but for the theorem of `library/core`, which the port didn't change (M4). Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them would notice. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
+The port breaks some of Rattle's proofs. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
 
-What is likely to fail, from reading the source:
+Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
+
+| Source | Crates proved | What failed |
+|---|---|---|
+| Upstream's `3237c14`, unchanged | 299 of 299 | Nothing, in 997 steps and 37 minutes |
+| The fork's `a696eabf3` | 166 of 299 | The contracts of `backend/aarch64`, whose `BUILD.bazel` lacked `const_eval`. 306 steps wait for them |
+| The same with `const_eval` | Contracts only: 187 of 299 | The contracts of `backend/x86/assembler`: `Enter` takes 16 bytes on x86-64, and `lemmas/Lengths.antt` shows that no instruction takes more than 15. 112 steps wait for them |
+
+So the full list of what fails at `dev` isn't known: these two hide the rest.
+
+What was expected to fail, from reading the source:
 
 - `compiler/backend/x86/assembler` has five more instructions (`LoadAcquire`, `StoreRelease`, `Fence`, `Enter`, `Leave`). `specs/Encoding.antt` and `specs/Instructions.antt` have them, but `specs/Machine.antt` doesn't say what they do: its last case takes an instruction that it doesn't list for one that changes nothing. So the proof that an instruction's bytes do what the instruction says can't hold for at least four of them (a fence changes no register or memory).
 - Functions with contracts branch on the target (`aarch64::is_chosen()`, or `is_a64()` of an assembler), in `x86/assembler/src/assembler.rt`, `codegen/baseline`, `codegen/src/output.rt`, `object/src/relocation.rt`, `link` and `runtime`. The contracts describe x86-64 code and know nothing of the choice, so the AArch64 branch breaks them.
