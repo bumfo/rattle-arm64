@@ -354,42 +354,38 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 ## Follow-up: the x86-64 proofs
 
-The port breaks some of Rattle's proofs. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices. Until the steps below are done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
+The port broke some of Rattle's proofs, and they are repaired as far as `prove.py` can tell. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py` too. Until step 4 below is done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
 
 Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
 
 | Source | Crates proved | What failed |
 |---|---|---|
 | Upstream's `3237c14`, unchanged | 299 of 299 | Nothing, in 997 steps and 37 minutes |
-| The fork's `a696eabf3` | 166 of 299 | The contracts of `backend/aarch64`, whose `BUILD.bazel` lacked `const_eval`. 306 steps wait for them |
-| The same with `const_eval` | Contracts only: 187 of 299 | The contracts of `backend/x86/assembler`: `Enter` takes 16 bytes on x86-64, and `lemmas/Lengths.antt` shows that no instruction takes more than 15. 112 steps wait for them |
+| The fork's `a696eabf3`, before the repair | 166 of 299 | The contracts of `backend/aarch64`, for which 306 steps wait. Behind them, the theorems of the 10 crates of upstream's that the port changed |
+| The fork after the repair | 299 of 299 | Nothing, in 999 steps and 37 minutes, with tests and a bootstrap running beside it. Two files changed a little after that, and the 6 steps that this affects passed too |
 
-These two hide the rest at `dev`. To see it, a trial version, which isn't pushed, has the five new instructions in a type of their own, upstream's files for the x86-64 ones, and an `is_chosen` that always says no. There all 299 crates have contracts and 289 are proved. The theorems of 10 crates fail, with 98 errors: `backend/codegen/baseline` (8), `backend/codegen` (1), `backend/link` (13), `backend/object` (10), `backend/x86/assembler` (31), `backend/abi/tables` (1), `backend/abi/ffi/adapters` (13), `backend/runtime` (17), `syntax/expand` (1) and `cli` (3). Those are the 10 crates of upstream's that the port changed; every crate that it left alone is proved.
+How the repair works:
 
-What repairs them, as far as the trial went (local branch `x86-proofs`):
+- In the source that is proved, `aarch64::is_chosen` always says no, and `ensures { result ≡ false }` tells its callers so. A compiler that is built on a Mac has another version of that file, with no such contract (D8). So these theorems are about the x86-64 compiler, and none holds of the Mac's.
+- Each of the 103 functions that only AArch64 code needs has `requires { ⊥ }`, a condition that never holds. Its body needs no proof, and the prover checks at each call that it can't be reached, which follows from `is_chosen`'s contract. None of them exists upstream.
+- A function of upstream's that needs AArch64 code leaves early for it, and upstream's text follows unchanged, since upstream's handwritten proofs name the steps of that text.
+- The five instructions that only AArch64 code has are a type of their own, `assembler::Native`, so the assembler's instruction set, its specs and `reference/mounts/assembler_types` are upstream's again.
+- The crate `backend/aarch64` says that its functions end, don't panic and do no IO (`#![total]`, `specs/Allows.antt`), and that is proved.
 
-- 31 of the errors came from the crate `backend/aarch64` alone, which didn't say that its functions end, don't panic and do no IO. `#![total]`, a `specs/Allows.antt` and a `proofs/Lib.antt` say so, and its theorem holds. That repairs `syntax/expand` and `backend/codegen` too, and leaves 67 errors in 8 crates.
-- A function that only AArch64 code needs can have `requires { ⊥ }`, a condition that never holds. Its body then needs no proof, and the prover checks at each call that it can't be reached, which follows from `is_chosen`'s `ensures { result ≡ false }`. With that on 20 functions, `backend/runtime` went from 10 errors to none, with no proof written by hand.
-- Left are 57 errors in 7 crates. About 24 are in functions that only AArch64 code needs. The others are in functions with contracts that branch on the target, or in the six AArch64 cases of `object::Field`, which its specs don't have. Those branches are probably best moved to an early return, so that upstream's proofs find the names that they expect. That is not tried yet.
+No `requires` or `ensures` of upstream's was changed. The model of `Assembler`, which its contracts speak of, leaves out the one field that the port added. Two of its spec and proof files were: `backend/object/specs/Formats/RelocationField.antt` lists the six AArch64 relocations, and `backend/object/proofs/Answers/Relocation.antt` has one more case for them. The specs of what a relocation does (`backend/object/specs/Code.antt`) are upstream's. They take the six for a `Near`, which is wrong for AArch64 code, but no compiler that they cover makes one.
 
-The Mac's build then needs its own version of `is_chosen`, without that contract, and the whole bootstrap and its tests have to run again.
-
-What was expected to fail, from reading the source:
-
-- `compiler/backend/x86/assembler` has five more instructions (`LoadAcquire`, `StoreRelease`, `Fence`, `Enter`, `Leave`). `specs/Encoding.antt` and `specs/Instructions.antt` have them, but `specs/Machine.antt` doesn't say what they do: its last case takes an instruction that it doesn't list for one that changes nothing. So the proof that an instruction's bytes do what the instruction says can't hold for at least four of them (a fence changes no register or memory).
-- Functions with contracts branch on the target (`aarch64::is_chosen()`, or `is_a64()` of an assembler), in `x86/assembler/src/assembler.rt`, `codegen/baseline`, `codegen/src/output.rt`, `object/src/relocation.rt`, `link` and `runtime`. The contracts describe x86-64 code and know nothing of the choice, so the AArch64 branch breaks them.
-- `reference/mounts/assembler_types` has the new instructions too. Whether a proof depends on it has not been checked.
+The code that the compiler writes for x86-64 Linux did not change with the repair: the library and a program, compiled before and after it, and with the proved version of the choice, differ only in the 16 bytes that hold the hash of the compiler's source.
 
 Steps:
 
 1. Reproduce upstream's proofs, unchanged, at `3237c14`: `bazel test --define checked=off //...`, then `bazel test //compiler:proved //compiler:verdicts` (`rattle/README.md` gives 90 and 45 minutes on 12 cores, 32 GiB of memory and 100 GB of disk), then `bootstrap/recheck`. This shows that the machine and the commands are right.
-2. Run the same on `dev`, and list what fails.
-3. Repair it. Contracts that hold only when AArch64 is not chosen have to say so, and the proved entry points have to show that it isn't. The new instructions need their meaning in `Machine.antt`, or a type of their own that the proved code never makes.
-4. Run step 1's commands again on `dev`, and record the result here.
+2. Run the same on `dev`, and list what fails. Done with `prove.py` in place of these commands.
+3. Repair it. Done, as above.
+4. Run step 1's commands again on `dev`, and record the result here. Not started, like step 1.
 
 Bazel's rules, and the tests that run x86-64 programs, need a machine with x86-64 Linux, AVX2 and that much memory. The harness VM (D9) is no substitute: programs that Rattle built crash there under Rosetta, and QEMU is several times slower.
 
-Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 and 2 can start there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork is called verified, step 4 should run on x86-64 Linux as upstream does it.
+Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 to 3 went ahead there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork is called verified, step 4 should run on x86-64 Linux as upstream does it.
 
 `rattle/bootstrap/darwin/prove.py` is that script. By default it checks the theorems of all the crates in `//compiler:proved` and what they need, and `--tree` has it take another checkout's crates, such as upstream's at `3237c14`. It leaves out verdicts.
 
