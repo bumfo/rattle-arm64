@@ -1,6 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the rattle-arm64 authors, 2026-12-23
 
 # recheck.sh PROGRAM OUTPUT CACHE...: makes an executable that meets claims/PROGRAM.antt, with only antt.
 #

@@ -10,6 +10,10 @@
 #   --work DIR     where the results go, by default build/proofs
 #   --list         print the crates and stop
 #   --contracts    stop at each crate's contracts
+#   --verdicts     get the verdict of each program too, which a TARGET may then name. Its executable is a baseline
+#                  build for x86-64 Linux
+#   --caches       keep antt's cache beside each output, for bootstrap/recheck. A verdict's step then lists those that
+#                  recheck.sh takes for it in NAME.verdict.caches
 #
 # It takes these from the environment: RATTLE, the compiler (build/rattle by default), and ANTT, antt itself
 # (build/cargo/release/antt), which computes the source of one crate. Put the GNU tools first on PATH.
@@ -20,7 +24,7 @@
 # what reads its output. Each step's output from the compiler is in its .log, and its time and memory in
 # WORK/times.tsv.
 #
-# A verdict_test needs a whole program's verdict, which this script doesn't get. It names those that it leaves out.
+# Without --verdicts it names the tests that it leaves out.
 
 import builtins, collections, hashlib, json, os, pathlib, re, shutil, subprocess, sys, threading, time
 
@@ -28,7 +32,7 @@ here = os.path.dirname(os.path.realpath(__file__))
 own = os.path.realpath(os.path.join(here, '..', '..'))
 
 def usage():
-    sys.exit('usage: prove.py [--tree DIR] [--work DIR] [--list] [--contracts] [TARGET..]')
+    sys.exit('usage: prove.py [--tree DIR] [--work DIR] [--list] [--contracts | --verdicts] [--caches] [TARGET..]')
 
 options, targets = {'tree': own, 'work': os.path.join(own, 'build/proofs')}, []
 words = sys.argv[1:]
@@ -36,7 +40,7 @@ while words:
     word = words.pop(0)
     if word in ('--tree', '--work') and words:
         options[word[2:]] = os.path.realpath(words.pop(0))
-    elif word in ('--list', '--contracts'):
+    elif word in ('--list', '--contracts', '--verdicts', '--caches'):
         options[word[2:]] = True
     elif word.startswith('-'):
         usage()
@@ -211,7 +215,8 @@ def generated(package, name):
 
 # ---- The crates
 
-Crate = collections.namedtuple('Crate', 'label name is_library interface codegen_interface contracts below library compiled stated proof')
+# LINKED is what a verdict reads of the crate, and LINKS the step that writes it.
+Crate = collections.namedtuple('Crate', 'label name is_library interface codegen_interface contracts below library compiled stated proof linked links logic')
 crates = {}
 
 # How much memory each step reserves, and how many processors: the figures of bazel/proofs.bzl.
@@ -224,6 +229,8 @@ def megabytes_for(step, rule, is_library):
     least = {'contracts': 2400, 'theorem': 3600, 'typing': 2000}[step] if place(rule.get('logic', ''))[0] == 'compiler' else 0
     return max(figures[step] * 80 // 100, least, rule.get('proof_megabytes', 0))
 
+PROGRAMS = ('rattle_binary', 'program_test')
+
 def size_of(files):
     return sum(os.path.getsize(file) for file in files) // 10000 + 1
 
@@ -233,9 +240,10 @@ def crate_of(label, package=''):
     if not rule and name.endswith('.tests'):
         rule, kept = rules_of(at).get(name[:-len('.tests')]), True
     printed = rule and rule['kind'] == 'printed_crate'
+    is_program = bool(rule) and rule['kind'] in PROGRAMS and options.get('verdicts', False)
     if printed:
         rule = dict(rule, const_eval=True)
-    elif not rule or rule['kind'] != 'rattle_library':
+    elif not rule or rule['kind'] != 'rattle_library' and not is_program:
         raise SystemExit('error: //%s:%s is no crate that this script can prove' % (at, name))
     key = '//%s:%s' % (at, name)
     if key in crates:
@@ -252,7 +260,8 @@ def crate_of(label, package=''):
         root = generated(at, name)
         sources = [root]
     else:
-        roots = [rule['root']] if rule.get('root') else ['src/lib.rs', 'src/lib.rt']
+        stem = 'src/main' if is_program else 'src/lib'
+        roots = [rule['root']] if rule.get('root') else [stem + '.rs', stem + '.rt']
         root = [os.path.join(at, file) for file in roots if os.path.exists(os.path.join(at, file))][0]
         sources = files_below(at, 'src/**/*')
     specs = files_below(at, 'specs/**/*.antt') + files_below(at, 'lemmas/**/*.antt')
@@ -307,7 +316,7 @@ def crate_of(label, package=''):
                  *each('--axiom', rule.get('axioms', [])), '--logic-hashes', logic.hashes,
                  *each('--logic', ['%s=%s' % it for it in logic.folders.items()]), '--checked-logic', logic.checked,
                  *(['--max-type-depth', str(depth)] if depth >= 0 and step != 'typing' else []), *more]
-        return add_step('%s %s' % (key, step), words, [logic.hashes, *others], [output, *outputs], {'theorem': 5}.get(step, 2),
+        return add_step('%s %s' % (key, step), words, [logic.hashes, *others], [output, *outputs], {'theorem': 5, 'verdict': 5}.get(step, 2),
                         megabytes_for(step, rule, is_library), [logic.step, *needs], weight)
 
     def source_words(read):
@@ -324,9 +333,10 @@ def crate_of(label, package=''):
     selection += antt_files('--antt', 'proofs', proofs)
     theorem = output_of(at, name, 'theorem')
     weight = size_of(sources + specs + proofs) * 3
-    if kept:
+    if kept or is_program:
         proof = proving('theorem', theorem, source_words(given) + selection + antt_files('--spec', 'specs', specs + impls) + ['--untracked', root],
                         source_inputs + specs + proofs, source_needs, weight)
+        linked, links = theorem, proof
     else:
         sliced = ['--sliced'] if rule.get('sliced') else []
         untyped = proving('theorem', theorem, source_words(given + [contracts]) + selection + sliced + ['--untracked', root],
@@ -334,13 +344,49 @@ def crate_of(label, package=''):
         proof = proving('typing', output_of(at, name, 'typing'), each('--contracts', [crate.contracts for crate in below]) + [theorem] + sliced,
                         [theorem] + [path for crate in below for path in [crate.contracts, crate.contracts + '.layouts']],
                         [untyped, *[crate.stated for crate in below]], size_of(sources))
+        # A verdict checks the types of what it takes of a sliced crate.
+        linked, links = (theorem, untyped) if sliced else (output_of(at, name, 'typing'), proof)
 
-    crate = Crate(key, short, is_library, interface, layouts, contracts, [], library, compiled, stated, proof)
+    if is_program:
+        proof = verdict_of(at, name, rule, short, below, theorem, links)
+    crate = Crate(key, short, is_library, interface, layouts, contracts, [], library, compiled, stated, proof, linked, links, logic)
     crate.below.extend([*below, crate])
     if is_library:
         crate = crate._replace(library=dict(library, **{short: crate}))
     crates[key] = crate
     return crate
+
+# The step that checks the whole program and compiles what was proved. BELOW are its crates, each after those that it uses.
+def verdict_of(at, name, rule, short, below, theorem, links):
+    own, linux = logic_of(rule.get('logic', '//bazel:checked_logic'), at), logic_of('//bazel:checked_linux_logic')
+    base = own
+    while base and base.hashes != linux.hashes:
+        base = base.bases
+    logic = own if base else linux
+    output = output_of(at, name, 'verdict')
+    linked = [crate.linked for crate in below] + [theorem]
+    words = [rattle, 'verdict', '--crate-name', short, '--output', output, '--threads', str(max(rule.get('threads', 1), 12)),
+             *[word for axiom in rule.get('axioms', []) for word in ['--axiom', axiom]], '--logic-hashes', logic.hashes,
+             *[word for it in logic.folders.items() for word in ['--logic', '%s=%s' % it]], '--checked-logic', logic.checked, '--baseline',
+             *(['--processor', rule['processor']] if rule.get('processor') else []), *linked]
+    step = add_step('//%s:%s verdict' % (at, name), words, [logic.hashes, *linked], [output], 5,
+                    max(8000 if place(rule.get('logic', ''))[0] == 'compiler' else 4000, rule.get('proof_megabytes', 0)),
+                    [logic.step, links, *[crate.links for crate in below]], 100)
+
+    # The checked logics that the crates use, each after its base, and then the crates' caches, as recheck/caches.sh has them.
+    checked = []
+    def add(it):
+        if it and it.checked not in checked:
+            add(it.bases)
+            checked.append(it.checked)
+    for crate in below:
+        add(crate.logic)
+    add(own)
+    add(linux)
+    caches = [path + '.cache' for crate in below for path in dict.fromkeys([crate.contracts, os.path.splitext(crate.linked)[0] + '.theorem', crate.linked])]
+    with open(output + '.caches', 'w') as f:
+        f.write(''.join(path + '\n' for path in [*checked, *caches, theorem + '.cache', output + '.cache']))
+    return step
 
 # The crates whose theorems TARGET checks.
 left_out = []
@@ -352,7 +398,11 @@ def proved_by(label, package=''):
         return [crate for test in rule['tests'] for crate in proved_by(test, at)]
     if kind == 'theorem_test':
         return proved_by(rule['crate'], at)
-    if kind in ('verdict_test', 'sh_test', 'rattle_binary'):
+    if kind == 'verdict_test' and options.get('verdicts'):
+        return proved_by(rule['program'], at)
+    if kind in PROGRAMS and options.get('verdicts'):
+        return [crate_of(label, package)]
+    if kind in ('verdict_test', 'sh_test', *PROGRAMS):
         left_out.append('//%s:%s' % (at, name))
         return []
     return [crate_of(label, package)]
@@ -383,8 +433,10 @@ def remove(path):
 def run(step, keys):
     key, at = key_of(step, keys), step.outputs[0]
     keys[step.name] = key
+    # A checked logic is a cache itself, and a crate's interface has none.
+    keeps = options.get('caches') and ' ' in step.name and not step.name.endswith(' interface')
     try:
-        if open(at + '.key').read() == key and all(os.path.exists(path) for path in step.outputs):
+        if open(at + '.key').read() == key and all(os.path.exists(path) for path in step.outputs + ([at + '.cache'] if keeps else [])):
             return 'kept', 0, 0, 0
     except FileNotFoundError:
         pass
@@ -398,8 +450,9 @@ def run(step, keys):
         _, status, used = os.wait4(process.pid, 0)
         process.returncode = status
     took = time.time() - start
-    # Nothing else reads antt's cache beside an output.
-    remove(at + '.cache')
+    # Only a recheck reads antt's cache beside an output.
+    if not keeps:
+        remove(at + '.cache')
     passed = status == 0 and all(os.path.exists(path) for path in step.outputs)
     if passed:
         with open(at + '.key', 'w') as f:
