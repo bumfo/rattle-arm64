@@ -359,7 +359,9 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 ## Follow-up: the x86-64 proofs
 
-The port broke some of Rattle's proofs, and they are repaired as far as `prove.py` can tell. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py` too. No build of the fork may be called verified now, x86-64's included, and its changes should not be offered upstream before step 4 below is done. Step 4 can change that only for the x86-64 Linux compiler. The Mac's stays unproved whatever its result is (see [what a pass covers](#what-a-pass-covers)). Upstream's repository is not affected.
+The port broke some of Rattle's proofs, and they are repaired: since 2026-12-23 the fork's x86-64 Linux compiler passes upstream's own check again (see [the next section](#upstreams-run-on-x86-64-linux)). Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py --verdicts --caches` and the recheck too, as in [the recheck on a Mac](#the-recheck-on-a-mac).
+
+What may be called verified is `compiler/cli/verified`, the compiler without its prover, for x86-64 Linux, at `4a1d62aeb` and at later commits that change none of its crates. The Mac's compiler is not verified, nor is any program that it writes for macOS, and no check here changes that. `rattle` itself is not verified on x86-64 Linux either, as upstream says of its own (see [what a pass covers](#what-a-pass-covers)). Upstream's repository is not affected.
 
 Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
 
@@ -386,11 +388,11 @@ Steps:
 1. Reproduce upstream's proofs, unchanged, at `3237c14`: `bazel test --define checked=off //...`, then `bazel test //compiler:proved //compiler:verdicts` (`rattle/README.md` gives 90 and 45 minutes on 12 cores, 32 GiB of memory and 100 GB of disk), then `bootstrap/recheck`. This shows that the machine and the commands are right.
 2. Run the same on `dev`, and list what fails. Done with `prove.py` in place of these commands.
 3. Repair it. Done, as above.
-4. Run step 1's commands again on `dev`, and record the result here. This began on 2026-12-23 (see the next section). Step 1 runs only if something fails here, to tell the port's faults from the machine's.
+4. Run step 1's commands again on `dev`, and record the result. Done on 2026-12-23 (see the next section). Step 1 wasn't needed: nothing failed because of the port.
 
 Bazel's rules, and the tests that run x86-64 programs, need a machine with x86-64 Linux, AVX2 and that much memory. The harness VM (D9) is no substitute: programs that Rattle built crash there under Rosetta, and QEMU is several times slower.
 
-Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 to 3 went ahead there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork's x86-64 compiler is called verified, step 4 has to run on x86-64 Linux as upstream does it.
+Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 to 3 went ahead there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That was enough to find what the port broke, and step 4 then showed it on x86-64 Linux as upstream does it.
 
 `rattle/bootstrap/darwin/prove.py` is that script. By default it checks the theorems of all the crates in `//compiler:proved` and what they need, and `--tree` has it take another checkout's crates, such as upstream's at `3237c14`. With `--verdicts` it also gets the verdict of a program, but for one that links foreign code, like `rattle` itself.
 
@@ -415,7 +417,9 @@ Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB
 | `./bootstrap.sh` | Passes in 1 h 41 min. Stages 4 and 5 are equal |
 | `bazel test //compiler:proved //compiler:verdicts` | All 307 tests pass, in 19 minutes |
 | `bazel test --define checked=off //...` | 4,088 of 4,092 tests pass, in 69 minutes. The other 4 are `tests/ffi/callbacks`, whose C code didn't compile: upstream's `callers.c` has a function `call_once`, a name that `stdlib.h` of glibc 2.43 takes too. The port didn't change that file. With `--per_file_copt=tests/ffi/callbacks/callers.c@-std=gnu17` the 4 pass as well |
-| `bootstrap/recheck` of `verified`, with both kernels, and with the MIR that `listing` makes of the source | Not run yet |
+| `bazel build --define checked=off //compiler/cli/verified` | Passes, in 6 minutes |
+| `bootstrap/recheck/listing.sh` and `mir.sh` | Pass, in 61 and 10 minutes |
+| `bootstrap/recheck/recheck.sh` of `verified`, with both kernels, and with the MIR that `listing` made of the source | Passes, in 36 minutes with 25 GB of memory. The proof uses no axiom |
 
 ### The recheck on a Mac
 
@@ -462,6 +466,8 @@ Compared on 2026-12-23, between the M5 Max and the x86-64 machine above, leaving
 |---|---|---|
 | The code of the x86-64 compiler: 210 crates, each with the baseline, the dev and the O3 code generator, and what each crate passes on to the next | 2,310 | All the same |
 | The contents of the proofs of `compiler/cli/verified`: every definition, statement and proof in AnTT's caches | 82,154 | All the same but one, which has the path of a generated source file |
+
+The rechecks of `verified` on the two machines built the same executable, byte for byte (SHA-256 `2739779dbe33edf20f2b65a236ca11d1a5dc319c8a6f748aaebfe4c1c2971c91`). The one on x86-64 Linux also checked that the proof is of the source's MIR, so that holds of the M5's executable too.
 
 So the native compiler made the same x86-64 code and the same proofs as the x86-64 one, for this source. It took 4, 4 and 14 minutes for the three code generators on the M5. Each checked file also names the build of AnTT that wrote it, and hashes that depend on that, so whole files differ.
 
