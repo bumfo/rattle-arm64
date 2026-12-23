@@ -414,7 +414,7 @@ Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB
 |---|---|
 | `./bootstrap.sh` | Passes in 1 h 41 min. Stages 4 and 5 are equal |
 | `bazel test //compiler:proved //compiler:verdicts` | All 307 tests pass, in 19 minutes |
-| `bazel test --define checked=off //...` | Running |
+| `bazel test --define checked=off //...` | 4,088 of 4,092 tests pass, in 69 minutes. The other 4 are `tests/ffi/callbacks`, whose C code didn't compile: upstream's `callers.c` has a function `call_once`, a name that `stdlib.h` of glibc 2.43 takes too. The port didn't change that file |
 | `bootstrap/recheck` of `verified`, with both kernels, and with the MIR that `listing` makes of the source | Not run yet |
 
 ### The recheck on a Mac
