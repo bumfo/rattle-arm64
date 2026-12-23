@@ -403,8 +403,19 @@ A run of `prove.py` that passes on a Mac is weaker evidence than upstream's own 
 
 So such a run is good for finding what the port broke, but it doesn't show that the original result is reproduced. Two checks can:
 
-1. **Upstream's full run, on x86-64 Linux**: step 1 above for upstream's source, and step 4 for the fork's. It began on 2026-12-23 for `4a1d62aeb`, on a machine with 16 cores and 61 GB of memory, and has no result yet.
+1. **Upstream's full run, on x86-64 Linux**: step 1 above for upstream's source, and step 4 for the fork's. Its results for `4a1d62aeb` are in the next section.
 2. **Upstream's recheck** (`rattle/bootstrap/recheck`), which checks the proofs of `compiler/cli/verified`, the code generators included, with AnTT alone. It trusts neither the compiler that made the proofs nor its caches. Cargo builds AnTT, so on a Mac this fork's code generator has no part in it. Results on the M5 Max are below.
+
+### Upstream's run on x86-64 Linux
+
+Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB of memory and Ubuntu 26.04. Later commits change no source of the compiler.
+
+| Step | Result |
+|---|---|
+| `./bootstrap.sh` | Passes in 1 h 41 min. Stages 4 and 5 are equal |
+| `bazel test //compiler:proved //compiler:verdicts` | All 307 tests pass, in 19 minutes |
+| `bazel test --define checked=off //...` | Running |
+| `bootstrap/recheck` of `verified`, with both kernels, and with the MIR that `listing` makes of the source | Not run yet |
 
 ### The recheck on a Mac
 
@@ -422,7 +433,7 @@ Results on the M5 Max, 2026-12-23, for the source of `41ef013cf`:
 | Program | `prove.py`, from nothing | `recheck.sh`, with both kernels | The executables, run on x86-64 Linux |
 |---|---|---|---|
 | `tests/programs/cat` | 25 steps, 4 minutes | Passes in 6 minutes | Both copy their input, and fail as they should when the disk is full |
-| `compiler/cli/verified`, 191 crates | 760 steps, 27 minutes, 54 GB of disk with the caches | Passes in 19 minutes with 28 GB of memory | Both compile `cat` with each of the three code generators, to the same bytes, and those programs work |
+| `compiler/cli/verified`, 191 crates | 760 steps, 27 minutes, 54 GB of disk with the caches | Passes in 16 to 19 minutes, with 28 GB of memory | Both compile `cat` with each of the three code generators, to the same bytes, and those programs work |
 
 Each program has two executables: the verdict's, which the native compiler wrote, and the recheck's, which AnTT built from the proof. Eleven functions of `verified` overflow if they are called in the recheck's, since the small backend can't compile them. Other work ran beside these, so they can be faster.
 
@@ -441,6 +452,17 @@ Proofs that pass don't show that a checker would refuse bad ones. So both were g
 | The M5's proofs of `cat`, rechecked on x86-64 Linux | They pass. The executable that AnTT builds from them there is the same, byte for byte, as the one from the M5, and it copies its input as it should |
 
 This is evidence that AnTT on a Mac decides as it does on Linux. It is no proof of that, so these tests are worth repeating when AnTT, its Rust version, the scripts or macOS change.
+
+### What the two machines make of the same source
+
+Compared on 2026-12-23, between the M5 Max and the x86-64 machine above, leaving out the 16 digits in the first line of each file that name the compiler that wrote it:
+
+| What | Files | Result |
+|---|---|---|
+| The code of the x86-64 compiler: 210 crates, each with the baseline, the dev and the O3 code generator, and what each crate passes on to the next | 2,310 | All the same |
+| The contents of the proofs of `compiler/cli/verified`: every definition, statement and proof in AnTT's caches | 82,154 | All the same but one, which has the path of a generated source file |
+
+So the native compiler made the same x86-64 code and the same proofs as the x86-64 one, for this source. It took 4, 4 and 14 minutes for the three code generators on the M5. Each checked file also names the build of AnTT that wrote it, and hashes that depend on that, so whole files differ.
 
 ### What a pass covers
 

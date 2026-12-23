@@ -195,14 +195,27 @@ def logic_of(label, package=''):
 
 # ---- Sources that Bazel generates, which need the logic but no proof
 
+# The hash that steps.sh and Bazel give the compiler's source on x86-64 Linux, so the proofs are the same as there. It is of
+# all the compiler's crates but the one that has the hash, and a generated file counts by its place.
+def hash_compiler():
+    found, waiting, lines = set(), ['compiler/cli/rattle'], []
+    while waiting:
+        label = waiting.pop()
+        if label in found or label.startswith('compiler/cli/source-hash'):
+            continue
+        found.add(label)
+        at, name = place('//' + label)
+        waiting += ['library/core', *re.findall(r'^ *(?:deps = \[)?"//([^"]*)"', open(at + '/BUILD.bazel').read(), re.M)]
+        written = [(file, file) for file in files_below(at, 'src/**/*.rt')] or [(generated(at, name), at + '/src/lib.rt')]
+        lines += ['%s  %s\n' % (digest_of(file), shown) for file, shown in written]
+    return hashlib.sha256(''.join(sorted(set(lines), key=str.encode)).encode()).hexdigest()[:16]
+
 def generated(package, name):
     path = output_of(package, name, 'rt')
     if package == 'compiler/proving/logic-hashes':
         text = quiet(['bash', package + '/quote.sh'], input=sources_of('//bazel:stated_logic', '')[1].encode())
     elif package == 'compiler/cli/source-hash':
-        # Bazel hashes the compiler's own crates. No proof depends on which text it is.
-        files = [file for file in files_below('compiler', '**/*.rt') if '/tests/' not in file]
-        text = quiet(['bash', package + '/quote.sh'], input=quiet(['bash', 'bazel/hash_sources.sh', *files]))
+        text = quiet(['bash', package + '/quote.sh'], input=hash_compiler().encode())
     elif package == 'compiler/backend/abi/tables/listings':
         listing = quiet([antt, 'nf', '--whole', '--no-cache', 'compiler/backend/abi/tables/assembly/src/Print.antt', 'text'])
         text = open(package + '/line.rt', 'rb').read() + listing.replace(b'"', b'')
