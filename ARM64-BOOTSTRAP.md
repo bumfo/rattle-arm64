@@ -414,7 +414,7 @@ Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB
 |---|---|
 | `./bootstrap.sh` | Passes in 1 h 41 min. Stages 4 and 5 are equal |
 | `bazel test //compiler:proved //compiler:verdicts` | All 307 tests pass, in 19 minutes |
-| `bazel test --define checked=off //...` | 4,088 of 4,092 tests pass, in 69 minutes. The other 4 are `tests/ffi/callbacks`, whose C code didn't compile: upstream's `callers.c` has a function `call_once`, a name that `stdlib.h` of glibc 2.43 takes too. The port didn't change that file |
+| `bazel test --define checked=off //...` | 4,088 of 4,092 tests pass, in 69 minutes. The other 4 are `tests/ffi/callbacks`, whose C code didn't compile: upstream's `callers.c` has a function `call_once`, a name that `stdlib.h` of glibc 2.43 takes too. The port didn't change that file. With `--per_file_copt=tests/ffi/callbacks/callers.c@-std=gnu17` the 4 pass as well |
 | `bootstrap/recheck` of `verified`, with both kernels, and with the MIR that `listing` makes of the source | Not run yet |
 
 ### The recheck on a Mac
@@ -446,6 +446,7 @@ Proofs that pass don't show that a checker would refuse bad ones. So both were g
 | Test | Result |
 |---|---|
 | `tests/broken-proofs.py`: 12 faults in the code, the claims or the proofs of `cat`, the assembler, the object format and the linker, and 2 harmless edits | `prove.py` refuses the 12 in the theorem of the crate that has the fault, and proves the 2 |
+| The same 14 on x86-64 Linux, with the compiler that was built there | The same answer for each, with the same error |
 | `tests/broken-proofs.py --recheck`: a claim that asks for more, other specs, another program's proofs, its verdict beside the right proofs, a changed bit, missing proofs, and a run with no fault | `recheck.sh` refuses the 6, and passes the last |
 | `tests/damaged-proofs.py WORK 150 7`: 150 proofs with one flipped bit each and the file's checksum repaired, for `antt-core` with both kernels | It refuses 144. The other 6 are harmless: 5 change only a name, everywhere that the file has it, and 1 changes nothing that AnTT prints of the file |
 | The same 150 files on x86-64 Linux, with AnTT built there | The same output, byte for byte |

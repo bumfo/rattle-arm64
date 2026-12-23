@@ -474,7 +474,9 @@ def run(step, keys):
     if passed:
         with open(at + '.key', 'w') as f:
             f.write(key)
-    return 'passed' if passed else 'FAILED', took, used.ru_utime + used.ru_stime, used.ru_maxrss / 2**20
+    # macOS counts bytes, and Linux KiB.
+    megabytes = used.ru_maxrss / (2**20 if sys.platform == 'darwin' else 2**10)
+    return 'passed' if passed else 'FAILED', took, used.ru_utime + used.ru_stime, megabytes
 
 def run_all(wanted):
     needed, order = set(), []
