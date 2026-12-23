@@ -421,8 +421,12 @@ def digest_of(path):
         digests[path] = known, found.hexdigest()
     return digests[path][1]
 
+# The places of TREE and WORK are left out, so a copy of both keeps its results.
+names = {work: '<work>', tree: '<tree>'}
+places = re.compile('(?:%s)(?=/|$)' % '|'.join(re.escape(it) for it in sorted(names, key=len, reverse=True)))
 def key_of(step, keys):
-    text = [digest_of(rattle), *step.words, *['%s %s' % (path, digest_of(path)) for path in step.inputs]]
+    text = [digest_of(rattle), *step.words[1:], *['%s %s' % (path, digest_of(path)) for path in step.inputs]]
+    text = [re.sub(places, lambda it: names[it.group()], word) for word in text]
     # A checked logic is a folder that only its own step writes.
     text += [keys[need] for need in step.needs if need in keys and ' ' not in need]
     return hashlib.sha256('\0'.join(text).encode()).hexdigest()
