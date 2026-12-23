@@ -181,7 +181,7 @@ The Rattle-side backend is part of stage 1's source. Without a harness, every ch
 
 The harness is upstream's unmodified x86-64 toolchain, running in a Lima VM on the M5 Max under Rosetta for Linux (arm64 Ubuntu, Apple's virtualization, about 14 CPUs and 64 GiB). It is built once with `./bootstrap.sh`. It compiles the modified compiler as an x86-64 binary, which then cross-compiles test programs to arm64 Mach-O objects. Those are linked and run natively on macOS through the shared folder. Rebuilding one backend crate and relinking takes minutes, not hours. The same setup gives differential tests: one program built for both targets must give the same output.
 
-The harness only speeds up development. No harness output enters the D1 chain. Once a native stage 2 exists, `./bootstrap-darwin.sh build/rattle` takes over and the VM can be deleted. Lima comes from its release tarball, since there is no Homebrew. Apple has said Rosetta will be reduced after macOS 27; this affects only the harness.
+The harness only speeds up development. No harness output enters the D1 chain. Once a native stage 2 exists, `./bootstrap-darwin.sh build/rattle` takes over. The VM has one more use since: [the recheck](#the-recheck-on-a-mac) runs `listing` in it. Lima comes from its release tarball, since there is no Homebrew. Apple has said that Rosetta will be reduced after macOS 27. What that means for programs in a Linux VM is under [Risks](#risks-and-unknowns), point 6.
 
 ### D10. Host tools on the M5 Max
 
@@ -354,7 +354,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 3. **Debugging without proofs.** Upstream's backends are proved; the ported ones are not. A miscompile shows up as a crash deep in a multi-hour build. The harness's differential tests (D9) and running stage 2 on small crates before a full self-build are the defenses.
 4. **Plain accesses and ordering (D5).** If MIR's semantics give meaning to some races on plain accesses, those accesses need barriers on A64. One such place was found in M4, in the table routines, and tests hardly show such faults. If the compiler, or a program with threads that it built, crashes at random, save macOS's report from `~/Library/Logs/DiagnosticReports` before running it again: it may not happen a second time.
 5. **Reproducible linking.** The fixpoint needs `ld`'s output (UUID, signature, load-command order) to depend only on its inputs.
-6. **Rosetta.** Rattle-built x86-64 compilers crash under it (see Progress), so the harness runs them under QEMU, which is slower. Rosetta's future after macOS 27 affects only the harness.
+6. **Rosetta.** Rattle-built x86-64 compilers crash under it (see Progress), so the harness runs them under QEMU, which is slower. The recheck's `listing` runs under it, since AnTT built that. Apple's limit on Rosetta after macOS 27 is about Mac apps. The translator for Linux VMs is a part of macOS itself [since macOS 27](https://developer.apple.com/documentation/virtualization/running-intel-binaries-in-linux-vms), where the M5 is already, and Apple's page names no end for it, but promises nothing for later versions either. If it goes, the recheck stops with an error; it can't pass without this step when `MIR` is set. `EMULATOR=qemu-x86_64` has run-x86.sh use QEMU in its place. So look at that page before the M5 moves to macOS 28 or later, and afterwards run `tests/broken-proofs.py --recheck` with `LISTING` and `RUN_UNDER` before relying on the recheck.
 7. **The estimate itself.** It is based on line counts and on how many turns porting work of this kind usually takes, not on measured progress. After M1 the estimate should be redone from real numbers.
 
 ## Follow-up: the x86-64 proofs
@@ -427,10 +427,21 @@ Since 2026-12-23 it runs on the M5 Max. After a change to the x86-64 compiler, t
 
 ```sh
 bootstrap/darwin/prove.py --verdicts --caches //compiler/cli/verified
-KERNEL=both bootstrap/recheck/recheck.sh verified build/verified $(cat build/proofs/compiler/cli/verified/verified.verdict.caches)
+
+export RUN_UNDER=$PWD/bootstrap/darwin/harness/run-x86.sh LISTING=$PWD/build/listing
+bootstrap/recheck/mir.sh $LISTING compiler/cli/verified > build/verified.mir
+MIR=$PWD/build/verified.mir KERNEL=both bootstrap/recheck/recheck.sh verified build/verified \
+  $(cat build/proofs/compiler/cli/verified/verified.verdict.caches)
 ```
 
-The second command decides. If the native compiler accepted a bad proof, the recheck would have to accept it as well, with AnTT's own kernel and with its proved one, and neither runs code that Rattle compiled. It still trusts AnTT's build for macOS with the changes of D10, the recheck's scripts, Rust, and the machine. It doesn't check that the proofs are of the source's MIR unless `MIR` and `LISTING` are set, and that hasn't been tried on a Mac: a native `listing` would come from the backend that has no theorem.
+The last command decides, on two questions:
+
+- **Is the proof right?** If the native compiler accepted a bad proof, the recheck would have to accept it as well, with AnTT's own kernel and with its proved one, and neither runs code that Rattle compiled.
+- **Is it a proof of this source?** A proof is about MIR. If the native compiler misread the source, it could prove a program that is a little different from the one in the source, and the first check would pass. So `listing`, which has the front end but which AnTT built, makes the MIR from the source again, and the proof has to be of that. Without `MIR` and `LISTING` this second check is left out, and a pass says nothing about the source.
+
+`bootstrap/recheck/listing.sh build/listing` builds `listing`, in about an hour. It is the same x86-64 Linux program as on x86-64 Linux, from the backend that has a theorem, so on a Mac it runs under Rosetta in the harness's VM (D9: `harness.sh setup`, or `limactl start rattle-x86` later). It has to be built again only when the front end changes: with an old one, a source that the new front end reads in another way is refused.
+
+What this still trusts: AnTT's build for macOS with the changes of D10, the recheck's scripts, the source of the front end and of `listing`, Rust, macOS's translator for x86-64, and the machine. A change to the front end needs upstream's tests as well, most of which run only on x86-64 Linux (see [What a pass covers](#what-a-pass-covers)).
 
 Results on the M5 Max, 2026-12-23, for the source of `41ef013cf`:
 
@@ -440,6 +451,20 @@ Results on the M5 Max, 2026-12-23, for the source of `41ef013cf`:
 | `compiler/cli/verified`, 191 crates | 760 steps, 27 minutes, 54 GB of disk with the caches | Passes in 16 to 19 minutes, with 28 GB of memory | Both compile `cat` with each of the three code generators, to the same bytes, and those programs work |
 
 Each program has two executables: the verdict's, which the native compiler wrote, and the recheck's, which AnTT built from the proof. Eleven functions of `verified` overflow if they are called in the recheck's, since the small backend can't compile them. Other work ran beside these, so they can be faster.
+
+With `MIR` and `LISTING` set, the same day:
+
+| Step | Result |
+|---|---|
+| `mir.sh` for `compiler/cli/verified`, with the `listing` that `ore` built, under Rosetta | 15 minutes. The MIR, 104 MB, is the same as `ore`'s, byte for byte |
+| `recheck.sh` for `verified` against that MIR, with both kernels | Passes, in 45 minutes with two builds of `listing` beside it. The executable is the same as without the MIR, and as `ore`'s |
+| The same for `cat` | Passes, in 5 minutes, with the same executable as without the MIR |
+| `mir.sh` for `cat` under QEMU, not Rosetta | The same MIR, in 14 minutes in place of 3, with the machine busy |
+| `listing.sh`, by the M5's own AnTT | About an hour, beside other work. The program is the same as the one that `ore` built, byte for byte |
+| `listing.sh` with `BOOTSTRAP_TARGET=a64` | A macOS program, which needs no VM. It makes the same MIR for `cat` and for `verified` (14 minutes). No theorem covers the backend that made it, so it is a second choice |
+| `recheck.sh` with a translator that doesn't exist | Stops with an error, and leaves no executable |
+
+After a change to the front end, run `bootstrap/darwin/tests/front-end.py` too, before the hours of proving. It has the 444 of upstream's tests that expect an error message, and the 832 in which the compiler's interpreter runs a program's MIR. None of these runs a compiled program, so they work on a Mac. All 1,276 pass there, as on x86-64 Linux, in 7 minutes on the M5 Max and 12 on an M1 Max. The other 2,816 of upstream's tests, most of which run compiled programs, still need x86-64 Linux.
 
 A pass of this recheck is about the x86-64 Linux compiler only, like every check here.
 
@@ -451,7 +476,8 @@ Proofs that pass don't show that a checker would refuse bad ones. So both were g
 |---|---|
 | `tests/broken-proofs.py`: 12 faults in the code, the claims or the proofs of `cat`, the assembler, the object format and the linker, and 2 harmless edits | `prove.py` refuses the 12 in the theorem of the crate that has the fault, and proves the 2 |
 | The same 14 on x86-64 Linux, with the compiler that was built there | The same answer for each, with the same error |
-| `tests/broken-proofs.py --recheck`: a claim that asks for more, other specs, another program's proofs, its verdict beside the right proofs, a changed bit, missing proofs, and a run with no fault | `recheck.sh` refuses the 6, and passes the last |
+| `tests/broken-proofs.py --recheck`: a claim that asks for more, other specs, another program's proofs, its verdict beside the right proofs, a changed bit, missing proofs, and a run with no fault | `recheck.sh` refuses the 6, and passes the last. With `LISTING` set and the final scripts, the same again |
+| The same script with `LISTING` and `RUN_UNDER`: the right proofs of `cat`, but the source that `listing` reads returns 7 where the proved program returns 0, as if the compiler had misread it | `recheck.sh` refuses it: AnTT's kernel finds that the proof is of another program |
 | `tests/damaged-proofs.py WORK 150 7`: 150 proofs with one flipped bit each and the file's checksum repaired, for `antt-core` with both kernels | It refuses 144. The other 6 are harmless: 5 change only a name, everywhere that the file has it, and 1 changes nothing that AnTT prints of the file |
 | The same 150 files on x86-64 Linux, with AnTT built there | The same output, byte for byte |
 | The M5's proofs of `cat`, rechecked on x86-64 Linux | They pass. The executable that AnTT builds from them there is the same, byte for byte, as the one from the M5, and it copies its input as it should |
@@ -476,6 +502,9 @@ So the native compiler made the same x86-64 code and the same proofs as the x86-
 - **Only the x86-64 Linux compiler.** Its proofs are about source in which `aarch64::is_chosen` always says no, and they assume that no AArch64 code runs.
 - **Not the compiler that is built on a Mac, nor any program that it writes.** That one has `bootstrap/darwin/choice.rt` in place of the proved file, and runs the code that the proofs leave out. Only tests stand behind it, before and after this check. A theorem for it needs a model of AArch64 and macOS (see Later phases).
 - **For x86-64 Linux, no more than upstream claims.** The full verdict is that of `compiler/cli/verified`, the compiler without its prover. `rattle` itself links AnTT as foreign code and has a weaker verdict, and the front end isn't proved correct (`rattle/docs/THREAT_MODEL_DETAILS.md`).
+- **Not whether the front end reads Rattle correctly.** The proofs start from MIR, and the front end makes that from the source. Upstream trusts this part, on x86-64 Linux too. The recheck's `listing` doesn't help here: it is built from the same front end's source, so it shows only that the Mac's build of the front end reads the source as that source says. If the source of the front end itself has a mistake, every proof can pass.
+
+Tests are what looks for such mistakes: upstream's 4,092 (`bazel test --define checked=off //...`), of which about 1,400 are about the language, its dialects and its errors alone. All of them together need x86-64 Linux. On a Mac, `bootstrap/darwin/tests/front-end.py` runs the 1,276 that run no compiled program, and nothing else in [the recheck on a Mac](#the-recheck-on-a-mac) runs any. So after a change to the front end (reading the source, macros, types, borrows, constants, and lowering to MIR), or to anything else that has no theorem, such as the prover or AnTT, run all of them on such a machine before relying on the change. A pass there isn't a proof either: upstream lists known bugs of the front end that remain.
 
 ## Later phases
 
@@ -510,8 +539,8 @@ rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo
 rattle/bootstrap/backend-a64/              D7
 rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static library, built by Cargo)
 rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
-rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs), and of
-                                           whether bad proofs are refused
+rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs), of whether
+                                           bad proofs are refused, and upstream's tests that run no compiled program
 rattle/bootstrap/darwin/prove.py           checks the x86-64 proofs on a Mac (see the follow-ups)
 rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target as the proofs have it)
 rattle/bootstrap/darwin/choice.rt          D8 (the choice of target in a compiler that is built on a Mac)
@@ -524,5 +553,5 @@ rattle/compiler/cli/src/macos.rt           D3 (the link of a program that calls 
 rattle/compiler/backend/runtime/src/system_library.rt   D2 (the functions of libSystem that std may call)
 rattle/library/darwin/                     D2 (std for macOS, as a patch of upstream's)
 antt/crates/*                              D10 changes, behind cfg(target_os = "macos")
-rattle/bootstrap/darwin/harness/          D9 (lima.yaml, harness.sh)
+rattle/bootstrap/darwin/harness/          D9 (lima.yaml, harness.sh), and run-x86.sh, which runs the recheck's `listing` in the VM
 ```

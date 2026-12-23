@@ -6,7 +6,8 @@
 #
 # With --recheck it checks bootstrap/recheck instead, on the caches of tests/programs/cat, which `prove.py --verdicts
 # --caches` left in WORK. That is given proofs of something other than the claim, as a faulty compiler might write them,
-# and each has to be refused. KERNEL is recheck.sh's, and ANTT and ANTT_CORE are the two programs.
+# and each has to be refused. KERNEL is recheck.sh's, and ANTT and ANTT_CORE are the two programs. With LISTING and
+# RUN_UNDER, as recheck.sh takes them, there is a case more: proofs of another program than the source's.
 #
 # WORK is prove.py's work folder, in which the targets below have passed. Each case edits one file in a copy of this
 # tree, proves its target there in a copy of WORK, and has to fail in the step that it names. Cases with no step are
@@ -57,6 +58,9 @@ rechecks = [
     ('recheck-changed-bit', lambda it: it.change_bit(), ''),
     ('recheck-missing-proofs', lambda it: it.leave_out('library/heap/heap.theorem.cache'), ''),
 ]
+if os.environ.get('LISTING'):
+    # As if the compiler had misread the source, and then proved what it took it for.
+    rechecks.append(('recheck-misread-source', lambda it: it.take_mir([(SOURCE, 'Ok(()) => 0,', 'Ok(()) => 7,')]), ''))
 
 def copy(source, to):
     clone = ['/bin/cp', '-Rc'] if sys.platform == 'darwin' else ['cp', '-a', '--reflink=auto']
@@ -93,6 +97,21 @@ class Recheck:
         self.scratch = os.path.join(top, name)
         copy_tree(self.scratch)
         self.caches = open(work + '/tests/programs/cat/cat.verdict.caches').read().split()
+        self.variables = dict(os.environ, WORK=self.scratch + '/recheck')
+        self.variables.pop('MIR', None)
+
+    # Has recheck.sh compare the proof with the MIR that LISTING makes of an edited source.
+    def take_mir(self, edits):
+        for file, old, new in edits:
+            self.edit(file, old, new)
+        os.makedirs(self.scratch + '/rattle/build/cargo')
+        os.symlink(os.path.dirname(os.path.realpath(os.environ['ANTT'])), self.scratch + '/rattle/build/cargo/release')
+        self.variables['MIR'] = self.scratch + '/source.mir'
+        with open(self.variables['MIR'], 'wb') as f:
+            done = subprocess.run(['bash', self.scratch + '/rattle/bootstrap/recheck/mir.sh', os.environ['LISTING'], 'tests/programs/cat'],
+                                  stdout=f, stderr=subprocess.PIPE, text=True)
+        if done.returncode:
+            raise RuntimeError('the source has no MIR: ' + re.sub(r'\s+', ' ', done.stderr)[-900:])
 
     def edit(self, file, old, new):
         edit_file(os.path.join(self.scratch, 'rattle', file), old, new)
@@ -137,7 +156,7 @@ def run_recheck(case):
         except RuntimeError as error:
             return name, False, str(error)
     done = subprocess.run(['bash', it.scratch + '/rattle/bootstrap/recheck/recheck.sh', 'cat', '-', *it.caches],
-                          env=dict(os.environ, WORK=it.scratch + '/recheck'), capture_output=True, text=True)
+                          env=it.variables, capture_output=True, text=True)
     lines = [line for line in done.stderr.splitlines() if line.strip()]
     good = done.returncode != 0 and words in done.stderr and 'the claim, from source' in lines if change else done.returncode == 0
     shutil.rmtree(it.scratch)

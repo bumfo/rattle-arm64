@@ -29,6 +29,21 @@ generate_sources_for_mac() {
   cp bootstrap/darwin/choice.rt $folder/src/choice.rt
 }
 
+# enter_linux_sources FOLDER: makes a folder with links to all the sources, where the generated crates are those of the
+# compiler for x86-64 Linux, and goes there. The proofs are about that compiler. It needs antt, which stage 0 builds.
+enter_linux_sources() {
+  local own=$PWD top=$PWD/$1 it
+  rm -rf "$top"
+  mkdir -p "$top/rattle/build/cargo"
+  ln -s "$(realpath ../antt)" "$(realpath ../x86-model)" "$top"
+  for it in *; do [ "$it" = build ] || ln -s "$own/$it" "$top/rattle/$it"; done
+  ln -s "$own/build/cargo/release" "$top/rattle/build/cargo/release"
+  cd "$top/rattle"
+  # Only this shell's functions ask it, to choose the sources.
+  uname() { echo Linux; }
+  generate_sources
+}
+
 # antt's own lock file and allocator. Linux's build swaps mimalloc for the image's allocator, which is
 # written for x86-64 Linux (bootstrap/image/allocator.rs, memory.rs).
 build_antt() {
