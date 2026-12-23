@@ -359,7 +359,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 ## Follow-up: the x86-64 proofs
 
-The port broke some of Rattle's proofs, and they are repaired as far as `prove.py` can tell. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py` too. Until step 4 below is done, neither build of the fork may be called verified, x86-64's included, and its changes should not be offered upstream. Upstream's repository is not affected.
+The port broke some of Rattle's proofs, and they are repaired as far as `prove.py` can tell. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py` too. No build of the fork may be called verified now, x86-64's included, and its changes should not be offered upstream before step 4 below is done. Step 4 can change that only for the x86-64 Linux compiler. The Mac's stays unproved whatever its result is (see [what a pass covers](#follow-up-an-independent-check-of-the-proofs)). Upstream's repository is not affected.
 
 Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
 
@@ -386,17 +386,17 @@ Steps:
 1. Reproduce upstream's proofs, unchanged, at `3237c14`: `bazel test --define checked=off //...`, then `bazel test //compiler:proved //compiler:verdicts` (`rattle/README.md` gives 90 and 45 minutes on 12 cores, 32 GiB of memory and 100 GB of disk), then `bootstrap/recheck`. This shows that the machine and the commands are right.
 2. Run the same on `dev`, and list what fails. Done with `prove.py` in place of these commands.
 3. Repair it. Done, as above.
-4. Run step 1's commands again on `dev`, and record the result here. Not started, like step 1.
+4. Run step 1's commands again on `dev`, and record the result here. This began on 2026-12-23 (see the next section). Step 1 runs only if something fails here, to tell the port's faults from the machine's.
 
 Bazel's rules, and the tests that run x86-64 programs, need a machine with x86-64 Linux, AVX2 and that much memory. The harness VM (D9) is no substitute: programs that Rattle built crash there under Rosetta, and QEMU is several times slower.
 
-Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 to 3 went ahead there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork is called verified, step 4 should run on x86-64 Linux as upstream does it.
+Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 to 3 went ahead there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork's x86-64 compiler is called verified, step 4 has to run on x86-64 Linux as upstream does it.
 
 `rattle/bootstrap/darwin/prove.py` is that script. By default it checks the theorems of all the crates in `//compiler:proved` and what they need, and `--tree` has it take another checkout's crates, such as upstream's at `3237c14`. It leaves out verdicts.
 
 ## Follow-up: an independent check of the proofs
 
-Not started. A run of `prove.py` that passes on a Mac is weaker evidence than upstream's own run, for two reasons:
+Began on 2026-12-23, on an x86-64 Linux machine with 16 cores and 61 GB of memory, with no result yet. A run of `prove.py` that passes on a Mac is weaker evidence than upstream's own run, for two reasons:
 
 - The program that checks the proofs is this fork's native build of Rattle. No theorem covers it, so a fault in it could in principle accept a bad proof. It has had such faults: see the table routines in D5.
 - The script leaves out verdicts, the last step, which ties the crates' theorems to one finished program.
@@ -405,6 +405,12 @@ So such a run is good for finding what the port broke, but it doesn't show that 
 
 1. Upstream's full run, on x86-64 Linux: step 1 above for upstream's source, and step 4 for the fork's.
 2. Upstream's recheck (`rattle/bootstrap/recheck`), which checks the proofs of `compiler/cli/verified`, the code generators included, with AnTT alone. It trusts neither the compiler that made the proofs nor its caches. Cargo builds AnTT, so on a Mac this fork's code generator has no part in it. It has not been tried there. It needs the caches of that program's verdict, which `prove.py` doesn't make, and about 35 minutes on 16 cores and 33 GB.
+
+What a pass covers, and what it doesn't:
+
+- **Only the x86-64 Linux compiler.** Its proofs are about source in which `aarch64::is_chosen` always says no, and they assume that no AArch64 code runs.
+- **Not the compiler that is built on a Mac, nor any program that it writes.** That one has `bootstrap/darwin/choice.rt` in place of the proved file, and runs the code that the proofs leave out. Only tests stand behind it, before and after this check. A theorem for it needs a model of AArch64 and macOS (see Later phases).
+- **For x86-64 Linux, no more than upstream claims.** The full verdict is that of `compiler/cli/verified`, the compiler without its prover. `rattle` itself links AnTT as foreign code and has a weaker verdict, and the front end isn't proved correct (`rattle/docs/THREAT_MODEL_DETAILS.md`).
 
 ## Later phases
 
