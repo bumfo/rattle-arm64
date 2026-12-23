@@ -359,7 +359,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 ## Follow-up: the x86-64 proofs
 
-The port broke some of Rattle's proofs, and they are repaired as far as `prove.py` can tell. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py` too. No build of the fork may be called verified now, x86-64's included, and its changes should not be offered upstream before step 4 below is done. Step 4 can change that only for the x86-64 Linux compiler. The Mac's stays unproved whatever its result is (see [what a pass covers](#follow-up-an-independent-check-of-the-proofs)). Upstream's repository is not affected.
+The port broke some of Rattle's proofs, and they are repaired as far as `prove.py` can tell. Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py` too. No build of the fork may be called verified now, x86-64's included, and its changes should not be offered upstream before step 4 below is done. Step 4 can change that only for the x86-64 Linux compiler. The Mac's stays unproved whatever its result is (see [what a pass covers](#what-a-pass-covers)). Upstream's repository is not affected.
 
 Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
 
@@ -392,21 +392,57 @@ Bazel's rules, and the tests that run x86-64 programs, need a machine with x86-6
 
 Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 to 3 went ahead there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That is enough to find what the port broke. Before the fork's x86-64 compiler is called verified, step 4 has to run on x86-64 Linux as upstream does it.
 
-`rattle/bootstrap/darwin/prove.py` is that script. By default it checks the theorems of all the crates in `//compiler:proved` and what they need, and `--tree` has it take another checkout's crates, such as upstream's at `3237c14`. It leaves out verdicts.
+`rattle/bootstrap/darwin/prove.py` is that script. By default it checks the theorems of all the crates in `//compiler:proved` and what they need, and `--tree` has it take another checkout's crates, such as upstream's at `3237c14`. With `--verdicts` it also gets the verdict of a program, but for one that links foreign code, like `rattle` itself.
 
 ## Follow-up: an independent check of the proofs
 
-Began on 2026-12-23, on an x86-64 Linux machine with 16 cores and 61 GB of memory, with no result yet. A run of `prove.py` that passes on a Mac is weaker evidence than upstream's own run, for two reasons:
+A run of `prove.py` that passes on a Mac is weaker evidence than upstream's own run, for two reasons:
 
 - The program that checks the proofs is this fork's native build of Rattle. No theorem covers it, so a fault in it could in principle accept a bad proof. It has had such faults: see the table routines in D5.
-- The script leaves out verdicts, the last step, which ties the crates' theorems to one finished program.
+- By default the script leaves out verdicts, the last step, which ties the crates' theorems to one finished program.
 
-So such a run is good for finding what the port broke, but it doesn't show that the original result is reproduced. Before anyone says that, one or both of these have to pass:
+So such a run is good for finding what the port broke, but it doesn't show that the original result is reproduced. Two checks can:
 
-1. Upstream's full run, on x86-64 Linux: step 1 above for upstream's source, and step 4 for the fork's.
-2. Upstream's recheck (`rattle/bootstrap/recheck`), which checks the proofs of `compiler/cli/verified`, the code generators included, with AnTT alone. It trusts neither the compiler that made the proofs nor its caches. Cargo builds AnTT, so on a Mac this fork's code generator has no part in it. It has not been tried there. It needs the caches of that program's verdict, which `prove.py` doesn't make, and about 35 minutes on 16 cores and 33 GB.
+1. **Upstream's full run, on x86-64 Linux**: step 1 above for upstream's source, and step 4 for the fork's. It began on 2026-12-23 for `4a1d62aeb`, on a machine with 16 cores and 61 GB of memory, and has no result yet.
+2. **Upstream's recheck** (`rattle/bootstrap/recheck`), which checks the proofs of `compiler/cli/verified`, the code generators included, with AnTT alone. It trusts neither the compiler that made the proofs nor its caches. Cargo builds AnTT, so on a Mac this fork's code generator has no part in it. Results on the M5 Max are below.
 
-What a pass covers, and what it doesn't:
+### The recheck on a Mac
+
+Since 2026-12-23 it runs on the M5 Max. After a change to the x86-64 compiler, this proves it and checks the result, in `rattle/` with the GNU tools first on `PATH`:
+
+```sh
+bootstrap/darwin/prove.py --verdicts --caches //compiler/cli/verified
+KERNEL=both bootstrap/recheck/recheck.sh verified build/verified $(cat build/proofs/compiler/cli/verified/verified.verdict.caches)
+```
+
+The second command decides. If the native compiler accepted a bad proof, the recheck would have to accept it as well, with AnTT's own kernel and with its proved one, and neither runs code that Rattle compiled. It still trusts AnTT's build for macOS with the changes of D10, the recheck's scripts, Rust, and the machine. It doesn't check that the proofs are of the source's MIR unless `MIR` and `LISTING` are set, and that hasn't been tried on a Mac: a native `listing` would come from the backend that has no theorem.
+
+Results on the M5 Max, 2026-12-23, for the source of `41ef013cf`:
+
+| Program | `prove.py`, from nothing | `recheck.sh`, with both kernels | The executables, run on x86-64 Linux |
+|---|---|---|---|
+| `tests/programs/cat` | 25 steps, 4 minutes | Passes in 6 minutes | Both copy their input, and fail as they should when the disk is full |
+| `compiler/cli/verified`, 191 crates | 760 steps, 27 minutes, 54 GB of disk with the caches | Passes in 19 minutes with 28 GB of memory | Both compile `cat` with each of the three code generators, to the same bytes, and those programs work |
+
+Each program has two executables: the verdict's, which the native compiler wrote, and the recheck's, which AnTT built from the proof. Eleven functions of `verified` overflow if they are called in the recheck's, since the small backend can't compile them. Other work ran beside these, so they can be faster.
+
+A pass of this recheck is about the x86-64 Linux compiler only, like every check here.
+
+### What was done to see that these checks refuse bad proofs
+
+Proofs that pass don't show that a checker would refuse bad ones. So both were given some, on 2026-12-23:
+
+| Test | Result |
+|---|---|
+| `tests/broken-proofs.py`: 12 faults in the code, the claims or the proofs of `cat`, the assembler, the object format and the linker, and 2 harmless edits | `prove.py` refuses the 12 in the theorem of the crate that has the fault, and proves the 2 |
+| `tests/broken-proofs.py --recheck`: a claim that asks for more, other specs, another program's proofs, its verdict beside the right proofs, a changed bit, missing proofs, and a run with no fault | `recheck.sh` refuses the 6, and passes the last |
+| `tests/damaged-proofs.py WORK 150 7`: 150 proofs with one flipped bit each and the file's checksum repaired, for `antt-core` with both kernels | It refuses 144. The other 6 are harmless: 5 change only a name, everywhere that the file has it, and 1 changes nothing that AnTT prints of the file |
+| The same 150 files on x86-64 Linux, with AnTT built there | The same output, byte for byte |
+| The M5's proofs of `cat`, rechecked on x86-64 Linux | They pass. The executable that AnTT builds from them there is the same, byte for byte, as the one from the M5, and it copies its input as it should |
+
+This is evidence that AnTT on a Mac decides as it does on Linux. It is no proof of that, so these tests are worth repeating when AnTT, its Rust version, the scripts or macOS change.
+
+### What a pass covers
 
 - **Only the x86-64 Linux compiler.** Its proofs are about source in which `aarch64::is_chosen` always says no, and they assume that no AArch64 code runs.
 - **Not the compiler that is built on a Mac, nor any program that it writes.** That one has `bootstrap/darwin/choice.rt` in place of the proved file, and runs the code that the proofs leave out. Only tests stand behind it, before and after this check. A theorem for it needs a model of AArch64 and macOS (see Later phases).
@@ -445,7 +481,9 @@ rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo
 rattle/bootstrap/backend-a64/              D7
 rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static library, built by Cargo)
 rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
-rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs)
+rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs), and of
+                                           whether bad proofs are refused
+rattle/bootstrap/darwin/prove.py           checks the x86-64 proofs on a Mac (see the follow-ups)
 rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target as the proofs have it)
 rattle/bootstrap/darwin/choice.rt          D8 (the choice of target in a compiler that is built on a Mac)
 rattle/compiler/backend/x86/assembler/src/a64.rt   D8 (native code for each instruction)
