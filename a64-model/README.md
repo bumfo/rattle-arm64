@@ -26,7 +26,7 @@ Compiler, model and proofs are meant to share the one `Instruction`.
 
 An instruction can end in `stuck`, which means that the model makes no claim:
 
-- `no_meaning`: `ldadd` and the like, or `swp`, into the zero register.
+- `no_meaning`: `ldadd` and the like, `swp` or `cas`, with the zero register for the number that they load. Then they don't acquire, unlike what `update` stands for. Our compiler emits none.
 - `unpredictable`: where Arm leaves open what happens, as for a load into its own base register that is written back. Both processors raised the exception of an undefined instruction in all such cases.
 - `misaligned`: an atomic operation or an ordered load or store at an address that is no multiple of its size, or an access through an `sp` that is no multiple of 16. Both processors do some of the former, and raised an exception in all cases of the latter.
 
@@ -36,7 +36,7 @@ An instruction can end in `stuck`, which means that the model makes no claim:
 
 Left to whoever puts processors and memory together:
 
-- The order between instructions and between processors. A request has its kind (plain, acquire, release, barrier), and `uses` says which registers an address or a value came from. Where Arm sees no dependency, an order that adds one allows too little. Two places need care: after CSEL and the like only the register counts that the condition chooses, which `counted` gives, and Arm counts each flag by itself, where `uses` has all four as one register.
+- The order between instructions and between processors. A request has its kind (plain, acquire, release, barrier), and `uses` says which registers an address or a value came from. Where Arm sees no dependency, an order that adds one allows too little. So each flag is a register by itself, and after CSEL and the like only the register counts that the condition chooses, which `counted` gives. `picked_by` is Arm's pick dependency, which orders only later stores.
 - Which addresses have memory, that the system ignores an address's top byte, and that code has to lie at a multiple of 4.
 - What macOS does at an exception. x18 is a register like the others here, but macOS doesn't keep it.
 
@@ -59,7 +59,7 @@ A theorem about a program will rest on `Syntax`, `Encoding`, `Word`, `Mask`, `Ma
 
 The arithmetic of IEEE 754 isn't written again. `Meaning/Ieee` takes the values of words, rounding, sums, products, fused products, quotients, roots and conversions from `X86.Arith.Ieee` in `../x86-model`, and with it `X86.State.Mxcsr`, `X86.Base` (`Prelude`, `Bits`, `Table`), and some of `X86.Std`. These are shared, and trusted here as they are there. NaNs, zeros, the order of floats and FPSR are Arm's, and aren't shared.
 
-A theorem about threads will also rest on Arm's order counting dependencies as `uses` lists them. That was read in Arm's text and in herd7's model of the instructions. No test shows it: `uses.py` tests values, not order.
+A theorem about threads will also rest on Arm's order counting dependencies as `uses` lists them. That was read in Arm's text and in herd7's model of the instructions. `order.py` compares it with herd7 for 93 of the 124 forms of `Integer` that compute something from registers. herd7 doesn't know the others, among them `cfinv`, `axflag`, `rmif`, `setf8`, `ccmp`, `adc` and `udiv`, and nothing was compared for loads, stores, vectors and floats: `uses.py` tests values, not order.
 
 `Proofs` needs no trust. It uses no axiom, only AnTT's native numbers (`"native-extensions": ["nat"]`), whose results AnTT doesn't check.
 
@@ -76,8 +76,9 @@ Check the proofs with `antt check --no-cache A64` in `a64/antt`. For the tests, 
 | `hardware.py make` | random cases with the processor at hand, with all registers but x18, flags, FPSR and memory. No processor shows the kinds and the order of an instruction's requests, so these are compared with a second description of them, in the script | 309,620 cases of 899 forms. The model is silent on 4,549 and agrees on the rest |
 | `hardware.py special` | the same for all combinations of special numbers in the operands of each form on lanes and floats: both zeros, infinities, the least and the greatest numbers, subnormal ones, quiet and signalling NaNs that differ from operand to operand, and the limits of integers | 57,950 cases of 542 forms. The model agrees on all |
 | `hardware.py compare ... wrong` | the same with one thing changed in each result | Every change is found, on 111,890 cases |
-| `mutants.py` | copies of the model with one mistake each | All 161 mistakes are found, 110 of them in lanes and floats |
-| `uses.py` | what differs on the processor after one register is changed, with `uses` | 624,789 changes in 7,266 words. No difference that the lists don't allow. Of their 2,422 entries, all but 4 made a difference: a word of 32 bits that becomes a double is never inexact, so FPSR doesn't depend on it |
+| `mutants.py` | copies of the model with one mistake each | All 163 mistakes are found, 110 of them in lanes and floats |
+| `uses.py` | what differs on the processor after one register is changed, with `uses` | 810,737 changes in 9,378 words. No difference that the lists don't allow. Of their 2,988 entries, all but 4 made a difference: a word of 32 bits that becomes a double is never inexact, so FPSR doesn't depend on it |
+| `order.py` | the dependencies through general registers and flags with herd7 7.59, by litmus tests | 2,896 tests of 93 forms. herd7 has each of the 1,226 dependencies that `uses` lists. It has only one kind more, from the operands of `ands` and `bics` to C and V, which these set to 0 |
 
 The cases of `hardware.py` ran on both processors, with the same results to the last bit. So did 299,607 runs of `uses.py`, but for 3 at addresses without memory, where macOS gave another signal. FPCR wasn't 0 in some, and there the model is silent. M5 Max has instructions and bits of FPCR that M1 Max hasn't. They make no difference with FPCR 0.
 
@@ -93,5 +94,13 @@ python3 hardware.py compare FOLDER FOLDER/cases FOLDER/results
 ```
 
 For the special numbers, `python3 hardware.py special FOLDER FOLDER/cases` makes the cases. The others are `python3 mutants.py FOLDER FOLDER/cases FOLDER/results` and `python3 uses.py FOLDER FOLDER/processor 6`.
+
+With herd7 for `order.py`, on any computer:
+
+```
+python3 order.py make FOLDER FOLDER/tests 6 2
+for test in FOLDER/tests/*.litmus; do herd7 $test; done > FOLDER/log 2>/dev/null
+python3 order.py compare FOLDER/tests FOLDER/log
+```
 
 `FOLDER/processor` and the cases can be copied to another Mac. Sources and licenses are in [NOTICE](NOTICE).
