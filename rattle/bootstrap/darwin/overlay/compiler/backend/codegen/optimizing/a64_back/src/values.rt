@@ -14,7 +14,7 @@ use crate::code::{Code, Effects, End, Inst, Test};
 use crate::fold::{Value, fold, is_copy, number_of, one_move, width_of};
 use crate::shape::{Class, Memory, Set, shape};
 use crate::spots::{Spot, UNKNOWN_SPOT, may_meet, spot_of};
-use crate::view::{At, MOVK, View, copied, copied_vector, copy, view};
+use crate::view::{At, MOVK, View, copied, copied_vector, copy, holds_offset, view};
 use a64_lower::encode::memory as m;
 use a64_lower::encode::vectors as v;
 
@@ -63,6 +63,17 @@ struct State {
     flags_need: Set,
     /// The registers that hold an address in the code, or a constant from there: `Symbol`, `Pool` and `Constant`.
     near: Vec<(u32, Inst)>,
+    copies: Vec<Copied>,
+}
+
+/// A place in the frame that has the same as another one.
+#[derive(Clone, Copy)]
+struct Copied {
+    to: Spot,
+    /// The load of the other one, with 0 as its destination.
+    from: u32,
+    needs: Set,
+    spot: Spot,
 }
 
 struct Pass {
@@ -77,6 +88,7 @@ impl State {
             flags: NOTHING,
             flags_need: 0,
             near: Vec::new(),
+            copies: Vec::new(),
         }
     }
 
@@ -110,6 +122,39 @@ impl State {
             self.flags = NOTHING;
         }
         self.near.retain(|&(r, _)| set >> r & 1 == 0);
+        self.copies.retain(|it| it.needs & set == 0);
+    }
+
+    /// Forgets what is in memory.
+    fn change_memory(&mut self) {
+        for it in &mut self.of {
+            it.held = NOTHING;
+            it.held_needs = 0;
+        }
+        self.copies.clear();
+    }
+
+    /// The load of what a place in the frame was copied from.
+    fn original(&self, word: u32) -> Option<u32> {
+        let View::Access { kind, log, loads: true, is_vector, t, at: At::Offset { .. }, .. } = view(word)? else {
+            return None;
+        };
+        let spot = spot_of(word);
+        for it in &self.copies {
+            let Some(distance) = it.to.part(spot) else {
+                continue;
+            };
+            let View::Access { log: whole, n, at, .. } = view(it.from)? else {
+                continue;
+            };
+            let at = match at {
+                At::Offset { offset } if holds_offset(log, offset + distance) => At::Offset { offset: offset + distance },
+                At::Index { .. } if distance == 0 && log == whole => at,
+                _ => continue,
+            };
+            return Some(View::Access { kind, log, loads: true, is_vector, t, n, at }.word());
+        }
+        None
     }
 
     fn value(&self, r: u32) -> Option<Value> {
@@ -132,6 +177,7 @@ impl Pass {
                 it.held_needs = 0;
             }
         }
+        state.copies.retain(|it| !may_meet(self.area, it.to, spot) && !may_meet(self.area, it.spot, spot));
     }
 }
 
@@ -146,6 +192,38 @@ fn load_after(word: u32, widths: &[u32; 32]) -> Option<u32> {
     }
     let kind = kind | 1 << 22;
     Some(View::Access { kind, log, loads: true, is_vector, t: 0, n, at }.word())
+}
+
+/// What a register that is stored was loaded from, if that has the same width as the store.
+fn source_of(state: &State, word: u32) -> Option<Copied> {
+    let View::Access { kind, log, loads: false, is_vector, t, .. } = view(word)? else {
+        return None;
+    };
+    let r = if is_vector { t + 32 } else { t };
+    if r == 31 || log < 3 || state.of[r as usize].held == NOTHING {
+        return None;
+    }
+    let known = &state.of[r as usize];
+    let View::Access { kind: own, log: width, .. } = view(known.held)? else {
+        return None;
+    };
+    if width != log || own != kind | 1 << 22 {
+        return None;
+    }
+    Some(Copied {
+        to: spot_of(word),
+        from: known.held,
+        needs: known.held_needs,
+        spot: known.spot,
+    })
+}
+
+/// The copy that a store to the frame made, if the store left its source as it was. `before` is from before the store.
+fn copy_by(state: &State, word: u32, before: Option<Copied>) -> Option<Copied> {
+    let it = before?;
+    let t = word & 31;
+    let r = if it.from >> 26 & 1 == 1 { t + 32 } else { t };
+    if it.to.is_in_frame() && state.of[r as usize].held == it.from { Some(it) } else { None }
 }
 
 /// Reads registers that hold the same but are older.
@@ -329,10 +407,7 @@ impl Pass {
         }
         out.push(inst);
         if effects.memory == Memory::Store || effects.memory == Memory::Sync || matches!(inst, Inst::Run { .. }) {
-            for it in &mut state.of {
-                it.held = NOTHING;
-                it.held_needs = 0;
-            }
+            state.change_memory();
         }
         state.change(effects.writes);
         if effects.writes_flags {
@@ -341,7 +416,10 @@ impl Pass {
     }
 
     fn word(&self, code: &Code, state: &mut State, out: &mut Vec<Inst>, word: u32) {
-        let word = folded(state, read_older(state, without_operands(word)));
+        let mut word = folded(state, read_older(state, without_operands(word)));
+        if let Some(original) = state.original(word) {
+            word = original;
+        }
         if let Some(inst) = constant_at(state, word) {
             self.other(code, state, out, inst);
             return;
@@ -386,17 +464,18 @@ impl Pass {
         }
         out.push(Inst::Word { word });
         let width = if effects.writes & 0x7FFF_FFFF != 0 { width_of(word, &state.widths) } else { 64 };
+        // What a stored register was loaded from, before the store.
+        let before = if effects.memory == Memory::Store { source_of(state, word) } else { None };
         match effects.memory {
             Memory::None | Memory::Load => {}
             Memory::Store => self.store(state, spot_of(word)),
-            Memory::Sync => {
-                for it in &mut state.of {
-                    it.held = NOTHING;
-                    it.held_needs = 0;
-                }
-            }
+            Memory::Sync => state.change_memory(),
         }
         let stored = if effects.memory == Memory::Store { load_after(word, &state.widths) } else { None };
+        if let Some(it) = copy_by(state, word, before) {
+            state.copies.push(it);
+            return;
+        }
         state.change(effects.writes);
         if effects.writes_flags {
             state.flags = NOTHING;

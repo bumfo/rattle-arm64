@@ -1,0 +1,220 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Removes stores to the frame that nothing reads. `values` lets later code read what a struct was copied from, so many copies
+//! in the frame end up with no reader.
+//!
+//! Low doesn't say where one object in the area ends and the next one starts. So as soon as the code takes any address in
+//! the area, all of the area counts as read. If it takes the address of a register's cell, which some instructions on lanes
+//! need, nothing is removed.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Inst, effects_of};
+use crate::shape::SP_BIT;
+use crate::values::after;
+use crate::view::{At, View, view};
+
+/// Every access to a frame of this size can have its distance from `sp` in the instruction. In a larger one, an access of a
+/// cell may go through a register.
+pub const DIRECT: i64 = 4096;
+
+/// What an instruction does with the frame, besides moving `sp`.
+#[derive(Clone, Copy)]
+enum Use {
+    Nothing,
+    Load { offset: i64, size: i64 },
+    Store { offset: i64, size: i64 },
+    /// Reads the words of outgoing arguments.
+    Call,
+    /// It may take an address in the area, or read any of it.
+    Area,
+    /// The same for a cell.
+    Cell,
+}
+
+/// The bytes that a pair of loads or stores at a distance from `sp` accesses, and whether it loads.
+pub fn pair_in_frame(word: u32) -> Option<(i64, i64, bool)> {
+    if word & 0x3B80_03E0 != 0x2900_03E0 {
+        return None;
+    }
+    let opcode = word >> 30;
+    let log = if word >> 26 & 1 == 1 { opcode + 2 } else { 2 + opcode / 2 };
+    let count = ((word >> 15 & 0x7F) << 25) as i32 >> 25;
+    Some(((count as i64) << log, 2 << log, word >> 22 & 1 == 1))
+}
+
+fn use_of(code: &Code, inst: Inst) -> Use {
+    let word = match inst {
+        Inst::Word { word } => word,
+        Inst::Call { .. } => return Use::Call,
+        Inst::Run { .. } => return if code.effects(inst).reads & SP_BIT == 0 { Use::Nothing } else { Use::Cell },
+        // `Check` only compares.
+        _ => return Use::Nothing,
+    };
+    let effects = effects_of(word);
+    if effects.reads & SP_BIT == 0 {
+        return Use::Nothing;
+    }
+    if let Some((offset, size, loads)) = pair_in_frame(word) {
+        return if loads { Use::Load { offset, size } } else { Use::Store { offset, size } };
+    }
+    match view(word) {
+        Some(View::Access { log, loads, at: At::Offset { offset }, .. }) => {
+            let size = 1 << log;
+            if loads { Use::Load { offset, size } } else { Use::Store { offset, size } }
+        }
+        // Another place for `sp`, or a comparison of one with the stack's limit. No address in the area is below `sp`.
+        Some(View::AddNumber { d: 31, .. } | View::AddNumber { sub: true, .. }) => Use::Nothing,
+        Some(View::AddExtended { sub: true, .. } | View::AddExtended { d: 31, .. }) => Use::Nothing,
+        Some(View::AddNumber { number, .. }) => {
+            let is_in = number as i64 >= code.own_area.0 && (number as i64) < code.own_area.1;
+            if is_in { Use::Area } else { Use::Cell }
+        }
+        // Only the area is indexed.
+        Some(View::AddExtended { .. } | View::Access { .. }) => Use::Area,
+        _ => Use::Cell,
+    }
+}
+
+/// Whether the code takes an address in the area, and whether it takes one of a cell.
+fn addresses(code: &Code) -> (bool, bool) {
+    let (mut area, mut cell) = (false, false);
+    for block in &code.blocks {
+        if !block.is_used {
+            continue;
+        }
+        for &inst in &block.insts {
+            match use_of(code, inst) {
+                Use::Area => area = true,
+                Use::Cell => cell = true,
+                _ => {}
+            }
+        }
+    }
+    (area, cell)
+}
+
+/// If the code takes no address in the area, that is like the rest of the frame.
+pub fn narrow(code: &mut Code) {
+    if code.size <= DIRECT && addresses(code) == (false, false) {
+        code.area = (0, 0);
+    }
+}
+
+/// The words of 8 bytes in the frame that may be read later.
+type Words = Vec<u64>;
+
+fn mark(words: &mut Words, first: i64, last: i64) {
+    for k in first / 8..(last + 7) / 8 {
+        words[k as usize / 64] |= 1 << (k as usize % 64);
+    }
+}
+
+/// The words that the bytes from `first` to `last` have all of.
+fn unmark(words: &mut Words, first: i64, last: i64) {
+    for k in (first + 7) / 8..last / 8 {
+        words[k as usize / 64] &= !(1 << (k as usize % 64));
+    }
+}
+
+fn has_any(words: &Words, first: i64, last: i64) -> bool {
+    (first / 8..(last + 7) / 8).any(|k| words[k as usize / 64] >> (k as usize % 64) & 1 == 1)
+}
+
+struct Stores<'a> {
+    code: &'a Code,
+    outgoing: i64,
+}
+
+impl Stores<'_> {
+    /// Goes backwards past an instruction. The result says whether nothing needs it.
+    fn before(&self, words: &mut Words, inst: Inst) -> bool {
+        let is_known = |offset: i64, size: i64| offset >= 0 && offset + size <= DIRECT;
+        match use_of(self.code, inst) {
+            Use::Nothing => false,
+            Use::Load { offset, size } => {
+                if is_known(offset, size) {
+                    mark(words, offset, offset + size);
+                }
+                false
+            }
+            Use::Store { offset, size } => {
+                if !is_known(offset, size) || offset + size > self.code.size {
+                    return false;
+                }
+                let is_idle = !has_any(words, offset, offset + size);
+                unmark(words, offset, offset + size);
+                is_idle
+            }
+            Use::Call | Use::Area | Use::Cell => {
+                mark(words, 0, self.outgoing);
+                false
+            }
+        }
+    }
+}
+
+pub fn remove_stores(code: &mut Code) {
+    if code.size == 0 || code.size > DIRECT {
+        return;
+    }
+    let (is_open, has_cell) = addresses(code);
+    if has_cell {
+        return;
+    }
+    let count = code.blocks.len();
+    let empty: Words = vec![0; (DIRECT / 512) as usize];
+    let mut always = empty.clone();
+    if is_open {
+        mark(&mut always, code.own_area.0, code.own_area.1);
+    }
+    let stores = Stores { code, outgoing: code.own_area.0 };
+    let mut starts = vec![always.clone(); count];
+    let mut ends = starts.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..count).rev() {
+            if !code.blocks[b].is_used {
+                continue;
+            }
+            let mut words = always.clone();
+            for to in after(code, b) {
+                for (own, more) in words.iter_mut().zip(&starts[to as usize]) {
+                    *own |= more;
+                }
+            }
+            ends[b] = words.clone();
+            for &inst in code.blocks[b].insts.iter().rev() {
+                stores.before(&mut words, inst);
+                if is_open {
+                    mark(&mut words, code.own_area.0, code.own_area.1);
+                }
+            }
+            if words != starts[b] {
+                starts[b] = words;
+                changed = true;
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    for b in 0..count {
+        let mut words = ends[b].clone();
+        let mut own = Vec::new();
+        for &inst in code.blocks[b].insts.iter().rev() {
+            let is_idle = stores.before(&mut words, inst);
+            if is_open {
+                mark(&mut words, code.own_area.0, code.own_area.1);
+            }
+            if !is_idle {
+                own.push(inst);
+            }
+        }
+        own.reverse();
+        kept.push(own);
+    }
+    for (block, insts) in code.blocks.iter_mut().zip(kept) {
+        block.insts = insts;
+    }
+}
