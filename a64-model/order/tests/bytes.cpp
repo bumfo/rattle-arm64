@@ -18,6 +18,7 @@
 //   theorem  compares Axioms with Buffers for programs without races whose exchanges wait
 //   cases    writes programs, memories and the ends of each thread for bytes.py
 //   litmus   writes programs for herd7 and their ends by Axioms into the folder of the last argument
+//   read     reads programs from herd.py, one in a line, and writes their ends by Axioms
 // See `main` for the names. `change=K` makes the K-th change to Promising, which a test has to notice.
 
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -54,7 +56,10 @@ struct Instruction {
   int kind = 0, how = 0, into = 0, bytes = 0, base = 0, offset = 0, first = 0, second = 0, f = 0, target = 0;
   bool joined = false;
 };
-const int REGISTERS = 14, MEMORY = 8, MOST_THREADS = 4;
+#ifndef MEMORY_SIZE
+#define MEMORY_SIZE 8
+#endif
+const int REGISTERS = 14, MEMORY = MEMORY_SIZE, MOST_THREADS = 4;
 typedef uint32_t Number;
 typedef vector<Instruction> Code;
 typedef vector<Number> Numbers;
@@ -964,10 +969,20 @@ Program shaped_program() {
 
 // ------------------------------------------------------------------------------------------- main
 
+// With `change=K` only the cases in which that change shows, each with the ends without the change.
+int tell_apart = 0, written_cases = 0, most_cases = 1000000000;
+
 void write_case(const Program& program, const Messages& messages, int id) {
   Ends ends;
   Promising{program, messages, id, ends}.run();
-  if (ends.empty() && below(4)) return;
+  if (tell_apart) {
+    Ends others;
+    change = tell_apart;
+    Promising{program, messages, id, others}.run();
+    change = 0;
+    if (ends == others) return;
+  } else if (ends.empty() && below(4)) return;
+  written_cases++;
   printf("%d |", id);
   for (Number it : program.registers[id]) printf(" %u", it);
   printf(" |");
@@ -1096,6 +1111,34 @@ bool write_litmus(const Program& program, const string& folder, int number, cons
   return true;
 }
 
+// Programs come as `name | registers | code | registers | code ...`, one register file and one code for each
+// thread. An instruction is the numbers of its fields, in their order.
+void answer(const string& line) {
+  stringstream parts_of(line);
+  string name, text;
+  getline(parts_of, name, '|');
+  Program program = {};
+  for (int t = 0; getline(parts_of, text, '|'); t++) {
+    stringstream registers(text);
+    for (Number& it : program.registers[t]) registers >> it;
+    getline(parts_of, text, '|');
+    stringstream code(text);
+    Code all;
+    for (Instruction i; code >> i.kind >> i.how >> i.into >> i.bytes >> i.base >> i.offset >> i.first >> i.second
+                        >> i.f >> i.target >> i.joined;)
+      all.push_back(i);
+    program.threads.push_back(all);
+  }
+  Search arm{program, {}, {}, {}};
+  arm.run(true, false);
+  printf("%s|", name.c_str());
+  if (arm.is_too_large) printf(" too large");
+  else
+    for (auto& end : arm.by_axioms)
+      for (size_t k = 0; k < end.size(); k++) printf("%s%u", k ? "," : " ", end[k]);
+  puts("");
+}
+
 void show_only(const char* what, const Ends& these, const Ends& those) {
   for (auto& end : these) {
     if (those.count(end)) continue;
@@ -1117,11 +1160,12 @@ int main(int count, char** arguments) {
       {"most", &most}, {"guarded", &guarded}, {"loaded", &loaded}, {"waits", &waits}, {"fenced", &fenced},
       {"misaligned", &misaligned}, {"paired", &paired}, {"words", &words}, {"shaped", &shaped}, {"shape", &shape},
       {"one", sizes}, {"two", sizes + 1}, {"four", sizes + 2},
-      {"most_paths", &most_paths}, {"most_candidates", &most_candidates}, {"change", &change}, {"hazard", &hazard}, {"lse2", &lse2}, {"ldr", weights}, {"ldar", weights + 1}, {"ldapr", weights + 2}, {"str", weights + 3},
+      {"most_paths", &most_paths}, {"most_candidates", &most_candidates}, {"change", &change}, {"most_cases", &most_cases}, {"hazard", &hazard}, {"lse2", &lse2}, {"ldr", weights}, {"ldar", weights + 1}, {"ldapr", weights + 2}, {"str", weights + 3},
       {"stlr", weights + 4}, {"casal", weights + 5}, {"swpal", weights + 6}, {"ldaddal", weights + 7},
       {"no_stores_alone", &no_stores_alone}, {"no_unseen", &no_unseen}, {"no_loads_alone", &no_loads_alone},
       {"failing_exchange_drains", &failing_exchange_drains}, {"in_order", &in_order}};
-  bool is_known = mode == "axioms" || mode == "theorem" || mode == "cases" || mode == "litmus";
+  bool is_known = mode == "axioms" || mode == "theorem" || mode == "cases" || mode == "litmus"
+      || mode == "read";
   for (int k = 2; k < count; k++) {
     string it = arguments[k];
     size_t equal = it.find('=');
@@ -1130,15 +1174,24 @@ int main(int count, char** arguments) {
     if (is_known) *names[it.substr(0, equal)] = atoi(it.c_str() + equal + 1);
   }
   if (!is_known || threads > MOST_THREADS || words > MEMORY) {
-    puts("usage: bytes axioms|theorem|cases|litmus [name=value ...], with at most 4 threads");
+    puts("usage: bytes axioms|theorem|cases|litmus|read [name=value ...], with at most 4 threads");
     return 2;
   }
+  if (mode == "read") {
+    char* line = nullptr;
+    size_t size = 0;
+    while (getline(&line, &size, stdin) > 0) answer(line), fflush(stdout);
+    free(line);
+    return 0;
+  }
   source_of_chance.seed(seed);
+  if (mode == "cases") tell_apart = change, change = 0;
   int met = 0, several = 0, wrong = 0, large = 0;
   for (int k = 0; k < programs; k++) {
     Program program = shaped ? shaped_program() : random_program();
     Search arm{program, {}, {}, {}};
     if (mode == "cases") {
+      if (written_cases >= most_cases) break;
       arm.run(false, true);
       for (int n = 0; n < 2 && !arm.tried.empty() && !arm.is_too_large; n++) {
         const Messages& messages = arm.tried[below(arm.tried.size())];
