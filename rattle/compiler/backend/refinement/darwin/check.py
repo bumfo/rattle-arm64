@@ -87,6 +87,21 @@ def write_behavior():
                 os.remove(path)
 
 
+def write_starting():
+    """Upstream's proof of how a program with inputs starts, for this target."""
+    source, out = os.path.join(HERE, "../behavior/tests"), os.path.join(BUILD, "behavior-tests-darwin")
+    text = open(os.path.join(source, "src/Starting.antt")).read()
+    head, rest = text.split("from RattleLanguage.Target use max_type_size, x86_64\n")
+    head += "from RattleBehavior.TheTarget use the_target\nfrom RattleLanguage.Target use max_type_size\n"
+    write(os.path.join(out, "src/Starting.antt"), head + re.sub(r"\bx86_64\b", "the_target", rest))
+    write(os.path.join(out, "src/Lib.antt"), "pub mod Starting\n")
+    project = json.load(open(os.path.join(source, "antt-project.json")))
+    for name, path in project["mounts"].items():
+        project["mounts"][name] = path.replace("../../../../../", "../../")
+    project["mounts"]["RattleBehavior"] = "../behavior-darwin"
+    write(os.path.join(out, "antt-project.json"), json.dumps(project))
+
+
 def compare_calls(antt, file):
     """Each recorded call that the outside answers has to be one that MIR allows, if MIR can make it."""
     sys.path.insert(0, os.path.join(RATTLE, "../a64-model/macos/tests"))
@@ -131,9 +146,13 @@ def compare_calls(antt, file):
 
 write_call_table()
 write_behavior()
+write_starting()
 if sys.argv[1:] == ["--only-write"]:
     sys.exit()
 antt = os.environ.get("ANTT", os.path.join(RATTLE, "../antt/target/release/antt"))
 if sys.argv[1:2] == ["--calls"]:
     sys.exit(compare_calls(antt, sys.argv[2]))
-sys.exit(subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=HERE).returncode)
+for folder in (HERE, os.path.join(HERE, "tests")):
+    result = subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=folder)
+    if result.returncode:
+        sys.exit(result.returncode)
