@@ -343,6 +343,13 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - The encoders of `a64_lower`, dev and O3 now panic if a number doesn't fit in its field. That costs 0.08% more instructions at dev and 0.07% at O3 to compile the compiler. No other test here has made one panic.
 - The x86-64 code didn't change: for all 212 crates and each of the three generators, this compiler writes the same x86-64 files as the one built from `ad0ae757b`, before dev and O3 were ported.
 
+**A review of that, 2026-12-25,** in a clean copy of `7ea677d71`:
+
+- `./bootstrap-darwin.sh`, started from a given compiler, took 37 minutes with 4 jobs, and stages 4 and 5 are equal. That was at `9e02e5283`, after which only tests, this document and the mode of `prove.py` changed. AnTT didn't build stage 1 again. Nothing that stage 1 is made of has changed since `1d7184360`.
+- Dev declines 1 of the compiler's 98,446 functions, and O3 470 of 89,251. The comparisons above were repeated with this compiler: the program tests with the same numbers, the same bytes from the compilers built at each level, the x86-64 code and the show cases. 1,845 new random programs gave no difference in 3,840 comparisons.
+- One repair in O3: where two choices between vectors share a mask, a register could be read after it had been overwritten (`selects` in `a64_back/src/fuse.rt`). It was found by reading. No program is known that shows it, and the compiler's 212 crates, the library among them, get the same code with and without the repair.
+- Deliberate mistakes were put into the encoders, dev, O3 and the checks, one at a time. Some passed all tests: an encoder without the check of a distance, a wrong limit for O3's jumps on one bit, wrong words from the stack in the wrapper of shared generic code, and a generator that declined every function. `lowering-tests.sh`, `large.py`, `shared.rt` and the counts of functions stop these now. This says nothing about the mistakes that nobody tried.
+
 ## Tests
 
 None of these checks a proof, and a pass isn't one. Run them in `rattle/` after `./bootstrap-darwin.sh`, with the GNU tools first on `PATH`. `RATTLE` names another compiler than `build/rattle`, and `LIBRARY` another folder than `build/stage2`. `T` stands for `bootstrap/darwin/tests`.
