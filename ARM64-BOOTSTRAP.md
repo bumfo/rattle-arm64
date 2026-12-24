@@ -2,7 +2,7 @@
 
 Design and cost estimate, December 2026. Fork: `bumfo/rattle-arm64`, branch `dev`. Upstream: `anthropics/rattle` at `3237c14`.
 
-How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md).
+How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md). How upstream's optimizers work, which this port builds on, is described in [rattle/docs/optimizers](rattle/docs/optimizers/README.md).
 
 ## Goal
 
