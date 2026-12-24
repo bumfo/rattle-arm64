@@ -136,7 +136,7 @@ decoded = run [ %s ]
     return out
 
 
-def decode(folder, places, part=5000, jobs=5):
+def decode(folder, places, part=5000, jobs=4):
     """The same for a list of any length. Up to `jobs` runs of AnTT work at once."""
     parts = [(os.path.join(folder, f"part{i // part}"), places[i:i + part]) for i in range(0, len(places), part)]
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
