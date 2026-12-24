@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # foreign-calls.py [SEED [COUNT]]: checks that Rattle calls C functions as Apple's clang expects. It writes
-# COUNT random signatures, of numbers, floats and structs, as C functions and as Rattle imports. Each side
+# COUNT random signatures, of numbers, floats, enums and structs, as C functions and as Rattle imports. Each side
 # checks every value that the other passes. Run it on a Mac with the GNU tools first on PATH, RATTLE set to
 # the compiler, and LIBRARY to a folder with the library's files, as programs.py leaves in SCRATCH/rattle.
 
@@ -16,7 +16,10 @@ rng = random.Random(seed)
 
 C = {'i8': 'int8_t', 'u8': 'uint8_t', 'i16': 'int16_t', 'u16': 'uint16_t', 'i32': 'int32_t', 'u32': 'uint32_t',
      'i64': 'int64_t', 'u64': 'uint64_t', 'i128': '__int128', 'u128': 'unsigned __int128', 'f32': 'float',
-     'f64': 'double', 'bool': 'bool', 'usize': 'size_t', '*const u8': 'const uint8_t *'}
+     'f64': 'double', 'bool': 'bool', 'usize': 'size_t', '*const u8': 'const uint8_t *', 'char': 'uint32_t',
+     'Signed': 'int8_t', 'Unsigned': 'uint16_t'}
+# Enums with an integer `repr`, which C passes as that integer.
+enums = {'Signed': ('i8', {'A': -128, 'B': -3, 'C': 100}), 'Unsigned': ('u16', {'A': 0, 'B': 40000, 'C': 65535})}
 scalars = list(C)
 common = ['i32', 'u64', 'f32', 'f64', 'i8', 'u16', 'bool']
 
@@ -54,6 +57,8 @@ def value(ty):
     if isinstance(ty, str):
         if ty[0] == 'f': return rng.randint(-4000, 4000) / 8
         if ty == 'bool': return rng.random() < 0.5
+        if ty == 'char': return rng.choice([0x41, 0xE9, 0x4E2D, 0x10FFFF])
+        if ty in enums: return rng.choice(list(enums[ty][1].values()))
         if ty in ('usize', '*const u8'): return rng.getrandbits(48)
         bits = int(ty[1:])
         return rng.getrandbits(bits) - (1 << bits - 1 if ty[0] == 'i' else 0)
@@ -65,6 +70,8 @@ def in_rattle(ty, it):
         if ty[0] == 'f': return '%r%s' % (float(it), ty) if it >= 0 else '(%r%s)' % (float(it), ty)
         if ty == 'bool': return str(it).lower()
         if ty == '*const u8': return '%d as *const u8' % it
+        if ty == 'char': return "'\\u{%x}'" % it
+        if ty in enums: return '%s::%s' % (ty, next(name for name, n in enums[ty][1].items() if n == it))
         if it == -(1 << int(ty[1:]) - 1 if ty[1:].isdigit() else 0) and it < 0: return '%s::MIN' % ty
         return '%d%s' % (it, ty)
     if ty[0] == 'array': return '[%s]' % ', '.join(in_rattle(ty[1], each) for each in it)
@@ -90,6 +97,8 @@ c = ['#include <stdbool.h>', '#include <stddef.h>', '#include <stdint.h>', '#inc
      'int wrong_arguments(void) { return wrong; }',
      'static void is_wrong(int function, const char *what) { wrong++; printf("function %d gets another %s\\n", function, what); fflush(stdout); }']
 r = ['#![dialect(Rust)]', '#![allow(warnings)]']
+for name, (number, variants) in enums.items():
+    r.append('#[repr(%s)]\n#[derive(Clone, Copy, PartialEq)]\nenum %s { %s }' % (number, name, ', '.join('%s = %d' % it for it in variants.items())))
 for _, name, fields in structs:
     c.append('typedef struct { %s } %s;' % (' '.join(declare(ty, 'f%d' % i) + ';' for i, ty in enumerate(fields)), name))
     r.append('#[repr(C)]\n#[derive(Clone, Copy)]\nstruct %s { %s }' % (name, ', '.join('f%d: %s' % (i, rattle(ty)) for i, ty in enumerate(fields))))

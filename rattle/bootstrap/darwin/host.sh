@@ -21,22 +21,53 @@ available_kib() {
 # std for macOS, and the crates of overlay/.
 generate_sources_for_mac() {
   library/darwin/make-std.sh
-  # No copy may stay of a crate whose overlay is gone. generate_sources writes the rest of the folder again.
+  # No copy may stay of a crate that needs none any more. generate_sources writes the rest of the folder again.
   rm -rf build/compiler
   lay_overlay
 }
 
-# Copies each crate that has files in overlay/, and puts those over its own. The files in compiler/ that they replace
-# are for the proofs of x86-64's code, and refuse to write AArch64 code or have none.
+# The modules in compiler/ that have code for AArch64 or macOS alone. No proof covers that code, and plain Rattle tests
+# neither indices nor overflow at run time. So a compiler that is built on a Mac has these modules in the Rust dialect,
+# where both panic. The proofs are about the files as they are. darwin/overlay and library/darwin have the line themselves.
+checked_modules=(
+  compiler/backend/aarch64/src/lib.rt
+  compiler/backend/abi/ffi/adapters/src/a64.rt
+  compiler/backend/link/src/image.rt
+  compiler/backend/link/src/section.rt
+  compiler/backend/object/src/relocation.rt
+  compiler/backend/runtime/src/darwin.rt
+  compiler/backend/runtime/src/foreign.rt
+  compiler/backend/runtime/src/system_library.rt
+  compiler/backend/x86/assembler/src/a64.rt
+  compiler/backend/x86/assembler/src/assembler.rt
+  compiler/cli/src/macos.rt
+)
+
+# Copies each crate that has files in overlay/ or checked modules, and puts the former over its own. The files in
+# compiler/ that they replace are for the proofs of x86-64's code, and refuse to write AArch64 code or have none.
 lay_overlay() {
-  local crate
-  for crate in $(cd bootstrap/darwin/overlay && find * -type d -name src -prune -printf '%h\n'); do
+  local crate module
+  for crate in $(printf '%s\n' "${checked_modules[@]%%/src/*}" $(overlaid_crates) | sort -u); do
     rm -rf "build/$crate/src"
     mkdir -p "build/$crate"
     # Some files are links into third_party.
     cp -RL "$crate/src" "build/$crate"
-    cp -R "bootstrap/darwin/overlay/$crate/src" "build/$crate"
+    [ ! -d "bootstrap/darwin/overlay/$crate/src" ] || cp -R "bootstrap/darwin/overlay/$crate/src" "build/$crate"
   done
+  for module in "${checked_modules[@]}"; do check_module "build/$module"; done
+}
+
+overlaid_crates() {
+  (cd bootstrap/darwin/overlay && find * -type d -name src -prune -printf '%h\n')
+}
+
+# check_module FILE: puts the module in the Rust dialect, with a line after the comments that it starts with. The types
+# that it derives comparisons for keep plain Rattle's, which other modules need.
+check_module() {
+  local lines='#![dialect(Rust)]'
+  ! grep -q '^#!\[dialect' "$1" || { echo "error: $1 names a dialect already" >&2; exit 1; }
+  ! grep -q '^#\[derive(.*PartialEq' "$1" || lines+='\nuse core::lang::rust::native::{Eq, PartialEq};'
+  sed -i "0,/^[^/]/s/^[^/]/$lines\n&/" "$1"
 }
 
 # enter_linux_sources FOLDER: makes a folder with links to all the sources, where the generated crates are those of the
