@@ -93,6 +93,9 @@ def sources(folders):
         return files
     return arguments
 
+def requests(run, is_quick):
+    return ['bench', os.path.join(run.tree, 'build/held-out/gate/workload.txt'), '20' if is_quick else '400']
+
 # The same call with two empty files, for what zlib's driver does before the first one
 def zlib_start(task, level):
     def arguments(run, is_quick):
@@ -161,6 +164,11 @@ BENCHMARKS = [
     small('shapes', 'calls through trait objects, floats and a sort', 200000, 30000),
     small('sorts', "the standard library's sorts (*)", 400000, 100000),
     small('words', "strings, characters and the standard library's hash map (*)", 1000000, 200000),
+    Benchmark('kernel', 'held-out', '//build/held-out/kernel', [
+        Row('medium', ['medium'], ['medium']), Row('large', ['large'], None)],
+        'never tuned on: compression, trees, graphs, 128-bit arithmetic and an interpreter (fetch-held-out.py)'),
+    Benchmark('gate', 'held-out', '//build/held-out/gate/cli:gate', [Row('', requests, requests)],
+              'never tuned on: rules matched against requests (fetch-held-out.py)'),
 ]
 NOTE = '(*) mostly measures the two standard libraries, whose sorts and hash maps are different algorithms'
 
@@ -485,13 +493,18 @@ def main():
     options.wait = options.wait if options.wait is not None else (5 if options.quick else 300)
     if options.list:
         for it in BENCHMARKS:
-            print('%-7s %-14s %s' % (it.group, it.name, it.about))
+            print('%-8s %-14s %s' % (it.group, it.name, it.about))
         return print(NOTE)
 
     names = [name for words in options.only for name in words.split(',') if name]
     chosen = [it for it in BENCHMARKS if not names or it.group in names or any(it.name.startswith(name) for name in names)]
     if not chosen:
         sys.exit('error: no benchmark has that name. --list shows them')
+    if not os.path.exists(os.path.join(options.tree, 'build/held-out')):
+        left_out = [it.name for it in chosen if it.group == 'held-out']
+        chosen = [it for it in chosen if it.group != 'held-out']
+        if left_out:
+            print('note: %s are left out: get them with fetch-held-out.py' % ' and '.join(left_out), file=sys.stderr)
     os.makedirs(options.work, exist_ok=True)
 
     rattle = options.rattle or os.environ.get('RATTLE') or os.path.join(options.tree, 'build/rattle')
@@ -575,7 +588,7 @@ def main():
     print()
     for side in sides:
         found = ratios.get(side.name, [])
-        for group, what in [('show', "Upstream's show cases"), ('others', 'Other programs'), ('', 'All')]:
+        for group, what in [('show', "Upstream's show cases"), ('others', 'Other programs'), ('held-out', 'Held-out programs'), ('', 'All')]:
             part = [it for it in found if it[0].startswith(group)]
             if part:
                 worst = max(part, key=lambda it: it[2])

@@ -104,10 +104,10 @@ Milliseconds for the whole process, so **lower is better**. One thread. Medians 
 
 ```sh
 python3 -I fetch-data.py DATA      # the public files that zlib is measured on
-RUSTC="rustc +nightly-2026-08-15" python3 -I run.py --level o3 --data DATA --csv raw.csv
+RUSTC="rustc +nightly-2026-08-15" python3 -I run.py --level o3 --data DATA --csv raw.csv --machine 'M5 Max 1'
 ```
 
-It counts the processor time of the whole process, so that the renderer's threads don't matter, and also cycles and instructions. It waits for idle cores, and notes how much of a run was on the fast ones. It has upstream's three show cases, two of upstream's tools, and seven small programs with functions of upstream's tests and a `main` of ours that gives them more work. The two held-out programs aren't in it yet.
+It counts the processor time of the whole process, so that the renderer's threads don't matter, and also cycles and instructions. It waits for idle cores, and notes how much of a run was on the fast ones. It has upstream's three show cases, two of upstream's tools, and seven small programs with functions of upstream's tests and a `main` of ours that gives them more work. The two held-out programs are in it too, once `fetch-held-out.py` has downloaded them.
 
 ### What makes the two sides equal
 
