@@ -233,6 +233,9 @@ def compare(file, folder):
     print({k: v for k, v in lines[0].items() if k != "call"})
     print(f"{len(calls)} calls of {len(functions) - len(missing)} of {len(functions)} functions,"
           f" {sum('holds' in it for it in lines)} other properties, {len(broken)} broken")
+    for it in lines:
+        if "skipped" in it:
+            print("skipped:", it["skipped"], "errno", it["errno"])
     for i in refused:
         print("not allowed:", json.dumps(calls[i])[:600])
     controls = [(name, it) for call in calls if len(call["memory"]) < 100 for name, it in wrong_ones(call, functions, table)]

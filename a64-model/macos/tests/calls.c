@@ -95,6 +95,11 @@ static void property(const char *name, int holds, const char *format, ...) {
     failures += !holds;
 }
 
+// A sandbox may refuse what the test needs to prepare a call.
+static void skipped(const char *what) {
+    printf("{\"skipped\": \"%s\", \"errno\": %d}\n", what, errno);
+}
+
 // Calls it, and says how far below `sp` it wrote. `errno` is 0 before.
 static uint64_t call(void *function, const uint64_t x[8], uint64_t on_stack, int *error, long *used, int *keeps) {
     struct state it;
@@ -451,6 +456,7 @@ static void files(void) {
     CALL(isatty, V(f)), CALL(isatty, V(99));
     int terminal = open("/dev/ptmx", O_RDWR | O_NOCTTY);
     if (terminal >= 0) CALL(isatty, V(terminal)), close(terminal);
+    else skipped("isatty of a terminal");
     CALL(unlinkat, V(AT_FDCWD), S("one"), V(0)), CALL(unlinkat, V(AT_FDCWD), S("one"), V(0));
     unlink("three"), unlink("link");
     close(third), close(folder), close(f);
@@ -472,7 +478,7 @@ static void pipes_and_messages(void) {
     close(ends[1]);
 
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) { skipped("all messages"); return; }
     struct iovec sent[] = { { "one ", 4 }, { "message", 7 } }, filled[] = { { buffer, 5 }, { other, 20 } };
     message("sendmsg", (void *)sendmsg, pair[0], 0, NULL, 0, sent, 2);
     fresh(), message("recvmsg", (void *)recvmsg, pair[1], 0, NULL, 0, filled, 2);
@@ -486,7 +492,11 @@ static void pipes_and_messages(void) {
     // With addresses, between two sockets in the folder.
     int a = socket(AF_UNIX, SOCK_DGRAM, 0), b = socket(AF_UNIX, SOCK_DGRAM, 0);
     struct sockaddr_un at_a = { sizeof at_a, AF_UNIX, "a" }, at_b = { sizeof at_b, AF_UNIX, "b" }, from;
-    if (bind(a, (void *)&at_a, sizeof at_a) || bind(b, (void *)&at_b, sizeof at_b)) return;
+    if (bind(a, (void *)&at_a, sizeof at_a) || bind(b, (void *)&at_b, sizeof at_b)) {
+        skipped("messages with addresses");
+        close(a), close(b), unlink("a"), unlink("b");
+        return;
+    }
     message("sendmsg", (void *)sendmsg, a, 0, &at_b, sizeof at_b, sent, 2);
     fresh(), memset(&from, 0x5d, sizeof from);
     message("recvmsg", (void *)recvmsg, b, 0, &from, sizeof from, filled, 2);
@@ -785,6 +795,8 @@ static void signals(void) {
 
 int main(int count, char **arguments) {
     if (count != 2 || mkdir(arguments[1], 0700) || chdir(arguments[1])) return fprintf(stderr, "usage: calls NEW-FOLDER\n"), 2;
+    char folder[1024];
+    if (!getcwd(folder, sizeof folder)) return 2;
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     alarm(120);
     stack_of_calls = mmap(NULL, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -796,6 +808,6 @@ int main(int count, char **arguments) {
     memory();
     threads();
     printf("{\"calls\": %d, \"failures\": %d}\n", calls, failures);
-    if (chdir("..") || rmdir(arguments[1])) return fprintf(stderr, "the folder isn't empty\n"), 1;
+    if (rmdir(folder)) return fprintf(stderr, "the folder isn't empty\n"), 1;
     return failures != 0;
 }
