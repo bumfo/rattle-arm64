@@ -50,6 +50,47 @@ def branches():
 }
 ''' % (text, other), lines, ''
 
+# Tests of one bit over code of about 20 KiB to 1 MiB and more, forward and back: the jump of such a test reaches 32 KiB only.
+def bits():
+    code, lines, calls = '', [], ''
+    for i, count in enumerate([600, 1500, 3500, 40000]):
+        text, run = steps(count)
+        code += '''#[inline(never)]
+fn over%d(mut x: u64) -> u64 {
+    if x & 16 != 0 {
+%s    }
+    x ^ 1
+}
+#[inline(never)]
+fn sign%d(mut x: u64) -> u64 {
+    if (x as i64) < 0 {
+%s    }
+    x ^ 2
+}
+#[inline(never)]
+fn back%d(mut x: u64, most: u64) -> u64 {
+    let mut n = 0;
+    while n < most {
+        n += 1;
+        loop {
+%s            if x & 8 == 0 { break; }
+        }
+    }
+    x ^ n
+}
+''' % (i, text, i, text, i, text)
+        for x in [rng.getrandbits(64) for _ in range(8)]:
+            over = (run(x) if x & 16 else x) ^ 1
+            sign = (run(x) if x >> 63 else x) ^ 2
+            back = x
+            for _ in range(3):
+                back = run(back)
+                while back & 8:
+                    back = run(back)
+            lines.append('%d %d %d' % (over, sign, back ^ 3))
+            calls += '    println!("{} {} {}", over%d(%d), sign%d(%d), back%d(%d, 3));\n' % (i, x, i, x, i, x)
+    return code + 'fn main() {\n%s}\n' % calls, lines, ''
+
 # A match with many arms, far from each other.
 def arms():
     numbers = [rng.getrandbits(64) for _ in range(6000)]
@@ -239,7 +280,7 @@ def calls():
     for i in range(count): x = run(i, x)
     return code + 'fn main() {\n    let mut x = 3u64;\n%s    println!("{x}");\n}\n' % ''.join('    x = far%d(x);\n' % i for i in range(count)), [str(x)], ''
 
-cases = {it.__name__: it for it in [branches, arms, frames, arguments, statics, zeros, more_zeros, imports, alignments, threads, calls]}
+cases = {it.__name__: it for it in [branches, bits, arms, frames, arguments, statics, zeros, more_zeros, imports, alignments, threads, calls]}
 
 functions, declined = collections.Counter(), {}
 
