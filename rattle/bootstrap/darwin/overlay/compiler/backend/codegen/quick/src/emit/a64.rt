@@ -14,12 +14,16 @@
 
 #![dialect(Rust)]
 
+mod operations;
+
+pub use operations::operation;
+
 use crate::builder::Builder;
 use crate::emit::frame::pushed;
 use crate::emit::places::{fetch, home, in_register, store};
 use crate::emit::{Emitter, Place, symbol};
 use crate::encode::floats::store_vector;
-use crate::encode::{Encoder, control, memory};
+use crate::encode::{Encoder, a64 as code, control, memory};
 use crate::fold::widened;
 use crate::sweep::NO_REGISTER;
 use a64_lower::addresses::{self, Address, access, access_pair, add_constant};
@@ -67,7 +71,11 @@ pub fn compare_operands(out: &mut Encoder, b: &Builder, op: Op, left: Place, rig
 fn compare_floats(out: &mut Encoder, condition: u8, double: bool, left: Place, right: Place) {
     let left = in_register(out, left, XMM15);
     let right = in_register(out, right, XMM14);
-    out.word(f::fcmp(double, vector(left), vector(right)));
+    compare_registers(out, condition, double, vector(left), vector(right));
+}
+
+fn compare_registers(out: &mut Encoder, condition: u8, double: bool, n: u32, m: u32) {
+    out.word(f::fcmp(double, n, m));
     // On x86-64 a NaN is equal to everything too.
     if condition == EQUAL || condition == NOT_EQUAL {
         out.word(w::AXFLAG);
@@ -78,29 +86,26 @@ fn vector(register: u8) -> u32 {
     VECTORS[(register % 16) as usize]
 }
 
-/// All of the flags' readers know them as those of `subs`.
 fn compare_words(out: &mut Encoder, condition: u8, width: u8, left: Place, right: Place) {
+    let left = bring(out, left, general(R11));
+    let right = match right {
+        Place::Constant(value) => Operand::Number { value },
+        _ => Operand::Reg {
+            reg: bring(out, right, general(RAX)),
+        },
+    };
+    compare_operand(out, condition, width, left, right);
+}
+
+/// All of the flags' readers know them as those of `subs`.
+fn compare_operand(out: &mut Encoder, condition: u8, width: u8, n: u32, right: Operand) {
     let reads = Reads::of(condition as u32);
-    if width >= 4 {
-        let wide = width == 8;
-        let left = bring(out, left, VALUE);
-        let right = match right {
-            Place::Constant(value) => Operand::Number { value },
-            _ => Operand::Reg {
-                reg: bring(out, right, THIRD),
-            },
-        };
-        integers::compare(out, wide, left, right, reads);
-        return;
-    }
-    let bits = 8 * width as u32;
-    let left = bring(out, left, VALUE);
-    if let Place::Constant(value) = right {
-        integers::compare_narrow_number(out, bits, left, value, reads);
-    } else {
-        let right = bring(out, right, THIRD);
-        integers::compare_narrow(out, bits, left, right);
-    }
+    match right {
+        _ if width >= 4 => integers::compare(out, width == 8, n, right, reads),
+        Operand::Number { value } => integers::compare_narrow_number(out, 8 * width as u32, n, value, reads),
+        Operand::Reg { reg } => integers::compare_narrow(out, 8 * width as u32, n, reg),
+        _ => unreachable!(),
+    };
 }
 
 /// Gives the condition that the flags meet if the first operand is chosen.
@@ -109,6 +114,13 @@ pub fn decide(out: &mut Encoder, op: Op, first: Place, second: Place, third: Pla
         test_byte(out, third);
         return NOT_EQUAL;
     }
+    let (left, right) = compared(op, first, second, third);
+    compare_words(out, op.x % 16, op.width, left, right);
+    op.x % 16
+}
+
+/// What a `Select` compares.
+fn compared(op: Op, first: Place, second: Place, third: Place) -> (Place, Place) {
     let left = match op.x / 16 {
         B_WITH_C => second,
         A_WITH_C => first,
@@ -120,8 +132,7 @@ pub fn decide(out: &mut Encoder, op: Op, first: Place, second: Place, third: Pla
         C_WITH_A => first,
         _ => third,
     };
-    compare_words(out, op.x % 16, op.width, left, right);
-    op.x % 16
+    (left, right)
 }
 
 /// Compares the low byte with zero, for `NOT_EQUAL`.
@@ -215,6 +226,7 @@ fn first_step(size: u32, above: u32) -> u32 {
 }
 
 pub fn prologue(e: &mut Emitter<'_>) {
+    code::begin(e.out);
     let above = above(e);
     if !is_framed(e) {
         move_sp(e.out, -(above as i64));

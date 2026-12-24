@@ -1,0 +1,346 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the last words of the code did, read from the words themselves. It lets an instruction use a register that still
+//! has what it needs, or take the place of the word before it.
+//!
+//! No run may come in between. So nothing looks past `settled`: the last label or jump. `Encoder::whole` is only
+//! used at the end, and until then its first bytes say where the last label is.
+
+#![dialect(Rust)]
+
+use crate::encode::{Encoder, Point, aim};
+use a64_lower::encode::memory as m;
+use a64_lower::encode::words as w;
+use a64_lower::registers::{ADDRESS, SP, THIRD, VALUE, ZR};
+use a64_lower::Sink;
+use flat_ir::Label;
+
+/// How many words to look back for a register that has what a slot does.
+const WINDOW: u32 = 32;
+
+/// The same for an address.
+const ADDRESS_WINDOW: u32 = 12;
+
+/// Words from slots go through these six, which `a64_lower` leaves alone and upstream's numbers don't reach.
+/// Calls overwrite them.
+pub const FIRST_SPARE: u32 = 10;
+
+pub const SPARE_COUNT: u32 = 6;
+
+/// The same for floats and vectors.
+pub const FIRST_SPARE_VECTOR: u32 = 24;
+
+pub const SPARE_VECTOR_COUNT: u32 = 5;
+
+/// The code of a function starts.
+pub fn begin(out: &mut Encoder) {
+    mark(out, 0);
+}
+
+fn mark(out: &mut Encoder, bytes: usize) {
+    out.whole.clear();
+    out.whole.extend_from_slice(&(bytes as u64).to_le_bytes());
+}
+
+pub fn bind(out: &mut Encoder, label: Label) {
+    let here: Point = out.here();
+    aim(&mut out.labels, label, here);
+    mark(out, here.bytes);
+}
+
+/// Every run that gets past this place goes through all words from there on.
+#[inline(always)]
+fn settled(out: &Encoder) -> usize {
+    let whole = &out.whole;
+    let label = u32::from_le_bytes([whole[0], whole[1], whole[2], whole[3]]) as usize;
+    let count = out.jumps.len();
+    let jump = if count == 0 { 0 } else { out.jumps.item(count - 1).bytes };
+    label.max(jump)
+}
+
+#[inline(always)]
+fn word_at(bytes: &[u8], at: usize) -> u32 {
+    let four = &bytes[at..at + 4];
+    u32::from_le_bytes([four[0], four[1], four[2], four[3]])
+}
+
+#[inline(always)]
+fn put_word(bytes: &mut [u8], at: usize, word: u32) {
+    bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+}
+
+/// The last word, if one may change it.
+#[inline(always)]
+pub fn last(out: &Encoder) -> Option<u32> {
+    let count = out.bytes.len();
+    if count < settled(out) + 4 { None } else { Some(word_at(&out.bytes, count - 4)) }
+}
+
+#[inline(always)]
+pub fn drop_last(out: &mut Encoder) {
+    let count = out.bytes.len();
+    out.bytes.truncate(count - 4);
+}
+
+/// The next word reads the low half of `own`, or all of it if `wide`, and then overwrites it. If the last word is a move to it, this
+/// takes that back, and gives the register that it was from.
+#[inline(always)]
+pub fn origin(out: &mut Encoder, wide: bool, own: u32) -> u32 {
+    let Some(word) = last(out) else {
+        return own;
+    };
+    let from = word >> 16 & 31;
+    let is_move = word == w::mov(true, own, from) || !wide && word == w::mov(false, own, from);
+    if !is_move || own == ZR || from == ZR || matches!(from, ADDRESS | VALUE | THIRD) {
+        return own;
+    }
+    drop_last(out);
+    from
+}
+
+/// An access of memory at a register and a constant.
+#[derive(Clone, Copy)]
+struct Access {
+    is_vector: bool,
+    loads: bool,
+    /// It may be paired: it fills the whole register, or for general ones its low half.
+    is_plain: bool,
+    log: u32,
+    t: u32,
+    base: u32,
+    offset: i64,
+}
+
+#[inline(always)]
+fn signed(field: u32, bits: u32) -> i64 {
+    ((field << (32 - bits)) as i32 >> (32 - bits)) as i64
+}
+
+fn access_of(word: u32) -> Option<Access> {
+    if word >> 27 & 7 != 7 {
+        return None;
+    }
+    let (size, opcode, is_vector) = (word >> 30, word >> 22 & 3, word >> 26 & 1 == 1);
+    let log = if is_vector { size + (opcode >> 1) * 4 } else { size };
+    let offset = if word >> 24 & 3 == 1 {
+        ((word >> 10 & 0xFFF) << log) as i64
+    } else if word >> 24 & 3 == 0 && word >> 21 & 1 == 0 && word >> 10 & 3 == 0 {
+        signed(word >> 12 & 0x1FF, 9)
+    } else {
+        return None;
+    };
+    Some(Access {
+        is_vector,
+        loads: if is_vector { opcode & 1 == 1 } else { opcode != 0 },
+        is_plain: is_vector && log >= 2 || opcode < 2 && size >= 2,
+        log,
+        t: word & 31,
+        base: word >> 5 & 31,
+        offset,
+    })
+}
+
+/// What a word overwrites. A register may be named that it doesn't.
+#[derive(Clone, Copy)]
+struct Effect {
+    general: u32,
+    vector: u32,
+    /// Bytes from `sp`, which a store at `sp` and a constant overwrites. Other stores never reach a slot.
+    start: i64,
+    size: i64,
+}
+
+const NO_EFFECT: Effect = Effect {
+    general: 0,
+    vector: 0,
+    start: 0,
+    size: 0,
+};
+
+/// `None` for what isn't known here, such as a call.
+fn effect_of(word: u32) -> Option<Effect> {
+    let written = 1 << (word & 31);
+    let group = word >> 25 & 15;
+    if word & 0x3F00_001F == 0x1100_001F || word & 0x3FE0_001F == 0x0B20_001F {
+        // It moves `sp`.
+        return None;
+    }
+    if group & 0b1110 == 0b1000 || group & 0b0111 == 0b0101 {
+        return Some(Effect {
+            general: written,
+            ..NO_EFFECT
+        });
+    }
+    if group & 0b0111 == 0b0111 {
+        // Moves and conversions between the two kinds of registers, and moves of lanes.
+        let reaches_words = word & 0x5F20_FC00 == 0x1E20_0000
+            || word & 0x5F20_0000 == 0x1E00_0000
+            || word & 0xBFE0_8400 == 0x0E00_0400;
+        return Some(Effect {
+            general: if reaches_words { written } else { 0 },
+            vector: written,
+            ..NO_EFFECT
+        });
+    }
+    if group & 0b0101 != 0b0100 {
+        return None;
+    }
+    if let Some(it) = access_of(word) {
+        return Some(if it.loads {
+            loaded(it.is_vector, written)
+        } else if it.base == SP {
+            Effect {
+                start: it.offset,
+                size: 1 << it.log,
+                ..NO_EFFECT
+            }
+        } else {
+            NO_EFFECT
+        });
+    }
+    let is_vector = word >> 26 & 1 == 1;
+    if word >> 27 & 7 == 7 && word >> 24 & 3 == 0 && word >> 21 & 1 == 1 && word >> 10 & 3 == 2 {
+        // At a register and an index. The base isn't `sp` where a slot is stored.
+        let loads = if is_vector { word >> 22 & 1 == 1 } else { word >> 22 & 3 != 0 };
+        return Some(if loads { loaded(is_vector, written) } else { NO_EFFECT });
+    }
+    if word >> 27 & 7 == 5 && word >> 23 & 7 == 2 {
+        let log = if is_vector { 2 + (word >> 30) } else { 2 + (word >> 31) };
+        if word >> 22 & 1 == 1 {
+            return Some(loaded(is_vector, written | 1 << (word >> 10 & 31)));
+        } else if word >> 5 & 31 != SP {
+            return Some(NO_EFFECT);
+        }
+        return Some(Effect {
+            start: signed(word >> 15 & 0x7F, 7) << log,
+            size: 2 << log,
+            ..NO_EFFECT
+        });
+    }
+    None
+}
+
+fn loaded(is_vector: bool, registers: u32) -> Effect {
+    if is_vector {
+        Effect {
+            vector: registers,
+            ..NO_EFFECT
+        }
+    } else {
+        Effect {
+            general: registers,
+            ..NO_EFFECT
+        }
+    }
+}
+
+/// The register that has the slot's word, if one of the last words stored it from there or loaded it to there and nothing has
+/// overwritten it since. `log` says how much is needed: 3 for a word or a double, 4 for a vector.
+pub fn holder(out: &Encoder, is_vector: bool, log: u32, slot: u32) -> Option<u32> {
+    let (bytes, first, slot) = (&out.bytes, settled(out), slot as i64);
+    let (mut at, mut overwritten) = (bytes.len(), 0u32);
+    for _ in 0..WINDOW {
+        if at < first + 4 {
+            return None;
+        }
+        at -= 4;
+        let word = word_at(bytes, at);
+        if let Some(it) = access_of(word) {
+            if it.base == SP && it.is_vector == is_vector && it.is_plain && it.offset == slot && it.log >= log {
+                let is_kept = overwritten >> it.t & 1 == 0 && (is_vector || it.t != ZR);
+                return if is_kept { Some(it.t) } else { None };
+            }
+        } else if word >> 27 & 7 == 5 && word >> 23 & 7 == 2 && word >> 5 & 31 == SP && (word >> 26 & 1 == 1) == is_vector {
+            // A pair, whose words may be the slot's.
+            let own = if is_vector { 2 + (word >> 30) } else { 2 + (word >> 31) };
+            let start = signed(word >> 15 & 0x7F, 7) << own;
+            let t = if start == slot { word & 31 } else { word >> 10 & 31 };
+            if own >= log && (start == slot || start + (1 << own) == slot) {
+                let is_kept = overwritten >> t & 1 == 0 && (is_vector || t != ZR);
+                return if is_kept { Some(t) } else { None };
+            }
+        }
+        let effect = effect_of(word)?;
+        if effect.start < slot + (1 << log) && slot < effect.start + effect.size {
+            return None;
+        }
+        overwritten |= if is_vector { effect.vector } else { effect.general };
+    }
+    None
+}
+
+/// The access that ends the code got its address in `ADDRESS` from the words from `start` on. If that register had this
+/// address already, they go.
+pub fn reuse_address(out: &mut Encoder, start: usize, base: u32, index: u32) {
+    let end = out.bytes.len() - 4;
+    let size = end - start;
+    if size == 0 {
+        return;
+    }
+    let first = settled(out);
+    let mut read = 1u32 << base | 1 << ADDRESS;
+    if index < 32 {
+        read |= 1 << index;
+    }
+    let mut at = start;
+    for _ in 0..ADDRESS_WINDOW {
+        if at < first + size {
+            return;
+        }
+        if out.bytes[at - size..at] == out.bytes[start..end] {
+            let word = word_at(&out.bytes, end);
+            out.bytes.truncate(start);
+            out.word(word);
+            return;
+        }
+        at -= 4;
+        match effect_of(word_at(&out.bytes, at)) {
+            Some(effect) if effect.general & read == 0 => {}
+            _ => return,
+        }
+    }
+}
+
+/// If the last two words load or store neighbors, one word does both.
+pub fn pair(out: &mut Encoder) {
+    let count = out.bytes.len();
+    if count < settled(out) + 8 {
+        return;
+    }
+    let Some(second) = access_of(word_at(&out.bytes, count - 4)) else {
+        return;
+    };
+    let Some(first) = access_of(word_at(&out.bytes, count - 8)) else {
+        return;
+    };
+    let (low, high) = if first.offset < second.offset { (first, second) } else { (second, first) };
+    let size = 1i64 << low.log;
+    let is_pair = first.is_plain
+        && second.is_plain
+        && first.is_vector == second.is_vector
+        && first.loads == second.loads
+        && first.log == second.log
+        && first.base == second.base
+        && high.offset == low.offset + size
+        && low.offset & (size - 1) == 0
+        && low.offset >= -64 * size
+        && low.offset < 64 * size;
+    if !is_pair || first.loads && (first.t == second.t || !first.is_vector && first.t == first.base) {
+        return;
+    }
+    let it = match (low.is_vector, low.loads, low.log) {
+        (false, false, 2) => m::STP_W,
+        (false, true, 2) => m::LDP_W,
+        (false, false, _) => m::STP_X,
+        (false, true, _) => m::LDP_X,
+        (true, false, 2) => m::STP_S,
+        (true, true, 2) => m::LDP_S,
+        (true, false, 3) => m::STP_D,
+        (true, true, 3) => m::LDP_D,
+        (true, false, _) => m::STP_Q,
+        (true, true, _) => m::LDP_Q,
+    };
+    drop_last(out);
+    put_word(&mut out.bytes, count - 8, m::pair_at(it, low.t, high.t, low.base, low.offset as u32));
+}
