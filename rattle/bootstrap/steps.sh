@@ -28,12 +28,12 @@ name() {
 }
 
 # The file of a crate's root module. A generated one is under build/. For macOS, std is one of those, and on a
-# Mac so is each crate that has files in darwin/overlay.
+# Mac so is each crate of which darwin/host.sh makes a copy there.
 root() {
   if [ "$1" = library/std ] && [ "${TARGET:-}" = aarch64-darwin ]; then
     echo build/library/darwin/std/src/lib.rt
     return
-  elif [ -d "bootstrap/darwin/overlay/${1%:*}/src" ] && [ "$(uname -s)" = Darwin ]; then
+  elif [ -e "build/${1%:*}/src/lib.rt" ] && [ "$(uname -s)" = Darwin ]; then
     echo "build/${1%:*}/src/lib.rt"
     return
   fi
