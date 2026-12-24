@@ -36,7 +36,8 @@ if words[:1] == ['--level']:
         sys.exit('usage: programs.py [--level baseline|dev|o3] [PACKAGE:NAME | FILE.rt ...], with RATTLE set for dev and o3')
 
 default = [
-    'bootstrap/darwin/tests/m2.rt', *(['bootstrap/darwin/tests/m3s.rt', 'bootstrap/darwin/tests/races.rt'] if os.environ.get('RATTLE') else []),
+    'bootstrap/darwin/tests/m2.rt',
+    *(['bootstrap/darwin/tests/%s.rt' % it for it in ('m3s', 'races', 'frames', 'conditions', 'moves', 'large')] if os.environ.get('RATTLE') else []),
     'tests/files:files',
     'tests/library/io:standard', 'tests/library/io:threads', 'tests/library/io:pipes',
     'tests/library/sync:sync', 'tests/library/locks:shared_guards',
