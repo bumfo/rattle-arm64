@@ -9,7 +9,7 @@
 #   aarch64-encodings.py check FOLDER OUTPUT compares that program's output with clang's words
 #
 # The program uses the crate `assembler` and those below it, as they are for a compiler that is built on a
-# Mac (../choice.rt): the cases choose AArch64 code for themselves. The check needs clang for arm64, and runs on
+# Mac (../overlay): the cases choose AArch64 code for themselves. The check needs clang for arm64, and runs on
 # a Mac.
 
 import os, re, subprocess, sys

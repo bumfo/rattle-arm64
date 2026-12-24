@@ -2,7 +2,7 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# programs.py [PACKAGE:NAME | FILE.rt ...]: builds test programs of this repository with the A64 bootstrap
+# programs.py [--level LEVEL] [PACKAGE:NAME | FILE.rt ...]: builds test programs of this repository with the A64 bootstrap
 # backend, runs each on this Mac, and checks its status and output as its `program_test` in BUILD.bazel
 # says, or, for a file, as its "//=" lines say, as in reference/tests. With no names it takes the list
 # below. Run it with the GNU tools first on PATH and ANTT set, as
@@ -12,6 +12,10 @@
 # (`--target aarch64-darwin`) and with std for macOS (library/darwin). It keeps the library's files in
 # SCRATCH, and builds them again only with FRESH set. Without RATTLE, std is the one for Linux.
 #
+# LEVEL is baseline (the default), dev or o3, and the last two need RATTLE. All crates are then built at that
+# level, the library's too. A generator that declines a function leaves it to the baseline, so a test may pass
+# without it: the last lines say how many functions it compiled, and why it declined others.
+#
 # As in reference/tests/run.sh, the programs become modules of one crate, built once. Its `main` runs
 # the one that RATTLE_CASE names, and gives its result to `Termination::report`, since stage 0 only takes
 # a `main` that returns a status. A test that needs a network, a processor feature, a signal or O3, or
@@ -19,12 +23,17 @@
 # RATTLE, so is one that calls C, uses other crates than the library's, or fails in the shared crate: it is
 # built as the crate that it is in Bazel, with the C files of its `cc_deps`.
 
-import builtins, os, pathlib, re, shutil, signal, subprocess, sys, tempfile
+import builtins, collections, os, pathlib, re, shutil, signal, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.realpath(__file__))
 rattle = os.path.realpath(os.path.join(here, '..', '..', '..'))
 scratch = os.path.realpath(os.environ.get('SCRATCH') or tempfile.mkdtemp())
 os.makedirs(scratch, exist_ok=True)
+words, level = sys.argv[1:], 'baseline'
+if words[:1] == ['--level']:
+    level, words = (words + [''])[1], words[2:]
+    if level not in ('baseline', 'dev', 'o3') or level != 'baseline' and not os.environ.get('RATTLE'):
+        sys.exit('usage: programs.py [--level baseline|dev|o3] [PACKAGE:NAME | FILE.rt ...], with RATTLE set for dev and o3')
 
 default = [
     'bootstrap/darwin/tests/m2.rt', *(['bootstrap/darwin/tests/m3s.rt', 'bootstrap/darwin/tests/races.rt'] if os.environ.get('RATTLE') else []),
@@ -121,8 +130,15 @@ for_linux = {
     'tests/library/process:variables': "prints Linux's name and x86-64's",
 }
 
+# Upstream runs these only at the other levels.
+not_at_o3 = {
+    'tests/ffi/reserve:reserve': 'recurses without end, which O3 makes a loop (compiler/backend/passes/recursion)',
+}
+
 def passed_over(test, package, named):
-    if test.get('loopback') or test.get('processor') or test.get('signal') or test.get('o3'):
+    if level == 'o3' and '%s:%s' % (package, test['name']) in not_at_o3:
+        return not_at_o3['%s:%s' % (package, test['name'])]
+    if test.get('loopback') or test.get('processor') or test.get('signal') or test.get('o3') and level != 'o3':
         return 'needs what this run lacks'
     if 'manual' in test.get('tags', []) and not named:
         return 'runs only when named, as in Bazel'
@@ -161,7 +177,7 @@ def passed_over(test, package, named):
         return for_linux.get('%s:%s' % (package, test['name']))
     return None
 
-given = sys.argv[1:] or default
+given = words or default
 labels, cases, outcomes = [], [], {}
 for label in given:
     if label.endswith('.rt'):
@@ -297,9 +313,15 @@ def root_of_library(crate):
     subprocess.run([os.path.join(rattle, 'library', 'darwin', 'make-std.sh')], check=True)
     return os.path.join(rattle, 'build', 'library', 'darwin', 'std', 'src', 'lib.rt')
 
+# Where the compiler's files go. Each level has a folder, since the library's files are kept.
+out = os.path.join(scratch, 'rattle' if level == 'baseline' else 'rattle-' + level)
+
+# For each crate, by its root's file: its name, how many functions the level's generator declined, how many there
+# are, and the reasons.
+counts = {}
+
 # The compiler's steps for one crate, given the crates that it uses.
 def compile_crate(log, name, root, uses, settings={}):
-    out = os.path.join(scratch, 'rattle')
     options = ['--library-crates', ','.join(library), '--crate-name', name]
     for variable, value in settings.get('crate_env', {}).items():
         options += ['--env', '%s/%s=%s' % (name, variable, value)]
@@ -312,18 +334,32 @@ def compile_crate(log, name, root, uses, settings={}):
     for used in uses:
         options += ['--interface', os.path.join(out, used + '.interface'),
                     '--codegen-interface', os.path.join(out, used + '.codegen-interface')]
-    for step, more in [('interface', []), ('codegen-interface', []), ('object', ['--baseline'])]:
-        file = os.path.join(out, '%s.%s' % (name, step))
-        ran = subprocess.run([os.environ['RATTLE'], step, '--target', 'aarch64-darwin', '--output', file]
-                             + more + options + [root],
-                             stdout=log, stderr=log)
+    def path(crate, step):
+        return os.path.join(out, '%s.%s' % (crate, step))
+    steps = [('interface', options + [root]), ('codegen-interface', options + [root])]
+    if level == 'baseline':
+        steps.append(('object', ['--baseline'] + options + [root]))
+    else:
+        # As in bazel/rules.bzl: a dev build reads what the crates below export, and one at O3 all of their bodies.
+        steps.append(('bodies', ['--export-output', path(name, 'rtg')] + options + [root]))
+        steps.append(('object', (['-O3'] if level == 'o3' else []) + ['--notes'] + options[:4] + [path(name, 'bodies')]
+                      + [path(used, 'bodies' if level == 'o3' else 'rtg') for used in uses]))
+    for step, more in steps:
+        ran = subprocess.run([os.environ['RATTLE'], step, '--target', 'aarch64-darwin', '--output', path(name, step)] + more,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        text = ran.stdout.decode(errors='replace')
+        log.write(text)
+        log.flush()
         if ran.returncode != 0:
             return False
+        found = re.search(r'(\d+) of (\d+) functions are left to the baseline generator', text)
+        if found:
+            reasons = re.findall(r'is left to the baseline generator \((.*)\)$', text, flags=re.M)
+            counts[root] = (name, int(found.group(1)), int(found.group(2)), collections.Counter(reasons))
     return True
 
 # Writes SCRATCH/image, of a crate with `main` and those crates that it uses beside the library's.
 def build_with_compiler(log, name, root, crates, settings={}):
-    out = os.path.join(scratch, 'rattle')
     os.makedirs(out, exist_ok=True)
     for i, crate in enumerate(library):
         if os.environ.get('FRESH') or not os.path.exists(os.path.join(out, crate + '.object')):
@@ -505,5 +541,12 @@ for label in labels:
         passed += 1
     else:
         failed += problem is not None
+for whose, is_library in [("the library's", True), ("the tests'", False)]:
+    found = [it for it in counts.values() if (it[0] in library) == is_library]
+    if found:
+        declined, functions = sum(it[1] for it in found), sum(it[2] for it in found)
+        print('of %s %d functions, %s compiled %d and declined %d' % (whose, functions, level, functions - declined, declined))
+        for reason, times in sum((it[3] for it in found), collections.Counter()).most_common(8):
+            print('%9d  %s' % (times, reason))
 print('%d of %d programs fail, and %d are passed over' % (failed, len(labels), passed))
 sys.exit(1 if failed else 0)
