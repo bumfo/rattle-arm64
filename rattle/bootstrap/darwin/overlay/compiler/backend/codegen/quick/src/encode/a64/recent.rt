@@ -4,8 +4,9 @@
 //! What the last words of the code did, read from the words themselves. It lets an instruction use a register that still
 //! has what it needs, or take the place of the word before it.
 //!
-//! No run may come in between. So nothing looks past `settled`: the last label or jump. `Encoder::whole` is only
-//! used at the end, and until then its first bytes say where the last label is.
+//! A run may come in at a label. So nothing looks past the last one, and nothing changes a word before the last jump, which
+//! leaves with what that word did. `Encoder::whole` is only used at the end, and until then its first bytes say where the last
+//! label is.
 
 #![dialect(Rust)]
 
@@ -49,12 +50,17 @@ pub fn bind(out: &mut Encoder, label: Label) {
     mark(out, here.bytes);
 }
 
-/// Every run that gets past this place goes through all words from there on.
+/// The last label. Every run that gets to the end of the code goes through all words from there on.
+#[inline(always)]
+fn joined(out: &Encoder) -> usize {
+    let whole = &out.whole;
+    u32::from_le_bytes([whole[0], whole[1], whole[2], whole[3]]) as usize
+}
+
+/// The last label or jump. Only later words may change.
 #[inline(always)]
 fn settled(out: &Encoder) -> usize {
-    let whole = &out.whole;
-    let label = u32::from_le_bytes([whole[0], whole[1], whole[2], whole[3]]) as usize;
-    let count = out.jumps.len();
+    let (label, count) = (joined(out), out.jumps.len());
     let jump = if count == 0 { 0 } else { out.jumps.item(count - 1).bytes };
     label.max(jump)
 }
@@ -97,6 +103,25 @@ pub fn origin(out: &mut Encoder, wide: bool, own: u32) -> u32 {
     }
     drop_last(out);
     from
+}
+
+/// Nothing reads `from` any more, and `to` needs its word. If the last word wrote it, that writes `to` instead.
+pub fn redirect(out: &mut Encoder, from: u32, to: u32) -> bool {
+    let Some(word) = last(out) else {
+        return false;
+    };
+    let group = word >> 25 & 15;
+    // `movk` and `bfm` keep a part of what the register had, and the linker writes a word after `adrp`.
+    let keeps = matches!(word >> 23 & 0xFF, 0xE5 | 0x66) || word >> 24 & 0x1F == 0x10;
+    let writes = group & 0b1110 == 0b1000 && !keeps
+        || group & 0b0111 == 0b0101
+        || matches!(access_of(word), Some(it) if it.loads && !it.is_vector);
+    if !writes || word & 31 != from || from == ZR || to == ZR || effect_of(word).is_none() {
+        return false;
+    }
+    drop_last(out);
+    out.word(word & !31 | to);
+    true
 }
 
 /// An access of memory at a register and a constant.
@@ -238,7 +263,7 @@ fn loaded(is_vector: bool, registers: u32) -> Effect {
 /// The register that has the slot's word, if one of the last words stored it from there or loaded it to there and nothing has
 /// overwritten it since. `log` says how much is needed: 3 for a word or a double, 4 for a vector.
 pub fn holder(out: &Encoder, is_vector: bool, log: u32, slot: u32) -> Option<u32> {
-    let (bytes, first, slot) = (&out.bytes, settled(out), slot as i64);
+    let (bytes, first, slot) = (&out.bytes, joined(out), slot as i64);
     let (mut at, mut overwritten) = (bytes.len(), 0u32);
     for _ in 0..WINDOW {
         if at < first + 4 {
@@ -278,7 +303,7 @@ pub fn reuse_address(out: &mut Encoder, start: usize, base: u32, index: u32) {
     if size == 0 {
         return;
     }
-    let first = settled(out);
+    let first = joined(out);
     let mut read = 1u32 << base | 1 << ADDRESS;
     if index < 32 {
         read |= 1 << index;
@@ -302,7 +327,8 @@ pub fn reuse_address(out: &mut Encoder, start: usize, base: u32, index: u32) {
     }
 }
 
-/// If the last two words load or store neighbors, one word does both.
+/// If the last two words load or store neighbors, one word does both. The first has to be at a multiple of the pair's size: a
+/// load takes longer if two recent stores cover it, and so the pairs of loads are where those of stores are.
 pub fn pair(out: &mut Encoder) {
     let count = out.bytes.len();
     if count < settled(out) + 8 {
@@ -323,7 +349,7 @@ pub fn pair(out: &mut Encoder) {
         && first.log == second.log
         && first.base == second.base
         && high.offset == low.offset + size
-        && low.offset & (size - 1) == 0
+        && low.offset & (2 * size - 1) == 0
         && low.offset >= -64 * size
         && low.offset < 64 * size;
     if !is_pair || first.loads && (first.t == second.t || !first.is_vector && first.t == first.base) {

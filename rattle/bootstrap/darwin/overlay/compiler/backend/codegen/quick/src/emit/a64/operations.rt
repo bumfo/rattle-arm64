@@ -8,7 +8,7 @@
 #![dialect(Rust)]
 
 use super::{general, vector};
-use crate::emit::places::{home, life, place};
+use crate::emit::places::{self, home, life, place};
 use crate::emit::{ALWAYS, Emitter, Place, frame, gives_vector, is_silent, moves, turns};
 use crate::encode::{a64 as code, control};
 use crate::sweep::NO_REGISTER;
@@ -217,6 +217,24 @@ fn fits(e: &Emitter<'_>, position: u32) -> bool {
         }
         Kind::Branch => next.d == 0 && fits_test(e, op, position, next) && turns::label_after(e, 0, next, later) == NONE,
         Kind::Compare => fits_test(e, op, position, next),
+        // `ubfx` and `sbfx`.
+        Kind::Extend => {
+            shifts(op)
+                && op.x != SHL
+                && (op.x == SHR && next.x == 0 || op.d % 64 + 8 * next.width as u32 <= 8 * op.width as u32)
+        }
+        Kind::Address | Kind::Load | Kind::Store => {
+            next.b == position
+                && next.a != position
+                && !(next.kind == Kind::Store && next.c == position)
+                && next.width != VECTOR_BYTES
+                && !matches!(place(e, next.a), Place::Frame(_))
+                && match op.kind {
+                    Kind::Shift => shifts(op) && op.x == SHL && op.width == 8 && op.d % 64 + (next.x as u32) < 64,
+                    Kind::Extend => op.width < 8,
+                    _ => false,
+                }
+        }
         Kind::Select => {
             op.kind == Kind::Compare && next.x == 0 && next.class != FLOAT && next.c == position && next.a != position && next.b != position
         }
@@ -236,8 +254,7 @@ fn fits_alu(e: &Emitter<'_>, op: Op, position: u32, next: Op) -> bool {
         return next.x == AND
             && shifts(op)
             && op.x != SHL
-            && op.width == next.width
-            && matches!(low_bits(op.width, word), Some(count) if op.x == SHR || op.d % 64 + count <= 8 * op.width as u32);
+            && matches!(low_bits(next.width, word), Some(count) if op.x == SHR || op.d % 64 + count <= 8 * op.width as u32);
     }
     let sums = next.x == ADD || next.x == SUB && is_right;
     match op.kind {
@@ -278,6 +295,8 @@ fn fits_test(e: &Emitter<'_>, op: Op, position: u32, next: Op) -> bool {
     }
     let is_zero = !is_right && matches!(number(e, other), Some(0));
     match op.kind {
+        Kind::Extend => is_right && op.width < next.width && next.width >= 4 && number(e, other).is_none(),
+        Kind::Shift => is_right && shifts(op) && op.width == next.width && number(e, other).is_none(),
         Kind::Compare => is_zero && matches!(next.x, EQUAL | NOT_EQUAL),
         Kind::Alu => {
             is_zero
@@ -324,11 +343,12 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
         Kind::Store if op.width != VECTOR_BYTES => store(e, *op, position),
         Kind::Address => {
             let home = home(e, position);
-            let (to, at) = (target(home), address(e, *op, &mut EMPTY));
-            addresses::address_of(e.out, true, to, at);
+            let (to, at) = (target(home), address(e, *op, position, &mut EMPTY));
+            code::point(e.out, to, at);
             finish(e, home, to);
         }
         Kind::Copy => copy(e, *op),
+        Kind::Set if e.b.op(op.a).class != FLOAT => set(e, *op, position),
         Kind::FloatBinary => {
             let mut hands = EMPTY;
             let left = place(e, op.a);
@@ -399,6 +419,23 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
             finish(e, home, to);
         }
         _ => usual(e, op, position),
+    }
+}
+
+/// Gives a variable a word.
+fn set(e: &mut Emitter<'_>, op: Op, position: u32) {
+    let (from, own, to) = (place(e, op.a), life(e, op.a), home(e, op.c));
+    if to.0 != NO_REGISTER {
+        let ends = own.end == position && own.shared == 0;
+        match from {
+            Place::Register(given) if given == to.0 => {}
+            Place::Register(given) if ends && code::redirect(e.out, general(given), general(to.0)) => {}
+            _ => places::fetch(e.out, to.0, from),
+        }
+    }
+    if to.1 != NONE && to.1 != home(e, op.a).1 {
+        let own = if to.0 != NO_REGISTER { general(to.0) } else { bring_or_zero(e, from, &mut EMPTY) };
+        code::touch(e.out, m::STR_X, own, Address::at(SP, to.1 as i64));
     }
 }
 
@@ -490,28 +527,11 @@ fn with_part(e: &mut Emitter<'_>, op: Op, own: Op, other: Value, to: u32) {
     let (inner, other) = (place(e, own.a), place(e, other));
     let m = bring(e, inner, &mut hands);
     if let Place::Constant(mask) = other {
-        let (first, bits) = (own.d % 64, 8 * op.width as u32);
-        let count = mask_bits(op.width, mask).min(bits - first);
-        return e.out.word(w::ubfx(wide, to, m, first, count));
+        return part_of(e, own, false, mask_bits(op.width, mask), to, m);
     }
     let n = bring(e, other, &mut hands);
     match own.kind {
-        Kind::Shift => {
-            let held = Operand::Shifted {
-                reg: m,
-                shift: shift_of(own),
-                count: own.d % 64,
-            };
-            code::operate(e.out, op.x, wide, to, n, held);
-        }
-        Kind::Extend => {
-            let held = Operand::Extended {
-                reg: m,
-                extend: extension(own.width, own.x != 0),
-                count: 0,
-            };
-            code::operate(e.out, op.x, wide, to, n, held);
-        }
+        Kind::Shift | Kind::Extend => code::operate(e.out, op.x, wide, to, n, held(own, m)),
         Kind::Multiply => {
             let second = place(e, own.b);
             let second = bring(e, second, &mut hands);
@@ -522,6 +542,33 @@ fn with_part(e: &mut Emitter<'_>, op: Op, own: Op, other: Value, to: u32) {
             OR => w::orn(wide, to, n, m),
             _ => w::eon(wide, to, n, m),
         }),
+    }
+}
+
+/// `to` = the `count` bits that the shift `own` of `m` leaves at the bottom, or as many as there are.
+fn part_of(e: &mut Emitter<'_>, own: Op, is_signed: bool, count: u32, to: u32, m: u32) {
+    let first = own.d % 64;
+    if is_signed {
+        return e.out.word(w::sbfm(true, to, m, first, first + count - 1));
+    }
+    let count = count.min(8 * own.width as u32 - first);
+    e.out.word(w::ubfx(own.width == 8, to, m, first, count));
+}
+
+/// The result of a `Shift` or an `Extend` of `reg`.
+fn held(own: Op, reg: u32) -> Operand {
+    if own.kind == Kind::Shift {
+        Operand::Shifted {
+            reg,
+            shift: shift_of(own),
+            count: own.d % 64,
+        }
+    } else {
+        Operand::Extended {
+            reg,
+            extend: extension(own.width, own.x != 0),
+            count: 0,
+        }
     }
 }
 
@@ -583,8 +630,16 @@ fn loading(width: u8, is_signed: bool) -> m::Access {
 }
 
 fn extend(e: &mut Emitter<'_>, op: Op, position: u32) {
-    let (home, value) = (home(e, position), place(e, op.a));
+    let home = home(e, position);
     let to = target(home);
+    if let Some(earlier) = part(e, position) {
+        let own = e.b.op(earlier);
+        let inner = place(e, own.a);
+        let m = bring(e, inner, &mut EMPTY);
+        part_of(e, own, op.x != 0, 8 * op.width as u32, to, m);
+        return finish(e, home, to);
+    }
+    let value = place(e, op.a);
     if let Place::Slot(slot) = value
         && code::holder(e.out, false, 3, slot).is_none()
     {
@@ -610,6 +665,13 @@ fn compare(e: &mut Emitter<'_>, op: Op, position: u32) -> u8 {
     }
     let (wide, mut hands) = (op.width == 8, EMPTY);
     let inner = place(e, own.a);
+    if own.kind != Kind::Alu {
+        let left = place(e, op.a);
+        let left = bring(e, left, &mut hands);
+        let m = bring(e, inner, &mut hands);
+        super::compare_operand(e.out, op.x, op.width, left, held(own, m));
+        return op.x;
+    }
     let n = bring(e, inner, &mut hands);
     if own.x == XOR {
         let other = place(e, if op.b == earlier { op.a } else { op.b });
@@ -703,7 +765,7 @@ fn select(e: &mut Emitter<'_>, op: Op, position: u32) {
 }
 
 /// The address of a `Load`, a `Store` or an `Address`.
-fn address(e: &mut Emitter<'_>, op: Op, hands: &mut Hands) -> Address {
+fn address(e: &mut Emitter<'_>, op: Op, position: u32, hands: &mut Hands) -> Address {
     let more = op.d as i32 as i64;
     let (base, offset) = match place(e, op.a) {
         Place::Frame(start) => (SP, start as i32 as i64 + more),
@@ -712,13 +774,26 @@ fn address(e: &mut Emitter<'_>, op: Op, hands: &mut Hands) -> Address {
     if op.b == ANY {
         return Address::at(base, offset);
     }
+    if let Some(earlier) = part(e, position) {
+        let own = e.b.op(earlier);
+        let index = place(e, own.a);
+        let index = bring(e, index, hands);
+        let is_shift = own.kind == Kind::Shift;
+        return Address {
+            base,
+            index,
+            extend: if is_shift { Extend::Uxtx } else { extension(own.width, own.x != 0) },
+            scale: op.x as u32 + if is_shift { own.d % 64 } else { 0 },
+            offset,
+        };
+    }
     let index = place(e, op.b);
     let index = bring(e, index, hands);
     Address::indexed(base, index, op.x as u32, offset)
 }
 
 fn load(e: &mut Emitter<'_>, op: Op, position: u32) {
-    let (home, at) = (home(e, position), address(e, op, &mut EMPTY));
+    let (home, at) = (home(e, position), address(e, op, position, &mut EMPTY));
     if op.class == FLOAT {
         let to = vector_target(home);
         code::touch(e.out, if op.width == 8 { m::LDR_D } else { m::LDR_S }, to, at);
@@ -729,9 +804,9 @@ fn load(e: &mut Emitter<'_>, op: Op, position: u32) {
     finish(e, home, to);
 }
 
-fn store(e: &mut Emitter<'_>, op: Op, _position: u32) {
+fn store(e: &mut Emitter<'_>, op: Op, position: u32) {
     let mut hands = EMPTY;
-    let at = address(e, op, &mut hands);
+    let at = address(e, op, position, &mut hands);
     let value = place(e, op.c);
     if e.b.op(op.c).class == FLOAT || matches!(value, Place::Register(own) if own >= XMM0) {
         let from = bring_vector(e, value, false, &mut EMPTY);
