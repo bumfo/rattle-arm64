@@ -4,10 +4,12 @@
 """Compares what macOS did with what the model allows.
 
     check.py run FOLDER            builds calls.c, runs it, and writes FOLDER/calls.json
-    check.py compare FILE FOLDER   lets AnTT follow each call of such a file, and changed ones
+    check.py compare FILE FOLDER [MODEL]
+                                   lets AnTT follow each call of such a file, and changed ones
 
 The second needs no Mac. ANTT names the `antt` program. FOLDER gets the generated files. A changed record
-is a control: it has one wrong thing, and the contract must refuse it."""
+is a control: it has one wrong thing, and the contract must refuse it. MODEL is another folder than ../antt to
+take the contracts from. The records and controls stay those that this folder's table asks for."""
 
 import json
 import os
@@ -168,9 +170,14 @@ def wrong_ones(it, functions, table):
         other["mark"] = (it["x"][0] >> 32) + 1
         yield "another mark", other
     if it.get("outputs") and it["outputs"][0]:
-        other = copy(it)
-        other["outputs"][0].append(0)
-        yield "a longer output", other
+        for area in it["memory"]:
+            content, output = area.get("after", area["before"]), it["outputs"][0]
+            # The byte that is there after the buffer, so that the memory after the call agrees.
+            if content[:len(output)] == output:
+                other = copy(it)
+                other["outputs"][0].append(content[len(output)])
+                yield "a longer output", other
+                break
         other = copy(it)
         other["outputs"][0][0] = 256
         yield "a byte of 256", other
@@ -197,13 +204,12 @@ from std.Option use none, some
 """
 
 
-def evaluate(folder, terms):
+def evaluate(folder, terms, model):
     """The numbers of the terms that the contracts don't allow."""
     project = folder / "follow"
     (project / "src").mkdir(parents=True, exist_ok=True)
-    antt_folder = (HERE / "../antt").resolve()
     lib = (HERE / "../../../antt/lib").resolve()
-    mounts = {"MacOS": antt_folder, "A64": (HERE / "../../a64/antt").resolve(), "std": lib, "native": lib / "native"}
+    mounts = {"MacOS": model.resolve(), "A64": (model / "../../a64/antt").resolve(), "std": lib, "native": lib / "native"}
     (project / "antt-project.json").write_text(json.dumps({
         "name": "Follows", "src": "src", "mounts": {k: str(v) for k, v in mounts.items()},
         "native-extensions": ["nat", "char", "string"]}))
@@ -229,13 +235,13 @@ def evaluate(folder, terms):
     return refused
 
 
-def compare(file, folder):
+def compare(file, folder, model=HERE / "../antt"):
     lines = [json.loads(line) for line in file.read_text().splitlines()]
     calls = [it for it in lines if "call" in it]
     functions, table = names(), rows()
     missing = set(functions) - {it["call"] for it in calls}
     broken = [it for it in lines if it.get("holds") is False or it.get("keeps") is False]
-    refused = evaluate(folder, [term(it, functions, table) for it in calls])
+    refused = evaluate(folder, [term(it, functions, table) for it in calls], model)
     print({k: v for k, v in lines[0].items() if k != "call"})
     print(f"{len(calls)} calls of {len(functions) - len(missing)} of {len(functions)} functions,"
           f" {sum('holds' in it for it in lines)} other properties, {len(broken)} broken")
@@ -245,7 +251,7 @@ def compare(file, folder):
     for i in refused:
         print("not allowed:", json.dumps(calls[i])[:600])
     controls = [(name, it) for call in calls if len(call["memory"]) < 100 for name, it in wrong_ones(call, functions, table)]
-    seen = set(evaluate(folder, [term(it, functions, table) for _, it in controls]))
+    seen = set(evaluate(folder, [term(it, functions, table) for _, it in controls], model))
     missed = [it for i, it in enumerate(controls) if i not in seen]
     print(f"{len(refused)} calls refused, {len(controls)} changed records, {len(missed)} of them not refused")
     for name, it in missed[:20]:
@@ -257,6 +263,6 @@ def compare(file, folder):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "run":
         sys.exit(run(Path(sys.argv[2])))
-    if len(sys.argv) == 4 and sys.argv[1] == "compare":
-        sys.exit(compare(Path(sys.argv[2]), Path(sys.argv[3])))
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "compare":
+        sys.exit(compare(*map(Path, sys.argv[2:])))
     sys.exit(__doc__)
