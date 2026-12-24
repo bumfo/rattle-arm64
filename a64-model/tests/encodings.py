@@ -8,7 +8,6 @@ Usage: encodings.py FOLDER_FOR_FILES LEAVES [WORDS_A_FORM], where LEAVES is what
 import random
 import sys
 
-import assembly
 import terms
 import words
 
@@ -31,7 +30,7 @@ WIDTHS = {"flag": 1, "general": 5, "general_or_sp": 5, "vector": 5, "condition":
 
 
 # Arm's names for what assembly calls otherwise.
-NAMES = {"MOV": ("MOVZ", "MOVN", "DUP"), "LSL": ("LSLV",), "LSR": ("LSRV",), "ASR": ("ASRV",), "ROR": ("RORV",),
+NAMES = {"MOV": ("MOVZ", "MOVN", "ORR", "DUP"), "LSL": ("LSLV",), "LSR": ("LSRV",), "ASR": ("ASRV",), "ROR": ("RORV",),
          "HINT": ("NOP",)}
 
 
@@ -72,11 +71,11 @@ def main():
         some += {value | picked.getrandbits(32) & ~bits for _ in range(each)}
     some = sorted(set(some))
     texts, none = {}, 0
-    for word, result in zip(some, words.decode(folder, some), strict=True):
-        if result[0] == "none":
+    for word, result in zip(some, words.decode(folder, [(w, 0) for w in some]), strict=True):
+        if result is None:
             none += 1
         else:
-            texts[word] = assembly.text(result[1], 0)
+            texts[word] = result[1]
     used, other = set(), []
     for word, text in texts.items():
         # The list leaves out some conditions, such as "unless the field is 0". Then another instruction has these words,
@@ -91,7 +90,7 @@ def main():
     wrong = [(w, t, a) for (w, t), a in zip(texts.items(), again, strict=True) if a not in (w, "unpredictable")]
     # A mask has more than one code, and clang takes one of them.
     others = [a for _, _, a in wrong]
-    meant = {a: assembly.text(r[1], 0) for a, r in zip(others, words.decode(folder, others), strict=True)}
+    meant = {a: r[1] for a, r in zip(others, words.decode(folder, [(a, 0) for a in others]), strict=True)}
     masks = len(wrong)
     wrong = [(w, t, a) for w, t, a in wrong if meant[a] != t]
     print(f"{len(forms)} forms, {len(used)} of the {len(leaves)} instructions in Arm's list; "

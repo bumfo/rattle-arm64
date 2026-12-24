@@ -24,7 +24,7 @@ def normal_form(folder, module, text, name):
     path = os.path.join(folder, module + ".antt")
     with open(path, "w") as f:
         f.write(text)
-    run = subprocess.run([ANTT, "nf", path, name], capture_output=True, text=True)
+    run = subprocess.run([ANTT, "nf", "--whole", "-j", "1", path, name], capture_output=True, text=True)
     if run.returncode != 0:
         raise SystemExit(f"antt nf {path} {name}: {run.stderr[:3000]}")
     return parse(run.stdout)

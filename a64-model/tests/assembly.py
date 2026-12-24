@@ -35,6 +35,11 @@ def lane_of(v, lane, index):
     return f"v{v[1]}.{LETTER[lane]}[{index}]"
 
 
+def is_move(value, width):
+    """Whether MOVZ or MOVN gives this value. For another one, objdump prints ORR with the zero register as MOV."""
+    return any(x & ~(0xFFFF << s) == 0 for x in (value, 2**width - 1 - value) for s in range(0, width, 16))
+
+
 def flag(b):
     return b[0] == "true"
 
@@ -84,7 +89,10 @@ def integer(i, pc):
         return a[0][0][0] + "mulh", *[reg(x, "x64") for x in a[1:]]
     if name in ("logic_mask", "ands_mask"):
         size, op, d, n, bits = a if name == "logic_mask" else (a[0], ("and",), *a[1:])
-        value = mask_value(bits) & ((1 << (32 if size[0] == "w32" else 64)) - 1)
+        width = 32 if size[0] == "w32" else 64
+        value = mask_value(bits) & ((1 << width) - 1)
+        if (name, op[0], n) == ("logic_mask", "orr", ("zr",)) and not is_move(value, width):
+            return "mov", reg(d, size[0]), number(signed(value, width))
         return op[0] + ("s" if name == "ands_mask" else ""), reg(d, size[0]), reg(n, size[0]), number(value)
     if name == "logic_shifted":
         size, op, d, n, m, shift, count = a
