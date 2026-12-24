@@ -10,6 +10,7 @@
 
 #![dialect(Rust)]
 
+use super::slots;
 use crate::encode::{Encoder, Point, aim};
 use a64_lower::encode::memory as m;
 use a64_lower::encode::words as w;
@@ -23,25 +24,24 @@ const WINDOW: u32 = 32;
 /// The same for an address.
 const ADDRESS_WINDOW: u32 = 12;
 
-/// Words from slots go through these six, which `a64_lower` leaves alone and upstream's numbers don't reach.
-/// Calls overwrite them.
-pub const FIRST_SPARE: u32 = 10;
+/// Words from slots go through these registers, which upstream's numbers don't reach. Those that slots.rt takes aren't
+/// among them. Calls overwrite them.
+const SPARE_COUNT: u32 = 6;
 
-pub const SPARE_COUNT: u32 = 6;
+/// The first of them, and how many there are.
+#[inline(always)]
+pub fn spares(out: &Encoder) -> (u32, u32) {
+    let taken = slots::lost(out);
+    (slots::FIRST_LOST + taken, SPARE_COUNT - taken)
+}
 
 /// The same for floats and vectors.
 pub const FIRST_SPARE_VECTOR: u32 = 24;
 
 pub const SPARE_VECTOR_COUNT: u32 = 5;
 
-/// The code of a function starts.
-pub fn begin(out: &mut Encoder) {
-    mark(out, 0);
-}
-
 fn mark(out: &mut Encoder, bytes: usize) {
-    out.whole.clear();
-    out.whole.extend_from_slice(&(bytes as u64).to_le_bytes());
+    out.whole[..8].copy_from_slice(&(bytes as u64).to_le_bytes());
 }
 
 pub fn bind(out: &mut Encoder, label: Label) {
@@ -263,6 +263,9 @@ fn loaded(is_vector: bool, registers: u32) -> Effect {
 /// The register that has the slot's word, if one of the last words stored it from there or loaded it to there and nothing has
 /// overwritten it since. `log` says how much is needed: 3 for a word or a double, 4 for a vector.
 pub fn holder(out: &Encoder, is_vector: bool, log: u32, slot: u32) -> Option<u32> {
+    if !is_vector && let Some(own) = slots::promoted(out, slot as i64) {
+        return Some(own);
+    }
     let (bytes, first, slot) = (&out.bytes, joined(out), slot as i64);
     let (mut at, mut overwritten) = (bytes.len(), 0u32);
     for _ in 0..WINDOW {
@@ -321,6 +324,43 @@ pub fn reuse_address(out: &mut Encoder, start: usize, base: u32, index: u32) {
         }
         at -= 4;
         match effect_of(word_at(&out.bytes, at)) {
+            Some(effect) if effect.general & read == 0 => {}
+            _ => return,
+        }
+    }
+}
+
+/// The last word is a sum or the like that writes `to`. If an earlier word did the same, and `to` still has that, it goes.
+pub fn drop_repeated(out: &mut Encoder, to: u32) {
+    let Some(word) = last(out) else {
+        return;
+    };
+    // Sums, masks, shifts and constants, which neither set nor read the flags, nor read `to` as they write a part of it.
+    let is_plain = word >> 23 & 0x7F == 0x22 && word & 31 != SP
+        || word >> 23 & 0x3F == 0x24 && word >> 29 & 3 != 3
+        || word >> 23 & 0x3F == 0x25 && word >> 29 & 3 != 3
+        || word >> 23 & 0x3F == 0x26 && word >> 29 & 3 != 1
+        || word >> 24 & 0x3F == 0x0B
+        || word >> 24 & 0x1F == 0x0A && word >> 29 & 3 != 3;
+    if !is_plain || word & 31 != to {
+        return;
+    }
+    // More than it reads, for some of them.
+    let read = 1u32 << to | 1 << (word >> 5 & 31) | 1 << (word >> 16 & 31);
+    if (word >> 5 & 31) == to || word >> 25 & 7 == 5 && (word >> 16 & 31) == to {
+        return;
+    }
+    let (first, mut at) = (joined(out), out.bytes.len() - 4);
+    for _ in 0..ADDRESS_WINDOW {
+        if at < first + 4 {
+            return;
+        }
+        at -= 4;
+        let earlier = word_at(&out.bytes, at);
+        if earlier == word {
+            return drop_last(out);
+        }
+        match effect_of(earlier) {
             Some(effect) if effect.general & read == 0 => {}
             _ => return,
         }

@@ -11,10 +11,13 @@
 //! at the start, if a call may overwrite it. The saved registers are below that, and then the slots, so every slot and
 //! every word that came on the stack is as far from `sp` as from `rsp`. A function without a frame has only its saved
 //! registers there, and up to a word of padding.
+//!
+//! Some slots are registers instead, as encode/a64/slots.rt says.
 
 #![dialect(Rust)]
 
 mod operations;
+mod promotion;
 
 pub use operations::operation;
 
@@ -50,7 +53,10 @@ fn general(register: u8) -> u32 {
 fn bring(out: &mut Encoder, from: Place, scratch: u32) -> u32 {
     match from {
         Place::Register(own) => return general(own),
-        Place::Slot(slot) => access(out, m::LDR_X, scratch, Address::at(SP, slot as i64)),
+        Place::Slot(slot) => match code::promoted(out, slot as i64) {
+            Some(own) => return own,
+            None => access(out, m::LDR_X, scratch, Address::at(SP, slot as i64)),
+        },
         Place::Frame(offset) => add_constant(out, true, scratch, SP, offset as i32 as i64, scratch),
         Place::Constant(word) => constants::constant(out, true, scratch, word),
     }
@@ -153,7 +159,7 @@ pub fn clamp(out: &mut Encoder, count: u32) {
 
 /// Which registers to keep, from the lowest place up.
 struct Saved {
-    registers: [u32; 5],
+    registers: [u32; 8],
     count: usize,
 }
 
@@ -164,11 +170,15 @@ impl Saved {
     }
 }
 
-fn saved(used: u32, keeps_link: bool) -> Saved {
+/// `more` says how many registers are slots that calls keep.
+fn saved(used: u32, more: u32, keeps_link: bool) -> Saved {
     let mut it = Saved {
-        registers: [0; 5],
+        registers: [0; 8],
         count: 0,
     };
+    for own in 0..more {
+        it.add(code::FIRST_KEPT + own);
+    }
     for own in [13, 12, 5, 3] {
         if has(used, own) {
             it.add(general(own as u8));
@@ -195,7 +205,7 @@ fn keeps_link(e: &Emitter<'_>) -> bool {
 
 /// The bytes above the slots.
 fn above(e: &Emitter<'_>) -> u32 {
-    if is_framed(e) { pushed(e.a.used) + 8 } else { round_up(pushed(e.a.used)) }
+    if is_framed(e) { pushed(e.a.used) + 8 * code::kept(e.out) + 8 } else { round_up(pushed(e.a.used)) }
 }
 
 /// Stores or loads the registers, of which the first is `offset` bytes above `sp`.
@@ -227,18 +237,22 @@ fn first_step(size: u32, above: u32) -> u32 {
 
 pub fn prologue(e: &mut Emitter<'_>) {
     code::begin(e.out);
-    let above = above(e);
     if !is_framed(e) {
-        move_sp(e.out, -(above as i64));
-        return move_saved(e.out, &saved(e.a.used, false), 0, false);
+        move_sp(e.out, -(above(e) as i64));
+        return move_saved(e.out, &saved(e.a.used, 0, false), 0, false);
     }
 
+    // A frame that is tested late has to stay as small as on x86-64.
+    let may_check_late = e.a.calls.is_empty() && e.a.frame_size <= MAX_FRAME_TESTED_LATE;
+    let has_room = !may_check_late || e.a.frame_size + 64 <= MAX_FRAME_TESTED_LATE;
+    promotion::choose(e, if has_room { code::KEPT_COUNT } else { 0 });
+    let above = above(e);
     let size = (e.a.frame_size + above + 15) / 16 * 16 - above;
     let checks_late = e.a.calls.is_empty() && size <= MAX_FRAME_TESTED_LATE && all_may_wait(e.b);
     e.frame.size = size;
     e.frame.checks_late = checks_late;
 
-    let kept = saved(e.a.used, keeps_link(e));
+    let kept = saved(e.a.used, code::kept(e.out), keeps_link(e));
     let first = first_step(size, above);
     let rest = size + above - first;
     if rest == 0 {
@@ -291,7 +305,7 @@ fn may_wait(b: &Builder, position: u32) -> bool {
 pub fn epilogue(e: &mut Emitter<'_>) {
     let above = above(e);
     let size = e.frame.size;
-    let kept = saved(e.a.used, keeps_link(e));
+    let kept = saved(e.a.used, code::kept(e.out), keeps_link(e));
     if !is_framed(e) {
         move_saved(e.out, &kept, 0, true);
         move_sp(e.out, above as i64);

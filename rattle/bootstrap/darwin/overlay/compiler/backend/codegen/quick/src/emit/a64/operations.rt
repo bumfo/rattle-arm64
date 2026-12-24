@@ -8,7 +8,7 @@
 #![dialect(Rust)]
 
 use super::{general, vector};
-use crate::emit::places::{self, home, life, place};
+use crate::emit::places::{self, home, life};
 use crate::emit::{ALWAYS, Emitter, Place, frame, gives_vector, is_silent, moves, turns};
 use crate::encode::{a64 as code, control};
 use crate::sweep::NO_REGISTER;
@@ -36,7 +36,7 @@ const EMPTY: Hands = Hands {
 
 /// `rax` and `r11`, which upstream's emitter keeps free too, and then the spare ones.
 fn free(hands: &Hands) -> u32 {
-    for own in [0, 8, 10, 11, 12, 13, 14, 15] {
+    for own in [0, 8, 15, 14, 13] {
         if hands.general >> own & 1 == 0 {
             return own;
         }
@@ -57,6 +57,7 @@ fn bring(e: &mut Emitter<'_>, from: Place, hands: &mut Hands) -> u32 {
         Place::Constant(word) => {
             let own = free(hands);
             constants::constant(e.out, true, own, word);
+            code::drop_repeated(e.out, own);
             own
         }
     };
@@ -89,15 +90,16 @@ fn bring_vector(e: &mut Emitter<'_>, from: Place, is_whole: bool, hands: &mut Ha
     own
 }
 
-/// Where a result goes: its register, or a spare one on the way to its slot.
-fn target(home: (u8, u32)) -> u32 {
-    if home.0 != NO_REGISTER { general(home.0) } else { code::spare(home.1) }
+/// Where a result goes: its register, that of its slot, or a spare one on the way to its slot.
+fn target(e: &Emitter<'_>, home: (u8, u32)) -> u32 {
+    if home.0 != NO_REGISTER { general(home.0) } else { code::spare(e.out, home.1) }
 }
 
 fn finish(e: &mut Emitter<'_>, home: (u8, u32), own: u32) {
     if home.0 != NO_REGISTER && general(home.0) != own {
         e.out.word(w::mov(true, general(home.0), own));
     }
+    code::drop_repeated(e.out, own);
     if home.1 != NONE {
         code::touch(e.out, m::STR_X, own, Address::at(SP, home.1 as i64));
     }
@@ -120,10 +122,8 @@ fn finish_vector(e: &mut Emitter<'_>, home: (u8, u32), own: u32) {
 // Operations that are a part of the next one.
 
 fn number(e: &Emitter<'_>, value: Value) -> Option<u64> {
-    match place(e, value) {
-        Place::Constant(word) => Some(word),
-        _ => None,
-    }
+    let op = e.b.op(value);
+    if op.kind == Kind::Constant { Some(op.c as u64 | (op.d as u64) << 32) } else { None }
 }
 
 fn fitted(width: u8, word: u64) -> u64 {
@@ -155,10 +155,84 @@ fn is_float(e: &Emitter<'_>, op: Op) -> bool {
 }
 
 /// How far the two operations may be apart. Between them are only some without code, such as constants.
-const REACH: u32 = 4;
+const REACH: u32 = 6;
+
+// Copies of variables that no code makes, as the variable keeps its word for as long as the copy is read.
+
+fn variable(e: &Emitter<'_>, get: Op) -> u32 {
+    e.count + e.b.entry(get.c).number
+}
+
+/// Whether the operation is written here and reads each of its operands with `place`.
+fn is_own(e: &Emitter<'_>, op: Op, position: u32) -> bool {
+    match op.kind {
+        Kind::Alu
+        | Kind::Shift
+        | Kind::Extend
+        | Kind::Compare
+        | Kind::Count
+        | Kind::Divide
+        | Kind::Copy
+        | Kind::FloatBinary
+        | Kind::FloatUnary
+        | Kind::Lanes
+        | Kind::ToFloat
+        | Kind::FromFloat => true,
+        Kind::Set => e.b.op(op.a).class != FLOAT,
+        Kind::Multiply => !follows_high_half(e, position),
+        Kind::FloatMulAdd => op.x == 0,
+        Kind::Select => op.class != FLOAT,
+        Kind::Branch => op.d == 0 && turns::label_after(e, 0, op, position) == NONE,
+        // emit/pointers.rt takes the others.
+        Kind::Load | Kind::Store | Kind::Address => op.b != ANY || !matches!(places::place(e, op.a), Place::Slot(_)),
+        _ => false,
+    }
+}
+
+fn meets(one: (u8, u32), other: (u8, u32)) -> bool {
+    one.0 != NO_REGISTER && one.0 == other.0 || one.1 != NONE && one.1 == other.1
+}
+
+/// Whether the `Get` at `position` has no code, and those who read it read the variable.
+fn is_alias(e: &Emitter<'_>, position: u32) -> bool {
+    let own = life(e, position);
+    if own.shared != 0 || own.end <= position || own.end > position + REACH || own.end >= e.count {
+        return false;
+    }
+    let source = home(e, variable(e, e.b.op(position)));
+    for later in position + 1..own.end + 1 {
+        let op = e.b.op(later);
+        if is_silent(op, life(e, later).end) {
+            continue;
+        } else if op.kind == Kind::Get {
+            // It may write its own home, but reads no value.
+        } else if !is_own(e, op, later) {
+            return false;
+        }
+        let written = home(e, if op.kind == Kind::Set { op.c } else { later });
+        if later < own.end && meets(written, source) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Where the value is.
+fn place(e: &Emitter<'_>, value: Value) -> Place {
+    let op = e.b.op(value);
+    if op.kind == Kind::Get && is_alias(e, value) {
+        return at_home(home(e, variable(e, op)));
+    }
+    places::place(e, value)
+}
+
+fn at_home(home: (u8, u32)) -> Place {
+    if home.0 == NO_REGISTER { Place::Slot(home.1) } else { Place::Register(home.0) }
+}
 
 fn is_quiet(e: &Emitter<'_>, position: u32) -> bool {
-    is_silent(e.b.op(position), life(e, position).end)
+    let op = e.b.op(position);
+    is_silent(op, life(e, position).end) || op.kind == Kind::Get && is_alias(e, position)
 }
 
 /// The operation with code after this one, or `NONE`.
@@ -227,7 +301,6 @@ fn fits(e: &Emitter<'_>, position: u32) -> bool {
             next.b == position
                 && next.a != position
                 && !(next.kind == Kind::Store && next.c == position)
-                && next.width != VECTOR_BYTES
                 && !matches!(place(e, next.a), Place::Frame(_))
                 && match op.kind {
                     Kind::Shift => shifts(op) && op.x == SHL && op.width == 8 && op.d % 64 + (next.x as u32) < 64,
@@ -271,7 +344,7 @@ fn fits_alu(e: &Emitter<'_>, op: Op, position: u32, next: Op) -> bool {
 /// The low half of a product that is there already.
 fn follows_high_half(e: &Emitter<'_>, position: u32) -> bool {
     let mut earlier = position - 1;
-    while earlier > 0 && is_quiet(e, earlier) {
+    while earlier > 0 && is_silent(e.b.op(earlier), life(e, earlier).end) {
         earlier -= 1;
     }
     e.b.op(earlier).kind == Kind::MultiplyHigh
@@ -323,6 +396,38 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
         return;
     }
     match op.kind {
+        Kind::Get if is_alias(e, position) => {}
+        Kind::Get if op.class == FLOAT => moves::get(e, *op, position),
+        Kind::Get => {
+            let (home, source) = (home(e, position), home(e, variable(e, *op)));
+            assign(e, home, at_home(source), source.1, false);
+        }
+        Kind::Count => {
+            let (home, wide, value) = (home(e, position), op.width == 8, place(e, op.a));
+            let to = target(e, home);
+            let n = bring(e, value, &mut EMPTY);
+            match op.x {
+                SWAP_BYTES => integers::swap_bytes(e.out, wide, to, n),
+                ONES => integers::count_ones(e.out, wide, to, n),
+                TRAILING_ZEROS => integers::trailing_zeros(e.out, wide, to, n),
+                LEADING_ZEROS => integers::leading_zeros(e.out, wide, to, n),
+                _ => unreachable!(),
+            }
+            finish(e, home, to);
+        }
+        Kind::Divide => {
+            let (home, mut hands) = (home(e, position), EMPTY);
+            let (to, left, right) = (target(e, home), place(e, op.a), place(e, op.b));
+            let n = bring(e, left, &mut hands);
+            let m = bring(e, right, &mut hands);
+            let (wide, signed) = (op.width == 8, op.x & SIGNED != 0);
+            if op.x & REMAINDER == 0 {
+                integers::divide(e.out, wide, signed, to, NONE, n, m);
+            } else {
+                integers::divide(e.out, wide, signed, NONE, to, n, m);
+            }
+            finish(e, home, to);
+        }
         Kind::Alu | Kind::Multiply => arithmetic(e, *op, position),
         Kind::Shift => shift(e, *op, position),
         Kind::Extend => extend(e, *op, position),
@@ -333,17 +438,17 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
         Kind::Compare => {
             let condition = compare(e, *op, position);
             let home = home(e, position);
-            let to = target(home);
+            let to = target(e, home);
             let found = code::condition_now(e.out, condition);
             e.out.word(w::cset(to, found));
             finish(e, home, to);
         }
         Kind::Select if op.class != FLOAT => select(e, *op, position),
-        Kind::Load if op.width != VECTOR_BYTES => load(e, *op, position),
-        Kind::Store if op.width != VECTOR_BYTES => store(e, *op, position),
+        Kind::Load => load(e, *op, position),
+        Kind::Store => store(e, *op, position),
         Kind::Address => {
             let home = home(e, position);
-            let (to, at) = (target(home), address(e, *op, position, &mut EMPTY));
+            let (to, at) = (target(e, home), address(e, *op, position, &mut EMPTY));
             code::point(e.out, to, at);
             finish(e, home, to);
         }
@@ -414,7 +519,7 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
             let value = place(e, op.a);
             let from = bring_vector(e, value, false, &mut EMPTY);
             let home = home(e, position);
-            let to = target(home);
+            let to = target(e, home);
             e.out.word(f::fmov_to_word(op.width == 8, to, from));
             finish(e, home, to);
         }
@@ -425,16 +530,46 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
 /// Gives a variable a word.
 fn set(e: &mut Emitter<'_>, op: Op, position: u32) {
     let (from, own, to) = (place(e, op.a), life(e, op.a), home(e, op.c));
-    if to.0 != NO_REGISTER {
-        let ends = own.end == position && own.shared == 0;
-        match from {
-            Place::Register(given) if given == to.0 => {}
-            Place::Register(given) if ends && code::redirect(e.out, general(given), general(to.0)) => {}
-            _ => places::fetch(e.out, to.0, from),
-        }
+    let given = e.b.op(op.a);
+    if given.kind == Kind::Get && is_alias(e, op.a) {
+        return assign(e, to, from, home(e, variable(e, given)).1, false);
     }
-    if to.1 != NONE && to.1 != home(e, op.a).1 {
-        let own = if to.0 != NO_REGISTER { general(to.0) } else { bring_or_zero(e, from, &mut EMPTY) };
+    assign(e, to, from, home(e, op.a).1, own.end == position && own.shared == 0);
+}
+
+/// Moves a word. `has` is the slot that has it already, if any. If the word's place `ends` here, the last word may write it to
+/// the new one at once.
+fn assign(e: &mut Emitter<'_>, to: (u8, u32), from: Place, has: u32, ends: bool) {
+    let register = match to {
+        (NO_REGISTER, NONE) => return,
+        (NO_REGISTER, slot) => code::promoted(e.out, slot as i64),
+        (own, _) => Some(general(own)),
+    };
+    if to.0 == NO_REGISTER && to.1 == has {
+        return;
+    }
+    let given = match from {
+        Place::Register(own) => general(own),
+        Place::Slot(slot) => code::promoted(e.out, slot as i64).unwrap_or(ZR),
+        _ => ZR,
+    };
+    let own = match register {
+        Some(own) if given == own => own,
+        Some(own) if ends && given != ZR && code::redirect(e.out, given, own) => own,
+        Some(own) => {
+            match from {
+                Place::Constant(word) => constants::constant(e.out, true, own, word),
+                Place::Slot(slot) => code::touch(e.out, m::LDR_X, own, Address::at(SP, slot as i64)),
+                _ => {
+                    let given = bring(e, from, &mut EMPTY);
+                    e.out.word(w::mov(true, own, given));
+                }
+            }
+            own
+        }
+        None => bring_or_zero(e, from, &mut EMPTY),
+    };
+    if to.1 != NONE && to.1 != has {
         code::touch(e.out, m::STR_X, own, Address::at(SP, to.1 as i64));
     }
 }
@@ -442,7 +577,6 @@ fn set(e: &mut Emitter<'_>, op: Op, position: u32) {
 /// As in `Emitter::operation`.
 fn usual(e: &mut Emitter<'_>, op: &Op, position: u32) {
     match op.kind {
-        Kind::Get => moves::get(e, *op, position),
         Kind::Set => moves::set(e, *op, position),
         Kind::Incoming => moves::incoming(e, *op, position),
         Kind::Outgoing => moves::outgoing(e, *op, position),
@@ -486,7 +620,7 @@ fn extension(width: u8, is_signed: bool) -> Extend {
 /// An `Alu` or a `Multiply`.
 fn arithmetic(e: &mut Emitter<'_>, op: Op, position: u32) {
     let (home, wide, mut hands) = (home(e, position), op.width == 8, EMPTY);
-    let to = target(home);
+    let to = target(e, home);
     if let Some(earlier) = part(e, position) {
         let other = if op.b == earlier { op.a } else { op.b };
         with_part(e, op, e.b.op(earlier), other, to);
@@ -578,7 +712,7 @@ fn mask_bits(width: u8, mask: u64) -> u32 {
 
 fn shift(e: &mut Emitter<'_>, op: Op, position: u32) {
     let (home, wide, mut hands) = (home(e, position), op.width == 8, EMPTY);
-    let (to, bits) = (target(home), 8 * op.width as u32);
+    let (to, bits) = (target(e, home), 8 * op.width as u32);
     if let Some(earlier) = part(e, position) {
         let own = e.b.op(earlier);
         let inner = place(e, own.a);
@@ -631,7 +765,7 @@ fn loading(width: u8, is_signed: bool) -> m::Access {
 
 fn extend(e: &mut Emitter<'_>, op: Op, position: u32) {
     let home = home(e, position);
-    let to = target(home);
+    let to = target(e, home);
     if let Some(earlier) = part(e, position) {
         let own = e.b.op(earlier);
         let inner = place(e, own.a);
@@ -740,7 +874,7 @@ fn select(e: &mut Emitter<'_>, op: Op, position: u32) {
     };
 
     let home = home(e, position);
-    let (to, met) = (target(home), code::condition_now(e.out, condition));
+    let (to, met) = (target(e, home), code::condition_now(e.out, condition));
     let unmet = code::condition_now(e.out, condition ^ 1);
     match (first, second) {
         (Place::Constant(1), Place::Constant(0)) => e.out.word(w::cset(to, met)),
@@ -796,10 +930,15 @@ fn load(e: &mut Emitter<'_>, op: Op, position: u32) {
     let (home, at) = (home(e, position), address(e, op, position, &mut EMPTY));
     if op.class == FLOAT {
         let to = vector_target(home);
-        code::touch(e.out, if op.width == 8 { m::LDR_D } else { m::LDR_S }, to, at);
+        let it = match op.width {
+            VECTOR_BYTES => m::LDR_Q,
+            8 => m::LDR_D,
+            _ => m::LDR_S,
+        };
+        code::touch(e.out, it, to, at);
         return finish_vector(e, home, to);
     }
-    let to = target(home);
+    let to = target(e, home);
     code::touch(e.out, loading(op.width, op.c != 0), to, at);
     finish(e, home, to);
 }
@@ -809,8 +948,13 @@ fn store(e: &mut Emitter<'_>, op: Op, position: u32) {
     let at = address(e, op, position, &mut hands);
     let value = place(e, op.c);
     if e.b.op(op.c).class == FLOAT || matches!(value, Place::Register(own) if own >= XMM0) {
-        let from = bring_vector(e, value, false, &mut EMPTY);
-        return code::touch(e.out, if op.width == 8 { m::STR_D } else { m::STR_S }, from, at);
+        let from = bring_vector(e, value, op.width == VECTOR_BYTES, &mut EMPTY);
+        let it = match op.width {
+            VECTOR_BYTES => m::STR_Q,
+            8 => m::STR_D,
+            _ => m::STR_S,
+        };
+        return code::touch(e.out, it, from, at);
     }
     let value = if let Place::Constant(word) = value {
         Place::Constant(if op.width == 8 { word } else { word & (1 << 8 * op.width) - 1 })
