@@ -1,0 +1,589 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Moves instructions that give the same in every round out of loops, as long as there are registers that the loop doesn't
+//! use: constants, addresses, sums of what stays, and loads from cells that the loop doesn't store to.
+//!
+//! Such an instruction becomes a copy from the new register. `values` then lets others read the new register itself.
+
+#![dialect(Rust)]
+
+use crate::code::{Block, Code, End, Inst, LINK, effects_of};
+use crate::live::{self, lives};
+use crate::merge;
+use crate::shape::{Memory, SP_BIT, Set, shape};
+use crate::spots::{Spot, may_meet, spot_of};
+use crate::values::{self, after, constant_run};
+use crate::view::{At, LSL, UXTX, View, copy, view};
+use a64_lower::encode::vectors as v;
+
+/// Registers that have a fixed use, even in a function that never returns: x18, the thread pointer, the stack's limit, the
+/// runtime's x24, the frame pointer, x30 and `sp`.
+const FIXED: Set = (1 << 18) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 29) | (1 << LINK) | SP_BIT;
+
+struct Loop {
+    header: u32,
+    /// The blocks in it, with the header.
+    blocks: Vec<u32>,
+}
+
+/// The blocks before each block.
+fn before(code: &Code) -> Vec<Vec<u32>> {
+    let mut found = vec![Vec::new(); code.blocks.len()];
+    for b in 0..code.blocks.len() {
+        if code.blocks[b].is_used {
+            for to in after(code, b) {
+                found[to as usize].push(b as u32);
+            }
+        }
+    }
+    found
+}
+
+/// The blocks that the entry reaches, each after all before it but for loops.
+fn in_order(code: &Code) -> Vec<u32> {
+    let mut seen = vec![false; code.blocks.len()];
+    let mut found = Vec::new();
+    let mut open = vec![(code.entry, after(code, code.entry as usize))];
+    seen[code.entry as usize] = true;
+    while let Some((b, ways)) = open.last_mut() {
+        match ways.pop() {
+            Some(to) => {
+                if !seen[to as usize] {
+                    seen[to as usize] = true;
+                    open.push((to, after(code, to as usize)));
+                }
+            }
+            None => {
+                found.push(*b);
+                open.pop();
+            }
+        }
+    }
+    found.reverse();
+    found
+}
+
+const NOWHERE: u32 = u32::MAX;
+
+/// The closest block that every way to each block goes through.
+fn dominators(code: &Code, order: &[u32], before: &[Vec<u32>]) -> Vec<u32> {
+    let mut place = vec![0; code.blocks.len()];
+    for (k, &b) in order.iter().enumerate() {
+        place[b as usize] = k;
+    }
+    let mut found = vec![NOWHERE; code.blocks.len()];
+    found[code.entry as usize] = code.entry;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order[1..] {
+            let mut own = NOWHERE;
+            for &from in &before[b as usize] {
+                if found[from as usize] == NOWHERE {
+                    continue;
+                }
+                if own == NOWHERE {
+                    own = from;
+                    continue;
+                }
+                let mut other = from;
+                while own != other {
+                    while place[own as usize] > place[other as usize] {
+                        own = found[own as usize];
+                    }
+                    while place[other as usize] > place[own as usize] {
+                        other = found[other as usize];
+                    }
+                }
+            }
+            if found[b as usize] != own {
+                found[b as usize] = own;
+                changed = true;
+            }
+        }
+    }
+    found
+}
+
+/// The loops that are entered in one place, from the smallest.
+fn loops(code: &Code, before: &[Vec<u32>]) -> Vec<Loop> {
+    let order = in_order(code);
+    let above = dominators(code, &order, before);
+    let mut found: Vec<Loop> = Vec::new();
+    // The loop that a block was last found to be in.
+    let mut seen = vec![NOWHERE; code.blocks.len()];
+    for &header in &order {
+        let mut waiting = Vec::new();
+        for &from in &before[header as usize] {
+            let mut at = from;
+            while at != header && at != code.entry && at != NOWHERE {
+                at = above[at as usize];
+            }
+            if at == header {
+                waiting.push(from);
+            }
+        }
+        if waiting.is_empty() {
+            continue;
+        }
+        let mut blocks = vec![header];
+        seen[header as usize] = header;
+        while let Some(b) = waiting.pop() {
+            if seen[b as usize] != header {
+                seen[b as usize] = header;
+                blocks.push(b);
+                waiting.extend_from_slice(&before[b as usize]);
+            }
+        }
+        found.push(Loop { header, blocks });
+    }
+    found.sort_by_key(|it| it.blocks.len());
+    found
+}
+
+/// What one register holds for a whole loop.
+#[derive(Clone, Copy)]
+struct Kept {
+    /// The first instruction that makes it, and how many follow it.
+    first: Inst,
+    more: [u32; 3],
+    count: usize,
+    is_vector: bool,
+    /// How much a round gains.
+    gain: u32,
+    /// The new register, from 0 to 63.
+    r: u32,
+}
+
+fn key_of(inst: Inst) -> Option<Inst> {
+    Some(match inst {
+        Inst::Word { word } => Inst::Word { word: word & !31 },
+        Inst::Symbol { symbol, .. } => Inst::Symbol { d: 0, symbol },
+        Inst::Pool { offset, .. } => Inst::Pool { d: 0, offset },
+        Inst::Constant { it, offset, .. } => Inst::Constant { it, t: 0, offset },
+        _ => return None,
+    })
+}
+
+fn is_same(one: Inst, other: Inst) -> bool {
+    match (one, other) {
+        (Inst::Word { word }, Inst::Word { word: own }) => word == own,
+        (Inst::Symbol { symbol, .. }, Inst::Symbol { symbol: own, .. }) => symbol == own,
+        (Inst::Pool { offset, .. }, Inst::Pool { offset: own, .. }) => offset == own,
+        (Inst::Constant { it, offset, .. }, Inst::Constant { it: like, offset: own, .. }) => it == like && offset == own,
+        _ => false,
+    }
+}
+
+fn with_register(inst: Inst, n: u32) -> Inst {
+    match inst {
+        Inst::Word { word } => Inst::Word { word: word & !31 | n },
+        Inst::Symbol { symbol, .. } => Inst::Symbol { d: n, symbol },
+        Inst::Pool { offset, .. } => Inst::Pool { d: n, offset },
+        Inst::Constant { it, offset, .. } => Inst::Constant { it, t: n, offset },
+        _ => inst,
+    }
+}
+
+/// What a loop does to registers and memory.
+struct Round {
+    /// The registers that it reads, writes or passes on.
+    used: Set,
+    writes: Set,
+    stores: Vec<Spot>,
+    /// Whether it may store anywhere.
+    has_calls: bool,
+}
+
+/// `used` has the registers that each block uses or passes on.
+fn round(code: &Code, it: &Loop, used: &[Set]) -> Round {
+    let mut found = Round {
+        used: 0,
+        writes: 0,
+        stores: Vec::new(),
+        has_calls: false,
+    };
+    for &b in &it.blocks {
+        found.used |= used[b as usize];
+        for &inst in &code.blocks[b as usize].insts {
+            let effects = code.effects(inst);
+            found.used |= effects.reads | effects.writes;
+            found.writes |= effects.writes;
+            match (effects.memory, inst) {
+                (Memory::Store, Inst::Word { word }) => found.stores.push(spot_of(word)),
+                (Memory::Sync | Memory::Store, _) | (_, Inst::Run { .. }) => found.has_calls = true,
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Whether an instruction gives the same in each round, and may take place even if the loop would never come to it.
+fn stays(code: &Code, round: &Round, inst: Inst) -> bool {
+    let Inst::Word { word } = inst else {
+        return key_of(inst).is_some();
+    };
+    let effects = effects_of(word);
+    let is_result = effects.is_plain
+        && !effects.reads_flags
+        && !effects.writes_flags
+        && effects.writes == effects.sets
+        && effects.writes.count_ones() == 1
+        && effects.writes & SP_BIT == 0;
+    if !is_result || effects.reads & round.writes != 0 {
+        return false;
+    }
+    if effects.memory == Memory::None {
+        return true;
+    }
+    // The frame is always there. Other memory may only be if the loop comes to the load.
+    let spot = spot_of(word);
+    spot.is_in_frame() && !round.has_calls && round.stores.iter().all(|&it| !may_meet(code.area, it, spot))
+}
+
+/// How much an instruction in a loop costs beside others, whose results are there early.
+fn cost(inst: Inst, count: usize) -> u32 {
+    let own = match inst {
+        Inst::Symbol { .. } => 2,
+        Inst::Constant { .. } => 3,
+        Inst::Word { word } if effects_of(word).memory == Memory::Load => 3,
+        _ => 1,
+    };
+    own + count as u32
+}
+
+fn note(kept: &mut Vec<Kept>, inst: Inst, more: [u32; 3], count: usize, is_vector: bool, gain: u32) {
+    let Some(key) = key_of(inst) else {
+        return;
+    };
+    for it in kept.iter_mut() {
+        if it.is_vector == is_vector && it.count == count && it.more == more && is_same(it.first, key) {
+            it.gain += gain;
+            return;
+        }
+    }
+    kept.push(Kept {
+        first: key,
+        more,
+        count,
+        is_vector,
+        gain,
+        r: NOWHERE,
+    });
+}
+
+/// The register that an instruction sets.
+fn destination(inst: Inst) -> u32 {
+    match inst {
+        Inst::Word { word } => effects_of(word).writes.trailing_zeros(),
+        Inst::Symbol { d, .. } | Inst::Pool { d, .. } => d,
+        Inst::Constant { t, .. } => t + 32,
+        _ => NOWHERE,
+    }
+}
+
+/// The instructions of a constant that takes several, after the first one, without their register.
+fn rest_of(insts: &[Inst], k: usize, count: usize) -> [u32; 3] {
+    let mut more = [0; 3];
+    for j in 1..count {
+        more[j - 1] = insts[k + j].word().unwrap() & !31;
+    }
+    more
+}
+
+/// An access of `[base + index << count]` where `base` is the sum of two registers that stay. The index is what changes.
+struct Split {
+    /// The sum of the two, with 0 as its destination.
+    sum: u32,
+    /// The access, with 0 as its base.
+    access: u32,
+}
+
+/// Takes apart the address of an access whose base stays, and whose index is a sum with another register that does.
+/// `made` has what made each general register in this block, as long as it holds.
+fn split(round: &Round, made: &[u32; 32], word: u32) -> Option<Split> {
+    let View::Access { kind, log, loads, is_vector, t, n, at: At::Index { m, extend: UXTX, count: 0 } } = view(word)? else {
+        return None;
+    };
+    let remains = |r: u32| r != 31 && round.writes >> r & 1 == 0;
+    if n == 31 || m == 31 || !remains(n) || made[m as usize] == 0 {
+        return None;
+    }
+    let View::AddShifted { wide: true, sub: false, sets: false, n: one, m: other, shift: LSL, count, .. } =
+        view(made[m as usize])?
+    else {
+        return None;
+    };
+    if !remains(one) || (count != 0 && count != log) || other == 31 {
+        return None;
+    }
+    let sum = View::AddShifted {
+        wide: true,
+        sub: false,
+        sets: false,
+        d: 0,
+        n,
+        m: one,
+        shift: LSL,
+        count: 0,
+    };
+    let at = At::Index { m: other, extend: UXTX, count };
+    Some(Split {
+        sum: sum.word(),
+        access: View::Access { kind, log, loads, is_vector, t, n: 0, at }.word(),
+    })
+}
+
+/// Goes on in `made` past an instruction.
+fn follow(made: &mut [u32; 32], code: &Code, inst: Inst) {
+    let effects = code.effects(inst);
+    for r in 0..31 {
+        let is_lost = match made[r] {
+            0 => false,
+            word => (shape(word).unwrap().read(word) | 1 << r) & effects.writes != 0,
+        };
+        if is_lost {
+            made[r] = 0;
+        }
+    }
+    if let Inst::Word { word } = inst {
+        let d = word & 31;
+        let is_sum = matches!(view(word), Some(View::AddShifted { sets: false, .. }));
+        if is_sum && d != 31 && effects.reads >> d & 1 == 0 {
+            made[d as usize] = word;
+        }
+    }
+}
+
+/// Blocks that run in most rounds of the loop count, and rare ones or those of loops inside don't.
+fn is_usual(code: &Code, b: usize, depth: u8) -> bool {
+    code.blocks[b].depth >= depth
+}
+
+fn candidates(code: &Code, it: &Loop, round: &Round) -> Vec<Kept> {
+    let mut kept = Vec::new();
+    let depth = code.blocks[it.header as usize].depth;
+    for &b in &it.blocks {
+        let b = b as usize;
+        if !is_usual(code, b, depth) {
+            continue;
+        }
+        let insts = &code.blocks[b].insts;
+        let mut made = [0; 32];
+        let mut k = 0;
+        while k < insts.len() {
+            if let Some((count, d, _)) = constant_run(insts, k) {
+                if d != 31 && count <= 4 {
+                    let more = rest_of(insts, k, count);
+                    note(&mut kept, insts[k], more, count, false, count as u32);
+                    for j in k..k + count {
+                        follow(&mut made, code, insts[j]);
+                    }
+                    k += count;
+                    continue;
+                }
+            }
+            let inst = insts[k];
+            if stays(code, round, inst) && !is_copy(inst) {
+                note(&mut kept, inst, [0; 3], 1, destination(inst) >= 32, cost(inst, 0));
+            }
+            if let Some(parts) = inst.word().and_then(|word| split(round, &made, word)) {
+                note(&mut kept, Inst::Word { word: parts.sum }, [0; 3], 1, false, 1);
+            }
+            follow(&mut made, code, inst);
+            k += 1;
+        }
+    }
+    kept.sort_by_key(|it| u32::MAX - it.gain);
+    kept
+}
+
+fn is_copy(inst: Inst) -> bool {
+    match inst.word() {
+        Some(word) => crate::view::copied(word).is_some() || crate::view::copied_vector(word).is_some(),
+        None => false,
+    }
+}
+
+fn move_to(r: u32, from: u32) -> Inst {
+    Inst::Word {
+        word: if r < 32 { copy(true, r, from) } else { v::mov(r - 32, from - 32) },
+    }
+}
+
+fn find(kept: &[Kept], inst: Inst, more: [u32; 3], count: usize, is_vector: bool) -> Option<u32> {
+    let key = key_of(inst)?;
+    let it = kept
+        .iter()
+        .find(|it| it.is_vector == is_vector && it.count == count && it.more == more && is_same(it.first, key))?;
+    if it.r == NOWHERE { None } else { Some(it.r) }
+}
+
+/// Reads the new registers in the place of the instructions that moved.
+fn replace(code: &mut Code, it: &Loop, round: &Round, kept: &[Kept]) {
+    for &b in &it.blocks {
+        let b = b as usize;
+        let insts = std::mem::take(&mut code.blocks[b].insts);
+        let mut out = Vec::new();
+        let mut made = [0; 32];
+        let mut k = 0;
+        while k < insts.len() {
+            if let Some((count, d, _)) = constant_run(&insts, k) {
+                if d != 31 && count <= 4 {
+                    match find(kept, insts[k], rest_of(&insts, k, count), count, false) {
+                        Some(r) => out.push(move_to(d, r)),
+                        None => out.extend_from_slice(&insts[k..k + count]),
+                    }
+                    for j in k..k + count {
+                        follow(&mut made, code, insts[j]);
+                    }
+                    k += count;
+                    continue;
+                }
+            }
+            let inst = insts[k];
+            let mut own = inst;
+            if stays(code, round, inst) && !is_copy(inst) {
+                let d = destination(inst);
+                if let Some(r) = find(kept, inst, [0; 3], 1, d >= 32) {
+                    own = move_to(d, r);
+                }
+            }
+            if let Some(parts) = inst.word().and_then(|word| split(round, &made, word)) {
+                if let Some(r) = find(kept, Inst::Word { word: parts.sum }, [0; 3], 1, false) {
+                    own = Inst::Word { word: parts.access | r << 5 };
+                }
+            }
+            out.push(own);
+            follow(&mut made, code, inst);
+            k += 1;
+        }
+        code.blocks[b].insts = out;
+    }
+}
+
+/// The blocks from which a loop is entered.
+fn outside(it: &Loop, before: &[Vec<u32>]) -> Vec<u32> {
+    let own = &before[it.header as usize];
+    own.iter().copied().filter(|b| !it.blocks.contains(b)).collect()
+}
+
+/// Whether a loop is entered from one block that does nothing after it.
+fn has_entrance(code: &Code, outside: &[u32]) -> bool {
+    outside.len() == 1 && matches!(code.blocks[outside[0] as usize].end, End::Jump { .. })
+}
+
+/// Makes a block that all ways into a loop go through.
+fn make_entrance(code: &mut Code, header: u32, outside: &[u32]) {
+    let new = code.blocks.len() as u32;
+    let to = |b: u32| if b == header { new } else { b };
+    for &b in outside {
+        let block = &mut code.blocks[b as usize];
+        block.end = match block.end {
+            End::Jump { to: b } => End::Jump { to: to(b) },
+            End::Branch { test, yes, no } => End::Branch { test, yes: to(yes), no: to(no) },
+            other => other,
+        };
+        for entry in &mut code.tables[b as usize] {
+            *entry = to(*entry);
+        }
+    }
+    let depth = outside.iter().map(|&b| code.blocks[b as usize].depth).max().unwrap_or(0);
+    let rank = outside.iter().map(|&b| code.ranks[b as usize]).max().unwrap_or(0);
+    code.blocks.push(Block {
+        insts: Vec::new(),
+        end: End::Jump { to: header },
+        is_used: true,
+        depth,
+    });
+    code.tables.push(Vec::new());
+    code.ranks.push(rank);
+    // After the last block that comes from outside, so that this one goes on to the new one without a jump.
+    let place = (0..code.order.len()).rev().find(|&k| outside.contains(&code.order[k]));
+    code.order.insert(place.map_or(0, |k| k + 1), new);
+}
+
+/// An entrance goes only to its own loop, so it changes no other loop's header.
+fn make_entrances(code: &mut Code) {
+    let before = before(code);
+    for it in loops(code, &before) {
+        let outside = outside(&it, &before);
+        if !outside.is_empty() && !has_entrance(code, &outside) {
+            make_entrance(code, it.header, &outside);
+        }
+    }
+}
+
+/// Moves what it can out of each loop. It says whether anything moved.
+fn hoist_once(code: &mut Code) -> bool {
+    let before = before(code);
+    let found = loops(code, &before);
+    let lives = lives(code);
+    let mut used: Vec<Set> = Vec::new();
+    for b in 0..code.blocks.len() {
+        used.push(lives.starts[b].registers | lives.ends[b].registers);
+    }
+    let mut has_moved = false;
+    for it in &found {
+        let outside = outside(it, &before);
+        if !has_entrance(code, &outside) {
+            continue;
+        }
+        let round = round(code, it, &used);
+        let mut free = !(round.used | FIXED);
+        let mut kept = candidates(code, it, &round);
+        let mut new: Set = 0;
+        for own in &mut kept {
+            let choice = if own.is_vector { free >> 32 << 32 } else { free & 0xFFFF_FFFF };
+            if choice != 0 {
+                own.r = choice.trailing_zeros();
+                free &= !(1 << own.r);
+                new |= 1 << own.r;
+            }
+        }
+        if new == 0 {
+            continue;
+        }
+        has_moved = true;
+        replace(code, it, &round, &kept);
+        for &b in &it.blocks {
+            used[b as usize] |= new;
+        }
+        let b = outside[0] as usize;
+        used[b] |= new;
+        for own in &kept {
+            if own.r == NOWHERE {
+                continue;
+            }
+            let n = own.r % 32;
+            let insts = &mut code.blocks[b].insts;
+            insts.push(with_register(own.first, n));
+            for &word in &own.more[..own.count - 1] {
+                insts.push(Inst::Word { word: word | n });
+            }
+        }
+    }
+    has_moved
+}
+
+const ROUNDS: usize = 3;
+
+/// A function with more blocks is left as it is, since finding its loops takes long.
+const MOST_BLOCKS: usize = 4000;
+
+pub fn hoist(code: &mut Code) {
+    if code.blocks.len() > MOST_BLOCKS {
+        return;
+    }
+    make_entrances(code);
+    for _ in 0..ROUNDS {
+        if !hoist_once(code) {
+            return;
+        }
+        values::forward(code);
+        live::remove_idle(code);
+        merge::copies(code);
+    }
+}
