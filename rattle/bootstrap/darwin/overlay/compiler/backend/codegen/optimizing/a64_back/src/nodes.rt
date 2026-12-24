@@ -12,7 +12,9 @@
 use crate::code::{Code, Inst};
 use crate::fold::{gives_word, number_of};
 use crate::shape::{Class, Memory, Set, shape};
+use crate::values::after;
 use crate::view::{At, MOVK, View, copied, copied_vector, view};
+use a64_lower::encode::memory as m;
 
 /// The place of the flags after the 64 registers.
 const FLAGS: usize = 64;
@@ -87,10 +89,47 @@ fn is_zeroed_vector(word: u32) -> bool {
     (word & 0xFFE0_FC00 == 0x6E20_1C00 && n == m) || word & !31 == 0x6F00_E400
 }
 
+/// The constants in the 64 registers.
+pub type Numbers = [Option<u64>; FLAGS];
+
+/// The constants in the registers at the start of each block.
+pub fn numbers(code: &Code) -> Vec<Numbers> {
+    let count = code.blocks.len();
+    let mut starts = vec![[None; FLAGS]; count];
+    // Whether anything is known to come to a block yet.
+    let mut is_reached = vec![false; count];
+    let mut waiting = vec![code.entry];
+    is_reached[code.entry as usize] = true;
+    while let Some(b) = waiting.pop() {
+        let mut nodes = Nodes::new(code, &starts[b as usize]);
+        for (k, &inst) in code.blocks[b as usize].insts.iter().enumerate() {
+            nodes.step(k, inst);
+        }
+        for to in after(code, b as usize) {
+            let mut has_changed = !is_reached[to as usize];
+            for r in 0..FLAGS {
+                let own = nodes.get(nodes.held.values[r]).number;
+                let old = starts[to as usize][r];
+                let new = if !is_reached[to as usize] || own == old { own } else { None };
+                has_changed = has_changed || new != old;
+                starts[to as usize][r] = new;
+            }
+            is_reached[to as usize] = true;
+            if has_changed && !waiting.contains(&to) {
+                waiting.push(to);
+            }
+        }
+    }
+    starts
+}
+
 impl<'a> Nodes<'a> {
-    /// The values at the start of a block.
-    pub fn new(code: &'a Code) -> Nodes<'a> {
+    /// The values at the start of a block, of which these are constants.
+    pub fn new(code: &'a Code, numbers: &Numbers) -> Nodes<'a> {
         let mut list = vec![UNKNOWN; ZERO as usize + 1];
+        for r in 0..FLAGS {
+            list[r].number = numbers[r];
+        }
         list[ZERO as usize].number = Some(0);
         list[ZERO as usize].is_narrow = true;
         let mut now = [0; FLAGS + 1];
@@ -188,11 +227,15 @@ impl<'a> Nodes<'a> {
         let View::Access { log, loads: true, is_vector: true, n, at: At::Offset { offset }, .. } = view(word)? else {
             return None;
         };
-        if log < 2 { None } else { self.constant(self.get(self.held.values[n as usize]).offset? + offset as i32) }
+        if log < 2 { None } else { self.constant(self.get(self.held.values[n as usize]).offset? + offset as i32, log == 2) }
     }
 
-    fn constant(&self, offset: i32) -> Option<u64> {
-        if offset < 0 || offset % 8 != 0 { None } else { self.code.pool.get(offset as usize / 8).copied() }
+    fn constant(&self, offset: i32, is_single: bool) -> Option<u64> {
+        if offset < 0 || offset % 8 != 0 {
+            return None;
+        }
+        let value = *self.code.pool.get(offset as usize / 8)?;
+        Some(if is_single { value & 0xFFFF_FFFF } else { value })
     }
 
     /// Goes on past the instruction at place `k` of the block.
@@ -204,7 +247,7 @@ impl<'a> Nodes<'a> {
         let effects = self.code.effects(inst);
         let mut node = UNKNOWN;
         match inst {
-            Inst::Constant { offset, .. } => node.number = self.constant(offset),
+            Inst::Constant { it, offset, .. } => node.number = self.constant(offset, it == m::LDR_S),
             Inst::Pool { offset, .. } => node.offset = Some(offset),
             _ => {}
         }
