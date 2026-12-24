@@ -6,9 +6,9 @@
     refused.py FILE FOLDER [NAME]
 
 FILE is one that `check.py run` wrote. A wrong contract must refuse a recorded call, or allow a changed
-one, or make Proofs/Answers.antt fail. A wrong file format must not give the bytes of the tiny file, or else macOS must refuse to run what
-files.py makes with it, so this needs a Mac. ANTT names the `antt` program. FOLDER gets a changed copy of
-the model. With NAME only that change is tried."""
+one, or make Proofs/Answers.antt fail. A wrong file format must not give the bytes of the tiny file, or
+else macOS must refuse to run what files.py makes with it, so this needs a Mac. ANTT names the `antt`
+program. FOLDER gets a changed copy of the model. With NAME only that change is tried."""
 
 import os
 import shutil

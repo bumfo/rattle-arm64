@@ -30,7 +30,7 @@ __attribute__((noreturn)) void look(struct first *first, uint8_t *entry) {
   int status = 0, line = 0;
 #define HOLDS(what) (line++, status = status ? status : (what) ? 0 : line)
   HOLDS((word)base % 16384 == 0 && (word)base >> 32 && (word)(zeros + ZERO_BYTES) >> 47 == 0); // 1
-  HOLDS(first->sp % 16 == 0 && first->fpcr == 0);
+  HOLDS(first->sp % 16 == 0 && first->sp >> 47 == 0 && first->fpcr == 0);
   // The strings, and the null after them.
   char **arguments = (char **)first->x[1], **environment = (char **)first->x[2];
   HOLDS((uint32_t)first->x[0] == 3 && !arguments[3]); // 3

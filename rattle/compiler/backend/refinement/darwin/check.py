@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Checks the statement about programs for macOS with plain antt.
+"""Checks the statement about programs for macOS, and the examples in tests, with plain antt.
 
 usage: check.py [arguments of `antt check`]
        check.py --calls FILE    compares `darwin_calls` with the calls in a file that
                                 a64-model/macos/tests/check.py has written
 
-It writes two folders below rattle/build for antt to load: call-table, as bootstrap/steps.sh does, and
-behavior-darwin, which is refinement/behavior with the target of behavior/TheTarget.antt. ANTT names
-another antt than ../antt/target/release/antt.
+It writes folders below rattle/build for antt to load: call-table, as bootstrap/steps.sh does,
+behavior-darwin, which is refinement/behavior with the target of behavior/TheTarget.antt, and
+behavior-tests-darwin, which has one file of its tests for that target. ANTT names another antt than
+../antt/target/release/antt.
 """
 import hashlib
 import json
