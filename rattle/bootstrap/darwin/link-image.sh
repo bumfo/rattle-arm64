@@ -2,7 +2,9 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# link-image.sh IMAGE OUTPUT [ARGUMENT..]: makes a macOS program of an image that the A64 backend wrote.
+# link-image.sh FILE OUTPUT [ARGUMENT..]: makes a macOS program of what `rattle` or the A64 backend of the bootstrap
+# linked. Usually that is a program already, which this only copies to OUTPUT, and ignores the further arguments. If the
+# program calls foreign code, or bootstrap/backend-a64 wrote it, it is an image, which needs clang and Apple's linker.
 #
 # The image is laid out from address 0 in pages of 16 KiB, and its code finds everything by distances,
 # so the program keeps its parts at the same distances: its first page, pointers and constants in the
@@ -20,6 +22,15 @@ names() {
     echo "$name"
   done < <(tail -c +$(($2 + 1)) "$1")
 }
+
+# A Mach-O file for 64 bits starts with these bytes.
+if [ "$(od -An -v -t x1 -N 4 "$1" | tr -d ' ')" = cffaedfe ]; then
+  # A new file, since macOS keeps the signature of a program it has run with the file.
+  rm -f "$2"
+  cp "$1" "$2"
+  chmod +x "$2"
+  exit
+fi
 
 here=$(dirname "$(realpath "$0")")
 image=$(realpath "$1") output=$2

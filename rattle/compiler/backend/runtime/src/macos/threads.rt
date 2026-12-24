@@ -1,0 +1,193 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Threads on macOS. `pthread_create` makes each with a small stack of its own, on which it only starts and ends.
+//! In between it runs on a region as on Linux, which begins with a page that no one may touch.
+
+use super::library::{self, Function};
+use super::{RESERVE, enter, leave, pages};
+use crate::{at, thread};
+use aarch64 as a;
+use assembler::AluOp::{Add, Cmp, Sub};
+use assembler::Instruction::{Alu, CallIndirect, Cmov, Lea, Mov, Store, ZeroExtend};
+use assembler::Register::{R10, Rax, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Label, Register, Width};
+use object::Code;
+
+const PROT_NONE: i32 = 0;
+
+const PTHREAD_CREATE_DETACHED: i32 = 2;
+
+/// Where `Runtime::Settings` has a `pthread_attr_t`, of 64 bytes. On Linux an answer of `sysinfo` lies there.
+const ATTRIBUTES: i32 = 32;
+
+/// What lies in a region below the stack's limit.
+const BELOW_LIMIT: i32 = pages::PAGE_BYTES + RESERVE;
+
+/// What `spawn` leaves for the thread at the end of its stack: the entry, its argument and the region.
+const RECORD_BYTES: i32 = 32;
+
+/// Sets the attributes that all threads have. It jumps if macOS refuses.
+pub fn prepare(asm: &mut Assembler, to_failed: Label)
+    requires { ⊥ }
+{
+    load_attributes(asm, Rdi);
+    library::call(asm, Function::PrepareAttributes);
+    jump_if_error(asm, to_failed);
+    load_attributes(asm, Rdi);
+    asm.emit(Mov(Rsi, Imm(PTHREAD_CREATE_DETACHED)));
+    library::call(asm, Function::SetDetached);
+    jump_if_error(asm, to_failed);
+}
+
+fn load_attributes(asm: &mut Assembler, register: Register)
+    requires { ⊥ }
+{
+    thread::load_settings(asm, register);
+    asm.emit(Alu(Add, register, Imm(ATTRIBUTES)));
+}
+
+/// After a function whose result is an `int`, and 0 unless it failed.
+fn jump_if_error(asm: &mut Assembler, to_failed: Label)
+    requires { ⊥ }
+{
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_failed);
+}
+
+/// `fn(entry: fn(*mut u8), argument: *mut u8, size: u64) -> bool`, which is false if macOS refuses. `size` is the
+/// stack's, in bytes, and 0 means the default.
+pub fn spawn() -> Code
+    requires { ⊥ }
+{
+    let mut asm = Assembler::new();
+    let child = asm.new_label();
+    let refused = asm.new_label();
+    let to_refused = refused.label();
+    let failed = asm.new_label();
+
+    enter(&mut asm, 48);
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rdi));
+    asm.emit(Store(Width::Bits64, at(Rsp, 8), Rsi));
+    thread::load_stack_size(&mut asm, Rax);
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.emit(Cmov(Condition::Equal, Rdx, Rax));
+
+    asm.emit(Mov(Rsi, Reg(Rdx)));
+    thread::find_region_size(&mut asm, BELOW_LIMIT);
+    pages::round_up_to_pages(&mut asm);
+    asm.emit(Store(Width::Bits64, at(Rsp, 16), Rsi));
+    pages::call_mmap(&mut asm);
+    asm.emit(Alu(Cmp, Rax, Imm(pages::MAP_FAILED)));
+    asm.jump(JumpIf(Condition::Equal), failed.label());
+    asm.emit(Store(Width::Bits64, at(Rsp, 24), Rax));
+
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.emit(Mov(Rsi, Imm(pages::PAGE_BYTES)));
+    asm.emit(Mov(Rdx, Imm(PROT_NONE)));
+    library::call(&mut asm, Function::Protect);
+    jump_if_error(&mut asm, to_refused);
+
+    leave_record(&mut asm);
+    asm.emit(Lea(Rdi, at(Rsp, 32)));
+    asm.emit(Lea(Rcx, at(Rsi, -RECORD_BYTES)));
+    load_attributes(&mut asm, Rsi);
+    asm.jump(LoadAddress(Rdx), child.label());
+    library::call(&mut asm, Function::CreateThread);
+    jump_if_error(&mut asm, to_refused);
+    asm.emit(Mov(Rax, Imm(1)));
+    leave(&mut asm);
+
+    asm.bind(refused);
+    asm.emit(Mov(Rdi, Mem(at(Rsp, 24))));
+    asm.emit(Mov(Rsi, Mem(at(Rsp, 16))));
+    library::call(&mut asm, Function::Unmap);
+    asm.bind(failed);
+    asm.emit(Mov(Rax, Imm(0)));
+    leave(&mut asm);
+
+    asm.bind(child);
+    run_child(&mut asm);
+    asm.finish_short()
+}
+
+/// Puts in `rsi` where the new thread's stack ends, and just below that what `spawn` has at `rsp`.
+fn leave_record(asm: &mut Assembler)
+    requires { ⊥ }
+{
+    asm.emit(Mov(Rsi, Mem(at(Rsp, 16))));
+    asm.emit(Mov(Rdx, Mem(at(Rsp, 24))));
+    thread::find_stack_end(asm, Rdx);
+    asm.emit(Mov(Rax, Mem(at(Rsp, 0))));
+    asm.emit(Store(Width::Bits64, at(Rsi, -RECORD_BYTES), Rax));
+    asm.emit(Mov(Rax, Mem(at(Rsp, 8))));
+    asm.emit(Store(Width::Bits64, at(Rsi, 8 - RECORD_BYTES), Rax));
+    asm.emit(Store(Width::Bits64, at(Rsi, 16 - RECORD_BYTES), Rdx));
+}
+
+/// A thread's first code, which C calls with the record's address in x0, which is `rax`. The entry runs on the
+/// region. x24 keeps C's `sp` meanwhile, since no code of the compiler's changes it.
+fn run_child(asm: &mut Assembler)
+    requires { ⊥ }
+{
+    save_c(asm);
+    asm.emit(Mov(R10, Mem(at(Rax, 0))));
+    asm.emit(Mov(Rdi, Mem(at(Rax, 8))));
+    asm.emit(Mov(Rbx, Mem(at(Rax, 16))));
+    asm.emit(Lea(Rsi, at(Rax, RECORD_BYTES)));
+    thread::enter_region(asm, BELOW_LIMIT);
+
+    // A function pointer points to a descriptor, just after the address of its code. The callee finds its
+    // generic arguments there, through `r10`.
+    asm.emit(Mov(Rax, Mem(at(R10, -8))));
+    asm.emit(CallIndirect(Rax));
+
+    // The region ends where its thread locals do.
+    asm.emit(Mov(Rsi, Reg(Rsp)));
+    asm.emit_a64(a::add_number(a::SP, C_STACK, 0, false));
+    asm.emit(Mov(Rdi, Reg(Rbx)));
+    thread::load_locals_size(asm);
+    asm.emit(Alu(Add, Rsi, Reg(Rcx)));
+    asm.emit(Alu(Sub, Rsi, Reg(Rdi)));
+    library::call(asm, Function::Unmap);
+    asm.emit(Mov(Rax, Imm(0)));
+    restore_c(asm);
+}
+
+const C_STACK: u32 = 24;
+
+/// Room for what C has in x19 to x30 and in the low halves of v8 to v15, which it wants kept. The vector
+/// registers are saved whole.
+const SAVED_BYTES: u32 = 224;
+
+/// Saves those below C's `sp`, and keeps that in x24.
+pub fn save_c(asm: &mut Assembler)
+    requires { ⊥ }
+{
+    asm.emit_a64(a::sub_number(a::SP, a::SP, SAVED_BYTES, false));
+    for i in 0..6 {
+        asm.emit_a64(a::stp(19 + 2 * i, 20 + 2 * i, a::SP, 16 * i));
+    }
+    for i in 0..4 {
+        asm.emit_a64(a::stp_q(8 + 2 * i, 9 + 2 * i, a::SP, 96 + 32 * i));
+    }
+    asm.emit_a64(a::add_number(C_STACK, a::SP, 0, false));
+}
+
+/// Goes back to C's `sp` and registers, and returns to C.
+pub fn restore_c(asm: &mut Assembler)
+    requires { ⊥ }
+{
+    asm.emit_a64(a::add_number(a::SP, C_STACK, 0, false));
+    for i in 0..4 {
+        asm.emit_a64(a::ldp_q(8 + 2 * i, 9 + 2 * i, a::SP, 96 + 32 * i));
+    }
+    for i in 0..6 {
+        asm.emit_a64(a::ldp(19 + 2 * i, 20 + 2 * i, a::SP, 16 * i));
+    }
+    asm.emit_a64(a::add_number(a::SP, a::SP, SAVED_BYTES, false));
+    asm.emit_a64(a::RET);
+}

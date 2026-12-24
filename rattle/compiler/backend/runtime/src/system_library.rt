@@ -1,8 +1,19 @@
 // Copyright 2026 The rattle-arm64 authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The functions of macOS's libSystem that a program may name in `#[system_call = ".."]`. A program
-//! that names another doesn't link. Upstream's `calls.rt` is the same for Linux.
+//! The functions of macOS's libSystem that a program may name in `#[system_call = ".."]`, and how AArch64 code
+//! calls them. A program that names another doesn't link. Upstream's `calls.rt` is the same for Linux.
+
+use crate::{at, thread};
+use aarch64 as a;
+use assembler::AluOp::{Cmp, Sub};
+use assembler::Instruction::{Alu, CallIndirect, Load, Mov, Ret, SignExtend, Store, ZeroExtend};
+use assembler::Native::{Enter, Leave};
+use assembler::Register::{R8, R9, R11, Rax, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Register, Width};
+use object::{Code, Marker, Symbol};
 
 /// What a function gives back, and how it tells that it failed.
 #[derive(Clone, Copy)]
@@ -76,3 +87,97 @@ pub const FUNCTIONS: &[Function] = &[
     of("getuid", Answer::Number),
     of("getpwuid_r", Answer::Number),
 ];
+
+/// Where a program has the addresses of the functions of libSystem.
+#[derive(Clone, Copy)]
+pub enum Slots {
+    /// On the page after the first, where dyld puts them.
+    Page,
+    /// In `Runtime::Settings`, where start.c does.
+    Settings,
+}
+
+/// Calls the function whose slot this is with the same arguments. Its answer is as from Linux: minus `errno` if
+/// it failed. The slot of `__error` is the first.
+pub fn call(slots: Slots, slot: usize, function: &Function) -> Code
+    requires { ⊥ }
+{
+    let mut asm = Assembler::new();
+    asm.emit_native(Enter);
+    asm.emit(Alu(Sub, Rsp, Imm(32)));
+    if let Some(count) = function.fixed {
+        // Apple's C passes variable arguments on the stack. There is at most one.
+        let variable = if count == 2 { Rdx } else { Rcx };
+        asm.emit(Store(Width::Bits64, at(Rsp, 0), variable));
+    }
+    pass_arguments(&mut asm);
+    call_slot(&mut asm, slots, slot);
+
+    match function.answer {
+        Answer::Int => {
+            asm.emit(SignExtend(Rax, Width::Bits32));
+            take_error(&mut asm, slots, ERROR_SLOT, -1);
+        }
+        Answer::Word => take_error(&mut asm, slots, ERROR_SLOT, -1),
+        Answer::Address => take_error(&mut asm, slots, ERROR_SLOT, 0),
+        Answer::Number => asm.emit(ZeroExtend(Rax, Width::Bits32)),
+    }
+    asm.emit_native(Leave);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// The slot of `__error`, which gives the address of `errno`.
+pub const ERROR_SLOT: usize = 0;
+
+/// If `rax` is `failure`, puts minus `errno` there.
+pub fn take_error(asm: &mut Assembler, slots: Slots, slot: usize, failure: i32)
+    requires { ⊥ }
+{
+    let succeeded = asm.new_label();
+    asm.emit(Alu(Cmp, Rax, Imm(failure)));
+    asm.jump(JumpIf(Condition::NotEqual), succeeded.label());
+    call_slot(asm, slots, slot);
+    asm.emit(Load(Rcx, Width::Bits32, at(Rax, 0)));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Sub, Rax, Reg(Rcx)));
+    asm.bind(succeeded);
+}
+
+/// Moves `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9` to where C takes its first six arguments, x0 to x5. These are
+/// `rax`, `rcx`, `rdx`, `rsi`, `rdi` and `r8`.
+pub fn pass_arguments(asm: &mut Assembler)
+    requires { ⊥ }
+{
+    asm.emit(Mov(R11, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Reg(Rcx)));
+    asm.emit(Mov(Rcx, Reg(R11)));
+    asm.emit(Mov(Rax, Reg(Rdi)));
+    asm.emit(Mov(Rdi, Reg(R8)));
+    asm.emit(Mov(R8, Reg(R9)));
+}
+
+/// Calls the function whose address is in this slot, with what is in x0 to x5.
+pub fn call_slot(asm: &mut Assembler, slots: Slots, slot: usize)
+    requires { ⊥ }
+{
+    let start = match slots {
+        Slots::Page => {
+            asm.refer(LoadAddress(R11), Symbol::Marker(Marker::LoadAddress));
+            a::SLOTS
+        }
+        Slots::Settings => {
+            thread::load_settings(asm, R11);
+            a::HOST_SLOTS + 8 * a::HOST_COUNT
+        }
+    };
+    call_at(asm, R11, start + 8 * slot as u64);
+}
+
+/// Calls the function whose address is this far from the one in `register`, which it changes.
+pub fn call_at(asm: &mut Assembler, register: Register, offset: u64)
+    requires { ⊥ }
+{
+    asm.emit(Mov(register, Mem(at(register, offset as i32))));
+    asm.emit(CallIndirect(register));
+}
