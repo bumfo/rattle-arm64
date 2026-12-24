@@ -24,7 +24,7 @@ The statement about programs that uses all this is in [`refinement/darwin`](../.
 
 ## How a function works in the model
 
-A thread that jumps to an import's address is `calling`. It takes the function's steps one by one, and other threads may take theirs between them. The function reads its arguments and its buffers, shows a request, gets an answer, writes, and returns with `x0`. What a caller has to do comes first: `sp` is a multiple of 16 with 64 KiB below it, each buffer is the program's, and no other thread uses a buffer that is lent. A program that does otherwise gets to a state that isn't `IsDefined`, and the model claims nothing of it.
+A thread that jumps to an import's address is `calling`. It takes the function's steps one by one, and other threads may take theirs between them. The function reads its arguments and its buffers, shows a request, gets an answer, writes, and returns with `x0`. What a caller has to do comes first: `sp` is a multiple of 16 with 64 KiB below it, each buffer is the program's and lies outside those 64 KiB, and no other thread uses a buffer that is lent. A program that does otherwise gets to a state that isn't `IsDefined`, and the model claims nothing of it.
 
 - A function keeps x19 to x29, `sp`, the low halves of v8 to v15 and FPCR. All else may change.
 - The outside may give any answer that the row allows. No row says which errors there are, or what a file holds.
@@ -44,7 +44,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 
 ## The plain file
 
-`encode` gives every byte of the file, so there is nothing in it that isn't said: a header, the commands, a first segment `__TEXT` with the head and constants, further segments with any rights but writable and executable together, imports from the list with one slot each, bound by chained fixups, and an ad hoc signature with the SHA-256 of each page. `is_valid` says which descriptions are allowed. The signature asks for the hardened runtime (`CS_RUNTIME`), with which dyld ignores inserted libraries.
+`encode` gives every byte of the file, so there is nothing in it that isn't said: a header, the commands, a first segment `__TEXT` with the head and constants, further segments with any rights but writable and executable together, zeros after the last one if it has no code, imports from the list with one slot each, bound by chained fixups, and an ad hoc signature with the SHA-256 of each page. `is_valid` says which descriptions are allowed. The signature asks for the hardened runtime (`CS_RUNTIME`), with which dyld ignores inserted libraries.
 
 ## What is proved about the model
 
@@ -56,7 +56,8 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Running` | In the model that file can end with status 42 |
 | `Always` | It always does: on every run, from every `Loaded` state, unless it is killed |
 | `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
-| `Refused` | 22 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
+| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack |
+| `Refused` | 26 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
 | `Answers` | Examples of answers that `allows` accepts and refuses |
 
 No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings compute without a check (`"native-extensions"`). Check it with `antt check --no-cache .` in `antt`.

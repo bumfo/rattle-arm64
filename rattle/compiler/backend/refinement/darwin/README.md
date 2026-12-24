@@ -17,11 +17,11 @@ It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The p
 | `no_writable_code` | `form` | More: the whole form of the file, its imports, its signature, and that no segment is writable and executable |
 | `locals_size`, `locals_need_it` | The same | None |
 | `runs`: `IsSafe` | `IsSafe` | None |
-| `runs`: `IsHost`, `Launch-valid` | `IsMacHost` | macOS 14.4 or later, pages of 16 KiB, two processor features, and a launch that meets `IsLaunch`. There are no filters of calls and no vDSO |
+| `runs`: `IsHost`, `Launch-valid` | `IsMacHost` | macOS 14.4 or later, pages of 16 KiB, seven processor features, and a launch that meets `IsLaunch`. There are no filters of calls and no vDSO |
 | `runs`: `IsStart` | `Loaded` | The state after dyld, not after `execve` |
 | `runs`: every `Allocator` | None | The contract of `mmap` allows any free pages at each call |
 | **`RunsAs`** | `RunsAs` | |
-| `is_defined` | `is_defined` | Also that `sp` has 64 KiB below it at each call, and that no buffer of a call is in use elsewhere |
+| `is_defined` | `is_defined` | Also that `sp` has 64 KiB below it at each call, that no buffer of a call has a byte there, and that none is in use elsewhere |
 | `keeps_to_subset` | `keeps_to_subset` | An instruction of the A64 model, a listed function, or a thread's end. It doesn't name processor features: the model has no instruction that needs others than `IsMacHost` promises |
 | `has_rights` | `has_rights` | None |
 | `waits_for_return` | `waits_for_return` | It is about each state and in terms of our own contracts, so no step is left that isn't checked |
@@ -69,7 +69,7 @@ These weren't in the plan, and are assumed too:
 
 | Assumption | Stated by |
 |---|---|
-| `RLIMIT_STACK` is at least 1 MiB | `IsLaunch.has_stack`. It is why `HasFirstThread.has_stack` holds on a real Mac. No proof uses it |
+| `RLIMIT_STACK` is at least 2 MiB | `IsLaunch.has_stack`. It is why `HasFirstThread.has_stack` holds on a real Mac. No proof uses it |
 | The arguments and variables have less than 2 GiB together | `IsLaunch.are_short`. macOS allows 1 MiB |
 | A new thread has 256 KiB of stack, and its `errno` lies above its first `sp` in the same new pages | `Birth.has_stack`, `Birth.has_errno` |
 | `sigaction` can't fail if it ignores SIGPIPE | `ignore_signal` in `M/Contracts/Contract` |
@@ -77,6 +77,7 @@ These weren't in the plan, and are assumed too:
 | A wait compares and falls asleep in one step, as to wakes at its address | `sleep` of `Serves` in `M/Machine/Step` |
 | A wake fails only if nobody sleeps there | `wake_there` in `M/Contracts/Contract` |
 | The program can't read libSystem's code | `HasFile.are_outside`. A read there is undefined, so this only takes programs away |
+| No listed function ends the process by itself, as libpthread does if it can't allocate a port for a new thread | `contract` in `M/Contracts/Contract`: only `_exit` has an `exit` |
 | The first thread's function doesn't return | Not assumed: `IsNextDefined` demands it |
 
 ## Attacks
