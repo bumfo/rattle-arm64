@@ -80,6 +80,14 @@ MISTAKES = [
      "move_one (loads size bytes) t address old s = ask (load acquires"),
     (M, "(ask (load plain address 8) λ low. ask (load plain (truncate 64 (address + 8)) 8) λ high.",
      "(ask (load plain (truncate 64 (address + 8)) 8) λ high. ask (load plain address 8) λ low."),
+    # An atomic operation into the zero register doesn't acquire.
+    (M, "fetch_with f width r zr base s = exit (stuck no_meaning)",
+     "fetch_with f width r zr base s = with_atomic width base s λ address bytes.\n"
+     "    ask (update address bytes λ old. some (f old (truncate (8 * bytes) (get s x64 r)))) λ answer. ret (next s)"),
+    (M, "memory_step (compare_swap width zr t base) s = exit (stuck no_meaning)",
+     "memory_step (compare_swap width zr t base) s = with_atomic width base s λ address bytes.\n"
+     "    ask (update address bytes λ old. cond (eqb old 0) (some (truncate (8 * bytes) (get s x64 t))) none)\n"
+     "      λ answer. ret (next s)"),
     (M, "prefetch hint base units) s = ret (next s)",
      "prefetch hint base units) s = with_base base s λ b. ask (load plain b 1) λ _. ret (next s)"),
     (S, "set size (reg n) value s = record s { x = change s.x n (truncate (bits_of size) value)",

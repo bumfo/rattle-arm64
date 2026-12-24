@@ -495,8 +495,11 @@ def requests(word):
         return [(ACQUIRE_PC, 1 << size)]
     if has(0x3FFFFC00, 0x089FFC00):  # STLR
         return [(RELEASE, 1 << size)]
-    if has(0x3FE0FC00, 0x08E0FC00) or has(0x3FE08C00, 0x38E00000) or has(0x3FE0FC00, 0x38E08000):  # CASAL, LDADDAL, SWPAL
-        return [(UPDATE, 1 << size)]
+    is_cas = has(0x3FE0FC00, 0x08E0FC00)  # CASAL
+    if is_cas or has(0x3FE08C00, 0x38E00000) or has(0x3FE0FC00, 0x38E08000):  # LDADDAL, SWPAL
+        # With the zero register for what was loaded, it doesn't acquire, which no kind of request says.
+        loaded = word >> 16 & 31 if is_cas else word & 31
+        return [(None if loaded == 31 else UPDATE, 1 << size)]
     if has(0xFFFFF000, 0x4D40C000):  # LD1R
         return [(LOAD, 1 << (word >> 10 & 3))]
     if has(0xBFBF0000, 0x0D000000):  # LD1 and ST1 of one lane, with the opcode in bits 13 to 15
