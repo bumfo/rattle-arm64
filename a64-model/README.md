@@ -1,6 +1,6 @@
 # a64-model
 
-There is a formal model, in AnTT, of the A64 instructions that our compiler emits. It agreed with two Apple processors, an M1 Max and an M5 Max, on 363,021 cases. On 4,549 more it says nothing about what the processor does.
+There is a formal model, in AnTT, of the A64 instructions that our compiler emits. It agreed with two Apple processors, an M1 Max and an M5 Max, on 411,066 cases. On 6,484 more it says nothing about what the processor does.
 
 That is a test, not a proof. Nothing is proved about any program for the Mac yet. The model has the words of the instructions, and what they do to one processor's registers and ask of memory.
 
@@ -73,9 +73,9 @@ Check the proofs with `antt check --no-cache A64` in `a64/antt`. For the tests, 
 |---|---|---|
 | `words.py FOLDER PROGRAM...` | the words of compiled programs with `llvm-objdump` and clang | See below |
 | `python3 -I leaves.py Instructions.json > LEAVES`, then `arm_list.py FOLDER LEAVES` | random words of each of the 899 forms with Arm's list of encodings and clang | 17,773 words. The model refuses 558, and there is no difference in the meaning of the rest |
-| `hardware.py make` | random cases with the processor at hand, with all registers but x18, flags, FPSR and memory. No processor shows the kinds and the order of an instruction's requests, so these are compared with a second description of them, in the script | 309,620 cases of 899 forms. The model is silent on 4,549 and agrees on the rest |
+| `hardware.py make` | random cases with the processor at hand, with all registers but x18, flags, FPSR and memory. No processor shows the kinds and the order of an instruction's requests, so these are compared with a second description of them, in the script | 359,600 cases of 899 forms. The model is silent on 6,484 and agrees on the rest |
 | `hardware.py special` | the same for all combinations of special numbers in the operands of each form on lanes and floats: both zeros, infinities, the least and the greatest numbers, subnormal ones, quiet and signalling NaNs that differ from operand to operand, and the limits of integers | 57,950 cases of 542 forms. The model agrees on all |
-| `hardware.py compare ... wrong` | the same with one thing changed in each result | Every change is found, on 111,890 cases |
+| `hardware.py compare ... wrong` | the same with one thing changed in each result | Every change is found, on 89,900 cases |
 | `mutants.py` | copies of the model with one mistake each | All 163 mistakes are found, 110 of them in lanes and floats |
 | `uses.py` | what differs on the processor after one register is changed, with `uses` | 810,737 changes in 9,378 words. No difference that the lists don't allow. Of their 2,988 entries, all but 4 made a difference: a word of 32 bits that becomes a double is never inexact, so FPSR doesn't depend on it |
 | `order.py` | the dependencies through general registers and flags with herd7 7.59, by litmus tests | 2,896 tests of 93 forms. herd7 has each of the 1,226 dependencies that `uses` lists. It has only one kind more, from the operands of `ands` and `bics` to C and V, which these set to 0 |
