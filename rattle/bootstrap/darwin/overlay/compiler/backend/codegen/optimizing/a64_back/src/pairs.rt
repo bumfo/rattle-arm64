@@ -1,0 +1,192 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Joins two loads or two stores that lie next to each other in memory. They may have other instructions between them, past
+//! which one of them can move.
+//!
+//! A load gets its bytes from a store that is still on its way to the cache only if one store has them all. If it has to wait,
+//! that takes longer than an instruction saves. So in loops, a pair of loads from the frame has to match the stores there.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Inst, effects_of};
+use crate::shape::{Class, Memory, bit};
+use crate::spots::{may_meet, spot_of};
+use crate::stack::pair_in_frame;
+use crate::view::{At, View, view};
+use a64_lower::encode::memory as m;
+
+/// How many instructions a load or a store may move past.
+const MOST_BETWEEN: usize = 12;
+
+/// A load or a store of 4, 8 or 16 bytes at a distance from a register.
+#[derive(Clone, Copy)]
+struct Half {
+    pair: m::Pair,
+    kind: u32,
+    log: u32,
+    loads: bool,
+    is_vector: bool,
+    t: u32,
+    n: u32,
+    offset: i64,
+}
+
+fn half(inst: Inst) -> Option<Half> {
+    let View::Access { kind, log, loads, is_vector, t, n, at: At::Offset { offset } } = view(inst.word()?)? else {
+        return None;
+    };
+    // A load that extends the sign has bit 23 of its kind set. Of the vector ones only those of 16 bytes do.
+    let pair = match (is_vector, log, loads) {
+        (false, 2 | 3, true) if kind >> 23 & 1 == 1 => return None,
+        (false, 2, false) => m::STP_W,
+        (false, 2, true) => m::LDP_W,
+        (false, 3, false) => m::STP_X,
+        (false, 3, true) => m::LDP_X,
+        (true, 2, false) => m::STP_S,
+        (true, 2, true) => m::LDP_S,
+        (true, 3, false) => m::STP_D,
+        (true, 3, true) => m::LDP_D,
+        (true, 4, false) => m::STP_Q,
+        (true, 4, true) => m::LDP_Q,
+        _ => return None,
+    };
+    Some(Half { pair, kind, log, loads, is_vector, t, n, offset })
+}
+
+/// Both in one, if the offsets allow it.
+fn join(one: Half, other: Half) -> Option<u32> {
+    if one.kind != other.kind || one.n != other.n || (one.loads && one.t == other.t) {
+        return None;
+    }
+    let size = 1i64 << one.log;
+    let (low, high) = if one.offset < other.offset { (one, other) } else { (other, one) };
+    let is_near = low.offset >= -64 * size && low.offset < 64 * size && low.offset & (size - 1) == 0;
+    if high.offset != low.offset + size || !is_near {
+        return None;
+    }
+    Some(m::pair_at(one.pair, low.t, high.t, one.n, low.offset as u32))
+}
+
+/// Whether the instruction at `from` may take place at `to` instead: nothing on the way uses what it writes, changes what it reads,
+/// or may access the same memory unless both only read it.
+fn may_move(code: &Code, insts: &[Inst], from: usize, to: usize) -> bool {
+    let word = insts[from].word().unwrap();
+    let own = effects_of(word);
+    let spot = spot_of(word);
+    let (first, last) = if from < to { (from + 1, to) } else { (to + 1, from) };
+    for k in first..last {
+        let it = code.effects(insts[k]);
+        if it.writes & (own.reads | own.writes) != 0 || it.reads & own.writes != 0 {
+            return false;
+        }
+        let is_apart = match it.memory {
+            Memory::None => !matches!(insts[k], Inst::Run { .. } | Inst::Check),
+            Memory::Load if own.memory == Memory::Load => true,
+            Memory::Load | Memory::Store => match insts[k] {
+                Inst::Word { word } => !may_meet(code.area, spot, spot_of(word)),
+                _ => false,
+            },
+            Memory::Sync => false,
+        };
+        if !is_apart {
+            return false;
+        }
+    }
+    true
+}
+
+fn partner(
+    code: &Code,
+    insts: &[Inst],
+    k: usize,
+    loads: bool,
+    stores: &[(i64, i64)],
+) -> Option<(usize, usize, u32)> {
+    let one = half(insts[k])?;
+    if one.loads != loads {
+        return None;
+    }
+    let base = bit(Class::Address, one.n);
+    if one.loads && !one.is_vector && one.t == one.n {
+        return None;
+    }
+    for j in k + 1..insts.len().min(k + 2 + MOST_BETWEEN) {
+        if let Some(other) = half(insts[j]) {
+            let fits = !loads || one.n != 31 || matches_stores(stores, one, other);
+            if let (true, Some(word)) = (fits, join(one, other)) {
+                // A load goes up to the first one, and a store down to the second one, if both ways are open.
+                let places = if one.loads { [(j, k), (k, j)] } else { [(k, j), (j, k)] };
+                for (from, to) in places {
+                    if may_move(code, insts, from, to) {
+                        return Some((from, to, word));
+                    }
+                }
+            }
+        }
+        let it = code.effects(insts[j]);
+        if it.writes & base != 0 || it.memory == Memory::Sync {
+            return None;
+        }
+    }
+    None
+}
+
+/// The bytes of the frame that a store in a loop writes, as the first one's distance from `sp` and their number.
+fn stored(code: &Code) -> Vec<(i64, i64)> {
+    let mut found = Vec::new();
+    for block in &code.blocks {
+        if block.depth < 2 {
+            continue;
+        }
+        for inst in &block.insts {
+            let Some(word) = inst.word() else {
+                continue;
+            };
+            if let Some(View::Access { log, loads: false, n: 31, at: At::Offset { offset }, .. }) = view(word) {
+                found.push((offset, 1 << log));
+            } else if let Some((offset, size, false)) = pair_in_frame(word) {
+                found.push((offset, size));
+            }
+        }
+    }
+    found
+}
+
+/// Whether a pair of loads has all of its bytes from the same store, as far as the frame's stores in loops tell.
+fn matches_stores(stores: &[(i64, i64)], one: Half, other: Half) -> bool {
+    let size = 1i64 << one.log;
+    let first = one.offset.min(other.offset);
+    let last = first + 2 * size;
+    stores.iter().all(|&(start, count)| start >= last || start + count <= first || (start <= first && start + count >= last))
+}
+
+/// Joins stores, or loads.
+fn join_all(code: &mut Code, loads: bool, stores: &[(i64, i64)]) {
+    for b in 0..code.blocks.len() {
+        let is_in_loop = code.blocks[b].depth >= 2;
+        let mut insts = std::mem::take(&mut code.blocks[b].insts);
+        let mut k = 0;
+        while k < insts.len() {
+            let limits = if is_in_loop { stores } else { &[] };
+            match partner(code, &insts, k, loads, limits) {
+                Some((from, to, word)) => {
+                    insts[to] = Inst::Word { word };
+                    insts.remove(from);
+                    // What is now at `k` may be the first of another pair.
+                    if from != k {
+                        k += 1;
+                    }
+                }
+                None => k += 1,
+            }
+        }
+        code.blocks[b].insts = insts;
+    }
+}
+
+pub fn pairs(code: &mut Code) {
+    join_all(code, false, &[]);
+    let stores = stored(code);
+    join_all(code, true, &stores);
+}

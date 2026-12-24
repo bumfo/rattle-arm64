@@ -1,0 +1,234 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Atomic operations of every width, against the same steps on plain integers, and what two threads may see of each other's.
+//! The compiler makes atomics plain in a program that starts no thread (compiler/backend/passes/atomics), so this one does.
+
+//= steps: 0 wrong of 73125
+//= counts: 400000 400000 0 200000
+//= messages: 0 torn
+//= stores: 0 missed
+//= fences: 0 missed
+//= returns 0
+
+#![dialect(Rust)]
+
+use std::hint::{black_box, spin_loop};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{
+    AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+};
+use std::thread;
+
+const STEPS: u32 = 13;
+
+/// What a step leaves in the word, and what it gives back.
+macro_rules! steps {
+    ($($name:ident $model:ident $Atomic:ident $T:ident;)*) => {
+        $(
+            #[inline(never)]
+            fn $name(word: &$Atomic, step: u32, x: $T, y: $T) -> $T {
+                match step {
+                    0 => word.fetch_add(x, Ordering::Relaxed),
+                    1 => word.fetch_sub(x, Ordering::AcqRel),
+                    2 => word.fetch_and(x, Ordering::SeqCst),
+                    3 => word.fetch_or(x, Ordering::Release),
+                    4 => word.fetch_xor(x, Ordering::Acquire),
+                    5 => word.fetch_nand(x, Ordering::Relaxed),
+                    6 => word.swap(x, Ordering::AcqRel),
+                    7 => word.fetch_max(x, Ordering::Relaxed),
+                    8 => word.fetch_min(x, Ordering::SeqCst),
+                    9 => match word.compare_exchange(x, y, Ordering::SeqCst, Ordering::Relaxed) {
+                        Ok(old) => old ^ 1,
+                        Err(old) => old,
+                    },
+                    10 => match word.compare_exchange(word.load(Ordering::Relaxed), y, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(old) => old,
+                        Err(_) => 77,
+                    },
+                    11 => {
+                        word.store(x, Ordering::Release);
+                        word.load(Ordering::Acquire)
+                    }
+                    _ => {
+                        word.store(y, Ordering::SeqCst);
+                        word.fetch_add(1, Ordering::Relaxed);
+                        word.load(Ordering::SeqCst)
+                    }
+                }
+            }
+
+            fn $model(old: $T, step: u32, x: $T, y: $T) -> ($T, $T) {
+                match step {
+                    0 => (old.wrapping_add(x), old),
+                    1 => (old.wrapping_sub(x), old),
+                    2 => (old & x, old),
+                    3 => (old | x, old),
+                    4 => (old ^ x, old),
+                    5 => (!(old & x), old),
+                    6 => (x, old),
+                    7 => (if old < x { x } else { old }, old),
+                    8 => (if x < old { x } else { old }, old),
+                    9 => if old == x { (y, old ^ 1) } else { (old, old) },
+                    10 => (y, old),
+                    11 => (x, x),
+                    _ => (y.wrapping_add(1), y.wrapping_add(1)),
+                }
+            }
+        )*
+
+        /// The words lie between others, which no step may change.
+        fn wrong_steps(numbers: &[u64]) -> (u32, u32) {
+            let (mut wrong, mut count) = (0, 0);
+            $({
+                let words = [$Atomic::new(5), $Atomic::new(0), $Atomic::new(5)];
+                for &old in numbers {
+                    for &x in numbers {
+                        for step in 0..STEPS {
+                            let (old, x, y) = (old as $T, x as $T, !(x as $T));
+                            words[1].store(old, Ordering::Relaxed);
+                            let found = $name(&words[1], black_box(step), x, y);
+                            let is_right = (words[1].load(Ordering::Relaxed), found) == $model(old, step, x, y);
+                            wrong += !is_right as u32;
+                            count += 1;
+                        }
+                    }
+                }
+                wrong += (words[0].load(Ordering::Relaxed) != 5 || words[2].load(Ordering::Relaxed) != 5) as u32;
+            })*
+            (wrong, count)
+        }
+    };
+}
+
+steps! {
+    step_u8 model_u8 AtomicU8 u8; step_i8 model_i8 AtomicI8 i8;
+    step_u16 model_u16 AtomicU16 u16; step_i16 model_i16 AtomicI16 i16;
+    step_u32 model_u32 AtomicU32 u32; step_i32 model_i32 AtomicI32 i32;
+    step_u64 model_u64 AtomicU64 u64; step_i64 model_i64 AtomicI64 i64;
+    step_usize model_usize AtomicUsize usize;
+}
+
+const NUMBERS: [u64; 25] = [
+    0, 1, 2, 5, 0x7E, 0x7F, 0x80, 0x81, 0xFE, 0xFF, 0x100, 0x7FFF, 0x8000, 0xFFFF, 0x1_0000, 0x7FFF_FFFF, 0x8000_0000,
+    0xFFFF_FFFF, 0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFE, 0xFFFF_FFFF_FFFF_FFFF,
+    0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210,
+];
+
+static ADDED: AtomicU32 = AtomicU32::new(0);
+static EXCHANGED: AtomicU16 = AtomicU16::new(0);
+static EXCHANGES: AtomicU64 = AtomicU64::new(0);
+static TURNED: AtomicU8 = AtomicU8::new(0);
+static LARGEST: AtomicI64 = AtomicI64::new(-1);
+
+/// Four threads change the same words, and no change is lost.
+fn count(thread: u64) {
+    for turn in 0..100_000u64 {
+        ADDED.fetch_add(1, Ordering::Relaxed);
+        let mut old = EXCHANGED.load(Ordering::Relaxed);
+        while let Err(found) = EXCHANGED.compare_exchange_weak(old, old.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed) {
+            old = found;
+        }
+        EXCHANGES.fetch_add(1, Ordering::Relaxed);
+        TURNED.fetch_xor(1 << thread, Ordering::Relaxed);
+        LARGEST.fetch_max((turn * 2 + thread % 2 + 1) as i64, Ordering::Relaxed);
+    }
+}
+
+const ROUNDS: u32 = 1_000_000;
+
+/// Two words, each in a cache line of its own.
+struct Pair {
+    first: AtomicU32,
+    between: [u64; 16],
+    second: AtomicU32,
+}
+
+/// Two threads take their steps at the same time, with the numbers from 1 on, and note what they see.
+fn together(one: fn(&Pair, u32) -> u32, other: fn(&Pair, u32) -> u32) -> (Vec<u32>, Vec<u32>) {
+    let pair = Arc::new(Pair { first: AtomicU32::new(0), between: [0; 16], second: AtomicU32::new(0) });
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let walk = |step: fn(&Pair, u32) -> u32| {
+        let (pair, arrived) = (pair.clone(), arrived.clone());
+        thread::spawn(move || {
+            let mut seen = vec![0; ROUNDS as usize + 1];
+            arrived.fetch_add(1, Ordering::AcqRel);
+            while arrived.load(Ordering::Acquire) < 2 {
+                spin_loop();
+            }
+            for turn in 1..=ROUNDS {
+                seen[turn as usize] = step(&pair, turn);
+            }
+            seen
+        })
+    };
+    let (one, other) = (walk(one), walk(other));
+    (one.join().unwrap(), other.join().unwrap())
+}
+
+/// Each thread writes its word and then reads the other's. If one hasn't seen the other's number, the other has to see
+/// this one's, as there is one order of all four steps.
+fn missed(one: fn(&Pair, u32) -> u32, other: fn(&Pair, u32) -> u32) -> usize {
+    let (here, there) = together(one, other);
+    let is_missed = |turn: &u32| {
+        let next = here[*turn as usize] + 1;
+        next <= ROUNDS && there[next as usize] < *turn
+    };
+    (1..=ROUNDS).filter(is_missed).count()
+}
+
+fn main() -> ExitCode {
+    let (wrong, tested) = wrong_steps(&NUMBERS);
+    println!("steps: {wrong} wrong of {tested}");
+
+    let threads: Vec<_> = (0..4).map(|thread| thread::spawn(move || count(thread))).collect();
+    threads.into_iter().for_each(|it| it.join().unwrap());
+    println!(
+        "counts: {} {} {} {}",
+        ADDED.load(Ordering::Relaxed),
+        EXCHANGES.load(Ordering::Relaxed),
+        EXCHANGED.load(Ordering::Relaxed) as u64 ^ (400_000 & 0xFFFF) | TURNED.load(Ordering::Relaxed) as u64,
+        LARGEST.load(Ordering::Relaxed),
+    );
+
+    let (_, torn) = together(
+        |pair, turn| {
+            pair.first.store(turn, Ordering::Relaxed);
+            pair.second.store(turn, Ordering::Release);
+            0
+        },
+        |pair, _| {
+            let seen = pair.second.load(Ordering::Acquire);
+            (pair.first.load(Ordering::Relaxed) < seen) as u32
+        },
+    );
+    println!("messages: {} torn", torn.iter().sum::<u32>());
+
+    let stores = missed(
+        |pair, turn| {
+            pair.first.store(turn, Ordering::SeqCst);
+            pair.second.load(Ordering::SeqCst)
+        },
+        |pair, turn| {
+            pair.second.store(turn, Ordering::SeqCst);
+            pair.first.load(Ordering::SeqCst)
+        },
+    );
+    println!("stores: {stores} missed");
+
+    let fences = missed(
+        |pair, turn| {
+            pair.first.store(turn, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            pair.second.load(Ordering::Relaxed)
+        },
+        |pair, turn| {
+            pair.second.store(turn, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            pair.first.load(Ordering::Relaxed)
+        },
+    );
+    println!("fences: {fences} missed");
+    ExitCode::SUCCESS
+}

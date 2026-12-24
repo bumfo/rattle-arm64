@@ -1,0 +1,460 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Low's lines and the blocks' ends as A64 instructions. `a64_lower` writes the words of each operation. This knows beside
+//! it which registers hold 0, or the sign of another one, for `setcc` and the divisions.
+
+#![dialect(Rust)]
+
+use crate::code::{Call, Callee, End, Inst, LOST, Run, Test, effects_of};
+use crate::frame::Frame;
+use crate::reasons::Reason;
+use crate::shape::{Class, Set, bit, shape};
+use crate::slots;
+use a64_lower::encode::memory as m;
+use a64_lower::encode::words as w;
+use a64_lower::lower::{address, lower_op};
+use a64_lower::registers::{ADDRESS, NO_REGISTER, THREAD, VALUE};
+use a64_lower::{Address, Flags, Map, Reads, addresses, atomics, flags, integers};
+use ids::{At, Atomic, FnId, Signature, Signatures};
+use machine::{Reg, Size, Vreg, Width};
+use o3_graph::{Graph, Target};
+use wide_low::Loc;
+use wide_x64_low::{FIRST_VIRTUAL, Func, Inst as Line, Term};
+use x64::{AluOp, Mem, Op, R10, RAX, RDI, RDX, RSI, Rm, WideOp};
+
+/// Where a descriptor has its code, as in `tables::CODE`.
+const DESCRIPTOR_CODE: i64 = -8;
+
+/// The code takes the address of the constants to be this far before the first one.
+pub const POOL_HEADER: i32 = 16;
+
+pub struct Lines<'a> {
+    pub graph: &'a Graph,
+    pub function: &'a Func,
+    pub signatures: &'a Signatures,
+    pub frame: Frame,
+    pub map: Map,
+    pub calls: Vec<Call>,
+    pub runs: Vec<Run>,
+    /// The words of one operation.
+    words: Vec<u32>,
+    /// The general registers that hold 0.
+    zeros: Set,
+    /// `(high, low, wide)`, where `high` holds the sign of `low`, as after `cqo`.
+    sign: Option<(u32, u32, bool)>,
+}
+
+type Done = Result<(), Reason>;
+
+impl<'a> Lines<'a> {
+    pub fn new(graph: &'a Graph, function: &'a Func, signatures: &'a Signatures, frame: Frame) -> Lines<'a> {
+        Lines {
+            graph,
+            function,
+            signatures,
+            frame,
+            map: Map {
+                stack: frame.shift as i64,
+                ..Map::usual()
+            },
+            calls: Vec::new(),
+            runs: Vec::new(),
+            words: Vec::new(),
+            zeros: 0,
+            sign: None,
+        }
+    }
+
+    /// Has to be called at the start of each block.
+    pub fn start(&mut self) {
+        self.zeros = 0;
+        self.sign = None;
+    }
+
+    fn general(&self, reg: Reg) -> Result<u32, Reason> {
+        let found = if reg.n < 32 { self.map.general[reg.n as usize] } else { NO_REGISTER };
+        if found >= 31 { Err(Reason::Register) } else { Ok(found) }
+    }
+
+    /// Hands the words of one operation on, and forgets what they change.
+    fn flush(&mut self, out: &mut Vec<Inst>) -> Done {
+        let mut jumps = false;
+        for &word in &self.words {
+            match shape(word) {
+                Some(it) => jumps = jumps || it.jumps,
+                None => return Err(Reason::Word),
+            }
+        }
+        let mut writes = 0;
+        if jumps {
+            let mut run = Run {
+                words: std::mem::take(&mut self.words),
+                reads: 0,
+                writes: 0,
+                reads_flags: false,
+                writes_flags: false,
+            };
+            for &word in &run.words {
+                let it = effects_of(word);
+                run.reads |= it.reads;
+                run.writes |= it.writes;
+                run.reads_flags = run.reads_flags || it.reads_flags;
+                run.writes_flags = run.writes_flags || it.writes_flags;
+            }
+            writes = run.writes;
+            out.push(Inst::Run {
+                run: self.runs.len() as u32,
+            });
+            self.runs.push(run);
+        } else {
+            for &word in &self.words {
+                writes |= effects_of(word).writes;
+                out.push(Inst::Word { word });
+            }
+            self.words.clear();
+        }
+        self.forget(writes);
+        Ok(())
+    }
+
+    fn forget(&mut self, writes: Set) {
+        self.zeros &= !writes;
+        if let Some((high, low, _)) = self.sign {
+            if writes & (1 << high | 1 << low) != 0 {
+                self.sign = None;
+            }
+        }
+    }
+
+    /// Writes a line. `flags` says what the flags mean before it, and then after it, and `reads` what is read of them
+    /// after it.
+    pub fn line(&mut self, out: &mut Vec<Inst>, line: &Line, flags: &mut Flags, reads: Reads) -> Done {
+        match *line {
+            Line::Nop | Line::Havoc { .. } => Ok(()),
+            Line::Op { op } => self.operation(out, slots::placed(self.frame, op), flags, reads),
+            Line::Move { dst, src } => self.copy(out, dst, src),
+            Line::Address { dst, at } => {
+                let d = self.general(dst)?;
+                out.push(if at == 0 {
+                    Inst::Pool {
+                        d,
+                        offset: 0 - POOL_HEADER,
+                    }
+                } else {
+                    Inst::Symbol {
+                        d,
+                        symbol: self.graph.symbols[at as usize - 1],
+                    }
+                });
+                self.forget(1 << d);
+                Ok(())
+            }
+            Line::Call { callee } => {
+                self.call(out, callee)?;
+                *flags = Flags::NONE;
+                Ok(())
+            }
+        }
+    }
+
+    fn operation(&mut self, out: &mut Vec<Inst>, op: Op, flags: &mut Flags, reads: Reads) -> Done {
+        if self.special(&op, *flags)? {
+            return self.flush(out);
+        }
+        let before = *flags;
+        match lower_op(&mut self.words, &op, &self.map, before, reads) {
+            Some(after) => *flags = after,
+            None => {
+                self.words.clear();
+                return Err(why(&op));
+            }
+        }
+        self.flush(out)?;
+        match op {
+            Op::Const { dst, value: 0 } => self.zeros |= 1 << self.general(dst)?,
+            Op::Cdq { s } => self.sign = Some((self.general(RDX)?, self.general(RAX)?, s == Size::S64)),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Writes the operations that take fewer instructions with what is known of the registers.
+    fn special(&mut self, op: &Op, flags: Flags) -> Result<bool, Reason> {
+        match *op {
+            Op::Set {
+                cond,
+                dst: Rm::Reg { reg },
+            } => {
+                let d = self.general(reg)?;
+                if self.zeros >> d & 1 == 0 {
+                    return Ok(false);
+                }
+                match integers::set(&mut self.words, d, cond as u32, flags) {
+                    Some(()) => Ok(true),
+                    None => Err(Reason::Flags),
+                }
+            }
+            Op::Wide {
+                op: op @ (WideOp::Div | WideOp::Idiv),
+                s,
+                src,
+            } => {
+                let (low, high) = (self.general(RAX)?, self.general(RDX)?);
+                let (wide, signed) = (s == Size::S64, op == WideOp::Idiv);
+                let is_plain = if signed {
+                    self.sign == Some((high, low, wide))
+                } else {
+                    self.zeros >> high & 1 == 1
+                };
+                if !is_plain {
+                    return Ok(false);
+                }
+                let m = match src {
+                    Rm::Reg { reg } => self.general(reg)?,
+                    Rm::Mem { mem } => {
+                        self.load(VALUE, mem, wide)?;
+                        VALUE
+                    }
+                };
+                if m == high {
+                    return Ok(false);
+                }
+                integers::divide(&mut self.words, wide, signed, low, high, low, m);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn load(&mut self, t: u32, mem: Mem, wide: bool) -> Done {
+        let place = address(&self.map, mem).ok_or(Reason::Register)?;
+        addresses::access(&mut self.words, if wide { m::LDR_X } else { m::LDR_W }, t, place);
+        Ok(())
+    }
+
+    fn copy(&mut self, out: &mut Vec<Inst>, dst: Loc, src: Loc) -> Done {
+        if block_order::graph::is_self_move(dst, src) {
+            return Ok(());
+        }
+        let op = match (self.place(dst), self.place(src)) {
+            (Place::General(dst), Place::General(src)) => Op::Mov {
+                s: Size::S64,
+                dst,
+                src: Rm::Reg { reg: src },
+            },
+            (Place::General(dst), Place::Word(mem)) => Op::Mov {
+                s: Size::S64,
+                dst,
+                src: Rm::Mem { mem },
+            },
+            (Place::Word(dst), Place::General(src)) => Op::Store {
+                w: Width::W64,
+                dst,
+                src,
+            },
+            (Place::Vector(dst), Place::Vector(src)) => Op::Movaps { dst, src },
+            (Place::Vector(dst), Place::Cell(src)) => Op::VecLoad { dst, src },
+            (Place::Cell(dst), Place::Vector(src)) => Op::VecStore { dst, src },
+            _ => return Err(Reason::Move),
+        };
+        lower_op(&mut self.words, &op, &self.map, Flags::NONE, Reads::NONE).ok_or(Reason::Move)?;
+        self.flush(out)
+    }
+
+    fn place(&self, loc: Loc) -> Place {
+        match loc {
+            Loc::Gpr { reg } if reg.n < FIRST_VIRTUAL => Place::General(reg),
+            Loc::Gpr { reg } => Place::Word(self.frame.cell(reg)),
+            Loc::Xmm { xmm } if xmm.n < FIRST_VIRTUAL => Place::Vector(xmm),
+            Loc::Xmm { xmm } => Place::Cell(self.frame.vector_cell(xmm)),
+            Loc::In { nth } => Place::Word(self.frame.incoming(nth)),
+            Loc::Out { nth } => Place::Word(self.frame.outgoing(nth)),
+        }
+    }
+
+    // ---- Calls.
+
+    fn signature(&self, callee: FnId) -> Signature {
+        self.signatures.of[callee.id as usize]
+    }
+
+    /// The A64 registers among the places of a run.
+    fn registers(&self, places: ids::Run) -> Result<Set, Reason> {
+        let mut set = 0;
+        for k in 0..places.len {
+            match self.signatures.ats[(places.first + k) as usize] {
+                At::Gpr { n } => set |= bit(Class::General, self.general(Reg { n: n as u32 })?),
+                At::Xmm { n } => {
+                    let found = self.map.vector[n as usize];
+                    if found == NO_REGISTER {
+                        return Err(Reason::Register);
+                    }
+                    set |= bit(Class::Vector, found);
+                }
+                At::Stack { .. } => {}
+            }
+        }
+        Ok(set)
+    }
+
+    /// The registers that a return leaves results in.
+    pub fn results(&self) -> Result<Set, Reason> {
+        self.registers(self.signature(self.function.id).results)
+    }
+
+    /// A call of a function or a routine. It loads the code's address first if the callee is a descriptor.
+    pub fn call_of(&mut self, out: &mut Vec<Inst>, callee: FnId) -> Result<Call, Reason> {
+        let reads = self.registers(self.signature(callee).params)?;
+        let held = self.general(R10)?;
+        let to = match self.graph.callees[callee.id as usize].target {
+            Target::Symbol(symbol) => Callee::Symbol { symbol },
+            Target::Code => Callee::Register { n: held },
+            Target::Descriptor => {
+                addresses::access(&mut self.words, m::LDR_X, ADDRESS, Address::at(held, DESCRIPTOR_CODE));
+                self.flush(out)?;
+                Callee::Register { n: ADDRESS }
+            }
+            _ => return Err(Reason::Call),
+        };
+        Ok(Call { callee: to, reads })
+    }
+
+    fn call(&mut self, out: &mut Vec<Inst>, callee: FnId) -> Done {
+        let accumulator = self.general(RAX)?;
+        let at = |n: u32| Address::at(n, 0);
+        match self.graph.callees[callee.id as usize].target {
+            Target::Symbol(_) | Target::Code | Target::Descriptor => {
+                let call = self.call_of(out, callee)?;
+                out.push(Inst::Call {
+                    call: self.calls.len() as u32,
+                });
+                self.calls.push(call);
+                self.forget(LOST);
+                return Ok(());
+            }
+            Target::Atomic(_) => self.step(callee)?,
+            Target::ReleaseStore(width) => {
+                let (value, place) = (self.general(RSI)?, self.general(RDI)?);
+                atomics::store(&mut self.words, log_of(width), value, at(place));
+            }
+            Target::ThreadOffset => self.words.push(w::mov(true, accumulator, THREAD)),
+            Target::Opaque => {}
+            Target::Pause => self.words.push(w::ISB),
+        }
+        self.flush(out)
+    }
+
+    /// An atomic operation. The words travel where x86-64's instructions have them, as in x86/layout/src/steps.rt.
+    fn step(&mut self, callee: FnId) -> Done {
+        let it = self.signature(callee);
+        let result = self.general(RAX)?;
+        let (place, first, second) = (self.general(RDI)?, self.general(RSI)?, self.general(RDX)?);
+        let (width, params): (Width, &[Reg]) = match it.step {
+            Atomic::None => return Err(Reason::Atomic),
+            Atomic::Load => (Width::W64, &[RAX]),
+            Atomic::LoadAt { w } => (w, &[RAX]),
+            Atomic::AddAt { w } | Atomic::SwapAt { w } => (w, &[RDI, RSI]),
+            Atomic::CompareSwapAt { w } => (w, &[RDI, RSI, RDX]),
+        };
+        if !self.are(it.params, params) || !self.are(it.results, &[RAX]) {
+            return Err(Reason::Atomic);
+        }
+        let log = log_of(width);
+        let out = &mut self.words;
+        let at = Address::at(place, 0);
+        match it.step {
+            Atomic::None => {}
+            Atomic::Load | Atomic::LoadAt { .. } => atomics::load(out, log, result, Address::at(result, 0)),
+            Atomic::AddAt { .. } => atomics::fetch(out, m::Fetch::Add, log, result, first, at),
+            Atomic::SwapAt { .. } => atomics::swap(out, log, result, first, at),
+            Atomic::CompareSwapAt { .. } => {
+                out.push(w::mov(log == 3, result, first));
+                atomics::compare_swap(out, log, result, second, at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the run of places is these registers.
+    fn are(&self, places: ids::Run, registers: &[Reg]) -> bool {
+        if places.len as usize != registers.len() {
+            return false;
+        }
+        for k in 0..registers.len() {
+            match self.signatures.ats[places.first as usize + k] {
+                At::Gpr { n } if n as u32 == registers[k].n => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    // ---- The ends of blocks.
+
+    /// Writes how the block `b` ends, but for a call in the place of a return.
+    pub fn end(&mut self, out: &mut Vec<Inst>, b: u32, term: &Term, flags: Flags) -> Result<End, Reason> {
+        Ok(match *term {
+            Term::Jmp { to } => End::Jump { to: to.id },
+            Term::Jcc { cond, yes, no } => {
+                let condition = flags::condition(cond as u32, flags).ok_or(Reason::Flags)?;
+                branch(condition, yes.id, no.id)
+            }
+            Term::JccEither { first, second, yes, no } => {
+                let condition = flags::either(first as u32, second as u32, flags).ok_or(Reason::Flags)?;
+                branch(condition, yes.id, no.id)
+            }
+            Term::Table { index, base, target, .. } => {
+                let (index, base, target) = (self.general(index)?, self.general(base)?, self.general(target)?);
+                out.push(Inst::Table { d: base, table: b });
+                self.words.push(m::indexed(m::LDRSW, target, base, index, w::Extend::Uxtx, true));
+                self.words.push(w::add(true, target, base, target));
+                self.flush(out)?;
+                End::Table { target }
+            }
+            Term::Ret => End::Return,
+            Term::Trap => End::Stop,
+        })
+    }
+}
+
+fn branch(condition: u32, yes: u32, no: u32) -> End {
+    End::Branch {
+        test: Test::Flags { condition },
+        yes,
+        no,
+    }
+}
+
+/// Where a location of Low is.
+enum Place {
+    General(Reg),
+    Word(Mem),
+    Vector(Vreg),
+    Cell(Mem),
+}
+
+fn log_of(width: Width) -> u32 {
+    match width {
+        Width::W8 => 0,
+        Width::W16 => 1,
+        Width::W32 => 2,
+        Width::W64 => 3,
+    }
+}
+
+/// Why `a64_lower` refused an operation.
+fn why(op: &Op) -> Reason {
+    match op {
+        Op::Set { .. } | Op::Cmov { .. } => Reason::Flags,
+        Op::Alu {
+            op: AluOp::Adc | AluOp::Sbb,
+            ..
+        } => Reason::Flags,
+        Op::Long { .. } => Reason::Long,
+        Op::Vector { .. } | Op::ShiftLanes { .. } | Op::Pshufd { .. } | Op::Signs { .. } | Op::MixLanes { .. } => {
+            Reason::Vector
+        }
+        _ => Reason::Operation,
+    }
+}

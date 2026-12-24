@@ -1,0 +1,262 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function of Low as blocks of A64 instructions, without those that take the frame and give it back.
+//!
+//! What the flags mean depends on the instruction that set them, and a block may be reached from several. So the blocks that
+//! read no flags of others are written first, and tell what holds at their ends. A block that reads flags at its start is
+//! written with what holds at the end of each block before it.
+
+#![dialect(Rust)]
+
+use crate::code::{Block, Code, End, Inst};
+use crate::conditions::{Conditions, before, conditions};
+use crate::debug;
+use crate::frame::{Need, frame, need};
+use crate::lines::Lines;
+use crate::reasons::Reason;
+use crate::stack::DIRECT;
+use a64_lower::{Flags, Reads};
+use ids::{FnId, Signatures};
+use o3_graph::Graph;
+use wide_x64_low::{Func, Inst as Line, Term};
+
+/// How often the blocks that read flags of others are written until nothing changes.
+const MAX_ROUNDS: u32 = 64;
+
+/// The blocks that the ways on from a block lead to.
+pub fn targets(f: &Func, term: &Term) -> Vec<u32> {
+    match *term {
+        Term::Jmp { to } => vec![to.id],
+        Term::Jcc { yes, no, .. } | Term::JccEither { yes, no, .. } => vec![yes.id, no.id],
+        Term::Table { cases, .. } => {
+            let mut found = Vec::new();
+            for k in 0..cases.len {
+                found.push(f.cases[(cases.first + k) as usize].to.id);
+            }
+            found
+        }
+        Term::Ret | Term::Trap => Vec::new(),
+    }
+}
+
+/// The blocks that the entry reaches.
+fn reached(f: &Func) -> Vec<bool> {
+    let mut found = vec![false; f.nblocks];
+    let mut waiting = vec![0u32];
+    found[0] = true;
+    while let Some(b) = waiting.pop() {
+        for to in targets(f, &f.blocks[b as usize].term) {
+            if !found[to as usize] {
+                found[to as usize] = true;
+                waiting.push(to);
+            }
+        }
+    }
+    found
+}
+
+/// The row of the call that ends the block in the place of a return, if it needs nothing of the frame.
+fn tail_of(f: &Func, graph: &Graph, sigs: &Signatures, b: usize) -> Option<(usize, FnId)> {
+    let block = &f.blocks[b];
+    let Term::Ret = block.term else {
+        return None;
+    };
+    if block.insts.len == 0 {
+        return None;
+    }
+    let row = (block.insts.first + block.insts.len - 1) as usize;
+    let Line::Call { callee } = f.insts[row] else {
+        return None;
+    };
+    if f.area > 0 && !sigs.leaves[callee.id as usize] {
+        return None;
+    }
+    let it = sigs.of[callee.id as usize];
+    if it.in_line || need(graph, callee) != Need::Return || ids_func::stack_words(sigs, it.params) > 0 {
+        return None;
+    }
+    Some((row, callee))
+}
+
+struct Flow<'a> {
+    f: &'a Func,
+    lines: Lines<'a>,
+    conditions: Conditions,
+    tails: Vec<bool>,
+}
+
+struct Written {
+    insts: Vec<Inst>,
+    end: End,
+    flags: Flags,
+}
+
+impl<'a> Flow<'a> {
+    /// Writes a block. `start` says what the flags mean at its start.
+    fn block(&mut self, b: usize, start: Flags) -> Result<Written, Reason> {
+        let block = &self.f.blocks[b];
+        let count = block.insts.len as usize;
+        let first = block.insts.first as usize;
+        // What is read after each line.
+        let mut reads = vec![Reads::NONE; count];
+        let mut now = self.conditions.ends[b];
+        for k in (0..count).rev() {
+            reads[k] = now;
+            now = before(&self.f.insts[first + k], now);
+        }
+        let mut insts = Vec::new();
+        let mut flags = start;
+        self.lines.start();
+        for k in 0..count {
+            let line = &self.f.insts[first + k];
+            if self.tails[first + k] {
+                let Line::Call { callee } = *line else {
+                    return Err(Reason::Call);
+                };
+                let call = self.lines.call_of(&mut insts, callee)?;
+                return Ok(Written {
+                    insts,
+                    end: End::Tail { call },
+                    flags: Flags::NONE,
+                });
+            }
+            self.lines.line(&mut insts, line, &mut flags, reads[k])?;
+        }
+        let end = self.lines.end(&mut insts, b as u32, &block.term, flags)?;
+        Ok(Written { insts, end, flags })
+    }
+}
+
+/// Writes all blocks. `order` has them in the order that they are to have, perhaps not all, and `ranks` says how warm each one is.
+pub fn write(
+    graph: &Graph,
+    f: &Func,
+    sigs: &Signatures,
+    order: Vec<u32>,
+    ranks: Vec<u32>,
+    pool: &[u64],
+) -> Result<Code, Reason> {
+    let used = reached(f);
+    let mut tails = vec![false; f.ninsts];
+    for b in 0..f.nblocks {
+        if used[b] {
+            if let Some((row, _)) = tail_of(f, graph, sigs, b) {
+                tails[row] = true;
+            }
+        }
+    }
+    let incoming = ids_func::stack_words(sigs, sigs.of[f.id.id as usize].params);
+    let frame = frame(f, graph, incoming, &tails).ok_or(Reason::Frame)?;
+    let mut flow = Flow {
+        f,
+        lines: Lines::new(graph, f, sigs, frame),
+        conditions: conditions(f),
+        tails,
+    };
+
+    let mut before: Vec<Vec<u32>> = vec![Vec::new(); f.nblocks];
+    for b in 0..f.nblocks {
+        if used[b] {
+            for to in targets(f, &f.blocks[b].term) {
+                before[to as usize].push(b as u32);
+            }
+        }
+    }
+
+    let mut written: Vec<Option<Written>> = Vec::new();
+    for b in 0..f.nblocks {
+        let own = used[b] && flow.conditions.starts[b].is_none();
+        written.push(if own { Some(flow.block(b, Flags::NONE)?) } else { None });
+    }
+    // The rest read flags at their starts. The ends of all blocks that set flags are known, and a way through blocks that
+    // set none leads back to one that does, or to the entry.
+    let mut starts = vec![Flags::ANY; f.nblocks];
+    let mut ends = vec![Flags::ANY; f.nblocks];
+    for b in 0..f.nblocks {
+        if let Some(it) = &written[b] {
+            ends[b] = it.flags;
+        }
+    }
+    let mut changed = true;
+    let mut rounds = 0;
+    while changed {
+        changed = false;
+        rounds += 1;
+        if rounds > MAX_ROUNDS {
+            return Err(Reason::Flags);
+        }
+        for b in 0..f.nblocks {
+            if !used[b] || flow.conditions.starts[b].is_none() {
+                continue;
+            }
+            let mut start = if b == 0 { Flags::NONE } else { Flags::ANY };
+            for &from in &before[b] {
+                start = start.meet(ends[from as usize]);
+            }
+            if start != starts[b] || written[b].is_none() {
+                starts[b] = start;
+                let it = flow.block(b, start)?;
+                if it.flags != ends[b] {
+                    ends[b] = it.flags;
+                    changed = true;
+                }
+                written[b] = Some(it);
+            }
+        }
+    }
+    if debug::is_logging() {
+        for b in 0..f.nblocks {
+            if used[b] && !flow.conditions.starts[b].is_none() {
+                let mut kinds = Vec::new();
+                for &from in &before[b] {
+                    kinds.push(ends[from as usize]);
+                }
+                debug::log_reader(&kinds, flow.conditions.starts[b]);
+            }
+        }
+    }
+
+    let mut blocks = Vec::new();
+    for (b, it) in written.into_iter().enumerate() {
+        blocks.push(match it {
+            Some(it) => Block {
+                insts: it.insts,
+                end: it.end,
+                is_used: true,
+                depth: f.blocks[b].depth,
+            },
+            None => Block {
+                insts: Vec::new(),
+                end: End::Stop,
+                is_used: false,
+                depth: 0,
+            },
+        });
+    }
+    let mut tables = vec![Vec::new(); f.nblocks];
+    for b in 0..f.nblocks {
+        if let Term::Table { .. } = f.blocks[b].term {
+            if used[b] {
+                tables[b] = targets(f, &f.blocks[b].term);
+            }
+        }
+    }
+    let first = 8 * f.outgoing as i64 + frame.shift as i64;
+    let area = (first, first + f.area as i64);
+    Ok(Code {
+        blocks,
+        entry: 0,
+        order,
+        ranks,
+        tables,
+        results: flow.lines.results()?,
+        area: if area.0 <= DIRECT { area } else { (i64::MIN, i64::MAX) },
+        own_area: area,
+        outgoing: 8 * f.outgoing as i64,
+        frame,
+        pool: pool.to_vec(),
+        calls: flow.lines.calls,
+        runs: flow.lines.runs,
+    })
+}

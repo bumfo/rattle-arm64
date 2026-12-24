@@ -1,0 +1,251 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Puts in the instructions that take the frame and give it back. The passes before this one see code in which the frame is
+//! always there.
+//!
+//! If some ways through the function need no frame, it is taken only where the others part from them. Once taken it stays until
+//! the function returns.
+
+#![dialect(Rust)]
+
+use crate::code::{Block, Code, End, Inst, LINK};
+use crate::frame::UNCHECKED_SIZE;
+use crate::live::{Live, lives};
+use crate::loops::before;
+use crate::shape::{SP_BIT, Set};
+use crate::values::after;
+use a64_lower::encode::memory as m;
+use a64_lower::registers::{ADDRESS, SP, THIRD, VALUE};
+use a64_lower::{Address, addresses};
+
+/// How many places may take the frame. Each has all the instructions for it.
+const MOST_ENTRANCES: usize = 3;
+
+/// How many instructions a block that returns may have for a second copy of it.
+const MOST_COPIED: usize = 8;
+
+fn plain(words: &mut Vec<u32>, insts: &mut Vec<Inst>) {
+    for &word in words.iter() {
+        insts.push(Inst::Word { word });
+    }
+    words.clear();
+}
+
+/// Takes the frame, and ends the program if the stack has no room. It changes `ADDRESS`, `VALUE` and the flags.
+fn enter(code: &Code) -> Vec<Inst> {
+    let frame = code.frame;
+    let mut words: Vec<u32> = Vec::new();
+    let mut insts = Vec::new();
+    let is_late = frame.checks && frame.size <= UNCHECKED_SIZE;
+    if frame.checks && !is_late {
+        addresses::check_stack(&mut words, frame.size as u64);
+        plain(&mut words, &mut insts);
+        insts.push(Inst::Check);
+    }
+    if frame.size > 0 {
+        addresses::add_constant(&mut words, true, SP, SP, 0 - frame.size as i64, VALUE);
+    }
+    if frame.calls {
+        addresses::access(&mut words, m::STR_X, LINK, Address::at(SP, frame.link as i64));
+    }
+    if is_late {
+        addresses::check_stack(&mut words, 0);
+    }
+    plain(&mut words, &mut insts);
+    if is_late {
+        insts.push(Inst::Check);
+    }
+    insts
+}
+
+/// Gives the frame back at the end of a block, of which `reads` is what comes after it.
+fn leave(code: &Code, reads: Set, insts: &mut Vec<Inst>) {
+    let frame = code.frame;
+    // The end of a tail call may hold an address in one of them.
+    let scratch = if reads >> VALUE & 1 == 0 { VALUE } else { THIRD };
+    let mut words: Vec<u32> = Vec::new();
+    if frame.calls {
+        addresses::access(&mut words, m::LDR_X, LINK, Address::at(SP, frame.link as i64));
+    }
+    if frame.size > 0 {
+        addresses::add_constant(&mut words, true, SP, SP, frame.size as i64, scratch);
+    }
+    plain(&mut words, insts);
+}
+
+fn returns(end: &End) -> bool {
+    matches!(end, End::Return | End::Tail { .. })
+}
+
+/// Gives the frame back in each block that returns and has it.
+fn leave_all(code: &mut Code, has_frame: &[bool]) {
+    for b in 0..has_frame.len() {
+        if code.blocks[b].is_used && has_frame[b] && returns(&code.blocks[b].end) {
+            let mut insts = std::mem::take(&mut code.blocks[b].insts);
+            let reads = code.end_reads(&code.blocks[b].end);
+            leave(code, reads, &mut insts);
+            code.blocks[b].insts = insts;
+        }
+    }
+}
+
+/// Adds a block. In memory it comes after the last one of `from`, or first if that is empty.
+fn add_block(code: &mut Code, block: Block, from: &[u32]) -> u32 {
+    let new = code.blocks.len() as u32;
+    let rank = from.iter().map(|&b| code.ranks[b as usize]).max().unwrap_or(0);
+    code.blocks.push(block);
+    code.tables.push(Vec::new());
+    code.ranks.push(rank);
+    let place = (0..code.order.len()).rev().find(|&k| from.contains(&code.order[k]));
+    let otherwise = if from.is_empty() { 0 } else { code.order.len() };
+    code.order.insert(place.map_or(otherwise, |k| k + 1), new);
+    new
+}
+
+/// Lets these blocks go on to `new` in the place of `old`.
+fn lead(code: &mut Code, from: &[u32], old: u32, new: u32) {
+    let to = |b: u32| if b == old { new } else { b };
+    for &b in from {
+        let block = &mut code.blocks[b as usize];
+        block.end = match block.end {
+            End::Jump { to: b } => End::Jump { to: to(b) },
+            End::Branch { test, yes, no } => End::Branch {
+                test,
+                yes: to(yes),
+                no: to(no),
+            },
+            other => other,
+        };
+        for entry in &mut code.tables[b as usize] {
+            *entry = to(*entry);
+        }
+    }
+}
+
+/// Takes the frame at the start.
+fn enter_early(code: &mut Code, before: &[Vec<u32>]) {
+    let entry = code.entry as usize;
+    let insts = enter(code);
+    if insts.is_empty() {
+        return;
+    }
+    if before[entry].is_empty() {
+        code.blocks[entry].insts.splice(0..0, insts);
+        return;
+    }
+    let depth = 1;
+    let end = End::Jump { to: code.entry };
+    let own = add_block(code, Block { insts, end, is_used: true, depth }, &[]);
+    code.ranks[own as usize] = code.ranks[entry];
+    code.entry = own;
+}
+
+/// Whether a block uses the frame. Its end doesn't count, since the frame goes before a jump to another function.
+fn uses_frame(code: &Code, block: &Block) -> bool {
+    block.insts.iter().any(|&inst| code.effects(inst).reads & SP_BIT != 0)
+}
+
+/// Where the frame is taken, and the short blocks that return and get a second copy, each with the blocks without the
+/// frame that lead there.
+struct Plan {
+    has_frame: Vec<bool>,
+    entrances: Vec<(u32, Vec<u32>)>,
+    copies: Vec<(u32, Vec<u32>)>,
+}
+
+/// Whether the frame can be taken where this is read next.
+fn can_enter(live: Live) -> bool {
+    live.registers & (1 << ADDRESS | 1 << VALUE) == 0 && !live.flags
+}
+
+/// `None` if the frame may as well be taken at the start.
+fn plan(code: &Code, before: &[Vec<u32>]) -> Option<Plan> {
+    let count = code.blocks.len();
+    let mut uses = vec![false; count];
+    let mut has_frame = vec![false; count];
+    let mut waiting = Vec::new();
+    for b in 0..count {
+        if code.blocks[b].is_used && uses_frame(code, &code.blocks[b]) {
+            uses[b] = true;
+            has_frame[b] = true;
+            waiting.push(b);
+        }
+    }
+    while let Some(b) = waiting.pop() {
+        for to in after(code, b) {
+            if !has_frame[to as usize] {
+                has_frame[to as usize] = true;
+                waiting.push(to as usize);
+            }
+        }
+    }
+    if has_frame[code.entry as usize] {
+        return None;
+    }
+    let mut found = Plan {
+        has_frame,
+        entrances: Vec::new(),
+        copies: Vec::new(),
+    };
+    let mut is_early = false;
+    let starts = lives(code).starts;
+    for b in 0..count {
+        let block = &code.blocks[b];
+        if !block.is_used {
+            continue;
+        }
+        if !found.has_frame[b] {
+            is_early = is_early || returns(&block.end);
+            continue;
+        }
+        let from: Vec<u32> = before[b].iter().copied().filter(|&it| !found.has_frame[it as usize]).collect();
+        if from.is_empty() {
+            continue;
+        }
+        if !uses[b] && returns(&block.end) && block.insts.len() <= MOST_COPIED {
+            is_early = true;
+            found.copies.push((b as u32, from));
+        } else if can_enter(starts[b]) {
+            found.entrances.push((b as u32, from));
+        } else {
+            return None;
+        }
+    }
+    if is_early && found.entrances.len() <= MOST_ENTRANCES { Some(found) } else { None }
+}
+
+/// Takes the frame at the start unless `may_wait`.
+pub fn place_frame(code: &mut Code, may_wait: bool) {
+    let before = before(code);
+    let found = if may_wait { plan(code, &before) } else { None };
+    let Some(plan) = found else {
+        let all = vec![true; code.blocks.len()];
+        leave_all(code, &all);
+        enter_early(code, &before);
+        return;
+    };
+    for (b, from) in &plan.copies {
+        let old = &code.blocks[*b as usize];
+        let copy = Block {
+            insts: old.insts.clone(),
+            end: old.end,
+            is_used: true,
+            depth: old.depth,
+        };
+        let new = add_block(code, copy, from);
+        lead(code, from, *b, new);
+    }
+    leave_all(code, &plan.has_frame);
+    for (b, from) in &plan.entrances {
+        let insts = enter(code);
+        if from.len() == before[*b as usize].len() {
+            code.blocks[*b as usize].insts.splice(0..0, insts);
+            continue;
+        }
+        let depth = from.iter().map(|&it| code.blocks[it as usize].depth).max().unwrap_or(0);
+        let end = End::Jump { to: *b };
+        let new = add_block(code, Block { insts, end, is_used: true, depth }, from);
+        lead(code, from, *b, new);
+    }
+}

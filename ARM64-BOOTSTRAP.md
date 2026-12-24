@@ -570,6 +570,7 @@ rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo
 rattle/bootstrap/backend-a64/              D7
 rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static library, built by Cargo)
 rattle/bootstrap/darwin/rebuild.sh         D1 (builds only some crates of stage 4 again, to try a change)
+rattle/bootstrap/darwin/rebuild-changed.sh D1 (the same for whatever changed since the last time, with its users)
 rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
 rattle/bootstrap/darwin/build-target.py    D1 (makes a macOS program of a `rattle_binary` of this repository, with the crates that it uses)
 rattle/bootstrap/darwin/bench/             speed against LLVM on the same source (see ARM64-BENCHMARKS.md)

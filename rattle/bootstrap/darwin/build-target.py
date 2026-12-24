@@ -97,8 +97,10 @@ def add(label, package=''):
     if rule.get('cc_deps') is not None or rule.get('rust_deps') is not None:
         sys.exit('error: //%s:%s calls foreign code, which this script does not link' % (at, name))
     below = [add(it, at) for it in (['//library/core'] if rule.get('uses_core', True) else []) + (rule.get('deps') or [])]
-    stem = 'src/lib' if rule['kind'] == 'rattle_library' else 'src/main'
-    roots = [os.path.join(at, it) for it in ([rule['root']] if rule.get('root') else [stem + '.rs', stem + '.rt'])]
+    stem = 'src/lib' if rule['kind'] in ('rattle_library', 'printed_crate') else 'src/main'
+    # The sources that a bootstrap wrote come first: those of printed crates, and of crates with files in overlay/.
+    roots = [os.path.join(top, it) for top in (os.path.join('build', at), at)
+             for it in ([rule['root']] if rule.get('root') else [stem + '.rs', stem + '.rt'])]
     root = next((it for it in roots if os.path.exists(it)), None)
     if not root:
         sys.exit('error: //%s:%s has no %s' % (at, name, roots[-1]))

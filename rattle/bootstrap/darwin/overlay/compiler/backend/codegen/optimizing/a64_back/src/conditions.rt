@@ -1,0 +1,106 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which conditions a function of Low reads after each of its operations, and at the start of each block. The operations and
+//! what they do with the flags are x86-64's, as in x86/select/src/reads.rt.
+
+#![dialect(Rust)]
+
+use a64_lower::Reads;
+use wide_x64_low::{Func, Inst, Term};
+use x64::{AluOp, Cond, Op, ThreeOp, UnaryOp};
+
+fn of(cond: Cond) -> Reads {
+    Reads::of(cond as u32)
+}
+
+fn carry(op: AluOp) -> Reads {
+    if op == AluOp::Adc || op == AluOp::Sbb { Reads::CARRY } else { Reads::NONE }
+}
+
+/// What is read before the line, where `after` is read after it.
+pub fn before(inst: &Inst, after: Reads) -> Reads {
+    let Inst::Op { op } = *inst else {
+        return if matches!(inst, Inst::Call { .. }) { Reads::NONE } else { after };
+    };
+    match op {
+        Op::Set { cond, .. } | Op::Cmov { cond, .. } => of(cond).and(after),
+        Op::Alu { op, .. } | Op::AluTo { op, .. } | Op::AluImm { op, .. } => carry(op),
+        Op::Unary { op, .. } => match op {
+            UnaryOp::Not | UnaryOp::Swap => after,
+            UnaryOp::Neg => Reads::NONE,
+            // These keep CF.
+            UnaryOp::Inc | UnaryOp::Dec => after,
+        },
+        // A shift by 0 leaves the flags.
+        Op::Shift { .. } | Op::ShiftCl { .. } => after,
+        Op::Three { op, .. } => if op == ThreeOp::Andn { Reads::NONE } else { after },
+        Op::Test { .. }
+        | Op::TestImm { .. }
+        | Op::Imul { .. }
+        | Op::ImulImm { .. }
+        | Op::Wide { .. }
+        | Op::Bits { .. }
+        | Op::Bit { .. }
+        | Op::Ucomis { .. } => Reads::NONE,
+        _ => after,
+    }
+}
+
+/// What the block's end reads itself.
+pub fn at_end(term: &Term) -> Reads {
+    match *term {
+        Term::Jcc { cond, .. } => of(cond),
+        Term::JccEither { first, second, .. } => of(first).and(of(second)),
+        _ => Reads::NONE,
+    }
+}
+
+/// What the ways that lead on from the block read, given what is read at the start of each block.
+fn beyond(f: &Func, term: &Term, starts: &[Reads]) -> Reads {
+    match *term {
+        Term::Jmp { to } => starts[to.id as usize],
+        Term::Jcc { yes, no, .. } | Term::JccEither { yes, no, .. } => {
+            starts[yes.id as usize].and(starts[no.id as usize])
+        }
+        Term::Table { cases, .. } => {
+            let mut reads = Reads::NONE;
+            for k in 0..cases.len {
+                reads = reads.and(starts[f.cases[(cases.first + k) as usize].to.id as usize]);
+            }
+            reads
+        }
+        Term::Ret | Term::Trap => Reads::NONE,
+    }
+}
+
+/// What is read of the flags at each block's start, and after its last line, by its own end or later.
+pub struct Conditions {
+    pub starts: Vec<Reads>,
+    pub ends: Vec<Reads>,
+}
+
+pub fn conditions(f: &Func) -> Conditions {
+    let mut found = Conditions {
+        starts: vec![Reads::NONE; f.nblocks],
+        ends: vec![Reads::NONE; f.nblocks],
+    };
+    // Few flags live from one block to another, so this ends after two or three rounds.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..f.nblocks).rev() {
+            let block = &f.blocks[b];
+            let mut reads = at_end(&block.term).and(beyond(f, &block.term, &found.starts));
+            found.ends[b] = reads;
+            for k in (0..block.insts.len).rev() {
+                reads = before(&f.insts[(block.insts.first + k) as usize], reads);
+            }
+            if reads != found.starts[b] {
+                found.starts[b] = reads;
+                changed = true;
+            }
+        }
+    }
+    found
+}

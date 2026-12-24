@@ -1,0 +1,622 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! One instruction in the place of two: an instruction that reads a register, together with the one that made the
+//! register's value.
+
+#![dialect(Rust)]
+
+use crate::view::{
+    AND, ANDS, ASR, At, CSEL, CSINC, CSINV, CSNEG, EOR, LSL, LSR, MOVN, MOVZ, ORR, SBFM, SXTW, UBFM, UXTW, UXTX, View, copied, holds,
+    holds_offset, view,
+};
+use crate::shape::{Class, shape};
+use a64_lower::encode::bitmask;
+
+/// What a register holds.
+#[derive(Clone, Copy)]
+pub enum Value {
+    Number { value: u64 },
+    /// The result of this word. The registers that it reads still have what they had.
+    Made { word: u32 },
+}
+
+fn last_bit(wide: bool) -> u32 {
+    if wide { 63 } else { 31 }
+}
+
+/// Bits `from` to `from + width` of `n`, moved to bit `to`, with zeros around.
+#[derive(Clone, Copy)]
+struct Piece {
+    n: u32,
+    from: u32,
+    width: u32,
+    to: u32,
+}
+
+/// The run of ones that a mask of `LogicNumber` is, as its lowest bit and its length.
+fn run_of(wide: bool, field: u32) -> Option<(u32, u32)> {
+    let value = mask_of(wide, field);
+    let start = value.trailing_zeros();
+    let count = value.count_ones();
+    let ones = if count == 64 { u64::MAX } else { (1 << count) - 1 };
+    if value >> start == ones { Some((start, count)) } else { None }
+}
+
+/// The number that the field of a `LogicNumber` stands for.
+pub fn mask_of(wide: bool, field: u32) -> u64 {
+    let (whole, turn, sizes) = (field >> 12, (field >> 6) & 63, field & 63);
+    let size = if whole == 1 { 64 } else { 1 << (31 - (!sizes & 63).leading_zeros()) };
+    let ones = (sizes & (size - 1)) + 1;
+    let turn = turn & (size - 1);
+    let run = if ones == 64 { u64::MAX } else { (1 << ones) - 1 };
+    let all = u64::MAX >> (64 - size);
+    let mut value = if turn == 0 { run } else { (run >> turn | run << (size - turn)) & all };
+    let mut filled = size;
+    while filled < 64 {
+        value |= value << filled;
+        filled *= 2;
+    }
+    if wide { value } else { value & 0xFFFF_FFFF }
+}
+
+fn piece(it: View) -> Option<Piece> {
+    match it {
+        View::Field { wide, op: UBFM, n, from, last, .. } => Some(if from <= last {
+            Piece { n, from, width: last - from + 1, to: 0 }
+        } else {
+            Piece { n, from: 0, width: last + 1, to: last_bit(wide) + 1 - from }
+        }),
+        View::LogicNumber { wide, op: AND, n, field, .. } => {
+            let (start, width) = run_of(wide, field)?;
+            Some(Piece { n, from: start, width, to: start })
+        }
+        _ => {
+            let (_, n, wide) = copied(it.word())?;
+            Some(Piece { n, from: 0, width: last_bit(wide) + 1, to: 0 })
+        }
+    }
+}
+
+/// `d` = the piece, if one instruction does it.
+fn cut(d: u32, it: Piece) -> Option<u32> {
+    let end = it.width + if it.from > it.to { it.from } else { it.to };
+    let wide = end > 32;
+    let last = last_bit(wide);
+    if it.from == 0 && it.to == 0 && (it.width == 32 || it.width == 64) {
+        return Some(crate::view::copy(wide, d, it.n));
+    }
+    let field = |from: u32, last: u32| View::Field { wide, op: UBFM, d, n: it.n, from, last }.word();
+    if it.to == 0 {
+        Some(field(it.from, it.from + it.width - 1))
+    } else if it.from == 0 {
+        Some(field(last + 1 - it.to, it.width - 1))
+    } else if it.from == it.to {
+        let mask = (if it.width == 64 { u64::MAX } else { (1 << it.width) - 1 }) << it.from;
+        let field = if wide { bitmask::encode(mask)? } else { bitmask::encode_w(mask as u32)? };
+        Some(View::LogicNumber { wide, op: AND, d, n: it.n, field }.word())
+    } else {
+        None
+    }
+}
+
+/// The second piece of what the first one gives.
+fn compose(first: Piece, second: Piece) -> Option<Piece> {
+    let start = first.to.max(second.from);
+    let end = (first.to + first.width).min(second.from + second.width);
+    if start >= end {
+        return None;
+    }
+    Some(Piece {
+        n: first.n,
+        from: first.from + start - first.to,
+        width: end - start,
+        to: start - second.from + second.to,
+    })
+}
+
+/// A shift by a constant: its kind and its count.
+fn shift_of(it: View) -> Option<(bool, u32, u32, u32)> {
+    match it {
+        View::Field { wide, op, n, from, last, .. } => {
+            let whole = last_bit(wide);
+            if last == whole && op == UBFM {
+                Some((wide, n, LSR, from))
+            } else if last == whole && op == SBFM {
+                Some((wide, n, ASR, from))
+            } else if op == UBFM && last + 1 == from {
+                Some((wide, n, LSL, whole - last))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// An extension of the low bits, and a shift to the left: the register, the kind and the count.
+fn extension_of(it: View) -> Option<(u32, u32, u32)> {
+    match it {
+        View::Field { wide: true, op: SBFM, n, from, last, .. } => {
+            let count = (64 - from) & 63;
+            let kind = match last {
+                7 => 4,
+                15 => 5,
+                31 => SXTW,
+                _ => return None,
+            };
+            Some((n, kind, count))
+        }
+        _ => {
+            let it = piece(it)?;
+            let kind = match it.width {
+                8 => 0,
+                16 => 1,
+                32 => UXTW,
+                _ => return None,
+            };
+            if it.from == 0 { Some((it.n, kind, it.to)) } else { None }
+        }
+    }
+}
+
+fn extended(value: u64, extend: u32) -> u64 {
+    match extend {
+        0 => value & 0xFF,
+        1 => value & 0xFFFF,
+        2 => value & 0xFFFF_FFFF,
+        4 => value as u8 as i8 as i64 as u64,
+        5 => value as u16 as i16 as i64 as u64,
+        6 => value as u32 as i32 as i64 as u64,
+        _ => value,
+    }
+}
+
+/// `n + number`, or `n - number`, in one instruction.
+fn sum(wide: bool, sub: bool, sets: bool, d: u32, n: u32, number: u64) -> Option<u32> {
+    let mask = if wide { u64::MAX } else { 0xFFFF_FFFF };
+    let number = number & mask;
+    let opposite = 0u64.wrapping_sub(number) & mask;
+    let (sub, number) = if holds(number) {
+        (sub, number)
+    } else if holds(opposite) {
+        (!sub, opposite)
+    } else {
+        return None;
+    };
+    Some(View::AddNumber { wide, sub, sets, d, n, number: number as u32 }.word())
+}
+
+/// The instruction `user` with the number in the place of the register `r`.
+fn with_number(user: View, r: u32, value: u64) -> Option<u32> {
+    match user {
+        View::AddShifted { wide, sub, sets, d, n, m, shift: LSL, count } => {
+            if m == r && n != 31 {
+                sum(wide, sub, sets, d, n, value << count)
+            } else if n == r && count == 0 && !sub && m != 31 {
+                sum(wide, sub, sets, d, m, value)
+            } else {
+                None
+            }
+        }
+        View::AddExtended { wide, sub, sets, d, n, m, extend, count } if m == r => {
+            sum(wide, sub, sets, d, n, extended(value, extend) << count)
+        }
+        View::Logic { wide, op, inverts, d, n, m, shift: LSL, count } => {
+            let (n, value) = if m == r {
+                (n, if inverts { !(value << count) } else { value << count })
+            } else if n == r && count == 0 && !inverts {
+                (m, value)
+            } else {
+                return None;
+            };
+            if n == 31 {
+                return if op == ORR { one_move(wide, d, value) } else { None };
+            }
+            let field = if wide { bitmask::encode(value)? } else { bitmask::encode_w(value as u32)? };
+            Some(View::LogicNumber { wide, op, d, n, field }.word())
+        }
+        View::Select { wide, op: CSEL, d, n, m, condition } => {
+            let (other, condition) = if m == r { (n, condition) } else { (m, condition ^ 1) };
+            let value = if wide { value } else { value as u32 as i32 as i64 as u64 };
+            let op = match value {
+                1 => CSINC,
+                u64::MAX => CSINV,
+                _ => return None,
+            };
+            Some(View::Select { wide, op, d, n: other, m: 31, condition }.word())
+        }
+        View::Access { kind, log, loads, is_vector, t, n, at: At::Index { m, extend, count } } if m == r => {
+            let offset = (extended(value, extend) << count) as i64;
+            if !holds_offset(log, offset) {
+                return None;
+            }
+            let at = At::Offset { offset };
+            Some(View::Access { kind, log, loads, is_vector, t, n, at }.word())
+        }
+        _ => None,
+    }
+}
+
+/// `d` = the number, if one instruction does it.
+pub fn one_move(wide: bool, d: u32, value: u64) -> Option<u32> {
+    let value = if wide { value } else { value & 0xFFFF_FFFF };
+    for hw in 0..4 {
+        let piece = (value >> (16 * hw)) & 0xFFFF;
+        if piece << (16 * hw) == value {
+            let wide = hw >= 2;
+            return Some(View::Move { wide, op: MOVZ, d, piece: piece as u32, hw }.word());
+        }
+    }
+    for (wide, mask) in [(false, 0xFFFF_FFFFu64), (true, u64::MAX)] {
+        let opposite = !value & mask;
+        if value & !mask != 0 {
+            continue;
+        }
+        for hw in 0..(if wide { 4 } else { 2 }) {
+            let piece = (opposite >> (16 * hw)) & 0xFFFF;
+            if piece << (16 * hw) == opposite {
+                return Some(View::Move { wide, op: MOVN, d, piece: piece as u32, hw }.word());
+            }
+        }
+    }
+    None
+}
+
+/// `user`, which reads the register `r`, without that. It reads what `value` was made from in its place. With `once`, nothing
+/// else reads `r`, and the instruction that made it goes.
+pub fn fold(user: u32, r: u32, value: Value, once: bool) -> Option<u32> {
+    let it = view(user)?;
+    match it {
+        // 31 is `sp` in some of the forms that could take their places.
+        View::AddShifted { sets: false, d: 31, .. } | View::Logic { op: AND | ORR | EOR, d: 31, .. } => return None,
+        _ => {}
+    }
+    let made = match value {
+        Value::Number { value } => return with_number(it, r, value),
+        Value::Made { word } => word,
+    };
+    if once {
+        if let Some(word) = with_product(it, r, made) {
+            return Some(word);
+        }
+        if let Some(word) = with_condition(it, r, made) {
+            return Some(word);
+        }
+    }
+    let made = view(made)?;
+    match folded_into(it, r, made) {
+        Some(word) => Some(word),
+        None => without_extension(user, it, r, made),
+    }
+}
+
+/// The register whose low bits a value has unchanged, and how many.
+fn low_bits(made: View) -> Option<(u32, u32)> {
+    if let View::Field { op: SBFM, n, from: 0, last, .. } = made {
+        return Some((n, last + 1));
+    }
+    let it = piece(made)?;
+    if it.from == 0 && it.to == 0 { Some((it.n, it.width)) } else { None }
+}
+
+/// An instruction that needs only the low bits of its operand doesn't need the others cleared before.
+fn without_extension(user: u32, it: View, r: u32, made: View) -> Option<u32> {
+    let (from, width) = low_bits(made)?;
+    if from == 31 {
+        return None;
+    }
+    let needed = match it {
+        View::AddNumber { wide: false, .. }
+        | View::AddShifted { wide: false, .. }
+        | View::Logic { wide: false, .. }
+        | View::LogicNumber { wide: false, .. }
+        | View::Field { wide: false, .. }
+        | View::Multiply { wide: false, .. }
+        | View::Select { wide: false, .. } => 32,
+        View::Access { log, loads: false, is_vector: false, t, n, at, .. } if t == r && n != r => {
+            if let At::Index { m, .. } = at {
+                if m == r {
+                    return None;
+                }
+            }
+            8 << log
+        }
+        _ => return None,
+    };
+    if width < needed {
+        return None;
+    }
+    let mut word = user;
+    for field in shape(user)?.fields() {
+        if field.reads && !field.writes && field.class != Class::Vector && field.register(word) == r {
+            word = field.with(word, from);
+        }
+    }
+    Some(word)
+}
+
+fn folded_into(it: View, r: u32, made: View) -> Option<u32> {
+    match it {
+        View::AddNumber { wide, sub, sets: false, d, n, number } if n == r => {
+            let View::AddNumber { wide: from, sub: less, sets: false, n: base, number: more, .. } = made else {
+                return None;
+            };
+            if wide && !from {
+                return None;
+            }
+            let signed = |sub: bool, number: u32| if sub { 0 - number as i64 } else { number as i64 };
+            let all = signed(sub, number) + signed(less, more);
+            if all == 0 {
+                return None;
+            }
+            sum(wide, false, false, d, base, all as u64)
+        }
+        View::AddShifted { wide, sub, sets, d, n, m, shift: LSL, count } => {
+            let (n, m, count) = if m == r && n != r {
+                (n, m, count)
+            } else if n == r && m != r && !sub && count == 0 {
+                (m, n, 0)
+            } else {
+                return None;
+            };
+            let _ = m;
+            if count == 0 {
+                if let Some((from, m, shift, count)) = shift_of(made) {
+                    if from == wide || (!wide && shift == LSL && count < 32) {
+                        return Some(View::AddShifted { wide, sub, sets, d, n, m, shift, count }.word());
+                    }
+                }
+                if let View::AddShifted { wide: from, sub: true, sets: false, n: 31, m, shift, count, .. } = made {
+                    // A sum with an opposite.
+                    if from == wide && !sets {
+                        return Some(View::AddShifted { wide, sub: !sub, sets, d, n, m, shift, count }.word());
+                    }
+                }
+            }
+            let (m, extend, more) = extension_of(made)?;
+            if n == 31 || !wide || count + more > 4 {
+                return None;
+            }
+            Some(View::AddExtended { wide, sub, sets, d, n, m, extend, count: count + more }.word())
+        }
+        View::Logic { wide, op, inverts, d, n, m, shift: LSL, count: 0 } => {
+            let (n, inverts) = if m == r && n != r {
+                (n, inverts)
+            } else if n == r && m != r && !inverts {
+                (m, false)
+            } else {
+                return None;
+            };
+            if op == ORR && n == 31 && !inverts {
+                // A copy of the value.
+                return if wide { None } else { cut(d, compose(piece(made)?, Piece { n: r, from: 0, width: 32, to: 0 })?) };
+            }
+            if let View::Logic { wide: from, op: ORR, inverts: true, n: 31, m, shift, count, .. } = made {
+                if from == wide || (!wide && shift == LSL && count < 32) {
+                    return Some(View::Logic { wide, op, inverts: !inverts, d, n, m, shift, count }.word());
+                }
+            }
+            let (from, m, shift, count) = shift_of(made)?;
+            if from == wide || (!wide && shift == LSL && count < 32) {
+                return Some(View::Logic { wide, op, inverts, d, n, m, shift, count }.word());
+            }
+            None
+        }
+        View::Field { op: UBFM, d, .. } | View::LogicNumber { op: AND, d, .. } => {
+            let second = piece(it)?;
+            if second.n != r || d == 31 {
+                return None;
+            }
+            cut(d, compose(piece(made)?, second)?)
+        }
+        View::Field { wide, op: SBFM, d, n, from: 0, last } if n == r => {
+            // The sign of a part that the value has unchanged.
+            let whole = piece(made)?;
+            if whole.from == 0 && whole.to == 0 && whole.width > last {
+                Some(View::Field { wide, op: SBFM, d, n: whole.n, from: 0, last }.word())
+            } else {
+                None
+            }
+        }
+        View::Select { wide, op: CSEL, d, n, m, condition } if n != m => {
+            let (other, condition) = if m == r { (n, condition) } else { (m, condition ^ 1) };
+            let (op, m) = match made {
+                View::AddNumber { wide: from, sub: false, sets: false, n: base, number: 1, .. }
+                    if from == wide && base != 31 =>
+                {
+                    (CSINC, base)
+                }
+                View::Logic { wide: from, op: ORR, inverts: true, n: 31, m, count: 0, .. } if from == wide => (CSINV, m),
+                View::AddShifted { wide: from, sub: true, sets: false, n: 31, m, count: 0, .. } if from == wide => {
+                    (CSNEG, m)
+                }
+                _ => return None,
+            };
+            Some(View::Select { wide, op, d, n: other, m, condition }.word())
+        }
+        View::Access { kind, log, loads, is_vector, t, n, at } => {
+            let (n, at) = in_place(made, r, log, n, at)?;
+            Some(View::Access { kind, log, loads, is_vector, t, n, at }.word())
+        }
+        _ => None,
+    }
+}
+
+/// The place of an access where `r` is its base or its index.
+fn in_place(made: View, r: u32, log: u32, n: u32, at: At) -> Option<(u32, At)> {
+    match at {
+        At::Offset { offset } => {
+            if n != r {
+                return None;
+            }
+            match made {
+                View::AddNumber { wide: true, sub, sets: false, n: base, number, .. } => {
+                    let offset = if sub { offset - number as i64 } else { offset + number as i64 };
+                    if holds_offset(log, offset) { Some((base, At::Offset { offset })) } else { None }
+                }
+                View::AddShifted { wide: true, sub: false, sets: false, n: base, m, shift: LSL, count, .. }
+                    if offset == 0 && base != 31 && m != 31 && (count == 0 || count == log) =>
+                {
+                    Some((base, At::Index { m, extend: UXTX, count }))
+                }
+                View::AddExtended { wide: true, sub: false, sets: false, n: base, m, extend, count, .. }
+                    if offset == 0 && extend & 2 == 2 && m != 31 && (count == 0 || count == log) =>
+                {
+                    Some((base, At::Index { m, extend, count }))
+                }
+                _ => None,
+            }
+        }
+        At::Index { m, extend: UXTX, count } => {
+            if m != r || n == r {
+                return None;
+            }
+            if let Some((true, m, LSL, more)) = shift_of(made) {
+                if count == 0 && more == log {
+                    return Some((n, At::Index { m, extend: UXTX, count: more }));
+                }
+            }
+            let (m, extend, more) = extension_of(made)?;
+            let count = count + more;
+            if extend & 3 == 2 && (count == 0 || count == log) {
+                Some((n, At::Index { m, extend, count }))
+            } else {
+                None
+            }
+        }
+        At::Index { m, extend: extend @ (UXTW | SXTW), count } => {
+            // The index's low half, of which the high one doesn't matter.
+            if m != r || n == r {
+                return None;
+            }
+            let whole = piece(made)?;
+            if whole.from == 0 && whole.to == 0 && whole.width >= 32 {
+                Some((n, At::Index { m: whole.n, extend, count }))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A product, and an addition of it or a subtraction.
+fn with_product(user: View, r: u32, made: u32) -> Option<u32> {
+    let View::AddShifted { wide, sub, sets: false, d, n, m, shift: LSL, count: 0 } = user else {
+        return None;
+    };
+    // madd, smaddl and umaddl, which add nothing so far.
+    if made & 0x7F00_FC00 != 0x1B00_7C00 || !matches!((made >> 21) & 7, 0 | 1 | 5) || made >> 31 != wide as u32 {
+        return None;
+    }
+    let a = if m == r && n != r {
+        n
+    } else if n == r && m != r && !sub {
+        m
+    } else {
+        return None;
+    };
+    let less = if sub { 1 << 15 } else { 0 };
+    Some(made & !(31 << 10) & !31 | (a << 10) | less | d)
+}
+
+/// A sum with 1 if a condition holds, and 0 otherwise. The flags are still the same.
+fn with_condition(user: View, r: u32, made: u32) -> Option<u32> {
+    let View::AddShifted { wide, sub: false, sets: false, d, n, m, shift: LSL, count: 0 } = user else {
+        return None;
+    };
+    let View::Select { op: CSINC, n: 31, m: 31, condition, .. } = view(made)? else {
+        return None;
+    };
+    let other = if m == r { n } else { m };
+    Some(View::Select { wide, op: CSINC, d, n: other, m: other, condition }.word())
+}
+
+/// The number that an instruction leaves in its register. It reads none.
+pub fn number_of(word: u32) -> Option<u64> {
+    match view(word)? {
+        View::Move { wide, op, piece, hw, .. } => {
+            let value = (piece as u64) << (16 * hw);
+            match op {
+                MOVZ => Some(value),
+                MOVN => Some(if wide { !value } else { !value & 0xFFFF_FFFF }),
+                _ => None,
+            }
+        }
+        View::LogicNumber { wide, op: ORR, n: 31, field, .. } => Some(mask_of(wide, field)),
+        View::Logic { op: ORR, inverts: false, n: 31, m: 31, .. } => Some(0),
+        _ => None,
+    }
+}
+
+/// Whether an instruction for 32 bits leaves zeros above them.
+pub fn gives_word(word: u32) -> bool {
+    let is_known = match (word >> 25) & 15 {
+        5 | 8 | 9 | 13 => true,
+        // Floats to integers.
+        7 | 15 => word & 0x5F20_FC00 == 0x1E20_0000,
+        _ => false,
+    };
+    is_known && word >> 31 == 0
+}
+
+/// How many bits the result of an instruction has at most, given that of each register.
+pub fn width_of(word: u32, widths: &[u32; 32]) -> u32 {
+    let of = |r: u32| if r == 31 { 0 } else { widths[r as usize] };
+    let Some(it) = view(word) else {
+        return if gives_word(word) { 32 } else { 64 };
+    };
+    if let Some(value) = number_of(word) {
+        return 64 - value.leading_zeros();
+    }
+    if let Some(it) = piece(it) {
+        let own = of(it.n);
+        let kept = if own <= it.from { 0 } else { it.width.min(own - it.from) };
+        return if kept == 0 { 0 } else { kept + it.to };
+    }
+    let (wide, found) = match it {
+        View::AddNumber { wide, .. }
+        | View::AddShifted { wide, .. }
+        | View::AddExtended { wide, .. }
+        | View::Field { wide, .. }
+        | View::Move { wide, .. }
+        | View::Multiply { wide, .. } => (wide, 64),
+        View::LogicNumber { wide, op: AND | ANDS, n, field, .. } => {
+            (wide, of(n).min(64 - mask_of(wide, field).leading_zeros()))
+        }
+        View::LogicNumber { wide, .. } => (wide, 64),
+        View::Logic { wide, op, inverts: false, n, m, shift: LSL, count, .. } => {
+            let (n, m) = (of(n), (of(m) + count).min(64));
+            (wide, if op == AND || op == ANDS { n.min(m) } else { n.max(m) })
+        }
+        View::Logic { wide, .. } => (wide, 64),
+        View::Select { wide, op, n, m, .. } => {
+            (wide, if op == CSEL || (op == CSINC && m == 31) { of(n).max(of(m)).max(if op == CSINC { 1 } else { 0 }) } else { 64 })
+        }
+        View::Access { kind, log, loads: true, is_vector: false, .. } => {
+            // Bit 23 says that the sign is extended, and bit 22 to which size.
+            return if kind >> 23 & 1 == 0 {
+                8 << log
+            } else if kind >> 22 & 1 == 1 {
+                32
+            } else {
+                64
+            };
+        }
+        _ => return 64,
+    };
+    if wide { found } else { found.min(32) }
+}
+
+/// Whether an instruction only copies, as all bits that it clears are 0 anyway: the two registers.
+pub fn is_copy(word: u32, widths: &[u32; 32]) -> Option<(u32, u32)> {
+    let it = view(word)?;
+    let d = word & 31;
+    let whole = piece(it)?;
+    if whole.n == 31 || d == 31 || whole.from != whole.to || whole.from != 0 {
+        return None;
+    }
+    if widths[whole.n as usize] <= whole.width { Some((d, whole.n)) } else { None }
+}
+

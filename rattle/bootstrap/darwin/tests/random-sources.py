@@ -14,7 +14,7 @@
 #   --work DIR   keeps the library's files for each level, by default build/random-sources. Remove it for a new compiler
 #   --jobs N     by default 8
 #
-# random-programs.py runs upstream's random programs, which have the interpreter's answer, but few vectors and few loops
+# random-mir.py runs upstream's random programs, which have the interpreter's answer, but few vectors and few loops
 # with many floats.
 
 import concurrent.futures, importlib, os, re, shutil, subprocess, sys, tempfile
