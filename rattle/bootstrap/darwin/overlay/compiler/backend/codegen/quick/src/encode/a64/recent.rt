@@ -171,7 +171,8 @@ fn access_of(word: u32) -> Option<Access> {
 struct Effect {
     general: u32,
     vector: u32,
-    /// Bytes from `sp`, which a store at `sp` and a constant overwrites. Other stores never reach a slot.
+    /// Bytes from `sp`, which a store at `sp` and a constant overwrites. Of the other stores, only one at `ADDRESS` may
+    /// reach a slot, if that is far from `sp`: see `holder`.
     start: i64,
     size: i64,
 }
@@ -226,7 +227,10 @@ fn effect_of(word: u32) -> Option<Effect> {
     }
     let is_vector = word >> 26 & 1 == 1;
     if word >> 27 & 7 == 7 && word >> 24 & 3 == 0 && word >> 21 & 1 == 1 && word >> 10 & 3 == 2 {
-        // At a register and an index. The base isn't `sp` where a slot is stored.
+        if word >> 5 & 31 == SP && word >> 16 & 31 == ADDRESS {
+            // This is how a slot is stored whose offset the instruction can't hold.
+            return None;
+        }
         let loads = if is_vector { word >> 22 & 1 == 1 } else { word >> 22 & 3 != 0 };
         return Some(if loads { loaded(is_vector, written) } else { NO_EFFECT });
     }
@@ -244,6 +248,15 @@ fn effect_of(word: u32) -> Option<Effect> {
         });
     }
     None
+}
+
+/// Whether the word stores one or two registers at `ADDRESS` and a constant.
+fn stores_far(word: u32) -> bool {
+    let is_store = match access_of(word) {
+        Some(it) => !it.loads,
+        None => word >> 27 & 7 == 5 && word >> 23 & 7 == 2 && word >> 22 & 1 == 0,
+    };
+    is_store && word >> 5 & 31 == ADDRESS
 }
 
 fn loaded(is_vector: bool, registers: u32) -> Effect {
@@ -267,7 +280,8 @@ pub fn holder(out: &Encoder, is_vector: bool, log: u32, slot: u32) -> Option<u32
         return Some(own);
     }
     let (bytes, first, slot) = (&out.bytes, joined(out), slot as i64);
-    let (mut at, mut overwritten) = (bytes.len(), 0u32);
+    // `is_far` says that a later word stores at `ADDRESS`, which may be a part of the frame.
+    let (mut at, mut overwritten, mut is_far) = (bytes.len(), 0u32, false);
     for _ in 0..WINDOW {
         if at < first + 4 {
             return None;
@@ -276,7 +290,7 @@ pub fn holder(out: &Encoder, is_vector: bool, log: u32, slot: u32) -> Option<u32
         let word = word_at(bytes, at);
         if let Some(it) = access_of(word) {
             if it.base == SP && it.is_vector == is_vector && it.is_plain && it.offset == slot && it.log >= log {
-                let is_kept = overwritten >> it.t & 1 == 0 && (is_vector || it.t != ZR);
+                let is_kept = overwritten >> it.t & 1 == 0 && !is_far && (is_vector || it.t != ZR);
                 return if is_kept { Some(it.t) } else { None };
             }
         } else if word >> 27 & 7 == 5 && word >> 23 & 7 == 2 && word >> 5 & 31 == SP && (word >> 26 & 1 == 1) == is_vector {
@@ -285,13 +299,20 @@ pub fn holder(out: &Encoder, is_vector: bool, log: u32, slot: u32) -> Option<u32
             let start = signed(word >> 15 & 0x7F, 7) << own;
             let t = if start == slot { word & 31 } else { word >> 10 & 31 };
             if own >= log && (start == slot || start + (1 << own) == slot) {
-                let is_kept = overwritten >> t & 1 == 0 && (is_vector || t != ZR);
+                let is_kept = overwritten >> t & 1 == 0 && !is_far && (is_vector || t != ZR);
                 return if is_kept { Some(t) } else { None };
             }
         }
+        is_far |= stores_far(word);
         let effect = effect_of(word)?;
         if effect.start < slot + (1 << log) && slot < effect.start + effect.size {
             return None;
+        }
+        if effect.general >> ADDRESS & 1 == 1 {
+            if is_far && word >> 5 & 31 == SP {
+                return None;
+            }
+            is_far = false;
         }
         overwritten |= if is_vector { effect.vector } else { effect.general };
     }
