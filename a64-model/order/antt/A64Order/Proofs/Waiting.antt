@@ -1,0 +1,229 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What ties the stores that wait in a thread's buffer to Arm's list of stores.
+
+from A64Order.Language use Thread, ThreadId, set
+from A64Order.Promising use Memory, Views
+from A64Order.Proofs.Pending use
+    All, Ordered, Pending, Precedes, all_append, all_map, all_split, newest, newest_append,
+    newest_latest, ordered_add
+from Prim.Native.Nat use max, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A step on Arm that makes no store.
+pub record Keeps (before after : Views) : Type 0 where
+  pub made : after.made ≡ before.made
+  pub written : after.written ≡ before.written
+  pub forward_time : after.forward_time ≡ before.forward_time
+  pub forward_view : after.forward_view ≡ before.forward_view
+
+mod _ (memory : Memory) (id : ThreadId) where
+  pub record Fits (n bound : ℕ) (s : Views) (it : Pending) : Type 0 where
+    pub comes : n < it.time
+    pub is_past : it.time ≤ memory.length
+    pub is_mine : (memory.message it.time).by ≡ id
+    pub is_there : (memory.message it.time).at ≡ it.store.at
+    pub is_value : it.view < bound → (memory.message it.time).value ≡ it.store.value
+    pub needs_less : it.view < it.time
+    pub is_made : s.made it.time ≡ true
+    pub is_coherent : it.time ≤ s.coherent it.store.at
+    pub is_written : it.time ≤ s.written
+
+  abbrev pub Forwards : (n : ℕ) → Views → (address : ℕ) → Option Pending → Type 0
+  Forwards n s address (some it) =
+      (s.forward_time address ≡ it.time) × (s.forward_view address ≡ it.view)
+  Forwards n s address none = s.forward_time address ≤ n
+
+  pub record Found (time : ℕ) (those : List Pending) : Type 0 where
+    pub older : List Pending
+    pub it : Pending
+    pub newer : List Pending
+    pub whole : those ≡ older ++ it ∷ newer
+    pub is_time : it.time ≡ time
+
+  pub record Waiting (n bound : ℕ) (s : Views) (those : List Pending) : Type 0 where
+    pub fits : All (Fits n bound s) those
+    pub in_order : Ordered those
+    pub forwards : (address : ℕ) → Forwards n s address (newest address those)
+    pub forwards_early : (address : ℕ) → s.forward_view address ≤ s.forward_time address
+    pub past : (time : ℕ) → 1 ≤ time → time ≤ n → (memory.message time).by ≡ id → s.made time ≡ true
+    pub covers : (time : ℕ) → n < time → s.made time ≡ true → Found time those
+    pub own_coherent : (time : ℕ) → s.made time ≡ true → time ≤ s.coherent (memory.message time).at
+
+  pub record Agrees (bound : ℕ) (it : Thread) (s : Views) : Type 0 where
+    pub same_pc : it.pc ≡ s.own.pc
+    pub same_registers :
+        (register : ℕ) → s.known register < bound → it.registers register ≡ s.own.registers register
+
+  -- A step that makes no store, with a bound that may be lower than before.
+  pub keeps_waiting : {n less bound : ℕ} {s after : Views} {those : List Pending}
+      → less ≤ bound
+      → Keeps s after
+      → ((address : ℕ) → s.coherent address ≤ after.coherent address)
+      → Waiting n bound s those
+      → Waiting n less after those
+  keeps_waiting {n} {less} {bound} {s} {after} {those} lower keeps coherent waiting = record {
+    fits =
+        all_map those
+          (λ it fits. record {
+            comes = fits.comes;
+            is_past = fits.is_past;
+            is_mine = fits.is_mine;
+            is_there = fits.is_there;
+            is_value = λ needs. fits.is_value (omega (needs, lower));
+            needs_less = fits.needs_less;
+            is_made = ap (λ made. made it.time) keeps.made ∙ fits.is_made;
+            is_coherent = omega (fits.is_coherent, coherent it.store.at);
+            is_written = omega (fits.is_written, keeps.written);
+          })
+          waiting.fits;
+    in_order = waiting.in_order;
+    forwards = λ address. go address (newest address those) (waiting.forwards address);
+    forwards_early = λ address.
+        grind_qf (waiting.forwards_early address, keeps.forward_time, keeps.forward_view);
+    past =
+        λ time real past mine. ap (λ made. made time) keeps.made ∙ waiting.past time real past mine;
+    covers =
+        λ time comes made. waiting.covers time comes (sym (ap (λ it. it time) keeps.made) ∙ made);
+    own_coherent = λ time made.
+        omega (waiting.own_coherent time (sym (ap (λ it. it time) keeps.made) ∙ made),
+          coherent (memory.message time).at);
+  }
+    where
+      go : (address : ℕ) (last : Option Pending)
+          → Forwards n s address last
+          → Forwards n after address last
+      go address (some it) (time, view) = (ap (λ table. table address) keeps.forward_time ∙ time,
+          ap (λ table. table address) keeps.forward_view ∙ view)
+      go address none early = subst (λ table. table address ≤ n) (sym keeps.forward_time) early
+
+  -- A store that the thread has made and that hasn't landed is no later than its newest one there.
+  pub waits_there : {n bound : ℕ} {s : Views} {those : List Pending} (time address : ℕ)
+      → Waiting n bound s those
+      → n < time
+      → s.made time ≡ true
+      → (memory.message time).at ≡ address
+      → (last : Pending) × (newest address those ≡ some last) × (time ≤ last.time)
+  waits_there {n} {bound} {s} {those} time address waiting comes made there =
+      let found = waiting.covers time comes made in
+      let fits =
+        all_split found.older (found.it ∷ found.newer)
+          (subst (All (Fits n bound s)) found.whole waiting.fits) in
+      let it_there : found.it.store.at ≡ address =
+        sym fits.1.0.is_there ∙ ap (λ it. (memory.message it).at) found.is_time ∙ there in
+      let last =
+        newest_latest address found.older found.newer found.it
+          (subst Ordered found.whole waiting.in_order) it_there in
+      (last.0, ap (newest address) found.whole ∙ last.1, omega (last.2, found.is_time))
+
+  -- The thread makes the store that it promised at `time`, and the store goes to the buffer.
+  pub record Adds (n bound : ℕ) (s after : Views) (new : Pending) : Type 0 where
+    pub made : after.made ≡ set s.made new.time true
+    pub written : after.written ≡ max new.time s.written
+    pub coherent : after.coherent ≡ set s.coherent new.store.at new.time
+    pub forward_time : after.forward_time ≡ set s.forward_time new.store.at new.time
+    pub forward_view : after.forward_view ≡ set s.forward_view new.store.at new.view
+    pub comes : n < new.time
+    pub is_past : new.time ≤ memory.length
+    pub is_mine : (memory.message new.time).by ≡ id
+    pub is_there : (memory.message new.time).at ≡ new.store.at
+    pub is_value : new.view < bound → (memory.message new.time).value ≡ new.store.value
+    pub needs_less : new.view < new.time
+    pub is_later : s.coherent new.store.at < new.time
+    pub is_ordered : new.store.is_plain ≡ false → s.written < new.time
+
+  pub waiting_add : {n bound : ℕ} {s after : Views} {those : List Pending} (new : Pending)
+      → Adds n bound s after new
+      → Waiting n bound s those
+      → Waiting n bound after (those ++ [ new ])
+  unfolding newest
+  waiting_add {n} {bound} {s} {after} {those} new adds waiting = record {
+    fits = all_append those [ new ] (all_map those old_fits waiting.fits) (new_fits, tt);
+    in_order = ordered_add those new waiting.in_order (all_map those precedes waiting.fits);
+    forwards = λ address.
+        subst (Forwards n after address) (sym (newest_append address those [ new ]))
+          (go address (eqb new.store.at address) refl (waiting.forwards address));
+    forwards_early = λ address.
+        grind
+          (adds.forward_view, adds.forward_time, waiting.forwards_early address, adds.needs_less);
+    past = λ time real past mine. grind (adds.made, waiting.past time real past mine);
+    covers =
+        λ time comes made. found time (eqb time new.time) refl (waiting.covers time comes) made;
+    own_coherent = λ time made.
+        grind
+          (adds.made, adds.coherent, adds.is_later, adds.is_there, waiting.own_coherent time, made);
+  }
+    where
+      old_fits : (it : Pending) → Fits n bound s it → Fits n bound after it
+      old_fits it fits = record {
+        comes = fits.comes;
+        is_past = fits.is_past;
+        is_mine = fits.is_mine;
+        is_there = fits.is_there;
+        is_value = fits.is_value;
+        needs_less = fits.needs_less;
+        is_made = grind (adds.made, fits.is_made);
+        is_coherent = grind (adds.coherent, fits.is_coherent, adds.is_later);
+        is_written = omega (fits.is_written, adds.written);
+      }
+
+      new_fits : Fits n bound after new
+      new_fits = record {
+        comes = adds.comes;
+        is_past = adds.is_past;
+        is_mine = adds.is_mine;
+        is_there = adds.is_there;
+        is_value = adds.is_value;
+        needs_less = adds.needs_less;
+        is_made = grind adds.made;
+        is_coherent = grind adds.coherent;
+        is_written = omega adds.written;
+      }
+
+      precedes : (it : Pending) → Fits n bound s it → Precedes it new
+      precedes it fits = (λ same. grind (same, fits.is_coherent, adds.is_later),
+          λ release. omega (fits.is_written, adds.is_ordered release))
+
+      go : (address : ℕ) (there : Bool)
+          → eqb new.store.at address ≡ there
+          → Forwards n s address (newest address those)
+          → Forwards n after address (elim (cond (eqb new.store.at address) (some new) none) [
+            | some later ↦ some later
+            | none ↦ newest address those
+          ])
+      go address true same _ = grind (adds.forward_time, adds.forward_view, same)
+      go address false other before =
+          subst (Forwards n after address) grind_qf
+            (kept (newest address those) (waiting.forwards address))
+        where
+          kept : (last : Option Pending) → Forwards n s address last → Forwards n after address last
+          kept (some it) (time, view) =
+              (grind (adds.forward_time, other, time), grind (adds.forward_view, other, view))
+          kept none early = grind (adds.forward_time, other, early)
+
+      found : (time : ℕ) (is_new : Bool)
+          → eqb time new.time ≡ is_new
+          → (s.made time ≡ true → Found time those)
+          → after.made time ≡ true
+          → Found time (those ++ [ new ])
+      found time true same _ _ = record {
+        older = those;
+        it = new;
+        newer = [];
+        whole = refl;
+        is_time = grind_qf;
+      }
+      found time false other before made =
+          let it = before (grind (adds.made, made, other)) in
+          record {
+            older = it.older;
+            it = it.it;
+            newer = it.newer ++ [ new ];
+            whole = ap (◌++ [ new ]) it.whole ∙ append_assoc it.older (it.it ∷ it.newer) [ new ];
+            is_time = it.is_time;
+          }

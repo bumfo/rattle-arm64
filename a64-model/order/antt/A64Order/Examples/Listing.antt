@@ -1,0 +1,408 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All steps that a thread can take next on Arm, as a list. So the model can be run, and what it
+-- allows can be compared with other models. `complete` and `sound` say that the list has the steps
+-- of `Executes` and no others.
+
+from A64Order.Language use
+    Instruction, ThreadId, casal, cbnz, compute, ldar, ldr, next_pc, nth, stlr, str
+from A64Order.Promising use
+    CanRead, CanWrite, Executes, Memory, Views, after_exchange, after_read, after_write,
+    before_exchange, before_load, before_store, branches, computes, exchanges, fails, goes_to,
+    latest, loads, loads_acquire, puts, read_to_exchange, seen, stores, stores_release
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+abbrev Among : {A : Type 0} → A → List A → Type 0
+Among _ [] = ⊥
+Among it (first ∷ rest) = (it ≡ first) ⊎ Among it rest
+
+among_first :
+    {A : Type 0} {it : A} (first second : List A) → Among it first → Among it (first ++ second)
+among_first [] _ never = absurd never
+among_first (_ ∷ _) _ (inl here) = inl here
+among_first (_ ∷ rest) second (inr there) = inr (among_first rest second there)
+
+among_second :
+    {A : Type 0} {it : A} (first second : List A) → Among it second → Among it (first ++ second)
+among_second [] _ there = there
+among_second (_ ∷ rest) second there = inr (among_second rest second there)
+
+among_either : {A : Type 0} {it : A} (first second : List A)
+    → Among it (first ++ second)
+    → Among it first ⊎ Among it second
+among_either [] _ there = inr there
+among_either (_ ∷ _) _ (inl here) = inl (inl here)
+among_either {it} (head ∷ rest) second (inr there) = go (among_either rest second there)
+  where
+    go : Among it rest ⊎ Among it second → Among it (head ∷ rest) ⊎ Among it second
+    go (inl early) = inl (inr early)
+    go (inr late) = inr late
+
+-- What there is at some time up to the last.
+unfoldable pub at_times : {A : Type 0} (last : ℕ) → ((time : ℕ) → List A) → List A
+at_times zero at = at zero
+at_times (suc last) at = at (suc last) ++ at_times last at
+
+at_time : {A : Type 0} {it : A} (last time : ℕ) (at : ℕ → List A)
+    → time ≤ last
+    → Among it (at time)
+    → Among it (at_times last at)
+unfolding at_times
+at_time {it} zero time at past there = subst (λ time. Among it (at time)) {x = time} omega there
+at_time {it} (suc last) time at past there = go (eqb time (suc last)) refl (at_time last time at)
+  where
+    go : (is_last : Bool)
+        → eqb time (suc last) ≡ is_last
+        → (time ≤ last → Among it (at time) → Among it (at_times last at))
+        → Among it (at (suc last) ++ at_times last at)
+    go true same _ = among_first _ _ (subst (λ time. Among it (at time)) {x = time} grind_qf there)
+    go false other earlier = among_second (at (suc last)) _ (earlier grind there)
+
+some_time : {A : Type 0} {it : A} (last : ℕ) (at : ℕ → List A)
+    → Among it (at_times last at)
+    → (time : ℕ) × (time ≤ last) × Among it (at time)
+unfolding at_times
+some_time zero at there = (zero, omega, there)
+some_time {it} (suc last) at there = go (among_either (at (suc last)) _ there) (some_time last at)
+  where
+    go :
+        Among it (at (suc last)) ⊎ Among it (at_times last at)
+        → (Among it (at_times last at) → (time : ℕ) × (time ≤ last) × Among it (at time))
+        → (time : ℕ) × (time ≤ suc last) × Among it (at time)
+    go (inl here) _ = (suc last, omega, here)
+    go (inr late) earlier = let (time, past, found) = earlier late in (time, omega past, found)
+
+abbrev pub if_so : {A : Type 0} → Bool → List A → List A
+if_so test it = cond test it []
+
+so : {A : Type 0} {it : A} {test : Bool} {those : List A}
+    → test ≡ true
+    → Among it those
+    → Among it (if_so test those)
+so {it} {those} is_so there = subst (λ test. Among it (if_so test those)) (sym is_so) there
+
+was_so : {A : Type 0} {it : A} (test : Bool) {those : List A}
+    → Among it (if_so test those)
+    → (test ≡ true) × Among it those
+was_so true there = (refl, there)
+was_so false never = absurd never
+
+either : {A : Type 0} {it : A} (test : Bool) {those others : List A}
+    → Among it (cond test those others)
+    → ((test ≡ true) × Among it those) ⊎ ((test ≡ false) × Among it others)
+either true there = inl (refl, there)
+either false there = inr (refl, there)
+
+only : {A : Type 0} {it one : A} → Among it [ one ] → one ≡ it
+only (inl same) = sym same
+only (inr never) = absurd never
+
+mod _ (memory : Memory) (id : ThreadId) where
+  abbrev pub may_read : Views → (address before time : ℕ) → Bool
+  may_read s address before time = leb before time && leb (s.coherent address) time
+
+  abbrev pub may_write : Views → (address value before time : ℕ) → Bool
+  may_write s address value before time =
+      eqb (memory.message time).by id
+      && eqb (memory.message time).at address
+      && eqb (memory.message time).value value
+      && not (s.made time)
+      && ltb before time
+      && ltb (s.coherent address) time
+
+  -- No other thread stores to the address after `stamp` and before `time`.
+  unfoldable pub is_quiet : (address stamp time : ℕ) → Bool
+  is_quiet _ _ zero = true
+  is_quiet address stamp (suc time) =
+      is_quiet address stamp time
+      && (leb time stamp
+          || not (eqb (memory.message time).at address)
+          || eqb (memory.message time).by id)
+
+  -- What a load makes of each store that it may take.
+  abbrev pub taken : Views → (address before : ℕ) → ((stamp value : ℕ) → List Views) → List Views
+  taken s address before then = at_times memory.length λ time.
+      if_so (may_read s address before time)
+        (then (latest memory time address) (seen memory time address))
+
+  abbrev pub kept : Views → (address value before : ℕ) → ((time : ℕ) → List Views) → List Views
+  kept s address value before then =
+      at_times memory.length λ time. if_so (may_write s address value before time) (then time)
+
+  abbrev pub loaded : Views → (is_acquire : Bool) (into at stamp value : ℕ) → List Views
+  loaded s is_acquire into at stamp value =
+      [ goes_to
+          (after_read s is_acquire into (s.own.registers at) (s.known at)
+            (before_load memory id s is_acquire (s.known at)) stamp value)
+          (suc s.own.pc) ]
+
+  abbrev pub stored : Views → (is_release : Bool) (value at time : ℕ) → List Views
+  stored s is_release value at time =
+      [ goes_to
+          (record (after_write s is_release (s.own.registers at) (max (s.known at) (s.known value))
+            time) { control = max (s.known at) s.control })
+          (suc s.own.pc) ]
+
+  abbrev pub exchanged : Views → (old new at stamp value time : ℕ) → List Views
+  exchanged s old new at stamp value time =
+      if_so (is_quiet (s.own.registers at) stamp time)
+        [ goes_to (after_exchange memory id s old new at stamp value time) (suc s.own.pc) ]
+
+  abbrev pub compared : Views → (old new at stamp value : ℕ) → List Views
+  compared s old new at stamp value =
+      let middle = read_to_exchange memory id s old at stamp value in
+      cond (eqb value (s.own.registers old))
+        (kept middle (s.own.registers at) (s.own.registers new)
+          (before_exchange memory id s old new at stamp value) (exchanged s old new at stamp value))
+        [ goes_to middle (suc s.own.pc) ]
+
+  abbrev pub steps : Views → Instruction → List Views
+  steps s (ldr into at) =
+      taken s (s.own.registers at) (before_load memory id s false (s.known at))
+        (loaded s false into at)
+  steps s (ldar into at) =
+      taken s (s.own.registers at) (before_load memory id s true (s.known at))
+        (loaded s true into at)
+  steps s (str value at) =
+      kept s (s.own.registers at) (s.own.registers value)
+        (before_store memory id s false (max (s.known at) (s.known value)))
+        (stored s false value at)
+  steps s (stlr value at) =
+      kept s (s.own.registers at) (s.own.registers value)
+        (before_store memory id s true (max (s.known at) (s.known value))) (stored s true value at)
+  steps s (casal old new at) =
+      taken s (s.own.registers at) (before_load memory id s true (s.known at))
+        (compared s old new at)
+  steps s (compute into f first second) =
+      [ goes_to
+          (puts s into (f (s.own.registers first) (s.own.registers second))
+            (max (s.known first) (s.known second)))
+          (suc s.own.pc) ]
+  steps s (cbnz test target) =
+      [ goes_to (record s { control = max (s.known test) s.control }) (next_pc s.own test target) ]
+
+  can_read :
+      {s : Views} {address before stamp value : ℕ} (then : (stamp value : ℕ) → List Views)
+      {after : Views}
+      → CanRead memory id s address before stamp value
+      → Among after (then stamp value)
+      → Among after (taken s address before then)
+  can_read {s} {address} {before} then {after} can there =
+      at_time memory.length can.time _ can.is_past (
+        so (grind_qf (can.after_needs, can.after_own)) (
+          subst (λ stamp. Among after (then stamp (seen memory can.time address))) can.takes
+            (subst (λ value. Among after (then _ value)) can.finds there)))
+
+  did_read :
+      (s : Views) (address before : ℕ) (then : (stamp value : ℕ) → List Views) {after : Views}
+      → Among after (taken s address before then)
+      → (stamp : ℕ) × (value : ℕ) × CanRead memory id s address before stamp value
+        × Among after (then stamp value)
+  did_read s address before then {after} there =
+      let (time, past, found) = some_time memory.length _ there in
+      let (may, it) = was_so (may_read s address before time) found in
+      (latest memory time address, seen memory time address,
+        record {
+          time = time;
+          is_past = past;
+          after_needs = grind_qf may;
+          after_own = grind_qf may;
+          takes = refl;
+          finds = refl;
+        },
+        it)
+
+  can_write :
+      {s : Views} {address value before time : ℕ} (then : (time : ℕ) → List Views) {after : Views}
+      → CanWrite memory id s address value before time
+      → Among after (then time)
+      → Among after (kept s address value before then)
+  can_write {time} then can there = at_time memory.length time _ can.is_past (
+      so
+        (grind_qf
+          (can.is_mine, can.is_there, can.is_value, can.is_new, can.after_needs, can.after_own))
+        there)
+
+  did_write :
+      (s : Views) (address value before : ℕ) (then : (time : ℕ) → List Views) {after : Views}
+      → Among after (kept s address value before then)
+      → (time : ℕ) × CanWrite memory id s address value before time × Among after (then time)
+  did_write s address value before then there =
+      let (time, past, found) = some_time memory.length _ there in
+      let (may, it) = was_so (may_write s address value before time) found in
+      (time,
+        record {
+          is_past = past;
+          is_mine = grind_qf may;
+          is_there = grind_qf may;
+          is_value = grind_qf may;
+          is_new = grind_qf may;
+          after_needs = grind_qf may;
+          after_own = grind_qf may;
+        },
+        it)
+
+  Quiet : (address stamp time : ℕ) → Type 0
+  Quiet address stamp time =
+      (other : ℕ)
+      → stamp < other
+      → other < time
+      → (memory.message other).at ≡ address
+      → (memory.message other).by ≡ id
+
+  quiet_too :
+      (address stamp time : ℕ) → Quiet address stamp time → is_quiet address stamp time ≡ true
+  unfolding is_quiet Quiet
+  quiet_too _ _ zero _ = refl
+  quiet_too address stamp (suc time) quiet =
+      grind_qf (quiet_too address stamp time λ other after before. quiet other after omega,
+        go (leb time stamp) refl (eqb (memory.message time).at address) refl)
+    where
+      go : (early : Bool)
+          → leb time stamp ≡ early
+          → (there : Bool) → eqb (memory.message time).at address ≡ there
+          → (leb time stamp
+              || not (eqb (memory.message time).at address)
+              || eqb (memory.message time).by id)
+            ≡ true
+      go true early _ _ = grind_qf
+      go false _ false other = grind_qf
+      go false late true there = grind_qf (quiet time grind_qf omega grind_qf)
+
+  was_quiet :
+      (address stamp time : ℕ) → is_quiet address stamp time ≡ true → Quiet address stamp time
+  unfolding is_quiet Quiet
+  was_quiet _ _ zero _ other _ before _ = absurd omega
+  was_quiet address stamp (suc time) quiet other after before there =
+      go (eqb other time) refl (was_quiet address stamp time grind_qf other after)
+    where
+      go : (is_last : Bool)
+          → eqb other time ≡ is_last
+          → (other < time → (memory.message other).at ≡ address → (memory.message other).by ≡ id)
+          → (memory.message other).by ≡ id
+      go true same _ =
+          subst (λ it. (memory.message it).by ≡ id) {x = time} grind_qf
+            (grind_qf (quiet, after, there, ap (λ it. (memory.message it).at) (the_same same),
+              the_same same))
+        where
+          the_same : eqb other time ≡ true → other ≡ time
+          the_same _ = grind_qf
+      go false apart earlier = earlier grind there
+
+  pub complete : {s after : Views} {instruction : Instruction}
+      → Executes memory id s instruction after
+      → Among after (steps s instruction)
+  unfolding Quiet
+  complete {s} (loads {into} {at} _ _ can) = can_read (loaded s false into at) can (inl refl)
+  complete {s} (loads_acquire {into} {at} _ _ can) = can_read (loaded s true into at) can (inl refl)
+  complete {s} (stores {value} {at} _ can) = can_write (stored s false value at) can (inl refl)
+  complete {s} (stores_release {value} {at} _ can) =
+      can_write (stored s true value at) can (inl refl)
+  complete {s} (fails {old} {new} {at} stamp value can differs) =
+      can_read (compared s old new at) can (
+        subst (Among failed) (ap (λ test. cond test made [ failed ]) {x = false} grind_qf)
+          (inl refl))
+    where
+      failed : Views
+      failed = goes_to (read_to_exchange memory id s old at stamp value) (suc s.own.pc)
+
+      made : List Views
+      made =
+          kept (read_to_exchange memory id s old at stamp value) (s.own.registers at)
+            (s.own.registers new) (before_exchange memory id s old new at stamp value)
+            (exchanged s old new at stamp value)
+  complete {s} (exchanges {old} {new} {at} stamp value time can same store quiet) =
+      can_read (compared s old new at) can (
+        subst (Among it) (ap (λ test. cond test made [ failed ]) {x = true} grind_qf) (
+          can_write (exchanged s old new at stamp value) store
+            (so (quiet_too (s.own.registers at) stamp time quiet) (inl refl))))
+    where
+      it : Views
+      it = goes_to (after_exchange memory id s old new at stamp value time) (suc s.own.pc)
+
+      failed : Views
+      failed = goes_to (read_to_exchange memory id s old at stamp value) (suc s.own.pc)
+
+      made : List Views
+      made =
+          kept (read_to_exchange memory id s old at stamp value) (s.own.registers at)
+            (s.own.registers new) (before_exchange memory id s old new at stamp value)
+            (exchanged s old new at stamp value)
+  complete computes = inl refl
+  complete branches = inl refl
+
+  pub sound : (s after : Views) (instruction : Instruction)
+      → Among after (steps s instruction)
+      → Executes memory id s instruction after
+  unfolding Quiet
+  sound s after (ldr into at) there =
+      let (stamp, value, can, found) = did_read s _ _ (loaded s false into at) there in
+      subst (Executes memory id s (ldr into at)) (only found) (loads stamp value can)
+  sound s after (ldar into at) there =
+      let (stamp, value, can, found) = did_read s _ _ (loaded s true into at) there in
+      subst (Executes memory id s (ldar into at)) (only found) (loads_acquire stamp value can)
+  sound s after (str value at) there =
+      let (time, can, found) = did_write s _ _ _ (stored s false value at) there in
+      subst (Executes memory id s (str value at)) (only found) (stores time can)
+  sound s after (stlr value at) there =
+      let (time, can, found) = did_write s _ _ _ (stored s true value at) there in
+      subst (Executes memory id s (stlr value at)) (only found) (stores_release time can)
+  sound s after (casal old new at) there =
+      let (stamp, value, can, found) = did_read s _ _ (compared s old new at) there in
+      go stamp value can (either (eqb value (s.own.registers old)) found)
+    where
+      go : (stamp value : ℕ)
+          → CanRead memory id s
+              (s.own.registers at)
+              (before_load memory id s true (s.known at))
+              stamp value
+          → let middle = read_to_exchange memory id s old at stamp value in
+            ((eqb value (s.own.registers old) ≡ true)
+                × Among after (
+                    kept middle
+                      (s.own.registers at)
+                      (s.own.registers new)
+                      (before_exchange memory id s old new at stamp value)
+                      (exchanged s old new at stamp value)))
+              ⊎ ((eqb value (s.own.registers old) ≡ false)
+                  × Among after [ goes_to middle (suc s.own.pc) ])
+            → Executes memory id s (casal old new at) after
+      go stamp value can (inl (same, found)) =
+          let (time, store, made) = did_write _ _ _ _ (exchanged s old new at stamp value) found in
+          let (quiet, it) = was_so (is_quiet (s.own.registers at) stamp time) made in
+          subst (Executes memory id s (casal old new at)) (only it) (
+            exchanges stamp value time can grind_qf store
+              (was_quiet (s.own.registers at) stamp time quiet))
+      go stamp value can (inr (differs, found)) =
+          subst (Executes memory id s (casal old new at)) (only found)
+            (fails stamp value can grind_qf)
+  sound s after (compute into f first second) there =
+      subst (Executes memory id s (compute into f first second)) (only there) computes
+  sound s after (cbnz test target) there =
+      subst (Executes memory id s (cbnz test target)) (only there) branches
+
+abbrev all_of : {A B : Type 0} → List A → (A → List B) → List B
+all_of [] _ = []
+all_of (it ∷ rest) then = then it ++ all_of rest then
+
+abbrev has_kept_all : Memory → ThreadId → Views → (last : ℕ) → Bool
+has_kept_all _ _ _ zero = true
+has_kept_all memory id s (suc time) =
+    (s.made (suc time) || not (eqb (memory.message (suc time)).by id))
+    && has_kept_all memory id s time
+
+-- What a thread can come to after its last instruction, when it runs alone against the memory of the
+-- end and keeps all its promises. A run of more than `fuel` steps isn't followed.
+unfoldable pub ends : Memory → ThreadId → List Instruction → (fuel : ℕ) → Views → List Views
+ends _ _ _ zero _ = []
+ends memory id code (suc fuel) s = elim (nth code s.own.pc) [
+  | none ↦ if_so (has_kept_all memory id s memory.length) [ s ]
+  | some instruction ↦ all_of (steps memory id s instruction) (ends memory id code fuel)
+]

@@ -1,0 +1,359 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All threads together follow a run on Arm, one of Arm's stores after another.
+
+from A64Order.Buffers use
+    Buffered, IsRaceFree, Reaches, Store, executed, executes, goes_on, lands, written
+from A64Order.Language use Instruction, Program, ThreadId, casal, instruction_at, nth, set
+from A64Order.Promising use Memory, Views, seen
+from A64Order.Proofs.Alone use Alone, done, next
+from A64Order.Proofs.Exchanging use Exchanged, must_exchange
+from A64Order.Proofs.Executed use other_buffers, other_threads, ram_after, writes
+from A64Order.Proofs.Following use Follows
+from A64Order.Proofs.Forking use
+    Fork, ends_by_exchange, ends_by_landing, other_executes, other_lands
+from A64Order.Proofs.Landing use Moves, lands_own, passes, stays
+from A64Order.Proofs.Lists use last_at
+from A64Order.Proofs.Stepping use WaitsAt, Went, goes
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub number_of : List (List Instruction) → ℕ
+number_of [] = 0
+number_of (_ ∷ rest) = suc (number_of rest)
+
+pub none_beyond :
+    (code : List (List Instruction)) (id : ℕ) → number_of code ≤ id → nth code id ≡ none
+unfolding number_of
+none_beyond [] _ _ = refl
+none_beyond (_ ∷ rest) zero beyond = absurd omega
+none_beyond (_ ∷ rest) (suc id) beyond = none_beyond rest id omega
+
+mod _ (program : Program) (race_free : IsRaceFree program) (memory : Memory) where
+  -- The thread has come to its end, or it waits for memory to have Arm's first `time` stores.
+  abbrev pub Stops :
+      (id : ThreadId) (time bound : ℕ) {s last : Views} → Alone program memory id s last → Type 0
+  Stops _ _ _ done = Unit
+  Stops _ time bound {s} (next {middle} instruction here _ step rest) =
+      WaitsAt time bound s middle instruction
+
+  -- What is known of it after and before it has taken all steps that it can take at time `n`.
+  abbrev pub Status : (id : ThreadId) (n : ℕ) (has_gone : Bool) (bound : ℕ) {s last : Views}
+      → Alone program memory id s last
+      → Type 0
+  Status id n true bound rest = Stops id (suc n) bound rest
+  Status id n false bound {s} rest = (s.acquired ≡ n) ⊎ Stops id n bound rest
+
+  pub record Stands (id : ThreadId) (last : Views) (n : ℕ) (now : Buffered) (has_gone : Bool)
+      : Type 0 where
+    pub s : Views
+    pub follows : Follows program memory id n now s
+    pub rest : Alone program memory id s last
+    pub status : Status id n has_gone follows.bound rest
+
+  -- One thread takes all steps that it can.
+  pub record Gone (last : ThreadId → Views) (id : ThreadId) (own_last : Views) (n : ℕ)
+      (has_gone : ThreadId → Bool) : Type 0 where
+    pub now : Buffered
+    pub reached : Reaches program now
+    pub ram : (address : ℕ) → now.ram address ≡ seen memory n address
+    pub own : Stands id own_last n now true
+    pub others :
+        (other : ThreadId) → eqb other id ≡ false → Stands other (last other) n now (has_gone other)
+
+  -- Another thread takes a step that leaves memory as it is.
+  still_stands : {id : ThreadId} {last : Views} {n : ℕ} {now next_now : Buffered} {has_gone : Bool}
+      → next_now.threads id ≡ now.threads id
+      → next_now.buffers id ≡ now.buffers id
+      → Moves program id now next_now
+      → Stands id last n now has_gone
+      → Stands id last n next_now has_gone
+  still_stands {id} {n} {has_gone} threads buffers moves it =
+      let still = stays program memory id it.follows threads buffers moves in
+      record {
+        s = it.s;
+        follows = still.0;
+        rest = it.rest;
+        status = subst (λ bound. Status id n has_gone bound it.rest) (sym still.1) it.status;
+      }
+
+  mod _ (last : ThreadId → Views) (id : ThreadId) (n : ℕ) (has_gone : ThreadId → Bool) where
+    thread_goes : (now : Buffered) {s own_last : Views} (rest : Alone program memory id s own_last)
+        → ((time : ℕ)
+            → 1 ≤ time
+            → time ≤ memory.length
+            → (memory.message time).by ≡ id
+            → own_last.made time ≡ true)
+        → (follows : Follows program memory id n now s) → Status id n false follows.bound rest
+        → Reaches program now
+        → ((address : ℕ) → now.ram address ≡ seen memory n address)
+        → ((other : ThreadId)
+            → eqb other id ≡ false
+            → Stands other (last other) n now (has_gone other))
+        → Gone last id own_last n has_gone
+    unfolding last_at
+    thread_goes now {s} done kept follows status reached ram others = record {
+      now = now;
+      reached = reached;
+      ram = ram;
+      own = record { s = s; follows = follows; rest = done; status = tt };
+      others = others;
+    }
+    thread_goes now {s} {own_last} (next {middle} instruction here waits step rest) kept follows
+          status reached ram others =
+        go (goes program race_free memory id follows ram kept reached here waits step status rest)
+          λ went.
+            thread_goes (executed now id instruction) rest kept went.follows (inl went.is_ready)
+              (goes_on reached (executes id (here_too here) went.may))
+              λ address.
+                ram_after now id instruction address
+                ∙ ap (λ it. last_at address it (now.ram address)) went.nothing
+                ∙ ram address
+      where
+        here_too :
+            instruction_at program id s.own.pc ≡ some instruction
+            → instruction_at program id (now.threads id).pc ≡ some instruction
+        here_too here = ap (instruction_at program id) follows.agrees.same_pc ∙ here
+
+        go :
+            Went program race_free memory id n now instruction middle
+              ⊎ WaitsAt (suc n) follows.bound s middle instruction
+            → (Went program race_free memory id n now instruction middle
+                → ((other : ThreadId)
+                    → eqb other id ≡ false
+                    → Stands other (last other) n (executed now id instruction) (has_gone other))
+                → Gone last id own_last n has_gone)
+            → Gone last id own_last n has_gone
+        go (inr late) _ = record {
+          now = now;
+          reached = reached;
+          ram = ram;
+          own = record {
+            s = s;
+            follows = follows;
+            rest = next instruction here waits step rest;
+            status = late;
+          };
+          others = others;
+        }
+        go (inl went) on = on went λ other apart.
+            still_stands (other_threads now id instruction other apart)
+              (other_buffers now id instruction other apart)
+              (λ watched old unlanded fork.
+                other_executes program other race_free fork id instruction (grind_qf apart)
+                  (here_too here) went.may)
+              (others other apart)
+
+  will_exchange :
+      (id : ThreadId) {n : ℕ} {now : Buffered} {s last : Views}
+      (follows : Follows program memory id n now s)
+      → ((address : ℕ) → now.ram address ≡ seen memory n address)
+      → (rest : Alone program memory id s last) → Stops id (suc n) follows.bound rest
+      → (memory.message (suc n)).by ≡ id
+      → s.made (suc n) ≡ false
+      → last.made (suc n) ≡ true
+      → Exchanged program memory id n now last
+  will_exchange id follows ram done _ mine not_made made = absurd grind_qf
+  will_exchange id follows ram (next instruction here _ step rest) late mine not_made made =
+      must_exchange program memory id follows ram here step late rest mine not_made made
+
+  mod _ (last : ThreadId → Views)
+      (kept : (id : ThreadId) (time : ℕ)
+        → 1 ≤ time
+        → time ≤ memory.length
+        → (memory.message time).by ≡ id
+        → (last id).made time ≡ true) where
+    pub record Together (n : ℕ) (has_gone : ThreadId → Bool) : Type 0 where
+      pub now : Buffered
+      pub reached : Reaches program now
+      pub ram : (address : ℕ) → now.ram address ≡ seen memory n address
+      pub stands : (id : ThreadId) → Stands id (last id) n now (has_gone id)
+
+    -- The threads up to `count` take all steps that they can.
+    some_go : (n count : ℕ) → Together n (λ _. false) → Together n λ id. leb (suc id) count
+    some_go n zero all = record {
+      now = all.now;
+      reached = all.reached;
+      ram = all.ram;
+      stands = λ id. subst (Stands id (last id) n all.now) grind_qf (all.stands id);
+    }
+    some_go n (suc count) all =
+        let before = some_go n count all in
+        let own : Stands count (last count) n before.now false =
+          subst (Stands count (last count) n before.now) grind_qf (before.stands count) in
+        let gone =
+          thread_goes last count n (λ id. leb (suc id) count) before.now own.rest (kept count)
+            own.follows own.status before.reached before.ram λ other _. before.stands other in
+        record {
+          now = gone.now;
+          reached = gone.reached;
+          ram = gone.ram;
+          stands = λ id. go id gone (eqb id count) refl;
+        }
+      where
+        go :
+            (id : ThreadId) (gone : Gone last count (last count) n λ id. leb (suc id) count)
+            (own : Bool)
+            → eqb id count ≡ own
+            → Stands id (last id) n gone.now (leb (suc id) (suc count))
+        go id gone true own =
+            subst₂ (λ who flag. Stands who (last who) n gone.now flag) (sym grind_qf) grind_qf
+              gone.own
+        go id gone false other =
+            subst (Stands id (last id) n gone.now) grind_qf (gone.others id other)
+
+    -- A thread without code has nothing to do.
+    pub all_go : (n : ℕ) → Together n (λ _. false) → Together n λ _. true
+    all_go n all =
+        let some_have = some_go n (number_of program.code) all in
+        record {
+          now = some_have.now;
+          reached = some_have.reached;
+          ram = some_have.ram;
+          stands = λ id.
+              go id some_have.now (leb (suc id) (number_of program.code)) refl
+                (some_have.stands id);
+        }
+      where
+        go : (id : ThreadId) (now : Buffered) (has_code : Bool)
+            → leb (suc id) (number_of program.code) ≡ has_code
+            → Stands id (last id) n now (leb (suc id) (number_of program.code))
+            → Stands id (last id) n now true
+        go id now true same it = subst (Stands id (last id) n now) same it
+        go id now false same it = record {
+          s = it.s;
+          follows = it.follows;
+          rest = it.rest;
+          status = nothing_left it.rest;
+        }
+          where
+            nothing_left : {s end : Views} {bound : ℕ} (rest : Alone program memory id s end)
+                → Stops id (suc n) bound rest
+            nothing_left done = tt
+            nothing_left (next instruction here _ _ _) =
+                absurd (grind_qf (here, none_beyond program.code id grind_qf))
+
+    -- Arm's next store comes to memory.
+    store_comes :
+        (n : ℕ) → suc n ≤ memory.length → Together n (λ _. true) → Together (suc n) λ _. false
+    unfolding last_at writes
+    store_comes n in_time all = go (it.s.made (suc n)) refl
+      where
+        mine : ThreadId
+        mine = (memory.message (suc n)).by
+
+        it : Stands mine (last mine) n all.now true
+        it = all.stands mine
+
+        comes : (next_now : Buffered)
+            → Reaches program next_now
+            → ((address : ℕ) → next_now.ram address ≡ seen memory (suc n) address)
+            → Stands mine (last mine) (suc n) next_now false
+            → ((id : ThreadId)
+                → eqb id mine ≡ false
+                → (next_now.threads id ≡ all.now.threads id)
+                  × (next_now.buffers id ≡ all.now.buffers id)
+                  × Moves program id all.now next_now
+                  × ((watched : ℕ) (old unlanded : List Store)
+                      → Fork program id watched all.now old unlanded
+                      → (memory.message (suc n)).at ≡ watched
+                      → eqb (seen memory n watched) (memory.message (suc n)).value ≡ false
+                      → ⊥))
+            → Together (suc n) λ _. false
+        comes next_now reached ram own others = record {
+          now = next_now;
+          reached = reached;
+          ram = ram;
+          stands = λ id. stands id (eqb id mine) refl;
+        }
+          where
+            stands : (id : ThreadId) (own : Bool)
+                → eqb id mine ≡ own
+                → Stands id (last id) (suc n) next_now false
+            stands id true own_id =
+                subst (λ who. Stands who (last who) (suc n) next_now false) (sym grind_qf) own
+            stands id false other =
+                let it = all.stands id in
+                let (threads, buffers, moves, ends) = others id other in
+                let still =
+                  passes program memory id it.follows threads buffers moves in_time grind_qf ends in
+                record {
+                  s = it.s;
+                  follows = still.0;
+                  rest = it.rest;
+                  status =
+                      inr (subst (λ bound. Stops id (suc n) bound it.rest) (sym still.1) it.status);
+                }
+
+        by_landing : it.s.made (suc n) ≡ true → Together (suc n) λ _. false
+        by_landing made =
+            let landing =
+              lands_own program memory mine race_free it.follows in_time
+                (it.follows.waiting.covers (suc n) omega made) in
+            comes
+              (written
+                (record all.now {
+                  buffers = set all.now.buffers mine (landing.older ++ landing.newer);
+                })
+                mine landing.store)
+              (goes_on all.reached (
+                lands mine landing.older landing.store landing.newer landing.in_buffer landing.may))
+              (λ address. grind_qf (landing.same_at, landing.same_value, all.ram address))
+              (record {
+                s = it.s;
+                follows = landing.still;
+                rest = it.rest;
+                status = inr (
+                    subst (λ bound. Stops mine (suc n) bound it.rest) (sym landing.same_bound)
+                      it.status);
+              })
+              λ id other. (refl, grind_qf,
+                λ watched old unlanded fork.
+                  other_lands program id race_free fork mine landing.older landing.store
+                    landing.newer grind_qf landing.in_buffer landing.may,
+                λ watched old unlanded fork there changes.
+                  ends_by_landing program id race_free fork mine landing.older landing.store
+                    landing.newer grind_qf landing.in_buffer landing.may (landing.same_at ∙ there)
+                    (grind_qf (all.ram watched, landing.same_value)))
+
+        by_exchange :
+            Exchanged program memory mine n all.now (last mine) → Together (suc n) λ _. false
+        by_exchange exchange =
+            let instruction = casal exchange.old exchange.new exchange.at in
+            comes (executed all.now mine instruction)
+              (goes_on all.reached (executes mine exchange.here exchange.may))
+              (λ address.
+                ram_after all.now mine instruction address
+                ∙ grind_qf (exchange.finds, exchange.same_at, exchange.same_value, all.ram address))
+              (record {
+                s = exchange.middle;
+                follows = exchange.still;
+                rest = exchange.rest;
+                status = inl exchange.is_ready;
+              })
+              λ id other. (other_threads all.now mine instruction id other,
+                other_buffers all.now mine instruction id other,
+                λ watched old unlanded fork.
+                  other_executes program id race_free fork mine instruction grind_qf exchange.here
+                    exchange.may,
+                λ watched old unlanded fork there changes.
+                  ends_by_exchange program id race_free fork mine exchange.old exchange.new
+                    exchange.at grind_qf exchange.here exchange.may exchange.finds
+                    (exchange.same_at ∙ there)
+                    (grind_qf (all.ram watched, exchange.same_value, changes)))
+
+        go : (made : Bool) → it.s.made (suc n) ≡ made → Together (suc n) λ _. false
+        go true made = by_landing made
+        go false not_made = by_exchange (
+            will_exchange mine it.follows all.ram it.rest it.status refl not_made
+              (kept mine (suc n) omega in_time refl))
+
+    pub until : (n : ℕ) → n ≤ memory.length → Together 0 (λ _. false) → Together n λ _. false
+    until zero _ first = first
+    until (suc n) in_time first = store_comes n in_time (all_go n (until n omega first))
