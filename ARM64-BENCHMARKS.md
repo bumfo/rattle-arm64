@@ -17,17 +17,33 @@ How fast programs run on a Mac when this fork's compiler builds them, compared w
 
 Latest version: **baseline** (2026-12-24). The dev and O3 generators don't write code for macOS yet.
 
-| Program | Rattle / LLVM |
+| Program | LLVM | Rattle | Rattle / LLVM |
+|---|---|---|---|
+| zlib `faster`, program file, level 6 | no build yet | 1.29 MB/s | |
+| zlib `faster`, program file, decoding | no build yet | 13.2 MB/s | |
+| Ray tracer `fast`, `stairs` at 160×90, 18 threads | no build yet | 3.05 s | |
+| `exprc` | no build yet | not measured | |
+| `bench_kernel`, large (held out) | 223.75 ms | 7,154.45 ms | 32.0 |
+| Policy gate (held out) | 17.74 ms | 254.99 ms | 14.4 |
+
+## The machine
+
+**Every number in this document is from one computer,** so numbers of different versions can be compared directly. Numbers from any other machine don't go into these tables.
+
+| | |
 |---|---|
-| zlib | no LLVM build yet |
-| Ray tracer | no LLVM build yet |
-| `exprc` | not measured |
-| `bench_kernel`, large (held out) | 32.0 |
-| Policy gate (held out) | 14.4 |
+| Name here | M5 Max 1 |
+| Model | `Mac17,14`, Apple M5 Max, 128 GiB |
+| Cores | 18: 6 that macOS calls "Super" (16 MiB of L2 cache) and 12 that it calls "Performance" (8 MiB) |
+| System | macOS 27.2.1 (26B131), on mains power, low power mode off |
+
+If its system changes, the version table says so, and the latest version and LLVM are measured again before and after the change where that is possible.
 
 ## Versions
 
 A version gets a row here, and a row in each table below, when it is pushed to `dev` and changes the speed of compiled programs. Rows are never changed or removed later, also when a version is slower. If the way of measuring changes, a new table starts and the old one stays.
+
+**The tables have raw numbers:** times and speeds as measured, and never only a ratio. [raw.csv](rattle/bootstrap/darwin/bench/raw.csv) has them with the number of runs, the minimum, the maximum and each run's own time. For the entries of 2026-12-24 with 10 runs, only the median, minimum and maximum were kept. LLVM's builds are timed again with each new version, in turns with ours, so that a change of the machine shows.
 
 | Version | Date | Compiler's commit | Level | What is new |
 |---|---|---|---|---|
@@ -76,7 +92,7 @@ Milliseconds for the whole process, so **lower is better**. One thread. Medians 
 
 ## How it is measured
 
-- **Machine:** Apple M5 Max (18 cores, 128 GiB), macOS 27.2.1.
+- **Machine:** [the one above](#the-machine), with no other heavy work running.
 - **LLVM:** `rustc -C opt-level=3 -C target-cpu=native -C codegen-units=1 -C lto=fat -C panic=abort`.
 - **Same source on both sides,** with the same input and number of threads, and equal output. If the outputs may differ, the table says why.
 - **Improvements have to be general.** None may recognize a benchmark or be fitted to the source of one program.
