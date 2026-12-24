@@ -11,12 +11,13 @@ from Rattle.assembler.specs.Assembler use
 from Rattle.assembler.specs.Follows use
     AllPass, Allows, Quietly, arrives, core_of, steps as steps_quietly
 from Rattle.assembler.specs.Instructions use
-    Call, Condition, Instruction, Jump, JumpIf, LoadAddress, R10, R11, R12, R13, R14, R15, R8, R9,
-    Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, RelativeOp, Rsi, Rsp, Xmm
+    Call, CallIndirect, Condition, Instruction, Jump, JumpIf, LoadAddress, R10, R11, R12, R13, R14,
+    R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, RelativeOp, Rsi, Rsp, Xmm
 from Rattle.assembler.specs.Loaded use IsUserAddress, Linked, displace, rotate_right
 from Rattle.assembler.specs.Machine use
-    CanExecute, Core, Flags, MayGive, access_of, destination, execute, is_known, push,
-    register_number, set_register, test
+    CanExecute, Core, Flags, MayGive, access_of, call_access, destination, execute, is_known,
+    leave_return, register_number, set_register, test
+from Rattle.assembler.specs.Processor use pushes_return
 pub from Rattle.assembler.specs.Running use
     Abi, AfterReserves, AreWords, From, Goal, IsValidWorld, Runner, World, already, may_read,
     past_choice, past_frame, past_table, processor_of, rights_of, state_of, the_processor
@@ -26,11 +27,11 @@ from RattleFunction.Frames use frames_after
 from RattleFunction.Operations use
     HasFaulted, IsLocal, IsOverflowing, IsPanicking, at_builtin, is_writable, perform_local,
     resumed, touched_after
-from RattleFunction.Processor use overflow, panic, program_in
+from RattleFunction.Processor use overflow, panic, plain, program_in, writes
 from RattleFunction.Simulation use
     Reaches, State, aborts, assumes, by_instruction, by_memory, by_step, faults, panics
 from RattleInstances.Thread use ThreadStep, chooses, reserves
-from RattleLanguage.Bytes use range
+from RattleLanguage.Bytes use Range, range
 from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
 from RattleLanguage.Syntax use AbortKind, stack_overflow, table_overflow, user_abort
 from RattleMachine.Machine use runs_out
@@ -41,10 +42,10 @@ from RattleMemory.Result use done, impossible
 from RattleTrees.Node use ω
 from native.Bool use eqb
 from native.List use get_or
-from std.Bool use cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, ◌⊎◌
-from std.Option use some
+from std.Option use none, some
 from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 mod _ {linked : Linked} {runner : Runner linked} where
@@ -87,6 +88,7 @@ mod _ {linked : Linked} {runner : Runner linked} where
           register = refl;
           xmm = refl;
           wide = refl;
+          link = refl;
           flags = runner.follows.has_unknown_flags _;
         })
         counts
@@ -143,6 +145,7 @@ mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World
       register = shows.register;
       xmm = shows.xmm;
       wide = shows.wide;
+      link = shows.link;
       flags = runner.follows.has_unknown_flags registers;
     });
   }
@@ -419,10 +422,23 @@ pub starts_low : {r : Register} {target : ℕ} {at : Placement} {from to : ℕ}
     → IsUserAddress from
 starts_low far = omega only far.code.first.has_text.in_user_space
 
-pub pushes_first : (back word : ℕ) (s : Core)
-    → push back (set_register Rax word s) ≡ set_register Rax word (push back s)
-pushes_first back word s =
-    ap (λ all. record (push back s) { register = all }) (fun_ext λ other. grind_qf)
+pub leaves_first : (back word : ℕ) (s : Core)
+    → leave_return back (set_register Rax word s) ≡ set_register Rax word (leave_return back s)
+leaves_first back word s =
+    ap (λ all. record (leave_return back s) { register = all }) (fun_ext λ other. grind_qf)
+
+allows_if : (may_read may_write : (address : ℕ) → Bool) (part : Range) (is_made : Bool)
+    → AllPass may_write part
+    → Allows (plain may_read may_write) (cond is_made (some (writes part)) none)
+allows_if _ _ _ true is_allowed = is_allowed
+allows_if _ _ _ false _ = tt
+
+-- Whoever may push the return address may call.
+pub allows_call : (may_read may_write : (address : ℕ) → Bool) (s : Core)
+    → AllPass may_write (range (s.register Rsp - 8) 8)
+    → Allows (plain may_read may_write) (call_access s)
+allows_call may_read may_write s =
+    allows_if may_read may_write (range (s.register Rsp - 8) 8) pushes_return
 
 pub call_ends_low : {target : ℕ} {at : Placement} {from to : ℕ}
     → RefersToAddress Call target at from to
@@ -486,22 +502,36 @@ mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : Worl
           (λ holds. run_jump_far far.goes_on is_low (forget_instruction (taken holds target)))
           not_taken
 
+    pub run_call_register : {r : Register}
+        → Is (CallIndirect r) at from to
+        → IsUserAddress (s.register r)
+        → 8 ≤ s.register Rsp
+        → AllPass (is_writable runner.setting w.memory w.touched) (range (s.register Rsp - 8) 8)
+        → From (after_an_instruction goal) w (s.register r) (leave_return to s)
+        → From goal w from s
+    run_call_register code is_low has_room is_allowed rest =
+        run_counted code (is_low, has_room)
+          (allows_call (may_read w) (is_writable runner.setting w.memory w.touched) s is_allowed)
+          λ _ _. rest
+
     pub run_call :
         RefersToAddress Call target at from to
         → IsUserAddress target
         → 8 ≤ s.register Rsp
         → AllPass (is_writable runner.setting w.memory w.touched) (range (s.register Rsp - 8) 8)
         → ((junk : ℕ)
-            → From (after_an_instruction goal) w target (push to (set_register Rax junk s)))
+            → From (after_an_instruction goal) w target (leave_return to (set_register Rax junk s)))
         → From goal w from s
     run_call (from_near (offset, code, lands)) is_low has_room is_allowed rest =
-        run_counted code (subst⁻¹ IsUserAddress lands is_low, has_room) is_allowed
+        run_counted code (subst⁻¹ IsUserAddress lands is_low, has_room)
+          (allows_call (may_read w) (is_writable runner.setting w.memory w.touched) s is_allowed)
           λ _ _.
-            same_address (sym lands) (same_core (ap (push to) (set_register-own Rax s)) (rest _))
+            same_address (sym lands)
+              (same_core (ap (leave_return to) (set_register-own Rax s)) (rest _))
     run_call (from_far far) is_low has_room is_allowed rest =
         let (_, code, lands) = far.leaves in
         run_counted code (subst⁻¹ IsUserAddress lands (starts_low far.goes_on.first), has_room)
-          is_allowed
+          (allows_call (may_read w) (is_writable runner.setting w.memory w.touched) s is_allowed)
           λ _ _. same_address (sym lands) (
             forget_instruction (
-              run_jump_far far.goes_on is_low (same_core (pushes_first to target s) (rest target))))
+              run_jump_far far.goes_on is_low (same_core (leaves_first to target s) (rest target))))
