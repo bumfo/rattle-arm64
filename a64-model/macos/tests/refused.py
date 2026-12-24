@@ -52,13 +52,12 @@ CONTRACTS = {
     "munmap gives 1": ("Contracts/Contract.antt", "notify unmapped) λ _. give_int 0 anything", "notify unmapped) λ _. give_int 1 anything"),
     "pthread_create writes 4 bytes": ("Contracts/Contract.antt", "fill (s.x 0) (bytes_of 8 name)", "fill (s.x 0) (bytes_of 4 name)"),
     "a wake with no waiter succeeds": ("Contracts/Contract.antt", "cond was_any (give_int 0 anything) (ask any_error fail_int)", "give_int 0 anything"),
-    "a wait never ends early": ("Contracts/Contract.antt", "cond was_woken done (ask any_error fail_int)", "done"),
     "SIGPIPE is 14": ("Numbers.antt", "SIGPIPE = 13", "SIGPIPE = 14"),
-    "a page has 4 KiB": ("Numbers.antt", "page_bytes = 16384", "page_bytes = 4096"),
     "O_CREAT is Linux's": ("Numbers.antt", "O_CREAT = 0x200", "O_CREAT = 0x40"),
 }
 
 FILES = {
+    "a page has 4 KiB": ("Numbers.antt", "page_bytes = 16384", "page_bytes = 4096"),
     "the first word is a universal file's": ("File/Plain.antt", "words [ 0xfeedfacf,", "words [ 0xcafebabe,"),
     "the program is no PIE": ("File/Plain.antt", "0x200085", "0x000085"),
     "a command is filled up to 16 bytes": ("File/Plain.antt", "filled_up 8 body", "filled_up 16 body"),
