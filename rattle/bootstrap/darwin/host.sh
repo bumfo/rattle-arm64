@@ -18,14 +18,20 @@ available_kib() {
     END { print int(pages * page / 1024) }'
 }
 
-# std for macOS, and a copy of each crate that has files in overlay/, with those put over its own. The files in compiler/
-# that they replace are for the proofs of x86-64's code, and refuse to write AArch64 code or have none.
+# std for macOS, and the crates of overlay/.
 generate_sources_for_mac() {
-  local crate
   library/darwin/make-std.sh
   # No copy may stay of a crate whose overlay is gone. generate_sources writes the rest of the folder again.
   rm -rf build/compiler
+  lay_overlay
+}
+
+# Copies each crate that has files in overlay/, and puts those over its own. The files in compiler/ that they replace
+# are for the proofs of x86-64's code, and refuse to write AArch64 code or have none.
+lay_overlay() {
+  local crate
   for crate in $(cd bootstrap/darwin/overlay && find * -type d -name src -prune -printf '%h\n'); do
+    rm -rf "build/$crate/src"
     mkdir -p "build/$crate"
     # Some files are links into third_party.
     cp -RL "$crate/src" "build/$crate"
@@ -59,6 +65,13 @@ build_antt() {
 compile_with_prover() {
   compile "$@" compiler/cli/rattle
   source_step "$@" compiler/antt shims
+}
+
+# link_native COMPILER FOLDER NAME [LIBRARY]: links a macOS program, with what Cargo built if that is given.
+link_native() {
+  link "$1" "$2" "$3" --target "$TARGET"
+  mv --no-target-directory "$2/$3" "$2/$3.image"
+  bootstrap/darwin/link-image.sh "$2/$3.image" "$2/$3" "${@:4}"
 }
 
 # write_library COMPILER FOLDER: what programs at dev and O3 read of the library, beside the files that `compile` wrote
