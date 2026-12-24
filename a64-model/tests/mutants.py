@@ -65,8 +65,8 @@ MISTAKES = [
     (M, "repeat (8 * bytes) 128", "repeat (8 * bytes) 64"),
     (M, "replace (8 * bytes * index) (8 * bytes) (truncate (8 * bytes) answer) (get_vector s t)",
      "replace (8 * bytes * index) (8 * bytes) (truncate (8 * bytes) answer) 0"),
-    (S, "set size (reg n) value s = record s { x = change s.x n (truncate (bits_of size) value); }",
-     "set size (reg n) value s = record s { x = change s.x n (truncate 64 value); }"),
+    (S, "set size (reg n) value s = record s { x = change s.x n (truncate (bits_of size) value)",
+     "set size (reg n) value s = record s { x = change s.x n (truncate 64 value)"),
     (S, "get_sp s size sp = truncate (bits_of size) s.sp", "get_sp s size sp = 0"),
 ]
 
