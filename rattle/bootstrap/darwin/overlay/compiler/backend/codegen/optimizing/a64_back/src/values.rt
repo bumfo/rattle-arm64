@@ -64,6 +64,8 @@ struct State {
     /// The registers that hold an address in the code, or a constant from there: `Symbol`, `Pool` and `Constant`.
     near: Vec<(u32, Inst)>,
     copies: Vec<Copied>,
+    /// The vector registers of which each byte is 0 or 255.
+    masks: u32,
 }
 
 /// A place in the frame that has the same as another one.
@@ -89,6 +91,7 @@ impl State {
             flags_need: 0,
             near: Vec::new(),
             copies: Vec::new(),
+            masks: 0,
         }
     }
 
@@ -123,6 +126,7 @@ impl State {
         }
         self.near.retain(|&(r, _)| set >> r & 1 == 0);
         self.copies.retain(|it| it.needs & set == 0);
+        self.masks &= !((set >> 32) as u32);
     }
 
     /// Forgets what is in memory.
@@ -327,6 +331,7 @@ impl Pass {
             return;
         }
         let known = state.of[from as usize];
+        let is_mask = from >= 32 && state.masks >> (from - 32) & 1 == 1;
         if r < 32 && known.is_number {
             if let Some(word) = one_move(true, r, known.number) {
                 self.number(state, out, &[Inst::Word { word }], r, known.number);
@@ -343,6 +348,9 @@ impl Pass {
         it.number = known.number;
         if r < 32 {
             state.widths[r as usize] = width;
+        }
+        if is_mask {
+            state.masks |= 1 << (r - 32);
         }
     }
 
@@ -435,7 +443,7 @@ impl Pass {
             Some((d, n)) => Some((d, n)),
             None => match copied(word) {
                 Some((d, n, true)) if d != 31 && n != 31 => Some((d, n)),
-                _ => copied_vector(word).map(|(d, n)| (d + 32, n + 32)),
+                _ => copied_vector(word).or_else(|| spread_sign(state, word)).map(|(d, n)| (d + 32, n + 32)),
             },
         };
         if let Some((d, n)) = copied {
@@ -475,7 +483,11 @@ impl Pass {
             state.copies.push(it);
             return;
         }
+        let has_mask = gives_mask(word, state.masks);
         state.change(effects.writes);
+        if has_mask {
+            state.masks |= 1 << (word & 31);
+        }
         if effects.writes_flags {
             state.flags = NOTHING;
         }
@@ -557,6 +569,49 @@ fn constant_at(state: &State, word: u32) -> Option<Inst> {
 fn without_operands(word: u32) -> u32 {
     let (n, m) = ((word >> 5) & 31, (word >> 16) & 31);
     if word & 0xFFE0_FC00 == 0x6E20_1C00 && n == m { v::movi_mask(word & 31, 0) } else { word }
+}
+
+/// `cmlt` with 0 on bytes, which spreads their signs, of a register that it leaves as it is.
+fn spread_sign(state: &State, word: u32) -> Option<(u32, u32)> {
+    let n = (word >> 5) & 31;
+    if word & 0xFFFF_FC00 == 0x4E20_A800 && state.masks >> n & 1 == 1 { Some((word & 31, n)) } else { None }
+}
+
+/// Whether each byte of the vector that an instruction gives is 0 or 255.
+fn gives_mask(word: u32, masks: u32) -> bool {
+    let is_mask = |r: u32| masks >> r & 1 == 1;
+    let (n, m) = ((word >> 5) & 31, (word >> 16) & 31);
+    let unsigned = word >> 29 & 1 == 1;
+    // Bit 28 says that there is one lane, with zeros above it.
+    let is_whole = word >> 30 & 1 == 1 && word >> 31 == 0;
+    if !is_whole {
+        return false;
+    }
+    if word & 0x0F20_0400 == 0x0E20_0400 {
+        // Two registers.
+        let is_high = word >> 23 & 1 == 1;
+        return match (word >> 11) & 31 {
+            0b00110 | 0b00111 | 0b10001 => true,
+            // fcmeq, fcmge and fcmgt.
+            0b11100 => unsigned || !is_high,
+            // and, bic, orr, orn and eor.
+            0b00011 => (!unsigned || word >> 22 & 3 == 0) && is_mask(n) && is_mask(m),
+            _ => false,
+        };
+    }
+    if word & 0x0F3E_0C00 == 0x0E20_0800 {
+        // Comparisons with 0, and mvn.
+        return match (word >> 12) & 31 {
+            0b01000 | 0b01001 => true,
+            0b01010 => !unsigned,
+            0b01100 | 0b01101 => word >> 23 & 1 == 1,
+            0b01110 => !unsigned && word >> 23 & 1 == 1,
+            0b00101 => unsigned && word >> 22 & 3 == 0 && is_mask(n),
+            _ => false,
+        };
+    }
+    // movi with a bit for each byte.
+    word & 0xFFF8_FC00 == 0x6F00_E400
 }
 
 fn older_end(state: &State, end: End) -> End {

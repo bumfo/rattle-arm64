@@ -5,6 +5,9 @@
 //! use: constants, addresses, sums of what stays, and loads from cells that the loop doesn't store to.
 //!
 //! Such an instruction becomes a copy from the new register. `values` then lets others read the new register itself.
+//!
+//! A call loses every register that this may use. If a round can do without all calls of its loop, the new registers are
+//! made again after each call.
 
 #![dialect(Rust)]
 
@@ -14,7 +17,7 @@ use crate::merge;
 use crate::shape::{Memory, SP_BIT, Set, shape};
 use crate::spots::{Spot, may_meet, spot_of};
 use crate::values::{self, after, constant_run};
-use crate::view::{At, LSL, UXTX, View, copy, view};
+use crate::view::{At, LSL, UXTX, View, copy, holds, view};
 use a64_lower::encode::vectors as v;
 
 /// Registers that have a fixed use, even in a function that never returns: x18, the thread pointer, the stack's limit, the
@@ -194,6 +197,40 @@ struct Round {
     stores: Vec<Spot>,
     /// Whether it may store anywhere.
     has_calls: bool,
+    /// Whether new registers are to be made again after each call.
+    repeats: bool,
+}
+
+/// Whether a round can go around all calls, none of which is in a loop inside.
+fn can_avoid_calls(code: &Code, it: &Loop) -> bool {
+    let depth = code.blocks[it.header as usize].depth / 2;
+    let mut open = vec![false; code.blocks.len()];
+    let mut has_calls = false;
+    for &b in &it.blocks {
+        let block = &code.blocks[b as usize];
+        let calls = block.insts.iter().any(|inst| matches!(inst, Inst::Call { .. }));
+        if calls && block.depth / 2 > depth {
+            return false;
+        }
+        has_calls = has_calls || calls;
+        open[b as usize] = !calls;
+    }
+    if !has_calls || !open[it.header as usize] {
+        return false;
+    }
+    let mut waiting = vec![it.header];
+    while let Some(b) = waiting.pop() {
+        for to in after(code, b as usize) {
+            if to == it.header {
+                return true;
+            }
+            if open[to as usize] {
+                open[to as usize] = false;
+                waiting.push(to);
+            }
+        }
+    }
+    false
 }
 
 /// `used` has the registers that each block uses or passes on.
@@ -203,12 +240,14 @@ fn round(code: &Code, it: &Loop, used: &[Set]) -> Round {
         writes: 0,
         stores: Vec::new(),
         has_calls: false,
+        repeats: can_avoid_calls(code, it),
     };
     for &b in &it.blocks {
         found.used |= used[b as usize];
         for &inst in &code.blocks[b as usize].insts {
             let effects = code.effects(inst);
-            found.used |= effects.reads | effects.writes;
+            let is_repeated = found.repeats && matches!(inst, Inst::Call { .. });
+            found.used |= effects.reads | if is_repeated { 0 } else { effects.writes };
             found.writes |= effects.writes;
             match (effects.memory, inst) {
                 (Memory::Store, Inst::Word { word }) => found.stores.push(spot_of(word)),
@@ -293,7 +332,8 @@ fn rest_of(insts: &[Inst], k: usize, count: usize) -> [u32; 3] {
     more
 }
 
-/// An access of `[base + index << count]` where `base` is the sum of two registers that stay. The index is what changes.
+/// An access of `[base + index << count]` where `base` is the sum of a register that stays and another one, or a number. The
+/// index is what changes.
 struct Split {
     /// The sum of the two, with 0 as its destination.
     sum: u32,
@@ -303,16 +343,44 @@ struct Split {
 
 /// Takes apart the address of an access whose base stays, and whose index is a sum with another register that does.
 /// `made` has what made each general register in this block, as long as it holds.
-fn split(round: &Round, made: &[u32; 32], word: u32) -> Option<Split> {
+fn split(round: &Round, made: &[Made; 32], word: u32) -> Option<Split> {
+    split_index(round, made, word).or_else(|| split_offset(round, made, word))
+}
+
+fn split_offset(round: &Round, made: &[Made; 32], word: u32) -> Option<Split> {
+    let View::Access { kind, log, loads, is_vector, t, n, at: At::Offset { offset } } = view(word)? else {
+        return None;
+    };
+    if n == 31 || offset == 0 || !holds(offset.unsigned_abs()) || !made[n as usize].is_read_once {
+        return None;
+    }
+    let View::AddShifted { wide: true, sub: false, sets: false, n: base, m, shift: LSL, count, .. } =
+        view(made[n as usize].word)?
+    else {
+        return None;
+    };
+    if base == 31 || m == 31 || round.writes >> base & 1 == 1 || (count != 0 && count != log) {
+        return None;
+    }
+    let number = offset.unsigned_abs() as u32;
+    let sum = View::AddNumber { wide: true, sub: offset < 0, sets: false, d: 0, n: base, number };
+    let at = At::Index { m, extend: UXTX, count };
+    Some(Split {
+        sum: sum.word(),
+        access: View::Access { kind, log, loads, is_vector, t, n: 0, at }.word(),
+    })
+}
+
+fn split_index(round: &Round, made: &[Made; 32], word: u32) -> Option<Split> {
     let View::Access { kind, log, loads, is_vector, t, n, at: At::Index { m, extend: UXTX, count: 0 } } = view(word)? else {
         return None;
     };
     let remains = |r: u32| r != 31 && round.writes >> r & 1 == 0;
-    if n == 31 || m == 31 || !remains(n) || made[m as usize] == 0 {
+    if n == 31 || m == 31 || !remains(n) || made[m as usize].word == 0 {
         return None;
     }
     let View::AddShifted { wide: true, sub: false, sets: false, n: one, m: other, shift: LSL, count, .. } =
-        view(made[m as usize])?
+        view(made[m as usize].word)?
     else {
         return None;
     };
@@ -336,23 +404,51 @@ fn split(round: &Round, made: &[u32; 32], word: u32) -> Option<Split> {
     })
 }
 
-/// Goes on in `made` past an instruction.
-fn follow(made: &mut [u32; 32], code: &Code, inst: Inst) {
+/// The sum that made a register, or 0.
+#[derive(Clone, Copy)]
+struct Made {
+    word: u32,
+    is_read_once: bool,
+}
+
+const UNMADE: Made = Made {
+    word: 0,
+    is_read_once: false,
+};
+
+/// Whether one instruction reads the register that the one at `k` sets, before another one sets it.
+fn is_read_once(code: &Code, insts: &[Inst], k: usize, r: u32) -> bool {
+    let mut count = 0;
+    for &inst in &insts[k + 1..] {
+        let effects = code.effects(inst);
+        if effects.reads >> r & 1 == 1 {
+            count += 1;
+        }
+        if effects.sets >> r & 1 == 1 {
+            return count == 1;
+        }
+    }
+    false
+}
+
+/// Goes on in `made` past the instruction at `k`.
+fn follow(made: &mut [Made; 32], code: &Code, insts: &[Inst], k: usize) {
+    let inst = insts[k];
     let effects = code.effects(inst);
     for r in 0..31 {
-        let is_lost = match made[r] {
+        let is_lost = match made[r].word {
             0 => false,
             word => (shape(word).unwrap().read(word) | 1 << r) & effects.writes != 0,
         };
         if is_lost {
-            made[r] = 0;
+            made[r] = UNMADE;
         }
     }
     if let Inst::Word { word } = inst {
         let d = word & 31;
         let is_sum = matches!(view(word), Some(View::AddShifted { sets: false, .. }));
         if is_sum && d != 31 && effects.reads >> d & 1 == 0 {
-            made[d as usize] = word;
+            made[d as usize] = Made { word, is_read_once: is_read_once(code, insts, k, d) };
         }
     }
 }
@@ -371,7 +467,7 @@ fn candidates(code: &Code, it: &Loop, round: &Round) -> Vec<Kept> {
             continue;
         }
         let insts = &code.blocks[b].insts;
-        let mut made = [0; 32];
+        let mut made = [UNMADE; 32];
         let mut k = 0;
         while k < insts.len() {
             if let Some((count, d, _)) = constant_run(insts, k) {
@@ -379,7 +475,7 @@ fn candidates(code: &Code, it: &Loop, round: &Round) -> Vec<Kept> {
                     let more = rest_of(insts, k, count);
                     note(&mut kept, insts[k], more, count, false, count as u32);
                     for j in k..k + count {
-                        follow(&mut made, code, insts[j]);
+                        follow(&mut made, code, &insts, j);
                     }
                     k += count;
                     continue;
@@ -392,7 +488,7 @@ fn candidates(code: &Code, it: &Loop, round: &Round) -> Vec<Kept> {
             if let Some(parts) = inst.word().and_then(|word| split(round, &made, word)) {
                 note(&mut kept, Inst::Word { word: parts.sum }, [0; 3], 1, false, 1);
             }
-            follow(&mut made, code, inst);
+            follow(&mut made, code, &insts, k);
             k += 1;
         }
     }
@@ -427,7 +523,7 @@ fn replace(code: &mut Code, it: &Loop, round: &Round, kept: &[Kept]) {
         let b = b as usize;
         let insts = std::mem::take(&mut code.blocks[b].insts);
         let mut out = Vec::new();
-        let mut made = [0; 32];
+        let mut made = [UNMADE; 32];
         let mut k = 0;
         while k < insts.len() {
             if let Some((count, d, _)) = constant_run(&insts, k) {
@@ -437,7 +533,7 @@ fn replace(code: &mut Code, it: &Loop, round: &Round, kept: &[Kept]) {
                         None => out.extend_from_slice(&insts[k..k + count]),
                     }
                     for j in k..k + count {
-                        follow(&mut made, code, insts[j]);
+                        follow(&mut made, code, &insts, j);
                     }
                     k += count;
                     continue;
@@ -457,7 +553,7 @@ fn replace(code: &mut Code, it: &Loop, round: &Round, kept: &[Kept]) {
                 }
             }
             out.push(own);
-            follow(&mut made, code, inst);
+            follow(&mut made, code, &insts, k);
             k += 1;
         }
         code.blocks[b].insts = out;
@@ -516,8 +612,21 @@ fn make_entrances(code: &mut Code) {
     }
 }
 
-/// Moves what it can out of each loop. It says whether anything moved.
-fn hoist_once(code: &mut Code) -> bool {
+/// Makes the new registers again after each call.
+fn repeat(insts: &mut Vec<Inst>, makes: &[Inst]) {
+    let mut out = Vec::new();
+    for &inst in insts.iter() {
+        out.push(inst);
+        if let Inst::Call { .. } = inst {
+            out.extend_from_slice(makes);
+        }
+    }
+    *insts = out;
+}
+
+/// Moves what it can out of each loop. It says whether anything moved. `finished` has the headers of loops that make their new
+/// registers again after calls. What does that would look like more to move.
+fn hoist_once(code: &mut Code, finished: &mut Vec<u32>) -> bool {
     let before = before(code);
     let found = loops(code, &before);
     let lives = lives(code);
@@ -528,7 +637,7 @@ fn hoist_once(code: &mut Code) -> bool {
     let mut has_moved = false;
     for it in &found {
         let outside = outside(it, &before);
-        if !has_entrance(code, &outside) {
+        if !has_entrance(code, &outside) || finished.contains(&it.header) {
             continue;
         }
         let round = round(code, it, &used);
@@ -553,15 +662,22 @@ fn hoist_once(code: &mut Code) -> bool {
         }
         let b = outside[0] as usize;
         used[b] |= new;
+        let mut makes = Vec::new();
         for own in &kept {
             if own.r == NOWHERE {
                 continue;
             }
             let n = own.r % 32;
-            let insts = &mut code.blocks[b].insts;
-            insts.push(with_register(own.first, n));
+            makes.push(with_register(own.first, n));
             for &word in &own.more[..own.count - 1] {
-                insts.push(Inst::Word { word: word | n });
+                makes.push(Inst::Word { word: word | n });
+            }
+        }
+        code.blocks[b].insts.extend_from_slice(&makes);
+        if round.repeats {
+            finished.push(it.header);
+            for &b in &it.blocks {
+                repeat(&mut code.blocks[b as usize].insts, &makes);
             }
         }
     }
@@ -578,8 +694,9 @@ pub fn hoist(code: &mut Code) {
         return;
     }
     make_entrances(code);
+    let mut finished = Vec::new();
     for _ in 0..ROUNDS {
-        if !hoist_once(code) {
+        if !hoist_once(code, &mut finished) {
             return;
         }
         values::forward(code);
