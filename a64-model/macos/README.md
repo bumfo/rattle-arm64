@@ -55,6 +55,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them |
 | `Running` | In the model that file can end with status 42 |
 | `Always` | It always does: on every run, from every `Loaded` state, unless it is killed |
+| `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
 | `Refused` | 22 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
 | `Answers` | Examples of answers that `allows` accepts and refuses |
 

@@ -58,7 +58,7 @@ Not here yet: the counterparts of upstream's `Claim.antt` (what `main`'s contrac
 | No other code acts on the process's memory | No constructor of `RawStep` does so but `memory`, which is the model of memory's own. Of libSystem's own threads nothing else is said |
 | The program doesn't open its own memory, or special files | Nothing. An answer never changes other memory than the call's buffers, so the model is wrong for a program that does |
 | Descriptors 0 to 2 are open | `IsLaunch.has_standard_files` |
-| No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that can't fail would be one. These are `getpid`, `getuid`, `sigaction` and a wake with a sleeper |
+| No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that has none in the model would be one: `sigaction` for SIGPIPE, a wake with a sleeper, and the address of `errno` |
 | Signals | `kill` of `RawStep` with `Environment.is_deadly`, `Loaded.signals` and `ends_by_default` in `M/Numbers`. SIGPIPE is one of them until `sigaction` ignores it. The signals of faults, such as SIGSEGV, aren't: nobody may send one. That none comes with a handler or stops the process for good is said nowhere |
 | New memory is used after the call returned | Not assumed: `RunsAs.waits_for_return` demands it |
 | The first stack | `HasFirstThread.has_stack`: 256 KiB below the first `sp` |
@@ -96,4 +96,4 @@ ANTT=.../antt python3 check.py
 ANTT=.../antt python3 check.py --calls CALLS
 ```
 
-The first checks the definitions and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three have a list of more than 1,024 buffers, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`.
+The first checks the definitions and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`.
