@@ -8,7 +8,10 @@
 # The files in assembler take the place of those with the same path in compiler/backend/x86/assembler. All other
 # files are the ones that x86-64's proof uses. They know few instructions, so this proves nothing about the code that
 # the compiler writes for a Mac. The page size is still x86-64's: with `lp64 16384` in
-# compiler/backend/refinement/behavior/src/TheTarget.antt, this check passes too.
+# compiler/backend/refinement/behavior/src/TheTarget.antt, this check passes too. It
+# says nothing about threads: the model has no order between their accesses.
+#
+# JOBS is how many threads antt uses, 6 unless it is set.
 
 set -euo pipefail
 shopt -s inherit_errexit
@@ -34,4 +37,4 @@ for file in $specs/Lemmas/*.antt; do
   grep -q "^pub mod ${name%.antt}$" $specs/Lemmas.antt || rm "$file"
 done
 
-exec "$antt" check bootstrap/proof-a64
+exec "$antt" check -j "${JOBS:-6}" bootstrap/proof-a64
