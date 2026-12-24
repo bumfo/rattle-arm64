@@ -6,8 +6,9 @@
 # the examples in src. It needs build/mounts, which bootstrap/mounts/generate.sh writes.
 #
 # The files in assembler take the place of those with the same path in compiler/backend/x86/assembler. All other
-# files are the ones that x86-64's proof uses. They know few instructions, so this proves nothing about the code that
-# the compiler writes for a Mac. The page size is still x86-64's: with `lp64 16384` in
+# files are the ones that x86-64's proof uses. The words that they give for an instruction are those of
+# specs/A64/Sequences.antt. The compiler doesn't write these words yet, so this proves nothing about the code that it
+# writes for a Mac. The page size is still x86-64's: with `lp64 16384` in
 # compiler/backend/refinement/behavior/src/TheTarget.antt, this check passes too. It
 # says nothing about threads: the model has no order between their accesses.
 #
