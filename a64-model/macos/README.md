@@ -71,7 +71,7 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 |---|---|---|
 | `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
 | `tiny.py FILE` | writes the file of `Proofs/Tiny` without AnTT and runs it | Ends with 42 |
-| `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42. 3 with one changed byte are killed. That the first `sp` lies below 2^47 was looked at on the M1 Max only |
+| `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42. 3 with one changed byte are killed. All on both chips |
 | `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 99 mistakes are found, 50 of them by a proof that fails |
 
 What the tests don't show: a wait that ended early without a reason, which the contract allows; a `munmap`, `mprotect` or `pthread_create` that fails for lack of memory, because no test uses up a limit; a signal that arrives in a call; and any other build.
