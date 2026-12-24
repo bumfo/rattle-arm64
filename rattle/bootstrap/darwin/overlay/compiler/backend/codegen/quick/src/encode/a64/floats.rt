@@ -1,0 +1,149 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The functions of ../floats.rt.
+
+use super::{address, general, vector};
+use crate::encode::{DIRECT, Encoder, Rm};
+use a64_lower::addresses::access;
+use a64_lower::encode::floats as f;
+use a64_lower::encode::memory as m;
+use a64_lower::encode::vectors as v;
+use a64_lower::encode::words as w;
+use a64_lower::registers::{VALUE, VECTOR};
+use a64_lower::{Sink, floats};
+use flat_ir::{DOWN, TO_EVEN, UP};
+
+#[inline(always)]
+fn loading(width: u8) -> m::Access {
+    if width == 8 { m::LDR_D } else { m::LDR_S }
+}
+
+/// The register itself, or `VECTOR` with the float from memory.
+#[inline(always)]
+fn read(out: &mut Encoder, width: u8, from: Rm) -> u32 {
+    if from.scale == DIRECT {
+        return vector(from.base);
+    }
+    access(out, loading(width), VECTOR, address(from));
+    VECTOR
+}
+
+#[inline(always)]
+pub fn load_float(out: &mut Encoder, width: u8, to: u8, from: Rm) {
+    access(out, loading(width), vector(to), address(from));
+}
+
+#[inline(always)]
+pub fn store_float(out: &mut Encoder, width: u8, to: Rm, from: u8) {
+    let it = if width == 8 { m::STR_D } else { m::STR_S };
+    access(out, it, vector(from), address(to));
+}
+
+#[inline(always)]
+pub fn move_float(out: &mut Encoder, to: u8, from: u8) {
+    out.word(v::mov(vector(to), vector(from)));
+}
+
+#[inline(always)]
+pub fn load_vector(out: &mut Encoder, to: u8, from: Rm) {
+    access(out, m::LDR_Q, vector(to), address(from));
+}
+
+#[inline(always)]
+pub fn store_vector(out: &mut Encoder, to: Rm, from: u8) {
+    access(out, m::STR_Q, vector(from), address(to));
+}
+
+#[inline(always)]
+pub fn to_xmm(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.word(f::fmov_from_word(width == 8, vector(to), general(from)));
+}
+
+#[inline(always)]
+pub fn from_xmm(out: &mut Encoder, width: u8, to: u8, from: u8) {
+    out.word(f::fmov_to_word(width == 8, general(to), vector(from)));
+}
+
+/// `opcode` is x86's.
+fn operate(out: &mut Encoder, opcode: u8, double: bool, d: u32, n: u32, m: u32) {
+    out.word(match opcode {
+        0x51 => f::fsqrt(double, d, m),
+        0x58 => f::fadd(double, d, n, m),
+        0x59 => f::fmul(double, d, n, m),
+        // From this width to the other.
+        0x5A => f::fcvt(!double, d, m),
+        0x5C => f::fsub(double, d, n, m),
+        0x5E => f::fdiv(double, d, n, m),
+        _ => unreachable!(),
+    });
+}
+
+#[inline(always)]
+pub fn on_floats(out: &mut Encoder, opcode: u8, width: u8, to: u8, from: Rm) {
+    let from = read(out, width, from);
+    operate(out, opcode, width == 8, vector(to), vector(to), from);
+}
+
+#[inline(always)]
+pub fn of_floats(out: &mut Encoder, opcode: u8, width: u8, to: u8, left: u8, right: Rm) {
+    let right = read(out, width, right);
+    operate(out, opcode, width == 8, vector(to), vector(left), right);
+}
+
+pub fn round(out: &mut Encoder, way: u8, width: u8, own: u8) {
+    let (double, own) = (width == 8, vector(own));
+    out.word(match way {
+        TO_EVEN => f::frintn(double, own, own),
+        DOWN => f::frintm(double, own, own),
+        UP => f::frintp(double, own, own),
+        _ => f::frintz(double, own, own),
+    });
+}
+
+pub fn add_product(out: &mut Encoder, width: u8, to: u8, left: u8, right: Rm) {
+    let (to, right) = (vector(to), read(out, width, right));
+    out.word(f::fmadd(width == 8, to, vector(left), right, to));
+}
+
+pub fn add_products(out: &mut Encoder, width: u8, to: u8, left: u8, right: Rm) {
+    let right = if right.scale == DIRECT {
+        vector(right.base)
+    } else {
+        access(out, m::LDR_Q, VECTOR, address(right));
+        VECTOR
+    };
+    out.word(v::fmla(width == 8, vector(to), vector(left), right));
+}
+
+/// emit/a64.rt knows the condition, and does it in one instruction if it can.
+pub fn compare_floats(out: &mut Encoder, width: u8, left: u8, right: Rm) {
+    let right = read(out, width, right);
+    out.word(f::fcmp(width == 8, vector(left), right));
+    out.word(w::AXFLAG);
+}
+
+/// `to_float` writes the whole register, so it needn't be cleared before.
+#[inline(always)]
+pub fn clear_float(_out: &mut Encoder, _to: u8) {}
+
+pub fn to_float(out: &mut Encoder, width: u8, to: u8, from: Rm) {
+    let (double, to) = (width == 8, vector(to));
+    if from.scale == DIRECT {
+        return out.word(f::scvtf(double, true, to, general(from.base)));
+    }
+    let from = address(from);
+    if double {
+        access(out, m::LDR_D, VECTOR, from);
+        out.word(f::scvtf_in_place(true, to, VECTOR));
+    } else {
+        access(out, m::LDR_X, VALUE, from);
+        out.word(f::scvtf(false, true, to, VALUE));
+    }
+}
+
+/// The smallest integer for a NaN and for what doesn't fit, as scalars/clamping.rt expects.
+pub fn to_integer(out: &mut Encoder, width: u8, to: u8, from: Rm) {
+    let from = read(out, width, from);
+    floats::to_int(out, width == 8, true, general(to), from);
+}
