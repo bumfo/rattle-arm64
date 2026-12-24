@@ -1,0 +1,358 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `execute` asks of a step, as propositions.
+
+from ByteOrder.Language use
+    Instruction, LoadKind, Operand, StoreKind, ThreadId, Write, acquires, all_of, compute, covers,
+    fence, full, in_part, is_acquire, is_release, is_whole, jump, load, loads, number, parts, store,
+    stores, update, value_of
+from ByteOrder.Promising use
+    Memory, Views, after_read, after_write, all_in, before_load, before_store, execute, found,
+    goes_on, goes_to, is_quiet, make_all, may_read, may_write, moment, puts, read_view, taken,
+    view_of
+from ByteOrder.Proofs.Bytes use all_in_each
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Each byte is read as of a time.
+pub record CanRead (memory : Memory) (s : Views) (before bytes at : ℕ) (time : ℕ → ℕ) : Type 0 where
+  pub after_needs : (address : ℕ) → in_part at bytes address ≡ true → before ≤ time address
+  pub is_past : (address : ℕ) → in_part at bytes address ≡ true → time address ≤ memory.length
+  pub after_own :
+      (address : ℕ) → in_part at bytes address ≡ true → s.coherent address ≤ moment s time address
+
+pub record CanWrite (memory : Memory) (id : ThreadId) (s : Views) (before : ℕ) (write : Write)
+    (time : ℕ) : Type 0 where
+  pub is_past : time ≤ memory.length
+  pub is_mine : (memory.message time).by ≡ id
+  pub is_same : (memory.message time).write ≡ write
+  pub is_new : s.made time ≡ false
+  pub after_needs : before < time
+  pub after_own : (address : ℕ) → covers write address ≡ true → s.coherent address < time
+
+pub data Makes (memory : Memory) (id : ThreadId) (is_release : Bool) (before needs : ℕ)
+    : List Write → Views → Views → Type 0 where
+  no_more : {s : Views} → Makes memory id is_release before needs [] s s
+  one_more : {write : Write} {rest : List Write} {s last : Views} (time : ℕ)
+      → CanWrite memory id s before write time
+      → Makes memory id is_release before needs rest
+          (after_write memory id s is_release write needs time)
+          last
+      → Makes memory id is_release before needs (write ∷ rest) s last
+
+abbrev pub place : Views → Operand → ℕ
+place s at = value_of at s.own.registers
+
+abbrev pub needs : Views → Operand → ℕ
+needs s it = view_of it.uses s.known
+
+abbrev pub write_of : Views → (bytes : ℕ) → Operand → (value : ℕ) → Write
+write_of s bytes at value = record { at = place s at; bytes = bytes; value = value }
+
+-- What a load comes after.
+abbrev pub early : Views → LoadKind → Operand → ℕ
+early s kind at = before_load s kind (needs s at)
+
+mod _ (memory : Memory) (s : Views) (bytes : ℕ) (at : Operand) where
+  abbrev pub Reads : LoadKind → (time : ℕ → ℕ) → Type 0
+  Reads kind time = CanRead memory s (early s kind at) bytes (place s at) time
+
+  abbrev pub loaded : LoadKind → (into : ℕ) (time : ℕ → ℕ) → Views
+  loaded kind into time =
+      after_read memory s (is_acquire kind) into bytes (place s at) (needs s at) (early s kind at)
+        time
+
+  abbrev pub was_there : (time : ℕ → ℕ) → ℕ
+  was_there time = number bytes (place s at) (found memory s time)
+
+  abbrev pub load_view : LoadKind → (time : ℕ → ℕ) → ℕ
+  load_view kind time = read_view memory s (early s kind at) bytes (place s at) time
+
+  -- What the store of an atomic operation comes after.
+  abbrev pub update_needs : (uses : List ℕ) (time : ℕ → ℕ) → ℕ
+  update_needs uses time = max (needs s at) (max (view_of uses s.known) (load_view acquires time))
+
+mod _ (memory : Memory) (id : ThreadId) (s : Views) where
+  pub record CanUpdate (into bytes : ℕ) (at : Operand) (uses : List ℕ) (new : ℕ → List ℕ → Option ℕ)
+      (time : ℕ → ℕ) (value stored_at : ℕ) : Type 0 where
+    pub gives : new (was_there memory s bytes at time) (all_of uses s.own.registers) ≡ some value
+    pub writes :
+        CanWrite memory id
+          (loaded memory s bytes at acquires into time)
+          (before_store
+            (loaded memory s bytes at acquires into time)
+            true
+            (update_needs memory s bytes at uses time))
+          (write_of s bytes at value)
+          stored_at
+    pub alone : (address other : ℕ)
+        → in_part (place s at) bytes address ≡ true
+        → taken memory s time address < other
+        → other < stored_at
+        → covers (memory.message other).write address ≡ true
+        → (memory.message other).by ≡ id
+
+  abbrev pub updated :
+      (into bytes : ℕ) → Operand → (uses : List ℕ) (time : ℕ → ℕ) (value stored_at : ℕ) → Views
+  updated into bytes at uses time value stored_at =
+      let read = loaded memory s bytes at acquires into time in
+      record (after_write memory id read true (write_of s bytes at value)
+        (update_needs memory s bytes at uses time) stored_at) {
+          acquired = max stored_at read.acquired;
+        }
+
+  pub data Executes : Instruction → Views → Type 0 where
+    does_load : {kind : LoadKind} {into bytes : ℕ} {at : Operand} (time : ℕ → ℕ)
+        → Reads memory s bytes at kind time
+        → (is_acquire kind ≡ true → (first second : ℕ) → time first ≡ time second)
+        → Executes (load kind into bytes at) (goes_on (loaded memory s bytes at kind into time))
+    does_store : {kind : StoreKind} {bytes : ℕ} {at value : Operand} {made : Views}
+        → Makes memory id
+            (is_release kind)
+            (before_store s (is_release kind) (max (needs s at) (needs s value)))
+            (max (needs s at) (needs s value))
+            (parts kind (write_of s bytes at (value_of value s.own.registers)))
+            s made
+        → Executes
+            (store kind bytes at value)
+            (goes_on (record made { control = max (needs s at) s.control }))
+    fails :
+        {into bytes : ℕ} {at : Operand} {uses : List ℕ} {new : ℕ → List ℕ → Option ℕ} (time : ℕ → ℕ)
+        → Reads memory s bytes at acquires time
+        → ((first second : ℕ) → time first ≡ time second)
+        → new (was_there memory s bytes at time) (all_of uses s.own.registers) ≡ none
+        → Executes
+            (update into bytes at uses new)
+            (goes_on (loaded memory s bytes at acquires into time))
+    updates :
+        {into bytes : ℕ} {at : Operand} {uses : List ℕ} {new : ℕ → List ℕ → Option ℕ} (time : ℕ → ℕ)
+        (value stored_at : ℕ)
+        → Reads memory s bytes at acquires time
+        → ((first second : ℕ) → time first ≡ time second)
+        → CanUpdate into bytes at uses new time value stored_at
+        → Executes
+            (update into bytes at uses new)
+            (goes_on (updated into bytes at uses time value stored_at))
+    does_full :
+        Executes
+          (fence full)
+          (goes_on (record s { acquired = max s.acquired (max s.read s.written) }))
+    does_loads : Executes (fence loads) (goes_on (record s { acquired = max s.acquired s.read }))
+    does_stores : Executes (fence stores) (goes_on (record s { stored = max s.stored s.written }))
+    computes : {into : ℕ} {it : Operand}
+        → Executes (compute into it) (goes_on (puts s into (place s it) (needs s it)))
+    jumps : {to : Operand}
+        → Executes
+            (jump to)
+            (goes_to (record s { control = max (needs s to) s.control }) (place s to))
+
+can_read : (memory : Memory) (s : Views) (before bytes at : ℕ) (time : ℕ → ℕ)
+    → may_read memory s before bytes at time ≡ true
+    → CanRead memory s before bytes at time
+can_read memory s before bytes at time may =
+    let each = all_in_each bytes at _ may in
+    record {
+      after_needs = λ address inside. grind (each address inside);
+      is_past = λ address inside. grind (each address inside);
+      after_own = λ address inside. grind (each address inside);
+    }
+
+mod _ (memory : Memory) (id : ThreadId) where
+  can_write : (s : Views) (before : ℕ) (write : Write) (time : ℕ)
+      → may_write memory id s before write time ≡ true
+      → CanWrite memory id s before write time
+  unfolding covers
+  can_write s before write time may = record {
+    is_past = grind may;
+    is_mine = grind may;
+    is_same = same (memory.message time).write write (grind may) (grind may) (grind may);
+    is_new = grind_qf may;
+    after_needs = grind may;
+    after_own = λ address inside. grind (
+        all_in_each write.bytes write.at (λ address. ltb (s.coherent address) time) (grind_qf may)
+          address inside);
+  }
+    where
+      same : (first second : Write)
+          → first.at ≡ second.at
+          → first.bytes ≡ second.bytes
+          → first.value ≡ second.value
+          → first ≡ second
+      same first second at bytes value = λ i. record { at = at i; bytes = bytes i; value = value i }
+
+  can_make :
+      (writes : List Write) (is_release : Bool) (before needs : ℕ) (choice : ℕ → ℕ) (s last : Views)
+      → make_all memory id writes is_release before needs choice s ≡ some last
+      → Makes memory id is_release before needs writes s last
+  unfolding make_all
+  can_make [] is_release before needs choice s last makes =
+      subst (Makes memory id is_release before needs [] s) grind_qf no_more
+  can_make (write ∷ rest) is_release before needs choice s last makes =
+      go (may_write memory id s before write (choice 0)) refl (
+        can_make rest is_release before needs (λ n. choice (suc n))
+          (after_write memory id s is_release write needs (choice 0)) last)
+    where
+      go : (may : Bool)
+          → may_write memory id s before write (choice 0) ≡ may
+          → (make_all memory id rest is_release before needs
+                  (λ n. choice (suc n))
+                  (after_write memory id s is_release write needs (choice 0))
+                ≡ some last
+              → Makes memory id is_release before needs rest
+                  (after_write memory id s is_release write needs (choice 0))
+                  last)
+          → Makes memory id is_release before needs (write ∷ rest) s last
+      go true may more =
+          one_more (choice 0) (can_write s before write (choice 0) may) (more grind_qf)
+      go false never _ = absurd grind_qf
+
+  quiet_alone : (address first last : ℕ)
+      → is_quiet memory id address first last ≡ true
+      → (other : ℕ) → first < other
+      → other < last
+      → covers (memory.message other).write address ≡ true
+      → (memory.message other).by ≡ id
+  unfolding is_quiet
+  quiet_alone address first zero _ other after before _ = absurd omega
+  quiet_alone address first (suc last) quiet other after before there =
+      go (eqb other last) refl (quiet_alone address first last grind_qf other after)
+    where
+      go : (is_last : Bool)
+          → eqb other last ≡ is_last
+          → (other < last
+              → covers (memory.message other).write address ≡ true
+              → (memory.message other).by ≡ id)
+          → (memory.message other).by ≡ id
+      go true same _ =
+          let equal : other ≡ last = grind_qf in
+          ap (λ it. (memory.message it).by) equal
+          ∙ by_quiet (ap (λ it. covers (memory.message it).write address) (sym equal) ∙ there)
+              (omega (equal, after))
+        where
+          by_quiet :
+              covers (memory.message last).write address ≡ true
+              → first < last
+              → (memory.message last).by ≡ id
+          by_quiet there after = grind
+      go false differs earlier = earlier grind there
+
+  pub does : (s : Views) (instruction : Instruction) (choice : ℕ → ℕ) (after : Views)
+      → execute memory id s instruction choice ≡ some after
+      → Executes memory id s instruction after
+  does s (load kind into bytes at) choice after step =
+      go (may_read memory s before bytes address time) refl
+    where
+      address : ℕ
+      address = place s at
+
+      before : ℕ
+      before = early s kind at
+
+      time : ℕ → ℕ
+      time place = choice (cond (is_acquire kind || is_whole bytes address) 0 (place - address))
+
+      go : (may : Bool)
+          → may_read memory s before bytes address time ≡ may
+          → Executes memory id s (load kind into bytes at) after
+      go true may = subst (Executes memory id s (load kind into bytes at)) grind_qf (
+          does_load time (can_read memory s before bytes address time may)
+            λ acquires first second. grind_qf)
+      go false never = absurd grind_qf
+  does s (store kind bytes at value) choice after step = go made refl
+    where
+      both : ℕ
+      both = max (needs s at) (needs s value)
+
+      writes : List Write
+      writes = parts kind (write_of s bytes at (value_of value s.own.registers))
+
+      made : Option Views
+      made =
+          make_all memory id writes (is_release kind) (before_store s (is_release kind) both) both
+            choice s
+
+      go : (it : Option Views) → made ≡ it → Executes memory id s (store kind bytes at value) after
+      go (some it) makes = subst (Executes memory id s (store kind bytes at value)) grind_qf (
+          does_store (
+            can_make writes (is_release kind) (before_store s (is_release kind) both) both choice s
+              it makes))
+      go none never = absurd grind_qf
+  does s (update into bytes at uses new) choice after step =
+      go (may_read memory s before bytes address time) refl
+        (new found_there (all_of uses s.own.registers)) refl
+    where
+      address : ℕ
+      address = place s at
+
+      before : ℕ
+      before = early s acquires at
+
+      time : ℕ → ℕ
+      time _ = choice 0
+
+      found_there : ℕ
+      found_there = was_there memory s bytes at time
+
+      read : Views
+      read = loaded memory s bytes at acquires into time
+
+      stored : ℕ
+      stored = update_needs memory s bytes at uses time
+
+      go : (may : Bool)
+          → may_read memory s before bytes address time ≡ may
+          → (value : Option ℕ) → new found_there (all_of uses s.own.registers) ≡ value
+          → Executes memory id s (update into bytes at uses new) after
+      go true may none gives =
+          subst (Executes memory id s (update into bytes at uses new)) grind_qf
+            (fails time (can_read memory s before bytes address time may) (λ _ _. refl) gives)
+      go true may (some value) gives =
+          updating
+            (may_write memory id read (before_store read true stored) (write_of s bytes at value)
+                (choice 1)
+              && all_in bytes address
+                  λ place. is_quiet memory id place (taken memory s time place) (choice 1))
+            refl
+        where
+          updating : (can : Bool)
+              → (may_write memory id read
+                    (before_store read true stored)
+                    (write_of s bytes at value)
+                    (choice 1)
+                  && all_in bytes address
+                      λ place. is_quiet memory id place (taken memory s time place) (choice 1))
+                ≡ can
+              → Executes memory id s (update into bytes at uses new) after
+          updating true can =
+              subst (Executes memory id s (update into bytes at uses new)) grind_qf (
+                updates time value (choice 1) (can_read memory s before bytes address time may)
+                  (λ _ _. refl)
+                  (record {
+                    gives = gives;
+                    writes =
+                        can_write read (before_store read true stored) (write_of s bytes at value)
+                          (choice 1) grind_qf;
+                    alone = λ there other inside.
+                        quiet_alone there (taken memory s time there) (choice 1)
+                          (all_in_each bytes address
+                            (λ place.
+                              is_quiet memory id place (taken memory s time place) (choice 1))
+                            grind_qf there inside)
+                          other;
+                  }))
+          updating false never = absurd grind_qf
+      go false never _ _ = absurd grind_qf
+  does s (fence full) choice after step =
+      subst (Executes memory id s (fence full)) grind_qf does_full
+  does s (fence loads) choice after step =
+      subst (Executes memory id s (fence loads)) grind_qf does_loads
+  does s (fence stores) choice after step =
+      subst (Executes memory id s (fence stores)) grind_qf does_stores
+  does s (compute into it) choice after step =
+      subst (Executes memory id s (compute into it)) grind_qf computes
+  does s (jump to) choice after step = subst (Executes memory id s (jump to)) grind_qf jumps
