@@ -21,7 +21,7 @@ The target is named `aarch64-darwin`, after the existing `x86_64-linux`. Rust ca
 ### Not included
 
 - **Theorems.** There is no formal AArch64 or macOS model, so no arm64 executable gets a theorem. `--unproved` is required, and a proved build for this target is refused.
-- **The dev and O3 code generators** (`codegen/quick`, `codegen/optimizing`). Only the baseline generator is ported, so the compiler is correct but slow. See [Later phases](#later-phases).
+- **The dev and O3 code generators** (`codegen/quick`, `codegen/optimizing`). The bootstrap ported only the baseline generator, whose code is slow. Work on the other two goes on since 2026-12-24: both accept `--target aarch64-darwin` ([D1](#d1-the-minimal-stage-chain)), but decline every function for now.
 - **Vector operations, 16-byte atomics and the other operations that upstream's bootstrap backend already leaves out.** A function that uses one traps when called, as upstream does.
 - Bazel, Linux on arm64, iOS, and the `zlib` and ray-tracer demos.
 
@@ -440,7 +440,7 @@ So such a run is good for finding what the port broke, but it doesn't show that 
 
 ### Upstream's run on x86-64 Linux
 
-Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB of memory and Ubuntu 26.04. Later commits change no source of the compiler.
+Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB of memory and Ubuntu 26.04. From 2026-12-24 on, `dev` has changes to crates of the compiler that this run didn't see: early exits for AArch64 code in the dev and O3 generators. For them, `prove.py --verdicts --caches //compiler/cli/verified` passes on the M5 Max (768 steps), and the x86-64 code that the compiler writes is the same as before (2,310 checksums). The recheck below and upstream's own run haven't been repeated for them.
 
 | Step | Result |
 |---|---|
