@@ -1,0 +1,262 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- Copyright (c) 2021 the authors of ArchSem, see NOTICE
+-- SPDX-License-Identifier: Apache-2.0 AND BSD-2-Clause
+
+-- The order of memory on Arm, after ArchSem's `ArchSemArm/UMPromising.v`: memory is the list of all
+-- stores, a view is a number of stores, and a store may be promised, that is stand in memory, before
+-- its thread comes to it. A thread may read an old store unless one of its views forbids it.
+--
+-- What differs from the source: all accesses have one size, there are no barriers and no exclusives,
+-- and a store is always promised first, if only just before it is made. Steps that lead to a promise
+-- that can never be kept are allowed here, and a run counts only once all promises are kept.
+
+from A64Order.Language use
+    Instruction, Program, Thread, ThreadId, cbnz, casal, compute, instruction_at, ldar, ldr, next_pc,
+    set, stlr, str
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record Message : Type 0 where
+  pub by : ThreadId
+  pub at : ℕ
+  pub value : ℕ
+
+-- The stores have the times 1 to `length`. Time 0 is the start.
+pub record Memory : Type 0 where
+  pub length : ℕ
+  pub message : (time : ℕ) → Message
+  pub start : (address : ℕ) → ℕ
+
+abbrev pub with_message : Memory → Message → Memory
+with_message memory new = record memory {
+  length = suc memory.length;
+  message = set memory.message (suc memory.length) new;
+}
+
+-- The time of the latest store to an address, among those up to a time, and its value.
+abbrev pub latest : Memory → (time address : ℕ) → ℕ
+latest memory zero address = zero
+latest memory (suc time) address =
+    cond (eqb (memory.message (suc time)).at address) (suc time) (latest memory time address)
+
+abbrev pub seen : Memory → (time address : ℕ) → ℕ
+seen memory zero address = memory.start address
+seen memory (suc time) address =
+    cond (eqb (memory.message (suc time)).at address)
+      (memory.message (suc time)).value (seen memory time address)
+
+-- The names in brackets are the source's.
+pub record Views : Type 0 where
+  pub own : Thread
+  pub known : (register : ℕ) → ℕ  -- the view of what each register holds
+  pub coherent : (address : ℕ) → ℕ  -- the latest store there that it has read or made [coh]
+  pub read : ℕ  -- the latest view of a load [vrd]
+  pub written : ℕ  -- and time of a store [vwr]
+  pub control : ℕ  -- of all addresses and branches [vcap]
+  pub acquired : ℕ  -- of loads that acquire [vacq]
+  pub released : ℕ  -- of stores that release [vrel]
+  pub forward_time : (address : ℕ) → ℕ  -- its own last store there [fwdb]
+  pub forward_view : (address : ℕ) → ℕ
+  pub made : (time : ℕ) → Bool  -- which promises it has kept [the rest of its own stores: prom]
+
+abbrev pub goes_to : Views → (pc : ℕ) → Views
+goes_to s pc = record s { own.pc = pc }
+
+abbrev pub puts : Views → (register value view : ℕ) → Views
+puts s register value view = record s {
+  own.registers = set s.own.registers register value;
+  known = set s.known register view;
+}
+
+-- What a load that takes the store at `stamp` knows then. It may take its own store before others
+-- see it, and then it needs only what the store's data and address needed.
+abbrev pub read_view : Views → (address before stamp : ℕ) → ℕ
+read_view s address before stamp =
+    max before (cond (eqb stamp (s.forward_time address)) (s.forward_view address) stamp)
+
+abbrev pub after_read :
+    Views → (is_acquire : Bool) (into address needs before stamp value : ℕ) → Views
+after_read s is_acquire into address needs before stamp value =
+    let view = read_view s address before stamp in
+    record (puts s into value view) {
+      coherent = set s.coherent address (max stamp (s.coherent address));
+      read = max view s.read;
+      control = max needs s.control;
+      acquired = cond is_acquire (max view s.acquired) s.acquired;
+    }
+
+abbrev pub after_write : Views → (is_release : Bool) (address needs time : ℕ) → Views
+after_write s is_release address needs time = record s {
+  coherent = set s.coherent address time;
+  written = max time s.written;
+  released = cond is_release (max time s.released) s.released;
+  forward_time = set s.forward_time address time;
+  forward_view = set s.forward_view address needs;
+  made = set s.made time true;
+}
+
+mod _ (memory : Memory) (id : ThreadId) where
+  -- At some time from which all that must come before is seen, the store at `stamp` is the latest.
+  pub record CanRead (s : Views) (address before stamp value : ℕ) : Type 0 where
+    pub time : ℕ
+    pub is_past : time ≤ memory.length
+    pub after_needs : before ≤ time
+    pub after_own : s.coherent address ≤ time
+    pub takes : stamp ≡ latest memory time address
+    pub finds : value ≡ seen memory time address
+
+  -- The promise at `time` is this store, and all that must come before it does.
+  pub record CanWrite (s : Views) (address value before time : ℕ) : Type 0 where
+    pub is_past : time ≤ memory.length
+    pub is_mine : (memory.message time).by ≡ id
+    pub is_there : (memory.message time).at ≡ address
+    pub is_value : (memory.message time).value ≡ value
+    pub is_new : s.made time ≡ false
+    pub after_needs : before < time
+    pub after_own : s.coherent address < time
+
+  abbrev pub before_load : Views → (is_acquire : Bool) (needs : ℕ) → ℕ
+  before_load s is_acquire needs = max needs (max s.acquired (cond is_acquire s.released 0))
+
+  abbrev pub before_store : Views → (is_release : Bool) (needs : ℕ) → ℕ
+  before_store s is_release needs =
+      max needs (max s.control (max s.acquired (cond is_release (max s.read s.written) 0)))
+
+  abbrev pub needs_of_exchange : Views → (old new at : ℕ) → ℕ
+  needs_of_exchange s old new at = max (s.known old) (max (s.known new) (s.known at))
+
+  abbrev pub read_to_exchange : Views → (old new at stamp value : ℕ) → Views
+  read_to_exchange s old new at stamp value =
+      let needs = needs_of_exchange s old new at in
+      after_read s true old (s.own.registers at) needs (before_load s true needs) stamp value
+
+  abbrev pub before_exchange : Views → (old new at stamp value : ℕ) → ℕ
+  before_exchange s old new at stamp value =
+      let middle = read_to_exchange s old new at stamp value in
+      before_store middle true (middle.known old)
+
+  abbrev pub after_exchange : Views → (old new at stamp value time : ℕ) → Views
+  after_exchange s old new at stamp value time =
+      let middle = read_to_exchange s old new at stamp value in
+      record (after_write middle true (s.own.registers at) (middle.known old) time) {
+        acquired = max time middle.acquired;
+      }
+
+  pub data Executes (s : Views) : Instruction → Views → Type 0 where
+    loads : {into at : ℕ} (stamp value : ℕ)
+        → CanRead s (s.own.registers at) (before_load s false (s.known at)) stamp value
+        → Executes s (ldr into at) (
+            goes_to
+              (after_read s false into (s.own.registers at) (s.known at)
+                (before_load s false (s.known at)) stamp value)
+              (suc s.own.pc))
+    loads_acquire : {into at : ℕ} (stamp value : ℕ)
+        → CanRead s (s.own.registers at) (before_load s true (s.known at)) stamp value
+        → Executes s (ldar into at) (
+            goes_to
+              (after_read s true into (s.own.registers at) (s.known at)
+                (before_load s true (s.known at)) stamp value)
+              (suc s.own.pc))
+    stores : {value at : ℕ} (time : ℕ)
+        → CanWrite s (s.own.registers at) (s.own.registers value)
+            (before_store s false (max (s.known at) (s.known value))) time
+        → Executes s (str value at) (
+            goes_to
+              (record
+                (after_write s false (s.own.registers at) (max (s.known at) (s.known value)) time)
+                { control = max (s.known at) s.control })
+              (suc s.own.pc))
+    stores_release : {value at : ℕ} (time : ℕ)
+        → CanWrite s (s.own.registers at) (s.own.registers value)
+            (before_store s true (max (s.known at) (s.known value))) time
+        → Executes s (stlr value at) (
+            goes_to
+              (record
+                (after_write s true (s.own.registers at) (max (s.known at) (s.known value)) time)
+                { control = max (s.known at) s.control })
+              (suc s.own.pc))
+    -- An exchange that fails is a load that acquires.
+    fails : {old new at : ℕ} (stamp value : ℕ)
+        → CanRead s (s.own.registers at) (before_load s true (needs_of_exchange s old new at))
+            stamp value
+        → value ≢ s.own.registers old
+        → Executes s (casal old new at)
+            (goes_to (read_to_exchange s old new at stamp value) (suc s.own.pc))
+    -- Between its load and its store no other thread stores there, and all that follows comes after.
+    exchanges : {old new at : ℕ} (stamp value time : ℕ)
+        → CanRead s (s.own.registers at) (before_load s true (needs_of_exchange s old new at))
+            stamp value
+        → value ≡ s.own.registers old
+        → CanWrite (read_to_exchange s old new at stamp value) (s.own.registers at)
+            (s.own.registers new) (before_exchange s old new at stamp value) time
+        → ((other : ℕ)
+            → stamp < other
+            → other < time
+            → (memory.message other).at ≡ s.own.registers at
+            → (memory.message other).by ≡ id)
+        → Executes s (casal old new at) (
+            goes_to (after_exchange s old new at stamp value time) (suc s.own.pc))
+    computes : {into first second : ℕ} {f : ℕ → ℕ → ℕ}
+        → Executes s (compute into f first second) (
+            goes_to
+              (puts s into (f (s.own.registers first) (s.own.registers second))
+                (max (s.known first) (s.known second)))
+              (suc s.own.pc))
+    branches : {test target : ℕ}
+        → Executes s (cbnz test target) (
+            goes_to (record s { control = max (s.known test) s.control })
+              (next_pc s.own test target))
+
+pub record Arm : Type 0 where
+  pub memory : Memory
+  pub threads : ThreadId → Views
+
+abbrev pub first_views : Program → ThreadId → Views
+first_views program id = record {
+  own = record { pc = 0; registers = program.registers id };
+  known = λ _. 0;
+  coherent = λ _. 0;
+  read = 0;
+  written = 0;
+  control = 0;
+  acquired = 0;
+  released = 0;
+  forward_time = λ _. 0;
+  forward_view = λ _. 0;
+  made = λ _. false;
+}
+
+abbrev pub arm_start : Program → Arm
+arm_start program = record {
+  memory = record {
+    length = 0;
+    message = λ _. record { by = 0; at = 0; value = 0 };
+    start = program.memory;
+  };
+  threads = first_views program;
+}
+
+mod _ (program : Program) where
+  pub data ArmStep (now : Arm) : Arm → Type 0 where
+    promises : (new : Message) → ArmStep now (record now { memory = with_message now.memory new })
+    executes : (id : ThreadId) {instruction : Instruction} {after : Views}
+        → instruction_at program id (now.threads id).own.pc ≡ some instruction
+        → Executes now.memory id (now.threads id) instruction after
+        → ArmStep now (record now { threads = set now.threads id after })
+
+  -- What a finite run can come to.
+  pub data ArmReaches : Arm → Type 0 where
+    starts : ArmReaches (arm_start program)
+    goes_on : {before after : Arm} → ArmReaches before → ArmStep before after → ArmReaches after
+
+-- Every promise is kept.
+abbrev pub IsSettled : Arm → Type 0
+IsSettled now =
+    (time : ℕ)
+    → 1 ≤ time
+    → time ≤ now.memory.length
+    → (now.threads (now.memory.message time).by).made time ≡ true

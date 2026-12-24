@@ -1,0 +1,177 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory with a buffer of stores for each thread: a small copy of the compiler's machine in
+-- `rattle/compiler/backend/refinement/threads/src/Buffers.antt` and `Machine.antt`, for the tiny
+-- language. Loads run in order. A plain store may reach memory before older ones to other addresses,
+-- as `flushes_early` there lets it.
+--
+-- `changed` and `changed_plainly` have no influence on a run. They record what the premise of the
+-- theorem is about.
+
+from A64Order.Language use
+    Instruction, Program, Thread, ThreadId, casal, cbnz, compute, instruction_at, ldar, ldr, next_pc,
+    set, stlr, str
+from Prim.Native.Nat use suc, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record Store : Type 0 where
+  pub at : ℕ
+  pub value : ℕ
+  pub is_plain : Bool
+
+pub record Buffered : Type 0 where
+  pub threads : ThreadId → Thread
+  pub ram : (address : ℕ) → ℕ
+  pub buffers : ThreadId → List Store  -- oldest first
+  -- Whether another thread has changed the value there since this thread's last acquire, by any
+  -- store and by a plain one.
+  pub changed : ThreadId → (address : ℕ) → Bool
+  pub changed_plainly : ThreadId → (address : ℕ) → Bool
+
+abbrev pub through : List Store → (ram : ℕ → ℕ) (address : ℕ) → ℕ
+through [] ram = ram
+through (oldest ∷ rest) ram = through rest (set ram oldest.at oldest.value)
+
+abbrev pub seen_by : Buffered → ThreadId → (address : ℕ) → ℕ
+seen_by now id = through (now.buffers id) now.ram
+
+abbrev pub is_change : Buffered → (writer : ThreadId) → Store → (other : ThreadId) (address : ℕ) → Bool
+is_change now writer store other address =
+    not (eqb other writer) && eqb address store.at && not (eqb (now.ram address) store.value)
+
+-- A store reaches memory.
+abbrev pub written : Buffered → ThreadId → Store → Buffered
+written now id store = record now {
+  ram = set now.ram store.at store.value;
+  changed = λ other address. now.changed other address || is_change now id store other address;
+  changed_plainly = λ other address.
+      now.changed_plainly other address || is_change now id store other address && store.is_plain;
+}
+
+abbrev pub acquired : Buffered → ThreadId → Buffered
+acquired now id = record now {
+  changed = set now.changed id (λ _. false);
+  changed_plainly = set now.changed_plainly id (λ _. false);
+}
+
+abbrev pub buffered : Buffered → ThreadId → Store → Buffered
+buffered now id store = record now { buffers = set now.buffers id (now.buffers id ++ [ store ]) }
+
+abbrev pub with_thread : Buffered → ThreadId → Thread → Buffered
+with_thread now id thread = record now { threads = set now.threads id thread }
+
+-- Where an instruction loads or stores.
+abbrev pub place : Instruction → Thread → ℕ
+place (ldr _ at) it = it.registers at
+place (ldar _ at) it = it.registers at
+place (str _ at) it = it.registers at
+place (stlr _ at) it = it.registers at
+place (casal _ _ at) it = it.registers at
+place (compute _ _ _ _) _ = 0
+place (cbnz _ _) _ = 0
+
+abbrev pub stepped : Thread → (into value : ℕ) → Thread
+stepped it into value = record {
+  pc = suc it.pc;
+  registers = set it.registers into value;
+}
+
+-- What it makes of its own thread, if this is what it finds at its place.
+abbrev pub after : Instruction → (found : ℕ) → Thread → Thread
+after (ldr into _) found it = stepped it into found
+after (ldar into _) found it = stepped it into found
+after (str _ _) _ it = record it { pc = suc it.pc }
+after (stlr _ _) _ it = record it { pc = suc it.pc }
+after (casal old _ _) found it = stepped it old found
+after (compute into f first second) _ it =
+    stepped it into (f (it.registers first) (it.registers second))
+after (cbnz test target) _ it = record it { pc = next_pc it test target }
+
+-- An exchange that finds what it wants changes memory at once. One that fails only reads.
+abbrev pub exchanged : (succeeds : Bool) → Buffered → ThreadId → Store → Buffered
+exchanged true now id store = written now id store
+exchanged false now _ _ = now
+
+abbrev pub acts : Instruction → (found : ℕ) → Thread → ThreadId → Buffered → Buffered
+acts (ldr _ _) _ _ _ now = now
+acts (ldar _ _) _ _ id now = acquired now id
+acts (str value at) _ it id now =
+    buffered now id (
+      record { at = it.registers at; value = it.registers value; is_plain = true })
+acts (stlr value at) _ it id now =
+    buffered now id (
+      record { at = it.registers at; value = it.registers value; is_plain = false })
+acts (casal old new at) found it id now =
+    exchanged (eqb found (it.registers old)) (acquired now id) id (
+      record { at = it.registers at; value = it.registers new; is_plain = false })
+acts (compute _ _ _ _) _ _ _ now = now
+acts (cbnz _ _) _ _ _ now = now
+
+abbrev pub executed : Buffered → ThreadId → Instruction → Buffered
+executed now id instruction =
+    let it = now.threads id in
+    let found = seen_by now id (place instruction it) in
+    with_thread (acts instruction found it id now) id (after instruction found it)
+
+-- An exchange that succeeds needs an empty buffer, as a locked instruction does.
+abbrev pub MayExecute : Buffered → ThreadId → Instruction → Type 0
+MayExecute now id (casal old _ at) =
+    let it = now.threads id in
+    seen_by now id (it.registers at) ≡ it.registers old → now.buffers id ≡ []
+MayExecute _ _ _ = Unit
+
+abbrev pub holds : (address : ℕ) → List Store → Bool
+holds _ [] = false
+holds address (store ∷ rest) = eqb store.at address || holds address rest
+
+-- The oldest store may land, and a plain one if no older one is to the same address.
+abbrev pub MayLand : (older : List Store) → Store → Type 0
+MayLand older store = (older ≡ []) ⊎ ((store.is_plain ≡ true) × (holds store.at older ≡ false))
+
+abbrev pub start : Program → Buffered
+start program = record {
+  threads = λ id. record { pc = 0; registers = program.registers id };
+  ram = program.memory;
+  buffers = λ _. [];
+  changed = λ _ _. false;
+  changed_plainly = λ _ _. false;
+}
+
+mod _ (program : Program) where
+  pub data Step (now : Buffered) : Buffered → Type 0 where
+    executes : (id : ThreadId) {instruction : Instruction}
+        → instruction_at program id (now.threads id).pc ≡ some instruction
+        → MayExecute now id instruction
+        → Step now (executed now id instruction)
+    lands : (id : ThreadId) (older : List Store) (store : Store) (newer : List Store)
+        → now.buffers id ≡ older ++ store ∷ newer
+        → MayLand older store
+        → Step now (written (record now { buffers = set now.buffers id (older ++ newer) }) id store)
+
+  pub data Reaches : Buffered → Type 0 where
+    starts : Reaches (start program)
+    goes_on : {before after : Buffered} → Reaches before → Step before after → Reaches after
+
+  -- The thread is about to load from an address that another thread has changed since its last
+  -- acquire, and the load or that change is plain.
+  abbrev pub Races : Buffered → ThreadId → Instruction → Type 0
+  Races now id (ldr _ at) = now.changed id ((now.threads id).registers at) ≡ true
+  Races now id (ldar _ at) = now.changed_plainly id ((now.threads id).registers at) ≡ true
+  Races now id (casal _ _ at) = now.changed_plainly id ((now.threads id).registers at) ≡ true
+  Races _ _ _ = ⊥
+
+  abbrev pub IsRacy : Buffered → Type 0
+  IsRacy now =
+      (id : ThreadId)
+      × (instruction : Instruction)
+      × (instruction_at program id (now.threads id).pc ≡ some instruction)
+      × Races now id instruction
+
+  abbrev pub IsRaceFree : Type 0
+  IsRaceFree = (now : Buffered) → Reaches now → ¬ IsRacy now
