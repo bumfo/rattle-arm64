@@ -1,0 +1,341 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Programs written as lists, and runs on Arm computed from the list of their steps.
+
+from ByteOrder.Buffers use is_some
+from ByteOrder.Language use
+    Instruction, Operand, Program, ThreadId, all_of, compute, fence, instruction_at, jump, load,
+    set, store, update
+from ByteOrder.Promising use
+    Arm, ArmReaches, ArmStep, IsSettled, Views, arm_start, execute, executes, promises, starts,
+    then_step, view_of, with_message
+from ByteOrder.Statement use UpdateWaits, UpdatesWait
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Programs
+
+unfoldable pub nth : {A : Type 0} → List A → (n : ℕ) → Option A
+nth [] _ = none
+nth (it ∷ _) zero = some it
+nth (_ ∷ rest) (suc n) = nth rest n
+
+unfoldable pub length : {A : Type 0} → List A → ℕ
+length [] = 0
+length (_ ∷ rest) = suc (length rest)
+
+abbrev pub first_of : List ℕ → ℕ
+first_of [] = 0
+first_of (it ∷ _) = it
+
+-- A number, and what is in a register.
+abbrev pub just : ℕ → Operand
+just value = record { uses = []; gives = λ _. value }
+
+abbrev pub reg : (register : ℕ) → Operand
+reg register = record { uses = [ register ]; gives = first_of }
+
+-- The same number, but a load from there waits for the register.
+abbrev pub just_after : ℕ → (register : ℕ) → Operand
+just_after value register = record { uses = [ register ]; gives = λ _. value }
+
+abbrev pub plus : (register more : ℕ) → Operand
+plus register more = record { uses = [ register ]; gives = λ values. first_of values + more }
+
+-- To `to` if the register holds zero, or if it doesn't. The two numbers are pcs.
+abbrev pub if_zero : (register to on : ℕ) → Operand
+if_zero register to on = record {
+  uses = [ register ];
+  gives = λ values. cond (eqb (first_of values) 0) to on;
+}
+
+-- CASAL that compares with the first register and stores the second, and SWPAL.
+abbrev pub cas : (into bytes : ℕ) → Operand → (old new : ℕ) → Instruction
+cas into bytes at old new = update into bytes at [ old, new ] λ found values. elim values [
+  | [ expected, value ] ↦ cond (eqb found expected) (some value) none
+  | _ ↦ none
+]
+
+abbrev pub swap : (into bytes : ℕ) → Operand → (new : ℕ) → Instruction
+swap into bytes at new = update into bytes at [ new ] λ _ values. some (first_of values)
+
+-- All registers and all bytes are zero at the start.
+abbrev pub program_of : List (List Instruction) → Program
+program_of threads = record {
+  count = length threads;
+  code = λ id pc. elim (nth threads id) [ some code ↦ nth code pc | none ↦ none ];
+  memory = λ _. 0;
+  registers = λ _ _. 0;
+}
+
+-- ## Runs on Arm
+
+pub data Move : Type 0 where
+  promise : (by at bytes value : ℕ) → Move
+  -- The thread takes its next step, with these times.
+  step : (id : ThreadId) (times : List ℕ) → Move
+
+abbrev pub choice_of : List ℕ → ℕ → ℕ
+choice_of times n = elim (nth times n) [ some time ↦ time | none ↦ 0 ]
+
+abbrev pub moved : Program → Arm → Move → Option Arm
+moved _ now (promise by at bytes value) = some (record now {
+  memory =
+      with_message now.memory
+        (record { by = by; write = record { at = at; bytes = bytes; value = value } });
+})
+moved program now (step id times) = elim (instruction_at program id (now.threads id).own.pc) [
+  | none ↦ none
+  | some instruction ↦ elim (execute now.memory id (now.threads id) instruction (choice_of times)) [
+    | none ↦ none
+    | some after ↦ some (record now { threads = set now.threads id after })
+  ]
+]
+
+unfoldable pub run_from : Program → Arm → List Move → Option Arm
+run_from _ now [] = some now
+run_from program now (move ∷ rest) = elim (moved program now move) [
+  | none ↦ none
+  | some next ↦ run_from program next rest
+]
+
+unfoldable pub run : Program → List Move → Option Arm
+run program moves = run_from program (arm_start program) moves
+
+moved_is_step : (program : Program) (now : Arm) (move : Move) {next : Arm}
+    → moved program now move ≡ some next
+    → ArmStep program now next
+moved_is_step program now (promise by at bytes value) same =
+    subst (ArmStep program now) grind_qf
+      (promises (record { by = by; write = record { at = at; bytes = bytes; value = value } }))
+moved_is_step program now (step id times) {next} same =
+    go (instruction_at program id (now.threads id).own.pc) refl same
+  where
+    After : Option Instruction → Option Arm
+    After none = none
+    After (some instruction) =
+        elim (execute now.memory id (now.threads id) instruction (choice_of times)) [
+          | none ↦ none
+          | some after ↦ some (record now { threads = set now.threads id after })
+        ]
+
+    go : (it : Option Instruction)
+        → instruction_at program id (now.threads id).own.pc ≡ it
+        → After it ≡ some next
+        → ArmStep program now next
+    go none _ never = absurd grind_qf
+    go (some instruction) here same =
+        done (execute now.memory id (now.threads id) instruction (choice_of times)) refl same
+      where
+        Then : Option Views → Option Arm
+        Then none = none
+        Then (some after) = some (record now { threads = set now.threads id after })
+
+        done : (it : Option Views)
+            → execute now.memory id (now.threads id) instruction (choice_of times) ≡ it
+            → Then it ≡ some next
+            → ArmStep program now next
+        done none _ never = absurd grind_qf
+        done (some after) does same =
+            subst (ArmStep program now) grind_qf (executes id (choice_of times) here does)
+
+runs_from : (program : Program) (now : Arm) (moves : List Move) {last : Arm}
+    → ArmReaches program now
+    → run_from program now moves ≡ some last
+    → ArmReaches program last
+unfolding run_from
+runs_from program now [] reached ends = subst (ArmReaches program) grind_qf reached
+runs_from program now (move ∷ rest) {last} reached ends =
+    go (moved program now move) refl λ next. runs_from program next rest
+  where
+    go : (it : Option Arm)
+        → moved program now move ≡ it
+        → ((next : Arm)
+            → ArmReaches program next
+            → run_from program next rest ≡ some last
+            → ArmReaches program last)
+        → ArmReaches program last
+    go none never _ = absurd grind_qf
+    go (some next) same later =
+        later next (then_step reached (moved_is_step program now move same)) grind_qf
+
+pub runs : (program : Program) (moves : List Move) {last : Arm}
+    → run program moves ≡ some last
+    → ArmReaches program last
+unfolding run
+runs program moves ends = runs_from program (arm_start program) moves starts ends
+
+-- Whether every promise is kept.
+unfoldable pub kept_until : Arm → (time : ℕ) → Bool
+kept_until _ zero = true
+kept_until now (suc time) =
+    (now.threads (now.memory.message (suc time)).by).made (suc time) && kept_until now time
+
+pub settled : (now : Arm) → kept_until now now.memory.length ≡ true → IsSettled now
+unfolding kept_until
+settled now all time real past = go now.memory.length all past
+  where
+    go : (last : ℕ)
+        → kept_until now last ≡ true
+        → time ≤ last
+        → (now.threads (now.memory.message time).by).made time ≡ true
+    go zero _ past = absurd (omega (real, past))
+    go (suc last) kept past = by (eqb time (suc last)) refl (go last grind_qf)
+      where
+        by : (same : Bool)
+            → eqb time (suc last) ≡ same
+            → (time ≤ last → (now.threads (now.memory.message time).by).made time ≡ true)
+            → (now.threads (now.memory.message time).by).made time ≡ true
+        by true same _ =
+            ap (λ it. (now.threads (now.memory.message it).by).made it) {x = time} {y = suc last}
+              grind_qf
+            ∙ grind_qf
+        by false other earlier = earlier grind
+
+-- ## Atomic operations that wait
+
+unfoldable pub among : ℕ → List ℕ → Bool
+among _ [] = false
+among register (it ∷ rest) = eqb register it || among register rest
+
+unfoldable pub all_among : List ℕ → List ℕ → Bool
+all_among [] _ = true
+all_among (register ∷ rest) those = among register those && all_among rest those
+
+-- The address of each is computed from all registers that decide whether it stores. That is what a
+-- generator can see to, and it is enough for `UpdatesWait`.
+pub record DecidesByAddress (at : Operand) (uses : List ℕ) (new : ℕ → List ℕ → Option ℕ)
+    : Type 0 where
+  pub compares : List ℕ
+  pub decide : (found : ℕ) (first second : ℕ → ℕ)
+      → all_of compares first ≡ all_of compares second
+      → is_some (new found (all_of uses first)) ≡ is_some (new found (all_of uses second))
+  pub in_address : all_among compares at.uses ≡ true
+
+abbrev pub WaitsByCode : Option Instruction → Type 0
+WaitsByCode (some (update _ _ at uses new)) = DecidesByAddress at uses new
+WaitsByCode _ = Unit
+
+one_among : (register : ℕ) (those : List ℕ) (known : ℕ → ℕ)
+    → among register those ≡ true
+    → known register ≤ view_of those known
+unfolding among view_of
+one_among _ [] _ never = absurd grind_qf
+one_among register (it ∷ rest) known there =
+    go (eqb register it) refl (one_among register rest known)
+  where
+    go : (same : Bool)
+        → eqb register it ≡ same
+        → (among register rest ≡ true → known register ≤ view_of rest known)
+        → known register ≤ view_of (it ∷ rest) known
+    go true same _ = omega (ap known {x = register} {y = it} grind_qf)
+    go false other later = omega (later grind_qf)
+
+view_among : (some_of those : List ℕ) (known : ℕ → ℕ)
+    → all_among some_of those ≡ true
+    → view_of some_of known ≤ view_of those known
+unfolding all_among view_of
+view_among [] _ _ _ = omega
+view_among (register ∷ rest) those known all =
+    omega (one_among register those known grind_qf, view_among rest those known grind_qf)
+
+pub waits_by_code : (program : Program)
+    → ((id : ThreadId) (pc : ℕ) → WaitsByCode (instruction_at program id pc))
+    → UpdatesWait program
+waits_by_code program by_code arm _ id instruction here =
+    go instruction (subst WaitsByCode here (by_code id (arm.threads id).own.pc))
+  where
+    go : (instruction : Instruction)
+        → WaitsByCode (some instruction)
+        → UpdateWaits (arm.threads id) instruction
+    go (load _ _ _ _) _ = tt
+    go (store _ _ _ _) _ = tt
+    go (fence _) _ = tt
+    go (compute _ _) _ = tt
+    go (jump _) _ = tt
+    go (update _ _ at _ _) code = record {
+      compares = code.compares;
+      decide = code.decide;
+      in_time = omega (view_among code.compares at.uses (arm.threads id).known code.in_address);
+    }
+
+-- The same for a program that is written as lists.
+abbrev pub EachWaits : List Instruction → Type 0
+EachWaits [] = Unit
+EachWaits (update _ _ at uses new ∷ rest) = DecidesByAddress at uses new × EachWaits rest
+EachWaits (_ ∷ rest) = EachWaits rest
+
+abbrev pub AllWait : List (List Instruction) → Type 0
+AllWait [] = Unit
+AllWait (code ∷ rest) = EachWaits code × AllWait rest
+
+pub lists_wait :
+    (threads : List (List Instruction)) → AllWait threads → UpdatesWait (program_of threads)
+unfolding nth
+lists_wait threads all =
+    waits_by_code (program_of threads) λ id pc. go id pc (ltb id (length threads))
+  where
+    in_code : (code : List Instruction) (pc : ℕ) → EachWaits code → WaitsByCode (nth code pc)
+    in_code [] _ _ = tt
+    in_code (update _ _ _ _ _ ∷ _) zero (here, _) = here
+    in_code (update _ _ _ _ _ ∷ rest) (suc pc) (_, later) = in_code rest pc later
+    in_code (load _ _ _ _ ∷ _) zero _ = tt
+    in_code (load _ _ _ _ ∷ rest) (suc pc) later = in_code rest pc later
+    in_code (store _ _ _ _ ∷ _) zero _ = tt
+    in_code (store _ _ _ _ ∷ rest) (suc pc) later = in_code rest pc later
+    in_code (fence _ ∷ _) zero _ = tt
+    in_code (fence _ ∷ rest) (suc pc) later = in_code rest pc later
+    in_code (compute _ _ ∷ _) zero _ = tt
+    in_code (compute _ _ ∷ rest) (suc pc) later = in_code rest pc later
+    in_code (jump _ ∷ _) zero _ = tt
+    in_code (jump _ ∷ rest) (suc pc) later = in_code rest pc later
+
+    in_all : (threads : List (List Instruction)) (id pc : ℕ)
+        → AllWait threads
+        → WaitsByCode (elim (nth threads id) [ some code ↦ nth code pc | none ↦ none ])
+    in_all [] _ _ _ = tt
+    in_all (code ∷ _) zero pc (here, _) = in_code code pc here
+    in_all (_ ∷ rest) (suc id) pc (_, later) = in_all rest id pc later
+
+    go : (id pc : ℕ) (there : Bool)
+        → WaitsByCode
+            (cond there (elim (nth threads id) [ some code ↦ nth code pc | none ↦ none ]) none)
+    go id pc true = in_all threads id pc all
+    go id pc false = tt
+
+-- SWPAL decides nothing, and a CASAL waits if its address is computed from the register that it
+-- compares with.
+pub swap_waits :
+    (at : Operand) (new : ℕ) → DecidesByAddress at [ new ] λ _ values. some (first_of values)
+unfolding all_among
+swap_waits at new = record { compares = []; decide = λ _ _ _ _. refl; in_address = refl }
+
+pub cas_waits : (value old new : ℕ)
+    → DecidesByAddress (just_after value old) [ old, new ] λ found values. elim values [
+      | [ expected, value ] ↦ cond (eqb found expected) (some value) none
+      | _ ↦ none
+    ]
+unfolding all_of all_among among
+cas_waits value old new = record {
+  compares = [ old ];
+  decide = λ found first second same.
+      decides found (first old) (second old) (first new) (second new) (ap first_of same);
+  in_address = grind_qf;
+}
+  where
+    decides : (found a b c d : ℕ)
+        → a ≡ b
+        → is_some (cond (eqb found a) (some c) none) ≡ is_some (cond (eqb found b) (some d) none)
+    decides found a b c d same = go (eqb found a) refl
+      where
+        go : (there : Bool)
+            → eqb found a ≡ there
+            → is_some (cond (eqb found a) (some c) none)
+              ≡ is_some (cond (eqb found b) (some d) none)
+        go true there = grind_qf
+        go false apart = grind_qf
