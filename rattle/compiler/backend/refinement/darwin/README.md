@@ -21,7 +21,7 @@ It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The p
 | `runs`: `IsStart` | `Loaded` | The state after dyld, not after `execve` |
 | `runs`: every `Allocator` | None | The contract of `mmap` allows any free pages at each call |
 | **`RunsAs`** | `RunsAs` | |
-| `is_defined` | `is_defined` | Also that `sp` has 64 KiB below it at each call, that no buffer of a call has a byte there, and that none is in use elsewhere |
+| `is_defined` | `is_defined` | Also that `sp` has 64 KiB below it at each call, that no buffer of a call has a byte there, that none is in use elsewhere, and that a thread's stack isn't in use when it ends |
 | `keeps_to_subset` | `keeps_to_subset` | An instruction of the A64 model, a listed function, or a thread's end. It doesn't name processor features: the model has no instruction that needs others than `IsMacHost` promises |
 | `has_rights` | `has_rights` | None |
 | `waits_for_return` | `waits_for_return` | It is about each state and in terms of our own contracts, so no step is left that isn't checked |
@@ -74,7 +74,7 @@ These weren't in the plan, and are assumed too:
 | A new thread has 256 KiB of stack, and its `errno` lies above its first `sp` in the same new pages | `Birth.has_stack`, `Birth.has_errno` |
 | `sigaction` can't fail if it ignores SIGPIPE | `ignore_signal` in `M/Contracts/Contract` |
 | Nothing is ever mapped below 4 GiB, and none of the program's pages lies above 2^47 | `refuses_byte` and `IsFree` in `M/Machine/Environment`, `Loaded.are_low` |
-| A wait compares and falls asleep in one step, as to wakes at its address | `sleep` of `Serves` in `M/Machine/Step` |
+| A wait compares and falls asleep in one step, as to wakes at its address, and sees what those threads had done that woke others there before | `sleep` of `Serves` in `M/Machine/Step` |
 | A wake fails only if nobody sleeps there | `wake_there` in `M/Contracts/Contract` |
 | The program can't read libSystem's code | `HasFile.are_outside`. A read there is undefined, so this only takes programs away |
 | No listed function ends the process by itself, as libpthread does if it can't allocate a port for a new thread | `contract` in `M/Contracts/Contract`: only `_exit` has an `exit` |
