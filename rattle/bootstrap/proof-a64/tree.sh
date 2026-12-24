@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+
+# tree.sh OUT: makes in OUT/rattle the tree of a compiler that only writes A64 code, to prove its emission
+# functions:
+#
+#   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
+#
+# The files in assembler and tree take the place of those with the same path, and the assembler's a64.rt is the one
+# that Mac builds use. The answers about x86-64's encoder are left out. The crate isn't proved in full yet: what
+# is missing is in assembler.rt, about labels, references and how the image is loaded.
+
+set -euo pipefail
+w=$(cd "$(dirname "$0")/../../.." && pwd) out=$1
+mkdir -p "$out"
+for it in antt x86-model a64-model; do [ -e "$out/$it" ] || ln -s "$w/$it" "$out/$it"; done
+mkdir -p "$out/new/rattle"
+rsync -a --delete --exclude /build --exclude __pycache__ "$w/rattle/" "$out/new/rattle/"
+cd "$out/new/rattle"
+python3 - <<'P'
+import os, re, shutil
+a = 'compiler/backend/x86/assembler'
+def put(o, a):
+    for folder, _, files in os.walk(o):
+        for f in files:
+            if f.endswith(('.antt', '.rt')):
+                src = os.path.join(folder, f); to = a + src[len(o):]
+                os.makedirs(os.path.dirname(to), exist_ok=True)
+                shutil.copyfile(src, to)
+def edit(p, *pairs):
+    s = open(p).read()
+    for old, new in pairs:
+        assert old in s, (p, old)
+        s = s.replace(old, new, 1)
+    open(p, 'w').write(s)
+put('bootstrap/proof-a64/assembler', a)
+shutil.copyfile('bootstrap/darwin/overlay/' + a + '/src/a64.rt', a + '/src/a64.rt')
+for it in ('Answers/Assembler', 'Answers/Encode.antt', 'Answers/Assembler.antt'):
+    it = a + '/proofs/' + it
+    shutil.rmtree(it) if os.path.isdir(it) else os.remove(it)
+put('bootstrap/proof-a64/tree', '.')
+# The words of A64 may be refused, and then the compiler doesn't end.
+edit(a + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
+# Lemmas about x86-64's bytes.
+os.remove(a + '/specs/OneStep.antt')
+edit(a + '/specs/Lib.antt', ('pub mod OneStep\n', ''), ('pub mod Encoding\n', 'pub mod Encoding\npub mod Aarch64\n'), ('pub mod TheConstants\n', ''))
+os.remove(a + '/specs/TheConstants.antt')
+os.makedirs(a + '/specs/Lemmas', exist_ok=True)
+listed = re.findall(r'^pub mod (\w+)$', open(a + '/specs/Lemmas.antt').read(), re.M)
+for top in ('lemmas', 'specs/Lemmas'):
+    for f in os.listdir(a + '/' + top):
+        if f.endswith('.antt') and f[:-5] not in listed: os.remove(a + '/' + top + '/' + f)
+s = open(a + '/specs/Aarch64.antt').read()
+if 'Emission' not in s: open(a + '/specs/Aarch64.antt', 'w').write(s.rstrip('\n') + '\npub mod Emission\n')
+edit('compiler/BUILD.bazel', ('        "//compiler/lemmas": "RattleLemmas",\n', '        "//compiler/lemmas": "RattleLemmas",\n        "//a64-model": "A64",\n'))
+edit('bootstrap/darwin/prove.py', ("def folder_of(label, package):\n", "def folder_of(label, package):\n    if label == '//a64-model': return '../a64-model/a64/antt/A64'\n"))
+P
+mkdir -p "$out/rattle/build"
+# Only what changed, so that the times of the rest stay.
+rsync -rlpc --delete --exclude /build --exclude __pycache__ "$out/new/rattle/" "$out/rattle/"
+[ -e "$out/rattle/build/call-table" ] || cp -R "$w/rattle/build/call-table" "$out/rattle/build/"

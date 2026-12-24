@@ -39,6 +39,7 @@ checked_modules=(
   compiler/backend/runtime/src/foreign.rt
   compiler/backend/runtime/src/system_library.rt
   compiler/backend/x86/assembler/src/a64.rt
+  compiler/backend/x86/assembler/src/a64/floats.rt
   compiler/backend/x86/assembler/src/assembler.rt
   compiler/cli/src/macos.rt
 )
