@@ -3,6 +3,9 @@
 
 //! Joins two loads or two stores that lie next to each other in memory. They may have other instructions between them, past
 //! which one of them can move.
+//!
+//! A load gets its bytes from a store that is still on its way to the cache only if one store has them all. If it has to wait,
+//! that takes longer than an instruction saves. So in loops, a pair of loads from the frame has to match the stores there.
 
 #![dialect(Rust)]
 
@@ -92,15 +95,25 @@ fn may_move(code: &Code, insts: &[Inst], from: usize, to: usize) -> bool {
     true
 }
 
-fn partner(code: &Code, insts: &[Inst], k: usize) -> Option<(usize, usize, u32)> {
+fn partner(
+    code: &Code,
+    insts: &[Inst],
+    k: usize,
+    loads: bool,
+    stores: &[(i64, i64)],
+) -> Option<(usize, usize, u32)> {
     let one = half(insts[k])?;
+    if one.loads != loads {
+        return None;
+    }
     let base = bit(Class::Address, one.n);
     if one.loads && !one.is_vector && one.t == one.n {
         return None;
     }
     for j in k + 1..insts.len().min(k + 2 + MOST_BETWEEN) {
         if let Some(other) = half(insts[j]) {
-            if let Some(word) = join(one, other) {
+            let fits = !loads || one.n != 31 || matches_stores(stores, one, other);
+            if let (true, Some(word)) = (fits, join(one, other)) {
                 // A load goes up to the first one, and a store down to the second one, if both ways are open.
                 let places = if one.loads { [(j, k), (k, j)] } else { [(k, j), (j, k)] };
                 for (from, to) in places {
@@ -118,12 +131,55 @@ fn partner(code: &Code, insts: &[Inst], k: usize) -> Option<(usize, usize, u32)>
     None
 }
 
-pub fn pairs(code: &mut Code) {
+/// The bytes that a pair of stores at a distance from `sp` writes.
+fn pair_from_frame(word: u32) -> Option<(i64, i64)> {
+    if word & 0x3BC0_03E0 != 0x2900_03E0 {
+        return None;
+    }
+    let opcode = word >> 30;
+    let log = if word >> 26 & 1 == 1 { opcode + 2 } else { 2 + opcode / 2 };
+    let count = ((word >> 15 & 0x7F) << 25) as i32 >> 25;
+    Some(((count as i64) << log, 2 << log))
+}
+
+/// The bytes of the frame that a store in a loop writes, as the first one's distance from `sp` and their number.
+fn stored(code: &Code) -> Vec<(i64, i64)> {
+    let mut found = Vec::new();
+    for block in &code.blocks {
+        if block.depth < 2 {
+            continue;
+        }
+        for inst in &block.insts {
+            let Some(word) = inst.word() else {
+                continue;
+            };
+            if let Some(View::Access { log, loads: false, n: 31, at: At::Offset { offset }, .. }) = view(word) {
+                found.push((offset, 1 << log));
+            } else if let Some((offset, size)) = pair_from_frame(word) {
+                found.push((offset, size));
+            }
+        }
+    }
+    found
+}
+
+/// Whether a pair of loads has all of its bytes from the same store, as far as the frame's stores in loops tell.
+fn matches_stores(stores: &[(i64, i64)], one: Half, other: Half) -> bool {
+    let size = 1i64 << one.log;
+    let first = one.offset.min(other.offset);
+    let last = first + 2 * size;
+    stores.iter().all(|&(start, count)| start >= last || start + count <= first || (start <= first && start + count >= last))
+}
+
+/// Joins stores, or loads.
+fn join_all(code: &mut Code, loads: bool, stores: &[(i64, i64)]) {
     for b in 0..code.blocks.len() {
+        let is_in_loop = code.blocks[b].depth >= 2;
         let mut insts = std::mem::take(&mut code.blocks[b].insts);
         let mut k = 0;
         while k < insts.len() {
-            match partner(code, &insts, k) {
+            let limits = if is_in_loop { stores } else { &[] };
+            match partner(code, &insts, k, loads, limits) {
                 Some((from, to, word)) => {
                     insts[to] = Inst::Word { word };
                     insts.remove(from);
@@ -137,4 +193,10 @@ pub fn pairs(code: &mut Code) {
         }
         code.blocks[b].insts = insts;
     }
+}
+
+pub fn pairs(code: &mut Code) {
+    join_all(code, false, &[]);
+    let stores = stored(code);
+    join_all(code, true, &stores);
 }
