@@ -244,6 +244,8 @@ for double, r in (('true', 'd'), ('false', 's')):
     for wide, x in (('true', 'x'), ('false', 'w')):
         for name in ('scvtf', 'ucvtf'):
             case(f'floats::{name}({double}, {wide}, {{d}}, {{n}})', f'{name} {r}{{d}}, {x}{{n}}')
+            case(f'floats::{name}_divided({double}, {wide}, {{d}}, {{n}}, {{power}})', f'{name} {r}{{d}}, {x}{{n}}, #{{power}}',
+                 power=list(range(1, (64 if wide == 'true' else 32) + 1)))
         for name in ('fcvtzs', 'fcvtzu'):
             case(f'floats::{name}({double}, {wide}, {{d}}, {{n}})', f'{name} {x}{{d}}, {r}{{n}}')
     case(f'floats::scvtf_in_place({double}, {{d}}, {{n}})', f'scvtf {r}{{d}}, {r}{{n}}')
