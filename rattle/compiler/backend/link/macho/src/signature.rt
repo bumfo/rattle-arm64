@@ -1,0 +1,170 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The ad hoc signature: the hash of each page before it, and nothing that says who made the program. macOS
+//! starts no arm64 program without one, and ends a program that uses a page with another hash.
+
+use crate::format::*;
+use object::Rope;
+use pool::Pool;
+use sha256::DIGEST_BYTES;
+
+type Digest = [u8; DIGEST_BYTES];
+
+/// The name of the program in its signature. It is the same for all, so that the file doesn't depend on where it is.
+const IDENTIFIER: &[u8] = b"rattle\0";
+
+/// The signature starts with its kind, size and the number of its parts, and then the kind of its only part
+/// and where that is.
+const PART_OFFSET: u32 = 20;
+
+/// Where the CodeDirectory's identifier is, and its hashes.
+const IDENTIFIER_OFFSET: u32 = 96;
+
+const HASHES_OFFSET: u32 = IDENTIFIER_OFFSET + IDENTIFIER.len() as u32;
+
+fn page_count(signed: u64) -> u64 {
+    signed.div_ceil(PAGE_BYTES)
+}
+
+/// The size of the signature of this many bytes, in whole units of 16 bytes.
+pub fn size(signed: u64) -> u64
+    requires { signed ≤ 2 ^ 34 }
+    ensures { result ≤ 2 ^ 32 }
+{
+    let hashes = page_count(signed) * DIGEST_BYTES as u64;
+    ((PART_OFFSET + HASHES_OFFSET) as u64 + hashes).div_ceil(16) * 16
+}
+
+/// The signature of this many bytes, whose pages have these hashes.
+pub fn signature(signed: u64, digests: &[Digest]) -> Vec<u8>
+    requires { signed ≤ 2 ^ 32 }
+{
+    let size = size(signed);
+    let hashes = (digests.len() as u32).wrapping_mul(DIGEST_BYTES as u32);
+    let length = HASHES_OFFSET.wrapping_add(hashes);
+
+    let mut out = Vec::with_capacity(size as usize);
+    let whole = PART_OFFSET.wrapping_add(length);
+    put_big_u32s(&mut out, &[CSMAGIC_EMBEDDED_SIGNATURE, whole, 1, 0, PART_OFFSET]);
+
+    put_big_u32s(&mut out, &[CSMAGIC_CODEDIRECTORY, length, CS_SUPPORTSRUNTIME]);
+    put_big_u32s(&mut out, &[CS_ADHOC | CS_RUNTIME, HASHES_OFFSET, IDENTIFIER_OFFSET]);
+    // No hashes of other files, the number of pages, and how many bytes they have.
+    put_big_u32s(&mut out, &[0, digests.len() as u32, signed as u32]);
+    out.extend_from_slice(&[DIGEST_BYTES as u8, CS_HASHTYPE_SHA256, 0, PAGE_BITS]);
+    // Nothing for the fields of a team, of parts apart and of more than 4 GiB.
+    put_big_u32s(&mut out, &[0, 0, 0, 0]);
+    put_big_u64s(&mut out, &[0]);
+    // Where the segment `__TEXT` is.
+    put_big_u64s(&mut out, &[0, PAGE_BYTES, CS_EXECSEG_MAIN_BINARY]);
+    put_big_u32s(&mut out, &[MACOS_VERSION, 0]);
+
+    out.extend_from_slice(IDENTIFIER);
+    for digest in digests {
+        out.extend_from_slice(digest);
+    }
+    out.resize(size as usize, 0);
+    out
+}
+
+/// The program's UUID, from the hashes of all pages, in the form of one that is made from a hash.
+pub fn identifier(digests: &[Digest]) -> [u8; 16] {
+    let mut all = Vec::new();
+    for digest in digests {
+        all.extend_from_slice(digest);
+    }
+    let whole = sha256::digest(&all);
+    let mut first = [0; 16];
+    for i in 0..16 {
+        first[i] = whole[i];
+    }
+    first[6] = (first[6] & 0x0f) | 0x50;
+    first[8] = (first[8] & 0x3f) | 0x80;
+    first
+}
+
+/// Some bytes of a page, or zeros that take no memory.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Bytes(&'a [u8]),
+    Zeros(usize),
+}
+
+/// The hash of each page of `rope`, computed in parallel.
+#[partial]
+pub fn digests(rope: &Rope, pool: &Pool) -> Vec<Digest> {
+    pool.map(&pages_of(rope), |page| hash_page(page))
+}
+
+fn hash_page(parts: &[Part<'_>]) -> Digest {
+    if let [Part::Bytes(whole)] = parts {
+        return sha256::digest(whole);
+    }
+
+    let mut page = Vec::with_capacity(PAGE_BYTES as usize);
+    for part in parts {
+        match part {
+            Part::Bytes(bytes) => page.extend_from_slice(bytes),
+            Part::Zeros(count) => page.resize(page.len() + count, 0),
+        }
+    }
+    sha256::digest(&page)
+}
+
+/// Each page is the parts of the runs that make it up. The last one may be shorter than the others.
+#[partial]
+fn pages_of(rope: &Rope) -> Vec<Vec<Part<'_>>> {
+    let mut pages = Pages {
+        full: Vec::new(),
+        last: Vec::new(),
+        room: PAGE_BYTES as usize,
+    };
+    for run in rope.runs() {
+        let (mut bytes, mut zeros) = run.parts();
+        while bytes.len() >= pages.room {
+            let (part, rest) = bytes.split_at(pages.room);
+            pages.fill(Part::Bytes(part));
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            pages.room -= bytes.len();
+            pages.last.push(Part::Bytes(bytes));
+        }
+
+        while zeros >= pages.room {
+            let part = pages.room;
+            pages.fill(Part::Zeros(part));
+            zeros -= part;
+        }
+        if zeros > 0 {
+            pages.room -= zeros;
+            pages.last.push(Part::Zeros(zeros));
+        }
+    }
+
+    let Pages { mut full, last, .. } = pages;
+    if !last.is_empty() {
+        full.push(last);
+    }
+    full
+}
+
+/// Pages that are being filled.
+#[derive(Drop)]
+struct Pages<'a> {
+    full: Vec<Vec<Part<'a>>>,
+    last: Vec<Part<'a>>,
+    /// How much the last one still takes.
+    room: usize,
+}
+
+impl<'a> Pages<'a> {
+    /// Ends the last page with this part, which is as long as its room.
+    fn fill(&mut self, part: Part<'a>) {
+        self.last.push(part);
+        let page = std::mem::replace(&mut self.last, Vec::new());
+        self.full.push(page);
+        self.room = PAGE_BYTES as usize;
+    }
+}
