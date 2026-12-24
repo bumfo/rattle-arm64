@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compares what the model says about instructions with what a processor does.
 
-  hardware.py make FOLDER CASES [N]     N random cases of each form of the instructions that have a meaning
-  processor CASES RESULTS               runs them. Compile processor.c on the Mac to test
+  hardware.py make FOLDER CASES [N [SEED]]   N random cases of each form of the instructions that have a meaning
+  processor CASES RESULTS                    runs them. Compile processor.c on the Mac to test
   hardware.py compare FOLDER CASES RESULTS [wrong]
 
 `compare` has AnTT compute each case with Alone.antt. It compares all registers but x18, and 64 bytes of memory around
@@ -183,7 +183,7 @@ def any_code(r, value, bits):
     return value | word & ~bits
 
 
-def make(folder, path, each, seed=1):
+def make(folder, path, each, seed):
     r = random.Random(seed)
     each_form = [(name, bits, value) for name, allowed, bits, value in forms.read(folder)
              if allowed and name.startswith(("(integer", "integer", "memory", "(memory"))]
@@ -317,7 +317,7 @@ def compare(folder, cases_path, results_path, wrong):
         name = " ".join(text[0]) if text else "not decoded"
         expected = 0 if spoiled is None else 1 << spoiled
         if bits in SILENCE:
-            tally[name][SILENCE[bits]] += 1
+            tally[name][SILENCE[bits] + (" with an exception" if kind(c, e)[0] else "")] += 1
         elif bits == expected:
             tally[name]["as expected"] += 1
         else:
@@ -338,7 +338,8 @@ def compare(folder, cases_path, results_path, wrong):
 def main():
     command, folder, *rest = sys.argv[1:]
     if command == "make":
-        return make(folder, rest[0], int((rest + ["20"])[1]))
+        path, each, seed = (rest + ["20", "1"][len(rest) - 1:])[:3]
+        return make(folder, path, int(each), int(seed))
     return compare(folder, rest[0], rest[1], rest[2:] == ["wrong"])
 
 

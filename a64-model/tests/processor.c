@@ -91,15 +91,16 @@ static void *map(uint64_t at, uint64_t size, int protection, int flags) {
 }
 
 int main(int argc, char **argv) {
+    // First, before the system puts something else there.
+    map(CODE, HALF, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
+    map(DATA, DATA_SIZE, PROT_READ | PROT_WRITE, 0);
+    map(DATA + DATA_SIZE, HALF, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
     int in = open(argv[1], O_RDONLY), out = open(argv[2], O_RDWR | O_CREAT | O_TRUNC, 0644);
     struct stat s;
     if (argc != 3 || in < 0 || out < 0 || fstat(in, &s) || ftruncate(out, s.st_size)) return perror("files"), 1;
     count = s.st_size / (long)sizeof(struct machine);
     cases = mmap(0, s.st_size, PROT_READ, MAP_PRIVATE, in, 0);
     results = mmap(0, s.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, out, 0);
-    map(CODE, HALF, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
-    map(DATA, DATA_SIZE, PROT_READ | PROT_WRITE, 0);
-    map(DATA + DATA_SIZE, HALF, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
 
     static char stack[1 << 16];
     stack_t other = {.ss_sp = stack, .ss_size = sizeof stack};

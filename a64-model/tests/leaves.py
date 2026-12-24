@@ -1,7 +1,10 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 """Prints one line for each A64 instruction in Arm's Instructions.json: its name, the bits that its encoding fixes, what
-they are there, and its fields as NAME:LOW:WIDTH. Usage: python3 -I leaves.py Instructions.json"""
+they are there, and its fields as NAME:LOW:WIDTH. Usage: python3 -I leaves.py Instructions.json
+
+The file is in Arm's AArch64 Machine Readable Architecture. Version 2026-12_rel was used, from the copy in
+https://kernel.googlesource.com/pub/scm/linux/kernel/git/maz/AARCHMRS/ at commit 44c80854e2b9."""
 
 import json
 import sys
