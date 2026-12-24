@@ -4,6 +4,9 @@ Design and cost estimate, December 2026. Fork: `bumfo/rattle-arm64`, branch `dev
 
 How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md). How upstream's optimizers work, which this port builds on, is described in [rattle/docs/optimizers](rattle/docs/optimizers/README.md).
 
+> [!WARNING]
+> **Nobody checks the proofs of a program that you build for macOS.** Plain Rattle code doesn't test indices or overflow at run time, because its proofs are meant to rule out both. Without them a wrong index can silently read or overwrite other memory, even in safe code. [Check the program's proofs](#checking-a-programs-proofs-on-a-mac) before you rely on it.
+
 ## Goal
 
 A native `rattle` compiler on the M5 Max, built from source by a chain that runs on that machine. The chain is done when:
@@ -397,6 +400,31 @@ Bazel's rules, and the tests that run x86-64 programs, need a machine with x86-6
 Checking the proofs doesn't need that machine. The compiler's steps `logic`, `contracts`, `theorem` and `typing` are computations, and since M4 the compiler with the prover runs on the M5 Max, where it has checked the theorem of `library/core` for x86-64 Linux. So steps 1 to 3 went ahead there, with a script in place of Bazel that runs those steps for each crate, as `bazel/proofs.bzl` does. The checker is then AnTT, which Cargo builds from upstream's source with the changes of D10, called by a compiler that has no theorem. That was enough to find what the port broke, and step 4 then showed it on x86-64 Linux as upstream does it.
 
 `rattle/bootstrap/darwin/prove.py` is that script. By default it checks the theorems of all the crates in `//compiler:proved` and what they need, and `--tree` has it take another checkout's crates, such as upstream's at `3237c14`. With `--verdicts` it also gets the verdict of a program, but for one that links foreign code, like `rattle` itself.
+
+## Checking a program's proofs on a Mac
+
+A build for macOS checks no proof, so do that before you rely on a program. It needs no x86-64 machine. Put the program in a folder below `rattle/` with a `BUILD.bazel` ([an example](rattle/tests/programs/quadratic/BUILD.bazel), whose `program_test` is `rattle_binary` for a program of your own), and run this in `rattle/` with the GNU tools first on `PATH`:
+
+```sh
+bootstrap/darwin/prove.py --verdicts //FOLDER:NAME
+```
+
+It proves the standard library first, which happens once and took 9 minutes on a busy M5 Max. A small program then takes seconds. `prove.py` checks that the source meets its contracts, that every index is in bounds and that no operator overflows, and it names each goal that is left open. Simple goals are proved by the default tactic, if `proofs/Lib.antt` has this line:
+
+```antt
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+```
+
+What we saw on the M5 Max on 2026-12-24, with programs built at the baseline by `build-program.sh`:
+
+| Program | Plain Rattle, run on macOS | `prove.py` | With `#![dialect(Rust)]`, run on macOS | `prove.py` |
+|---|---|---|---|---|
+| Adds 200 and 100 as `u8` | Gives 44, with no message | Refuses it | Stops: "attempt to add with overflow" | Passes |
+| Writes to index 4 of a slice of 4 | Changes a byte of the slice beside it, with no message | Refuses it, and passes it with `if at < items.len()` around the write | Stops: "index out of bounds" | Passes |
+
+- **The Rust dialect tests both at run time,** in an unproved build too. A `.rs` file is in that dialect, and so is a `.rt` module with `#![dialect(Rust)]`. Code that the module calls in plain modules isn't tested, and neither is `unsafe` code.
+- **A pass isn't about the result.** For the Rust dialect it says only that the program is safe, so it may still panic. For plain Rattle it says as much as the contracts do.
+- **A pass is about the source, not the Mac program.** The proofs are those for x86-64 Linux. They don't cover the parts of `std` that call macOS (`library/darwin`), foreign code, or the generator that writes AArch64 code. Only tests stand behind those.
 
 ## Follow-up: an independent check of the proofs
 

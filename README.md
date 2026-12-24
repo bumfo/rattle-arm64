@@ -5,6 +5,9 @@ Research preview. Not maintained and not accepting contributions.
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
+> [!WARNING]
+> This is a fork that also builds programs for macOS on Apple silicon ([ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md)). No theorem covers those programs, and building one checks none of its proofs. Plain Rattle code then has nothing that stops a wrong index or an overflow. [Check its proofs first](ARM64-BOOTSTRAP.md#checking-a-programs-proofs-on-a-mac).
+
 Rattle is a Rust-like, dependently-typed language with the following goals:
 
 - **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.
