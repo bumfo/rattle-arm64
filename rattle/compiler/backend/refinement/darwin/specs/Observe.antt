@@ -1,0 +1,244 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What can be seen of a macOS process, in MIR's terms.
+
+from MacOS.Contracts.Allowed use is_failure, lengths
+use MacOS.Contracts.Param.{Result}
+from MacOS.Contracts.Param use Result, any_long, zero_or_told
+from MacOS.Contracts.Table use row_of
+from MacOS.Function use sysconf, write
+from MacOS.Machine.Environment use any_sleeper, is_sleeper
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Interface use
+    Arg, Reply, ThreadId, input, inputs, map_refused, mapped, noticed, null, output, outputs,
+    string, thread_refused, thread_started, unmapped, update, value
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use Process, absent, calling, ended
+from MacOS.Machine.Service use Service, ask, wait
+from MacOS.Numbers use SIGILL, SIGTRAP, _SC_PAGESIZE
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Ledger, Snapshot, Status, crashed, deadlocked, exited, overflowed, panicked, running
+from RattleBehavior.Budget use bytes_for, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Calls use kinds_named, name_for
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+use RattleLinux.Translation.{Kind}
+from RattleLinux.Translation use Kind, may_be_null
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Calls
+
+abbrev number_in : Arg → ℕ
+number_in (value number) = number
+number_in _ = 0
+
+-- A pointer shows only if MIR lets it be null: as 1, or as 0 if it is. A variable argument that the
+-- function doesn't read is `null` in the model, and 0 in MIR.
+abbrev pub arguments_in : List Arg → List Kind → List ℕ
+arguments_in [] _ = []
+arguments_in (value number ∷ args) kinds = number ∷ arguments_in args (drop 1 kinds)
+arguments_in (null ∷ args) kinds = 0 ∷ arguments_in args (drop 1 kinds)
+arguments_in (_ ∷ args) kinds =
+    let rest = arguments_in args (drop 1 kinds) in
+    cond (any may_be_null (take 1 kinds)) (1 ∷ rest) rest
+
+-- The model leaves out the zero that ends a string.
+abbrev pub sent_in : List Arg → List (List ℕ)
+sent_in [] = []
+sent_in (string bytes ∷ args) = (bytes ++ [ 0 ]) ∷ sent_in args
+sent_in (input bytes ∷ args) = bytes ∷ sent_in args
+sent_in (update bytes ∷ args) = bytes ∷ sent_in args
+sent_in (_ ∷ args) = sent_in args
+
+-- In MIR a list of buffers shows as its length, and each buffer's size after all other arguments.
+abbrev pub with_list : (name : String) (descriptor : ℕ)
+    → Arg
+    → (options : List ℕ) (also_sent : List (List ℕ)) → SystemRequest
+with_list name descriptor (inputs all) options also_sent = record {
+  name = name;
+  arguments = descriptor ∷ length all ∷ options ++ lengths all;
+  sent = all ++ also_sent;
+}
+with_list name descriptor (outputs sizes) options _ = record {
+  name = name;
+  arguments = descriptor ∷ length sizes ∷ options ++ sizes;
+  sent = [];
+}
+with_list name _ _ _ _ = record { name = name; arguments = []; sent = [] }
+
+-- An address of a message: whether it is there, and its size.
+abbrev address_in : Arg → List ℕ
+address_in (input bytes) = [ 1, length bytes ]
+address_in (output size) = [ 1, size ]
+address_in _ = [ 0, 0 ]
+
+abbrev pub is_list : Arg → Bool
+is_list (inputs _) = true
+is_list (outputs _) = true
+is_list _ = false
+
+-- `readv` and its like have the list as their second argument, and messages have it as their third.
+abbrev pub request_named : (name : String) → List Arg → SystemRequest
+request_named name (descriptor ∷ second ∷ third ∷ rest) =
+    cond (is_list second) (with_list name (number_in descriptor) second (arguments_in rest []) []) (
+      cond (is_list third)
+        (with_list name (number_in descriptor) third
+          (number_in second ∷ address_in (get_or rest 0 null)) (sent_in (take 1 rest)))
+        (record {
+          name = name;
+          arguments = arguments_in (descriptor ∷ second ∷ third ∷ rest) (kinds_named name);
+          sent = sent_in (descriptor ∷ second ∷ third ∷ rest);
+        }))
+request_named name args = record {
+  name = name;
+  arguments = arguments_in args (kinds_named name);
+  sent = sent_in args;
+}
+
+-- The runtime's message about a panic: a `write` to descriptor 2 whose x0 has a 1 in the upper half,
+-- which the function ignores. A program that isn't to lose a call among these keeps that half 0.
+abbrev pub is_report : Mac.Request → Bool
+is_report record { function = write; arguments = value descriptor ∷ _; mark = mark } =
+    eqb descriptor 2 && eqb mark 1
+is_report _ = false
+
+abbrev report_of : List Arg → SystemRequest
+report_of args = record {
+  name = "report";
+  arguments = drop 1 (arguments_in args (kinds_named "write"));
+  sent = sent_in args;
+}
+
+-- No program can make a call that has no name here, so `""` is one that MIR never makes.
+abbrev pub request_of : Mac.Request → SystemRequest
+request_of it = cond (is_report it) (report_of it.arguments) (
+    request_named
+      (elim (name_for it.function (number_in (get_or it.arguments 1 null))) [
+        | some name ↦ name
+        | none ↦ ""
+      ])
+      it.arguments)
+
+-- Minus the error's number for a failure.
+abbrev pub result_of : Result → Reply → ℤ
+result_of any_long reply = from_bits i64 reply.result
+result_of zero_or_told reply = cond (eqb reply.result 0) (pos 0) (negsuc 0)
+result_of kind reply =
+    cond (is_failure kind reply.result) (negsuc (reply.error - 1)) (pos reply.result)
+
+abbrev pub exchange_of : Mac.Request → Reply → Exchange
+exchange_of it reply = record {
+  request = request_of it;
+  received = reply.outputs;
+  result = elim (row_of it.function) [
+    | some row ↦ result_of row.result reply
+    | none ↦ pos reply.result
+  ];
+}
+
+-- The runtime asks for the page's size at its start. MIR can't, so that isn't in the trace.
+abbrev pub sizes_pages : Mac.Request → Bool
+sizes_pages record { function = sysconf; arguments = value name ∷ _; mark = _ } =
+    eqb name _SC_PAGESIZE
+sizes_pages _ = false
+
+abbrev pub events_of : Mac.Event → List Event
+events_of (Mac.Event.requested id it) = cond (sizes_pages it) [] [ requested id (request_of it) ]
+events_of (Mac.Event.replied id it reply) =
+    cond (sizes_pages it) [] [ replied id (exchange_of it reply) ]
+events_of (noticed _ _) = []
+
+abbrev pub trace_of : List Mac.Event → List Event
+trace_of [] = []
+trace_of (first ∷ rest) = events_of first ++ trace_of rest
+
+-- ## Memory and threads
+
+abbrev count : (Mac.Notice → ℕ) → List Mac.Event → ℕ
+count _ [] = 0
+count amount (noticed _ it ∷ rest) = amount it + count amount rest
+count amount (_ ∷ rest) = count amount rest
+
+abbrev asked_bytes : Mac.Notice → ℕ
+asked_bytes (mapped size) = bytes_for size
+asked_bytes (map_refused size) = bytes_for size
+asked_bytes _ = 0
+
+abbrev is_unmapping : Mac.Notice → ℕ
+is_unmapping unmapped = 1
+is_unmapping _ = 0
+
+abbrev is_refused_thread : Mac.Notice → ℕ
+is_refused_thread thread_refused = 1
+is_refused_thread _ = 0
+
+abbrev asks_for_thread : Mac.Notice → ℕ
+asks_for_thread (thread_started _) = 1
+asks_for_thread it = is_refused_thread it
+
+abbrev is_refused_map : (has_size : ℕ → Bool) → Mac.Notice → ℕ
+is_refused_map has_size (map_refused size) = cond (has_size (bytes_for size)) 1 0
+is_refused_map _ _ = 0
+
+-- What the program asked of `mmap`, `munmap` and `pthread_create`. The mapping that libpthread makes
+-- for each thread isn't in it, and neither is a call of `mprotect`.
+abbrev pub ledger_of : List Mac.Event → Ledger
+ledger_of events = record {
+  asked = elim [
+    | mapped_bytes ↦ count asked_bytes events
+    | unmappings ↦ count is_unmapping events
+    | new_threads ↦ count asks_for_thread events
+  ];
+  refused_maps = λ has_size. count (is_refused_map has_size) events;
+  refused_threads = count is_refused_thread events;
+}
+
+-- ## A snapshot
+
+mod _ {M : MemoryModel} (now : Process M) where
+  abbrev sleeps_in : ThreadId → Service → Bool
+  sleeps_in id (ask (wait false) _) =
+      not (any_sleeper (λ it. is_sleeper id it && it.is_woken) now.environment.sleepers)
+  sleeps_in _ _ = false
+
+  -- Only another thread can make it run.
+  abbrev pub is_stuck : ThreadId → Bool
+  is_stuck id = elim (now.threads id) [
+    | absent ↦ true
+    | ended ↦ true
+    | calling _ _ _ rest ↦ sleeps_in id rest
+    | _ ↦ false
+  ]
+
+  abbrev all_stuck : (threads : ℕ) → Bool
+  all_stuck zero = true
+  all_stuck (suc id) = is_stuck id && all_stuck id
+
+  -- A panic is an illegal instruction, and an overflow is a breakpoint. MIR has no kills, so in its
+  -- terms a killed process is one that was still running.
+  abbrev pub status_of : Option Mac.Status → Status
+  status_of none = cond (all_stuck now.thread_count) deadlocked running
+  status_of (some (Mac.Status.exited code)) = exited code
+  status_of (some (Mac.Status.crashed signal)) =
+      cond (eqb signal SIGILL) panicked (cond (eqb signal SIGTRAP) overflowed crashed)
+  status_of (some (Mac.Status.killed _)) = running
+
+  abbrev pub snapshot : Snapshot
+  snapshot = record {
+    status = status_of now.status;
+    trace = trace_of now.trace;
+    ledger = ledger_of now.trace;
+  }
+
+  abbrev pub was_killed : Bool
+  was_killed = elim now.status [ some (Mac.Status.killed _) ↦ true | _ ↦ false ]
