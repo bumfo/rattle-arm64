@@ -86,15 +86,17 @@ These weren't in the plan, and are assumed too:
 
 - `Meets`: `tiny_is_compiled`. The claim can be met. A file of 33,280 bytes, which no compiler wrote and which both Macs run, is compiled in this sense from `fn main() -> u8 { 42 }`: for every launch, wherever it lies, and for every choice of the calls that may hang.
 - `Examples`: `tiny_is_not_compiled_from_41`. The same file isn't compiled from the program that returns 41, although no premise fails.
+- `Shown`: what a snapshot has of calls, failures, panics, memory, threads, waits and ways to end, none of which the tiny file has.
 - `Starts`: a run of MIR to compare with exists for every launch.
 
-The first of them found a fault: nothing said how high the first stack may lie, and with one above 2^56 no call would have been defined, so no compiler could have met the claim. `Loaded.are_low` is the result.
+`Meets` found a fault: nothing said how high the first stack may lie, and with one above 2^56 no call would have been defined, so no compiler could have met the claim. `Loaded.are_low` is the result.
 
 ## Checking
 
 ```
 ANTT=.../antt python3 check.py
-ANTT=.../antt python3 check.py --calls CALLS
+ANTT=.../antt python3 check.py --calls CALLS 30
+ANTT=.../antt python3 tests/refused.py FOLDER
 ```
 
-The first checks the definitions and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`.
+The first checks the definitions and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call: the model allows 1,554 of the 4,860, and MIR allows all of these. That this holds for every reply isn't proved. The third makes 40 mistakes in the statement, one after another, and an example fails for each.
