@@ -1,0 +1,138 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For the tests: an instruction that runs alone, with 64 bytes of memory, against what a processor made of it. The
+-- first lines of each file that hardware.py writes.
+
+from A64.Encoding.Instruction use decode
+from A64.Machine.Program use
+    Exit, Program, Reason, ask, barrier, exit, load, misaligned, no_meaning, ret, store, stuck, trap,
+    undefined, unpredictable, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use bits_of_flags, flags_of
+from A64.Word use field, replace
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb
+from native.List use get_or
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- The bytes at this address are one number, with the first byte lowest.
+abbrev window : ℕ
+window = 0x7208008000
+
+unfoldable within : (address bytes : ℕ) → Bool
+within address bytes = leb window address && leb (address + bytes) (window + 64)
+
+data Outcome : Type 0 where
+  ends : State → (memory : ℕ) → Outcome
+  leaves : Exit → Outcome
+  is_outside : Outcome
+
+unfoldable alone : Program State → (memory : ℕ) → Outcome
+alone (ret s) memory = ends s memory
+alone (exit e) memory = leaves e
+alone (ask (load _ address bytes) k) memory =
+    cond (within address bytes) (alone (k (field (8 * (address - window)) (8 * bytes) memory)) memory) is_outside
+alone (ask (store _ address bytes value) k) memory =
+    cond (within address bytes)
+      (alone (k tt) (replace (8 * (address - window)) (8 * bytes) value memory))
+      is_outside
+alone (ask (update address bytes f) k) memory =
+    let old = field (8 * (address - window)) (8 * bytes) memory in
+    cond (within address bytes)
+      (alone (k old) (elim (f old) [ none ↦ memory | some new ↦ replace (8 * (address - window)) (8 * bytes) new memory ]))
+      is_outside
+alone (ask (barrier _) k) memory = alone (k tt) memory
+
+-- ## Differences, as a sum of powers of 2
+
+unfoldable patched : List (ℕ × ℕ) → (ℕ → ℕ) → ℕ → ℕ
+patched [] f i = f i
+patched ((at, value) ∷ rest) f i = cond (eqb i at) value (patched rest f i)
+
+abbrev unless : Bool → (bit : ℕ) → ℕ
+unless agrees bit = cond agrees 0 (2 ^ bit)
+
+-- The registers below `count`, from `bit` on.
+unfoldable all_differences : (count bit : ℕ) (f g : ℕ → ℕ) → ℕ
+all_differences zero bit f g = 0
+all_differences (suc count) bit f g =
+    unless (eqb (f count) (g count)) (bit + count) + all_differences count bit f g
+
+record Expected : Type 0 where
+  -- 0 if the processor went on, and otherwise 1 for the exception of BRK, 2 for that of UDF, 3 for a fault.
+  kind : ℕ
+  -- The number of BRK.
+  code : ℕ
+  -- The registers that the processor changed.
+  x : List (ℕ × ℕ)
+  v : List (ℕ × ℕ)
+  sp : ℕ
+  pc : ℕ
+  nzcv : ℕ
+  fpcr : ℕ
+  fpsr : ℕ
+  memory : ℕ
+
+unfoldable differences : (before after : State) (memory : ℕ) (kind code : ℕ) → Expected → ℕ
+differences before after memory kind code e =
+    all_differences 18 0 after.x (patched e.x before.x)
+    + all_differences 12 19 (λ i. after.x (19 + i)) (λ i. patched e.x before.x (19 + i))
+    + unless (eqb after.sp e.sp) 31
+    + all_differences 32 32 after.v (patched e.v before.v)
+    + unless (eqb after.pc e.pc) 64
+    + unless (eqb (bits_of_flags after.flags) e.nzcv) 65
+    + unless (eqb after.fpcr e.fpcr) 66
+    + unless (eqb after.fpsr e.fpsr) 67
+    + unless (eqb memory e.memory) 68
+    + unless (eqb kind e.kind && eqb code e.code) 69
+
+-- Where the model says nothing.
+abbrev silence : Reason → ℕ
+silence no_meaning = 2 ^ 80
+silence unpredictable = 2 ^ 81
+silence misaligned = 2 ^ 82
+
+unfoldable judge : State → (memory : ℕ) → Outcome → Expected → ℕ
+judge s memory (ends after new) e = differences s after new 0 0 e
+judge s memory (leaves (trap code)) e = differences s s memory 1 code e
+judge s memory (leaves (undefined code)) e = differences s s memory 2 0 e
+judge s memory (leaves (stuck reason)) e = silence reason
+judge s memory is_outside e = 2 ^ 83
+
+unfoldable try : (word : ℕ) → State → (memory : ℕ) → Expected → ℕ
+try word s memory e = elim (decode word) [ none ↦ 2 ^ 84 | some i ↦ judge s memory (alone (step i s) memory) e ]
+
+abbrev state : (xs vs : List ℕ) (sp pc nzcv fpcr fpsr : ℕ) → State
+state xs vs sp pc nzcv fpcr fpsr = record {
+  x = λ i. get_or xs i 0;
+  v = λ i. get_or vs i 0;
+  sp = sp;
+  pc = pc;
+  flags = flags_of nzcv;
+  fpcr = fpcr;
+  fpsr = fpsr;
+}
+
+-- The state with some registers changed.
+abbrev with_registers : (xs vs : List (ℕ × ℕ)) → State → State
+with_registers xs vs s = record s { x = patched xs s.x; v = patched vs s.v; }
+
+abbrev expect :
+    (kind code : ℕ) (xs vs : List (ℕ × ℕ)) (sp pc nzcv fpcr fpsr memory : ℕ) → Expected
+expect kind code xs vs sp pc nzcv fpcr fpsr memory = record {
+  kind = kind;
+  code = code;
+  x = xs;
+  v = vs;
+  sp = sp;
+  pc = pc;
+  nzcv = nzcv;
+  fpcr = fpcr;
+  fpsr = fpsr;
+  memory = memory;
+}
+

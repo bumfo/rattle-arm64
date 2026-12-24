@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+"""Compares what the model says about instructions with what a processor does.
+
+  hardware.py make FOLDER CASES [N]     N random cases of each form of the instructions that have a meaning
+  processor CASES RESULTS               runs them. Compile processor.c on the Mac to test
+  hardware.py compare FOLDER CASES RESULTS [wrong]
+
+`compare` has AnTT compute each case with Alone.antt. It compares all registers but x18, and 64 bytes of memory around
+what the instruction accesses. With `wrong`, one thing in each result is changed first, and each change must be found."""
+
+import collections
+import concurrent.futures
+import os
+import random
+import struct
+import sys
+
+import forms
+import terms
+import words
+
+HALF, DATA_SIZE = 0x8000000, 0x10000
+CODE = 0x7200000000
+DATA = CODE + HALF
+WINDOW, WINDOW_SIZE = DATA + DATA_SIZE // 2, 64
+END = DATA + DATA_SIZE + HALF
+M64 = (1 << 64) - 1
+
+MACHINE = struct.Struct("<IIQ31Q5Q64Q64s")
+GROUP = 50  # so many cases have the same registers, but for those that a case needs otherwise
+
+
+class Machine:
+    def __init__(self, x, sp, pc, nzcv, v, window, word=0, signal=0, syndrome=0, fpcr=0, fpsr=0):
+        self.word, self.signal, self.syndrome = word, signal, syndrome
+        self.x, self.sp, self.pc, self.nzcv = list(x), sp, pc, nzcv
+        self.fpcr, self.fpsr, self.v, self.window = fpcr, fpsr, list(v), window
+
+    def pack(self):
+        halves = [h for v in self.v for h in (v & M64, v >> 64)]
+        return MACHINE.pack(self.word, self.signal, self.syndrome, *self.x, self.sp, self.pc, self.nzcv, self.fpcr,
+                            self.fpsr, *halves, self.window)
+
+    @staticmethod
+    def unpack(data):
+        word, signal, syndrome, *rest = MACHINE.unpack(data)
+        x, (sp, pc, nzcv, fpcr, fpsr), halves = rest[:31], rest[31:36], rest[36:100]
+        v = [low | high << 64 for low, high in zip(halves[::2], halves[1::2])]
+        return Machine(x, sp, pc, nzcv, v, rest[100], word, signal, syndrome, fpcr, fpsr)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    return [Machine.unpack(data[i:i + MACHINE.size]) for i in range(0, len(data), MACHINE.size)]
+
+
+# ## Making cases
+
+CORNERS = [0, 1, 2, 3, 7, 8, 31, 32, 33, 63, 64, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000,
+           0x80000001, 0xFFFFFFFF, 0x100000000, M64 >> 1, 1 << 63, M64, M64 - 1, (1 << 63) + 1, M64 ^ 0xFFFFFFFF,
+           M64 ^ 0x7FFFFFFF, 0x00FF00FF00FF00FF, 0x5555555555555555]
+
+
+def any_word(r):
+    kind = r.randrange(8)
+    if kind < 3:
+        return r.getrandbits(64)
+    if kind < 6:
+        return r.choice(CORNERS)
+    if kind == 6:
+        return r.getrandbits(r.randrange(1, 65))
+    return -r.getrandbits(r.randrange(1, 64)) & M64
+
+
+def any_window(r):
+    kind = r.randrange(4)
+    if kind == 0:
+        return b"".join(any_word(r).to_bytes(8, "little") for _ in range(WINDOW_SIZE // 8))
+    return bytes(r.choice((0, 0x7F, 0x80, 0xFF)) if kind == 1 else r.getrandbits(8) for _ in range(WINDOW_SIZE))
+
+
+def any_machine(r):
+    return Machine([any_word(r) for _ in range(31)], any_word(r) & ~15, 0, 0,
+                   [any_word(r) | any_word(r) << 64 for _ in range(32)], bytes(WINDOW_SIZE))
+
+
+# How many bytes a constructor of the memory instructions names.
+BYTES = {"strb": 1, "ldrb": 1, "ldrsb_x": 1, "ldrsb_w": 1, "strh": 2, "ldrh": 2, "ldrsh_x": 2, "ldrsh_w": 2,
+         "str_w": 4, "ldr_w": 4, "ldrsw": 4, "str_x": 8, "ldr_x": 8, "str_b": 1, "ldr_b": 1, "str_h": 2, "ldr_h": 2,
+         "str_s": 4, "ldr_s": 4, "str_d": 8, "ldr_d": 8, "str_q": 16, "ldr_q": 16, "stp_w": 4, "ldp_w": 4, "ldpsw": 4,
+         "stp_x": 8, "ldp_x": 8, "stp_s": 4, "ldp_s": 4, "stp_d": 8, "ldp_d": 8, "stp_q": 16, "ldp_q": 16, "b8": 1,
+         "h16": 2, "s32": 4, "d64": 8}
+
+
+def signed(value, bits):
+    value &= (1 << bits) - 1
+    return value - (1 << bits) if value >> bits - 1 else value
+
+
+def extended(extend, value):
+    bits = {"b": 8, "h": 16, "w": 32, "x": 64}[extend[3]]
+    return signed(value, bits) if extend[0] == "s" else value & (1 << bits) - 1
+
+
+def prepare(r, m, term):
+    """Sets the registers so that the instruction does something of interest at `m.pc`. False if it can't be."""
+    name, *a = term
+    registers = [x[1] for x in a if isinstance(x, tuple) and x[0] in ("reg", "reg_sp")]
+    if 18 in registers:
+        return False
+    if len(registers) > 1 and r.randrange(3) == 0:
+        # Two operands that are related, for flags.
+        p, q = registers[-2:]
+        m.x[q] = r.choice((m.x[p], m.x[p] + 1, m.x[p] - 1, ~m.x[p], -m.x[p], m.x[p] ^ 1 << 63, m.x[p] ^ 1 << 31)) & M64
+    if name in ("branch", "branch_if", "compare_branch", "test_branch"):
+        to = m.pc + signed(a[-1], 64)
+        if a[-1] == 0 or not (CODE <= to < DATA or DATA + DATA_SIZE <= to < END):
+            return False
+        if name == "compare_branch" and registers and r.randrange(2):
+            m.x[registers[0]] = r.choice((0, 0, 1 << 32, 1 << 63, 1))
+    if name == "breakpoint" and 0xB000 <= a[0] < 0xD000:
+        return False  # macOS ends the program without a signal for some of these.
+    if name == "jump" and registers:
+        m.x[registers[0]] = r.choice((CODE, DATA + DATA_SIZE)) + 4 * r.randrange(HALF // 4)
+        return m.x[registers[0]] != m.pc
+    if name in ("literal", "literal_vector"):
+        to, size = signed(a[-1], 64), BYTES[a[0][0]]
+        m.pc = WINDOW + 4 * r.randrange((WINDOW_SIZE - size) // 4 + 1) - to
+        return CODE <= m.pc < DATA or DATA + DATA_SIZE <= m.pc < END
+    base = [x for x in a if isinstance(x, tuple) and x[0] in ("reg_sp", "sp")]
+    if name.startswith("prefetch") and r.randrange(2):
+        m.sp += r.randrange(16)
+    if name in ("scaled", "scaled_vector", "near", "near_vector", "indexed", "indexed_vector", "pair", "pair_vector",
+                "load_ordered", "store_release", "compare_swap", "swap", "fetch", "load_all_lanes", "load_lane",
+                "store_lane"):
+        size = next(BYTES[x[0]] for x in a if isinstance(x, tuple) and x[0] in BYTES)
+        whole, offset = size, 0
+        is_atomic = name in ("load_ordered", "store_release", "compare_swap", "swap", "fetch")
+        if name.startswith("scaled"):
+            offset = a[-1] * size
+        elif name.startswith("near"):
+            offset = 0 if a[1][0] == "after" else signed(a[-1], 64)
+        elif name.startswith("pair"):
+            whole, offset = 2 * size, 0 if a[1][0] == "after" else signed(a[-1], 64) * size
+        elif name.startswith("indexed"):
+            if a[3][0] == "reg" and a[3] == ("reg", base[0][-1]):
+                return False
+            index = m.x[a[3][1]] if a[3][0] == "reg" else 0
+            offset = extended(a[4][0], index) * (size if a[5][0] == "true" else 1)
+        step = size if is_atomic and r.randrange(8) else 1
+        places = list(range(0, WINDOW_SIZE - whole + 1, step))
+        if base[0][0] == "sp" and r.randrange(8):
+            places = [p for p in places if (WINDOW + p - offset) % 16 == 0]
+            if not places:
+                return False
+        place = r.choice(places)
+        address = (WINDOW + place - offset) & M64
+        if base[0][0] == "sp":
+            m.sp = address
+        else:
+            m.x[base[0][1]] = address
+        if name in ("compare_swap", "fetch") and a[-3][0] == "reg" and a[-3] != ("reg", base[0][-1]):
+            # An operand that is near what memory has.
+            there = int.from_bytes(m.window[place:place + size], "little")
+            high = any_word(r) >> 8 * size << 8 * size
+            if r.randrange(2):
+                m.x[a[-3][1]] = (there + r.choice((0, 0, 0, 1, -1))) % (1 << 8 * size) | high
+    return True
+
+
+def any_code(r, value, bits):
+    """A word of the form that fixes these bits. Often, two fields name the same register, or one is 31."""
+    word = r.getrandbits(32)
+    fields = [low for low in (0, 5, 10, 16) if bits >> low & 31 == 0]
+    if len(fields) > 1 and r.randrange(6) == 0:
+        p, q = r.sample(fields, 2)
+        word = word & ~(31 << q) | (word >> p & 31) << q
+    if fields and r.randrange(6) == 0:
+        word |= 31 << r.choice(fields)
+    return value | word & ~bits
+
+
+def make(folder, path, each, seed=1):
+    r = random.Random(seed)
+    each_form = [(name, bits, value) for name, allowed, bits, value in forms.read(folder)
+             if allowed and name.startswith(("(integer", "integer", "memory", "(memory"))]
+    drawn = [(name, any_code(r, value, bits)) for name, bits, value in each_form for _ in range(8 * each)]
+    have, cases, left = collections.Counter(), [], collections.Counter()
+    r.shuffle(drawn)
+    decoded = words.decode(folder, [(w, 0) for _, w in drawn])
+    for (form, word), result in zip(drawn, decoded):
+        if result is None or have[form] == each:
+            continue
+        if len(cases) % GROUP == 0:
+            shared = any_machine(r)
+        for _ in range(20):
+            pc = r.choice((CODE, DATA + DATA_SIZE)) + 4 * r.randrange(HALF // 4)
+            m = Machine(shared.x, shared.sp, pc, r.getrandbits(4), shared.v, any_window(r), word)
+            # The bits of FPCR and FPSR that these processors have: rounding, FZ, DN and AHP, and QC, IDC and the five
+            # exceptions of IEEE 754.
+            m.fpcr, m.fpsr = r.getrandbits(32) & 0x07C00000, r.getrandbits(32) & 0x0800009F
+            if prepare(r, m, result[3]):
+                have[form] += 1
+                cases.append(m)
+                break
+    with open(path, "wb") as f:
+        f.writelines(m.pack() for m in cases)
+    few = [name for name, _, _ in each_form if have[name] < min(each, 5)]
+    print(f"{len(cases)} cases of {len(have)} forms. Fewer than {min(each, 5)} cases: {len(few)} forms {few[:20]}")
+
+
+# ## Comparing
+
+SILENCE = {1 << 80: "no meaning", 1 << 81: "unpredictable", 1 << 82: "misaligned", 1 << 83: "outside the window",
+           1 << 84: "not decoded"}
+
+
+def kind(case, result):
+    """How it ended, and the number of BRK."""
+    if result.signal == 5:
+        return 1, result.syndrome & 0xFFFF
+    if result.pc != case.pc or result.signal not in (4, 10, 11):
+        return 0, 0
+    return (2 if result.signal == 4 else 3), 0
+
+
+def antt_list(items):
+    return "[ %s ]" % ", ".join(items) if items else "[]"
+
+
+def changes(old, new, is_general=True):
+    """The registers that differ, but for x18, as AnTT writes a list of pairs."""
+    return antt_list([f"({i}, {b})" for i, (a, b) in enumerate(zip(old, new)) if a != b and not (is_general and i == 18)])
+
+
+def judge_part(job):
+    folder, pairs = job
+    with open(os.path.join(terms.HERE, "Alone.antt")) as f:
+        text = [f.read()]
+    names = []
+    for i, (c, e) in enumerate(pairs):
+        if i % GROUP == 0:
+            first = c
+            text.append(f"abbrev shared{i} : (sp pc nzcv fpcr fpsr : ℕ) → State\n"
+                        f"shared{i} = state\n  {antt_list(list(map(str, c.x)))}\n  {antt_list(list(map(str, c.v)))}\n")
+            names.append(f"group{i}")
+            text.append(f"unfoldable group{i} : List ℕ\ngroup{i} = [")
+        k, code = kind(c, e)
+        start = f"(with_registers {changes(first.x, c.x)} {changes(first.v, c.v, False)} " \
+                f"(shared{i - i % GROUP} {c.sp} {c.pc} {c.nzcv} {c.fpcr} {c.fpsr}))"
+        memory, after = (int.from_bytes(m.window, "little") for m in (c, e))
+        is_last = i % GROUP == GROUP - 1 or i == len(pairs) - 1
+        text.append(f"  try {c.word} {start} {memory}\n    (expect {k} {code} {changes(c.x, e.x)} "
+                    f"{changes(c.v, e.v, False)} {e.sp} {e.pc} {e.nzcv} {e.fpcr} {e.fpsr} {after})"
+                    + (" ]\n" if is_last else ","))
+    text.append("unfoldable all : List (List ℕ)\nall = " + antt_list(names) + "\n")
+    out = [x for group in terms.normal_form(folder, "Cases", "\n".join(text), "all") for x in group]
+    assert len(out) == len(pairs)
+    return out
+
+
+def judge(folder, pairs, part=1000, jobs=5):
+    parts = [(os.path.join(folder, f"part{i // part}"), pairs[i:i + part]) for i in range(0, len(pairs), part)]
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        return [x for result in pool.map(judge_part, parts) for x in result]
+
+
+def spoil(r, c, e):
+    """Changes one thing in the result `e`. Returns the bit that stands for it in Alone.antt's differences."""
+    what = r.randrange(9)
+    if what < 3:
+        i = r.choice([i for i in range(31) if i != 18])
+        e.x[i] ^= 1 << r.randrange(64)
+        return i
+    if what == 3:
+        e.sp ^= 1 << r.randrange(64)
+        return 31
+    if what == 4:
+        i = r.randrange(32)
+        e.v[i] ^= 1 << r.randrange(128)
+        return 32 + i
+    if what == 5 and kind(c, e)[0] == 0:
+        old = e.pc
+        e.pc ^= 1 << r.randrange(2, 64)
+        if e.pc != c.pc:
+            return 64
+        e.pc = old
+    if what == 6:
+        e.fpsr ^= 1 << r.randrange(32)
+        return 67
+    if what == 7:
+        at = r.randrange(WINDOW_SIZE)
+        e.window = e.window[:at] + bytes([e.window[at] ^ 1 << r.randrange(8)]) + e.window[at + 1:]
+        return 68
+    e.nzcv ^= 1 << r.randrange(4)
+    return 65
+
+
+def differences_of(bits):
+    names = [f"x{i}" for i in range(31)] + ["sp"] + [f"v{i}" for i in range(32)] + [
+        "pc", "flags", "fpcr", "fpsr", "memory", "how it ends"]
+    return [n for i, n in enumerate(names) if bits >> i & 1]
+
+
+def compare(folder, cases_path, results_path, wrong):
+    cases, results = read(cases_path), read(results_path)
+    assert len(cases) == len(results) and all(c.word == e.word for c, e in zip(cases, results))
+    r = random.Random(7)
+    spoilt = [spoil(r, c, e) if wrong else None for c, e in zip(cases, results)]
+    found = judge(folder, list(zip(cases, results)))
+    texts = words.decode(folder, [(c.word, 0) for c in cases])
+    tally, bad = collections.defaultdict(collections.Counter), 0
+    for c, e, bits, spoiled, text in zip(cases, results, found, spoilt, texts):
+        name = " ".join(text[0]) if text else "not decoded"
+        expected = 0 if spoiled is None else 1 << spoiled
+        if bits in SILENCE:
+            tally[name][SILENCE[bits]] += 1
+        elif bits == expected:
+            tally[name]["as expected"] += 1
+        else:
+            tally[name]["wrong"] += 1
+            bad += 1
+            if bad <= 40:
+                print(f"  {c.word:08x}  {text and text[2]}  pc {c.pc:x}: differs in {differences_of(bits)}, "
+                      f"signal {e.signal}" + ("" if spoiled is None else f", spoilt {differences_of(expected)}"))
+    total = collections.Counter()
+    for name, counts in sorted(tally.items()):
+        total += counts
+        print(f"  {name}: " + ", ".join(f"{n} {what}" for what, n in counts.items()))
+    print(("Results with one change, all of which must be found: " if wrong else "")
+          + f"{len(cases)} cases of {len(tally)} constructors: " + ", ".join(f"{n} {w}" for w, n in total.items()))
+    return 1 if bad else 0
+
+
+def main():
+    command, folder, *rest = sys.argv[1:]
+    if command == "make":
+        return make(folder, rest[0], int((rest + ["20"])[1]))
+    return compare(folder, rest[0], rest[1], rest[2:] == ["wrong"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -107,7 +107,8 @@ def assemble(folder, texts):
 
 
 def decode_part(job):
-    """For each word and address, `none`, or the instruction's constructors, and its text at the address and at 0."""
+    """For each word and address, `none`, or the instruction's constructors, its text at the address and at 0, and the
+    whole term."""
     folder, places = job
     source = """from A64.Encoding.Instruction use decode
 from A64.Syntax.Instruction use Instruction
@@ -128,7 +129,7 @@ decoded = run [ %s ]
             out.append(None)
         else:
             kind, inner = result[1]
-            out.append(((kind, inner[0]), assembly.text(result[1], address), assembly.text(result[1], 0)))
+            out.append(((kind, inner[0]), assembly.text(result[1], address), assembly.text(result[1], 0), inner))
     return out
 
 
