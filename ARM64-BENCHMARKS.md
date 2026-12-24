@@ -4,6 +4,15 @@ How fast programs run on a Mac when this fork's compiler builds them, compared w
 
 **Goal:** Rattle's O3 is as fast as LLVM `-O3` on each of upstream's three show cases (zlib, the ray tracer, `exprc`), for the same source on the same machine. In every table, a ratio is Rattle's time divided by LLVM's, so 1.0 or less meets the goal.
 
+## What the comparison claims
+
+**It compares two compilers on the same source.** A ratio of 1.0 says that Rattle's code for that source, on this Mac, is as fast as LLVM's. It doesn't say:
+
+- **that the program is as fast as it could be.** Both compilers could make slow code of a source that suits neither.
+- **that a demo is as fast as upstream's on x86-64 Linux.** Upstream's proved ray tracer sends the scattered rays of large scenes through [a kernel written by hand in AVX2](rattle/examples/ray_tracer/avx2/machine/src/lib.rt). A Mac can't run it, and an unproved build takes the plain Rattle version of the same function anyway. So on both sides we compile the plain version. Nobody has measured how much slower it is ([follow-up 1](#follow-ups)).
+- **anything about zlib's `assembly` variant,** which has AVX-512 code. We measure `faster` and `lean-zip`, which run no hand-written code on x86-64 Linux either.
+- **that any of this code is verified.** Only tests stand behind it.
+
 ## Where we are
 
 Latest version: **baseline** (2026-12-24). The dev and O3 generators don't write code for macOS yet.
@@ -74,3 +83,12 @@ Milliseconds for the whole process, so **lower is better**. One thread. Medians 
 - **All numbers of 2026-12-24 are preliminary.** Light work by other programs was running (load average 1.3 to 2.0), and the tools that will repeat all measurements in one command aren't finished.
 
 `rattle/bootstrap/darwin/build-target.py` builds a show case, such as `build-target.py --level baseline --define variant=faster //examples/zlib/benchmark/drivers/rattle:driver OUTPUT`.
+
+## Follow-ups
+
+None of these is needed for the goal.
+
+1. **Measure what the ray tracer loses without its hand-written kernel.** On an x86-64 machine with AVX2, time upstream's `demo fast` on the large scenes twice: the proved build, which runs the AVX2 kernel, and the same program with the plain version, both at O3. The five scenes on the Mac should be reported one by one, since only the large ones use the kernel.
+2. **Write that kernel for the Mac by hand (NEON),** if the first follow-up shows a large gap. It would be a crate beside `avx2/machine` and `avx512/machine`, and it would make the demo faster, not the compiler. Its numbers would go in a table of their own, not in the comparison with LLVM. It would have no proof that it agrees with the plain version, as upstream's kernels do, so it would need tests against it.
+3. **The same question for zlib's `assembly` variant,** whose AVX-512 code has no counterpart for the Mac.
+4. **Compare with other programs, not only other compilers:** libdeflate and zlib-ng for zlib, and Embree for the ray tracer, as upstream does. That shows whether the demos are fast in their own right on a Mac.
