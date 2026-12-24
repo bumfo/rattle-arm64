@@ -39,39 +39,32 @@ if [ ! -d $out ]; then
   mv $out.new $out
 fi
 
-declare -A changed
+# The sums of each crate's two interfaces. The crates come after all that they use.
+declare -A interfaces
 built=0
 for crate in $all; do
   folder=${crate%:*} own=$out/$(name "$crate")
-  [ -d "$folder/src" ] || continue
-  now=$(for it in $(folders_of "$folder"); do sum_of "$it"; done | xargs)
-  dirty=
-  [ "$now" = "$(cat "$out/sums/$(name "$crate")" 2> /dev/null)" ] || dirty=yes
-  # The first time, only crates with an overlay may differ from stage 2.
-  if [ ! -e "$out/sums/$(name "$crate")" ] && [ -z "${FRESH:-}" ] && [ ! -d "bootstrap/darwin/overlay/$folder/src" ]; then
-    dirty=
-  fi
-  for it in $(dependencies "$crate"); do
-    [ -z "${changed[$(name "$it")]:-}" ] || dirty=yes
-  done
-  if [ "$dirty" ]; then
-    echo "  $(name "$crate")"
-    if [ -d "bootstrap/darwin/overlay/$folder/src" ]; then
-      rm -rf "build/$folder/src"
-      mkdir -p "build/$folder"
-      cp -RL "$folder/src" "build/$folder"
-      cp -R "bootstrap/darwin/overlay/$folder/src" "build/$folder"
+  if [ -d "$folder/src" ]; then
+    used=$(for it in $(dependencies "$crate"); do echo "${interfaces[$(name "$it")]:-}"; done | cksum)
+    now=$({ for it in $(folders_of "$folder"); do sum_of "$it"; done; echo "$used"; } | xargs)
+    last=$(cat "$out/sums/$(name "$crate")" 2> /dev/null || :)
+    # The first time, only crates with an overlay may differ from stage 2.
+    if [ "$now" != "$last" ] && { [ "$last" ] || [ "${FRESH:-}" ] || [ -d "bootstrap/darwin/overlay/$folder/src" ]; }; then
+      echo "  $(name "$crate")"
+      if [ -d "bootstrap/darwin/overlay/$folder/src" ]; then
+        rm -rf "build/$folder/src"
+        mkdir -p "build/$folder"
+        cp -RL "$folder/src" "build/$folder"
+        cp -R "bootstrap/darwin/overlay/$folder/src" "build/$folder"
+      fi
+      for it in interface codegen-interface object; do
+        source_step "$compiler" $out "$crate" $it
+      done
+      built=$((built + 1))
     fi
-    for it in interface codegen-interface; do
-      cp "$own.$it" "$own.$it.old" 2> /dev/null || : > "$own.$it.old"
-      source_step "$compiler" $out "$crate" $it
-      cmp -s "$own.$it" "$own.$it.old" || changed[$(name "$crate")]=yes
-      rm "$own.$it.old"
-    done
-    source_step "$compiler" $out "$crate" object
-    built=$((built + 1))
+    echo "$now" > "$out/sums/$(name "$crate")"
   fi
-  echo "$now" > "$out/sums/$(name "$crate")"
+  interfaces[$(name "$crate")]=$(cat "$own".{interface,codegen-interface} 2> /dev/null | cksum)
 done
 echo "compiled $built crates"
 
