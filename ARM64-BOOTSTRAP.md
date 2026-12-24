@@ -571,6 +571,7 @@ rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static l
 rattle/bootstrap/darwin/rebuild.sh         D1 (builds only some crates of stage 4 again, to try a change)
 rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
 rattle/bootstrap/darwin/build-target.py    D1 (makes a macOS program of a `rattle_binary` of this repository, with the crates that it uses)
+rattle/bootstrap/darwin/bench/             speed against LLVM on the same source (see ARM64-BENCHMARKS.md)
 rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs), of whether
                                            bad proofs are refused, and upstream's tests that run no compiled program
 rattle/bootstrap/darwin/prove.py           checks the x86-64 proofs on a Mac (see the follow-ups)

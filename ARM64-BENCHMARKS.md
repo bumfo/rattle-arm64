@@ -96,9 +96,33 @@ Milliseconds for the whole process, so **lower is better**. One thread. Medians 
 - **LLVM:** `rustc -C opt-level=3 -C target-cpu=native -C codegen-units=1 -C lto=fat -C panic=abort`.
 - **Same source on both sides,** with the same input and number of threads, and equal output. If the outputs may differ, the table says why.
 - **Improvements have to be general.** None may recognize a benchmark or be fitted to the source of one program.
-- **All numbers of 2026-12-24 are preliminary.** Light work by other programs was running (load average 1.3 to 2.0), and the tools that will repeat all measurements in one command aren't finished.
+- **All numbers of 2026-12-24 are preliminary.** Light work by other programs was running (load average 1.3 to 2.0), and they were taken before the tools below existed.
 
-`rattle/bootstrap/darwin/build-target.py` builds a show case, such as `build-target.py --level baseline --define variant=faster //examples/zlib/benchmark/drivers/rattle:driver OUTPUT`.
+### One command for all
+
+[`run.py`](rattle/bootstrap/darwin/bench/run.py) builds each program with both compilers, compares the outputs, runs both sides in turns and prints the ratios. Its first lines explain the options. In `rattle/bootstrap/darwin/bench`:
+
+```sh
+python3 -I fetch-data.py DATA      # the public files that zlib is measured on
+RUSTC="rustc +nightly-2026-08-15" python3 -I run.py --level o3 --data DATA --csv raw.csv
+```
+
+It counts the processor time of the whole process, so that the renderer's threads don't matter, and also cycles and instructions. It waits for idle cores, and notes how much of a run was on the fast ones. It has upstream's three show cases, two of upstream's tools, and seven small programs with functions of upstream's tests and a `main` of ours that gives them more work. The two held-out programs aren't in it yet.
+
+### What makes the two sides equal
+
+[`to-rust.py`](rattle/bootstrap/darwin/bench/to-rust.py) turns Rattle's source into Rust, so LLVM compiles the same functions. Each program that it makes has a list of what was changed.
+
+- **Index checks** are off on both sides in plain Rattle modules, since Rattle has none there. With Rust's checks, LLVM's zlib takes up to a third more cycles, so this is the harder target.
+- **The heap** is Rattle's own on both sides, compiled by each compiler. With macOS's, LLVM's `exprc` takes 1.4 times as many cycles, which says nothing about our compiler.
+- **Sine, logarithm and so on** are those of Rattle's library on both sides. With macOS's, two of the ray tracer's scenes come out different.
+- **zlib's rows** leave out the time that its driver takes to start (about 6 ms).
+
+What still differs:
+
+- Rattle's O3 may assume that a plain `+` doesn't overflow and that an index is in bounds. LLVM isn't told.
+- `sorts` and `words` use each library's own sort and hash map, so they compare the libraries more than the compilers.
+- The ray tracer's few modules in the Rust dialect are tested for overflow in Rattle only. With those tests LLVM ran at most 0.15% more instructions.
 
 ## Follow-ups
 
