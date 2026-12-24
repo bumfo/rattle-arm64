@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+
+# check.sh: checks with plain antt that the proofs about one function hold of an A64 build of the assembler, and
+# the examples in src. It needs build/mounts, which bootstrap/mounts/generate.sh writes.
+#
+# The files in assembler take the place of those with the same path in compiler/backend/x86/assembler. All other
+# files are the ones that x86-64's proof uses. They know few instructions, so this proves nothing about the code that
+# the compiler writes for a Mac.
+
+set -euo pipefail
+shopt -s inherit_errexit
+cd "$(dirname "$0")/../.."
+antt=${ANTT:-build/cargo/release/antt} out=build/mounts-a64
+
+rm -rf $out
+cp -R build/mounts $out
+specs=$out/assembler/src/specs
+while read -r file; do
+  to=$specs/${file#specs/}
+  [[ $file != lemmas/* ]] || to=$specs/Lemmas/${file#lemmas/}
+  mkdir -p "${to%/*}"
+  ln -sf "$PWD/bootstrap/proof-a64/assembler/$file" "$to"
+done < <(cd bootstrap/proof-a64/assembler && find . -name '*.antt' | sed 's|^\./||')
+echo 'pub mod A64' >> $specs.antt
+# These are about x86-64's bytes, or need one step for an instruction, where A64 may take several.
+rm -f $specs/OneStep.antt
+sed -i.old '/^pub mod OneStep$/d' $specs.antt
+rm $specs.antt.old
+for file in $specs/Lemmas/*.antt; do
+  name=${file##*/}
+  grep -q "^pub mod ${name%.antt}$" $specs/Lemmas.antt || rm "$file"
+done
+
+exec "$antt" check bootstrap/proof-a64
