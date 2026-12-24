@@ -58,7 +58,9 @@ every = all %s
 # How often a register that is listed is changed, and one that isn't.
 LISTED, UNLISTED = 12, 1
 REGISTERS = [("general", i) for i in range(31) if i != 18] + [("vector", i) for i in range(32)] + [
-    ("sp",), ("flags",), ("fpsr",)]
+    ("sp",), ("flag_n",), ("flag_z",), ("flag_c",), ("flag_v",), ("fpsr",)]
+# The bit of each flag in `Machine.nzcv`.
+FLAGS = {"flag_n": 8, "flag_z": 4, "flag_c": 2, "flag_v": 1}
 
 
 def uses_of(folder, some, part=150):
@@ -85,7 +87,9 @@ def read(m, register):
     name, *number = register
     if name == "general":
         return m.x[number[0]]
-    return m.v[number[0]] if number else {"sp": m.sp, "flags": m.nzcv, "fpsr": m.fpsr}[name]
+    if name in FLAGS:
+        return m.nzcv & FLAGS[name] != 0
+    return m.v[number[0]] if number else {"sp": m.sp, "fpsr": m.fpsr}[name]
 
 
 def write(m, register, value):
@@ -96,8 +100,8 @@ def write(m, register, value):
         m.v[number[0]] = value & (1 << 128) - 1
     elif name == "sp":
         m.sp = value & hardware.M64
-    elif name == "flags":
-        m.nzcv = value
+    elif name in FLAGS:
+        m.nzcv = m.nzcv | FLAGS[name] if value else m.nzcv & ~FLAGS[name]
     else:
         m.fpsr = value
 
@@ -112,12 +116,15 @@ def changed(r, m, register, uses, term, is_vector):
     old, result = read(m, register), copy(m)
     for _ in range(100):
         name = register[0]
+        # With the instruction's number, or with its number shifted, the result may be 0.
+        numbers = [s * n << k & hardware.M64 for n in term if isinstance(n, int) for s in (1, -1) for k in (0, 12)]
         if register in address:
             new = old + r.choice((1, -1)) * r.choice((1, 2, 4, 8, 16, 16, 32))
         elif register in target and term[0] == "jump":
             new = old + 4 * r.randrange(-64, 64)
         elif name == "general":
-            new = r.choice((old ^ 1 << r.randrange(64), old ^ 1 << r.randrange(32), hardware.any_word(r), 0, old + 1))
+            new = r.choice((old ^ 1 << r.randrange(64), old ^ 1 << r.randrange(32), hardware.any_word(r), 0, old + 1,
+                            *numbers))
         elif name == "vector":
             other = copy(m)
             if is_vector:
@@ -125,9 +132,9 @@ def changed(r, m, register, uses, term, is_vector):
             new = r.choice((old ^ 1 << r.randrange(128), old ^ 1 << r.randrange(64), other.v[register[1]],
                             other.v[register[1]], hardware.any_word(r) | hardware.any_word(r) << 64))
         elif name == "sp":
-            new = hardware.any_word(r)
-        elif name == "flags":
-            new = r.getrandbits(4)
+            new = r.choice((hardware.any_word(r), 0, *numbers))
+        elif name in FLAGS:
+            new = not old
         else:
             new = old ^ r.choice((1, 2, 4, 8, 16, 1 << 7, 1 << 27))
         write(result, register, new)
@@ -168,6 +175,19 @@ def fill(r, bits):
     return sum(word << i for i in range(0, 128, bits))
 
 
+def special(r, m, term, named):
+    """Sets some registers to numbers with which a register matters that otherwise rarely does."""
+    general = [x[1] for x in named if x[0] in ("reg", "reg_sp")]
+    kind = r.randrange(4)
+    if kind == 0 and general:
+        m.x[r.choice(general)] = 0
+    elif kind == 1 and term[0] == "add_carry" and len(general) > 1:
+        # The sum or difference is the greatest or the least number, and so the carry decides about V.
+        m.x[general[-1]] = m.x[general[-2]] ^ r.choice((0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0x7FFFFFFF, 0x80000000))
+    elif kind == 2 and term[0] == "compare_if" and term[2][0] == "vec":
+        m.v[term[2][1]] = {"single": 0x7F800001, "double": 0x7FF0000000000001}[term[1][0]]
+
+
 def make(folder, r, some_forms, each):
     """Cases, and for each its form, term and lists, the changed register, and whether its registers are distinct."""
     drawn = [(name, hardware.any_code(r, value, bits), r.getrandbits(4)) for name, bits, value in some_forms
@@ -195,6 +215,7 @@ def make(folder, r, some_forms, each):
                 for x in named:
                     if x[0] == "vec":
                         m.v[x[1]] = fill(r, bits)
+        special(r, m, term, named)
         if not hardware.prepare(r, m, term):
             continue
         have[form] += 1
@@ -204,7 +225,8 @@ def make(folder, r, some_forms, each):
         cases.append(m)
         what.append((form, term, uses, None, distinct))
         for register in REGISTERS:
-            for _ in range(LISTED if register in reads else UNLISTED):
+            # A flag has only one other value.
+            for _ in range(LISTED if register in reads and register[0] not in FLAGS else UNLISTED):
                 cases.append(changed(r, m, register, uses, term, is_vector))
                 what.append((form, term, uses, register, distinct))
     return cases, what
