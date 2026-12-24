@@ -88,5 +88,7 @@ done
 
 diff --recursive --brief build/stage3 build/stage4
 install build/stage4/rattle build/rattle
+# bootstrap/darwin/build-target.py takes these from there, for programs at dev and O3.
+write_library build/rattle build/stage4
 echo "Stages 3 and 4 are equal. The compiler is build/rattle, and no theorem covers it."
 shasum -a 256 build/rattle

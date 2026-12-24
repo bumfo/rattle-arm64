@@ -77,9 +77,9 @@ Code that names x86-64 or Linux (executable code is `.rt`; specs and proofs are 
 
 The dev and O3 stages are skipped, and stage 3 is built with `--baseline`. The script is `rattle/bootstrap-darwin.sh`. It reuses `bootstrap/steps.sh` through a host layer (D10). Like upstream, `./bootstrap-darwin.sh build/rattle` starts from an existing compiler and skips the AnTT stage.
 
-Stages 2 to 4 are the whole compiler, the crate `compiler/cli/rattle` with the prover, and the script installs stage 4 as `build/rattle`. Stage 1 is the compiler without the prover, `compiler/cli/bootstrap`, as upstream's is. For AArch64 code (`--target aarch64-darwin`) the compiler takes `interface`, `codegen-interface`, `mir`, `shims`, `object --baseline`, `build --baseline` and `link`. The default target stays x86-64 Linux.
+Stages 2 to 4 are the whole compiler, the crate `compiler/cli/rattle` with the prover, and the script installs stage 4 as `build/rattle`. Stage 1 is the compiler without the prover, `compiler/cli/bootstrap`, as upstream's is. For AArch64 code (`--target aarch64-darwin`) the compiler takes `interface`, `codegen-interface`, `mir`, `shims`, `bodies`, `export`, `test-list`, `object`, `build` without `--incremental`, and `link`. At dev and O3 it specializes and inlines as for x86-64, but both generators still decline every function and leave it to the baseline. The default target stays x86-64 Linux.
 
-`bootstrap/darwin/build-program.sh FILE OUTPUT` compiles a crate with `build/rattle` and the library's files from stage 4, and makes a macOS program of it.
+`bootstrap/darwin/build-program.sh FILE OUTPUT` compiles a crate with `build/rattle` and the library's files from stage 4, and makes a macOS program of it. After stage 4 the script also writes there what programs at dev and O3 read of the library, for `bootstrap/darwin/build-target.py --level dev` or `o3`.
 
 ### D2. System calls: libSystem, and a translation layer for stage 1
 
