@@ -5,9 +5,13 @@
 # large.py [--level baseline|dev|o3] [CASE ..]: programs whose code, frames, statics or imports are so large that a short form of an A64
 # instruction doesn't reach, and one with many threads. Each program prints what it computed, and this script
 # computes the same. Run it on a Mac with the GNU tools first on PATH. ../build-program.sh builds the programs, by default
-# at the baseline, with the compiler RATTLE and the library's files in LIBRARY.
+# at the baseline, with the compiler RATTLE and the library's files in LIBRARY. At dev and O3 each line has the numbers of functions
+# that the generator compiled and declined, and it names the program's own that it declined.
 
-import os, random, subprocess, sys, tempfile, time
+import collections, os, random, re, subprocess, sys, tempfile, time
+
+sys.dont_write_bytecode = True
+import counts
 
 here = os.path.dirname(os.path.realpath(__file__))
 rng = random.Random(7)
@@ -237,6 +241,8 @@ def calls():
 
 cases = {it.__name__: it for it in [branches, arms, frames, arguments, statics, zeros, more_zeros, imports, alignments, threads, calls]}
 
+functions, declined = collections.Counter(), {}
+
 def build_and_run(name, folder):
     code, wanted, c = cases[name]()
     with open(folder + '/main.rt', 'w') as f: f.write('#![dialect(Rust)]\n#![allow(warnings)]\n' + code)
@@ -245,9 +251,15 @@ def build_and_run(name, folder):
         with open(folder + '/part.c', 'w') as f: f.write(c)
         subprocess.run(['clang', '-w', '-mmacosx-version-min=14.4', '-c', folder + '/part.c', '-o', folder + '/part.o'], check=True)
         objects = [folder + '/part.o']
-    ran = subprocess.run([os.path.join(here, '..', 'build-program.sh'), '--level', level, folder + '/main.rt', folder + '/program', *objects],
-                         capture_output=True, text=True)
-    said = (ran.stdout + ran.stderr)[-600:]
+    ran = subprocess.run([os.path.join(here, '..', 'build-program.sh'), '--level', level, '--notes', folder + '/main.rt', folder + '/program', *objects],
+                         capture_output=True, text=True, env=counts.environment())
+    said = ran.stdout + ran.stderr
+    if level != 'baseline':
+        own = counts.of(said)
+        functions.update(own)
+        names = re.findall(r'`main::(\S*)` is left to the baseline generator', said)
+        declined[name] = ', %d functions compiled and %d declined%s' % (own['compiled'], own['declined'], ': ' * bool(names) + ' '.join(names))
+    said = counts.without(said)[-600:]
     if wanted is None:
         return None if ran.returncode and "don't fit in" in said else 'status %d, not a refusal: %s' % (ran.returncode, said)
     if ran.returncode != 0:
@@ -261,7 +273,8 @@ for name in words or cases:
     start, folder = time.time(), tempfile.mkdtemp()
     problem = build_and_run(name, folder)
     size = os.path.getsize(folder + '/program') if os.path.exists(folder + '/program') else 0
-    print('%-10s %s (%d bytes, %.0f s, in %s)' % (name, 'ok' if not problem else 'FAILED: ' + problem, size, time.time() - start, folder), flush=True)
+    print('%-10s %s (%d bytes, %.0f s, in %s%s)' % (name, 'ok' if not problem else 'FAILED: ' + problem, size, time.time() - start, folder, declined.get(name, '')), flush=True)
     failed += bool(problem)
+compiles = level == 'baseline' or counts.tell(level, functions)
 print('%d of %d cases fail' % (failed, len(words or cases)))
-sys.exit(1 if failed else 0)
+sys.exit(1 if failed or not compiles else 0)

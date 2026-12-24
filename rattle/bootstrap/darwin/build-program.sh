@@ -2,8 +2,8 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# build-program.sh [--level LEVEL] FILE OUTPUT [ARGUMENT..]: makes a macOS program of a crate, whose root module is FILE and
-# which uses only the standard library. No theorem covers it, and none of its proofs is checked: in plain Rattle
+# build-program.sh [--level LEVEL] [--notes] FILE OUTPUT [ARGUMENT..]: makes a macOS program of a crate, whose root module is
+# FILE and which uses only the standard library. No theorem covers it, and none of its proofs is checked: in plain Rattle
 # a wrong index or an overflow then goes unnoticed. See ../../../ARM64-BOOTSTRAP.md for how to check them.
 #
 # LEVEL is one of the levels of `rattle build`:
@@ -12,6 +12,8 @@
 #   o3         optimizes most, and takes longest
 #   baseline   the generator that builds the compiler's stage 2. Its code is slow
 #
+# With --notes, dev and o3 name each function that they leave to the baseline's generator.
+#
 # It needs what ../../bootstrap-darwin.sh leaves: the compiler, and the library's files in build/stage2. RATTLE and LIBRARY
 # name others. The further arguments go to Apple's linker, for a crate that calls C: files to link with, or options for clang.
 # At o3 such a crate needs at least one, if only -lSystem, since `rattle build -O3` takes no foreign code.
@@ -19,15 +21,18 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 [--level baseline|dev|o3] FILE OUTPUT [ARGUMENT..]" >&2
+  echo "usage: $0 [--level baseline|dev|o3] [--notes] FILE OUTPUT [ARGUMENT..]" >&2
   exit 2
 }
 
-level=dev
-if [ "${1:-}" = --level ]; then
-  level=${2:-}
-  shift $(($# < 2 ? $# : 2))
-fi
+level=dev notes=()
+while [[ ${1:-} = --* ]]; do
+  case $1 in
+    --level) level=${2:-}; shift $(($# < 2 ? $# : 2)) ;;
+    --notes) notes=(--notes); shift ;;
+    *) usage ;;
+  esac
+done
 case $level in baseline | dev | o3) ;; *) usage ;; esac
 [ $# -ge 2 ] || usage
 
@@ -64,7 +69,7 @@ if [ $level = o3 ] && [ $# = 2 ]; then
     done
     built+=("$crate=$work/$crate.rti$below") below+=,$crate
   done
-  "$rattle" build --unproved -O3 "${common[@]}" --output "$work/image" "${built[@]}" "$name=$1$below"
+  "$rattle" build --unproved -O3 ${notes[@]+"${notes[@]}"} "${common[@]}" --output "$work/image" "${built[@]}" "$name=$1$below"
 else
   case $level in
     baseline)
@@ -73,13 +78,13 @@ else
     dev)
       "$rattle" bodies "${common[@]}" "${used[@]}" --output "$work/bodies" "$1"
       take export
-      "$rattle" object "${common[@]}" --output "$work/object" "$work/bodies" "${files[@]}"
+      "$rattle" object ${notes[@]+"${notes[@]}"} "${common[@]}" --output "$work/object" "$work/bodies" "${files[@]}"
       take specialized ;;
     o3)
       # One object of all crates.
       "$rattle" bodies "${common[@]}" "${used[@]}" --output "$work/bodies" "$1"
       take bodies
-      "$rattle" object -O3 --whole-program "${common[@]}" --output "$work/object" "$work/bodies" "${files[@]}"
+      "$rattle" object -O3 --whole-program ${notes[@]+"${notes[@]}"} "${common[@]}" --output "$work/object" "$work/bodies" "${files[@]}"
       files=() ;;
   esac
   "$rattle" link --unproved "${common[@]}" --output "$work/image" ${files[@]+"${files[@]}"} "$work/object"

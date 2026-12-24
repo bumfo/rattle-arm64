@@ -9,6 +9,9 @@
 
 import os, random, subprocess, sys, tempfile
 
+sys.dont_write_bytecode = True
+import counts
+
 here = os.path.dirname(os.path.realpath(__file__))
 level, words = 'baseline', sys.argv[1:]
 if words[:1] == ['--level']:
@@ -138,9 +141,13 @@ with open(work + '/calls.c', 'w') as f: f.write('\n'.join(c) + '\n')
 with open(work + '/main.rt', 'w') as f: f.write('\n'.join(r) + '\n')
 
 subprocess.run(['clang', '-O2', '-w', '-mmacosx-version-min=14.4', '-c', work + '/calls.c', '-o', work + '/calls.o'], check=True)
-subprocess.run([os.path.join(here, '..', 'build-program.sh'), '--level', level, work + '/main.rt', work + '/calls', work + '/calls.o'], check=True)
+built = subprocess.run([os.path.join(here, '..', 'build-program.sh'), '--level', level, '--notes', work + '/main.rt', work + '/calls', work + '/calls.o'],
+                       capture_output=True, text=True)
+if built.returncode:
+    sys.exit('seed %d at %s: FAILED, not built: %s' % (seed, level, (built.stdout + built.stderr)[-2000:]))
+compiles = level == 'baseline' or counts.tell(level, counts.of(built.stdout + built.stderr))
 ran = subprocess.run([work + '/calls'], capture_output=True, text=True)
 print(ran.stdout + ran.stderr, end='')
 fine = ran.returncode == 0 and '%d functions: 0 arguments and 0 results are wrong' % count in ran.stdout
 print('seed %d at %s: %s, in %s' % (seed, level, 'ok' if fine else 'FAILED (status %d)' % ran.returncode, work))
-sys.exit(0 if fine else 1)
+sys.exit(0 if fine and compiles else 1)

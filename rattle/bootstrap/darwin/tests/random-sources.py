@@ -165,4 +165,5 @@ with concurrent.futures.ThreadPoolExecutor(int(options['jobs'])) as pool:
         sys.stdout.flush()
 print('%d programs, of which %d end by a panic, %d differ; %s declined %d of their %d functions'
       % (count, panics, failed, levels[0], sum(it[0] for it in declined.values()), sum(it[1] for it in declined.values())))
-sys.exit(1 if failed else 0)
+# A generator that declines everything would pass.
+sys.exit(1 if failed or all(it[0] == it[1] for it in declined.values()) else 0)

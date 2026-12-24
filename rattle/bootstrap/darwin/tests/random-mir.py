@@ -95,6 +95,7 @@ try:
                 failed.append('seed %s: %s' % (name, wrong))
                 print(failed[-1], flush=True)
     print('%d programs, of which %d abort, %d failed; dev was asked for %d functions and compiled %d' % (tried, sum(it.endswith('-aborts') for it in names), len(failed), functions, compiled))
-    sys.exit(1 if failed or not tried else 0)
+    # A generator that declines everything would pass.
+    sys.exit(1 if failed or not tried or way != 'baseline' and not compiled else 0)
 finally:
     shutil.rmtree(folder)

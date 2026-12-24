@@ -12,12 +12,16 @@
 #   --keep DIR      where to put the programs that differ, by default a new folder
 #
 # It takes RATTLE, the compiler (build/rattle by default), from the environment, and needs bash 4 for link-image.sh. A compiler
-# that O3 compiled is several times faster here. The last lines have the counts. A few programs don't compile at
-# either level, since the scripts don't follow all rules of the language. This finds differences between the two levels only, so
-# it says nothing about a mistake that both make, and it proves nothing.
+# that O3 compiled is several times faster here. The last lines have the numbers of programs, and of functions that the level's
+# generator compiled and declined. A few programs don't compile at either level, since the scripts don't follow all rules of
+# the language. This finds differences between the two levels only, so it says nothing about a mistake that both make, and it
+# proves nothing.
 
-import collections, os, re, shutil, subprocess, sys, tempfile
+import collections, os, shutil, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
+
+sys.dont_write_bytecode = True
+import counts
 
 here = os.path.dirname(os.path.realpath(__file__))
 tree = os.path.realpath(os.path.join(here, '..', '..', '..'))
@@ -34,15 +38,16 @@ os.makedirs(keep, exist_ok=True)
 
 SCRIPTS = ('pointers', 'loops', 'generic', 'tails', 'structs', 'choices')
 CRATES = {
-    'core': '', 'os': 'core', 'access': 'core', 'heap': 'core,os,access', 'global': 'core,os,access,heap',
-    'alloc': 'core,access,heap,global', 'std': 'core,os,access,heap,global,alloc',
+    'core': '', 'os': 'core', 'access': 'core,os', 'heap': 'core,os,access', 'global': 'core', 'alloc': 'core,global',
+    'std': 'core,os,access,heap,global,alloc',
 }
 SUFFIXES = {
     'rti': 'interface', 'rtc': 'codegen-interface', 'rto': 'object', 'rtg': 'export', 'rts': 'specialized', 'rtb': 'bodies',
 }
-LEVELS = {'baseline': ['--baseline'], 'dev': [], 'o3': ['-O3']}
+LEVELS = {'baseline': ['--baseline'], 'dev': ['--notes'], 'o3': ['-O3', '--notes']}
+functions, lock = collections.Counter(), threading.Lock()
 
-# Builds PROGRAM.rt in a folder. The result is what the compiler said, if there is no program after it.
+# Builds program.rt in a folder. The result is why there is no program, or nothing: whether the compiler refused it.
 def build(folder, level):
     links = os.path.join(folder, 'library-' + level)
     os.mkdir(links)
@@ -54,12 +59,18 @@ def build(folder, level):
     done = subprocess.run(
         [rattle, 'build', '--unproved', '--target', 'aarch64-darwin', '--library-crates', names, '--crate-name', 'program',
          '--output', image, *LEVELS[level], *crates, f'program={folder}/program.rt,{names}'],
-        capture_output=True, text=True, errors='replace')
-    if done.returncode == 0:
-        done = subprocess.run([os.path.join(here, '..', 'link-image.sh'), image, os.path.join(folder, level)],
-                              capture_output=True, text=True, errors='replace')
+        capture_output=True, text=True, errors='replace', env=counts.environment())
     shutil.rmtree(links)
-    return None if done.returncode == 0 else done.stdout + done.stderr
+    if done.returncode:
+        with open(os.path.join(folder, level + '.said'), 'w') as file:
+            file.write(done.stdout + done.stderr)
+        return 'refused' if done.returncode == 1 and 'error: ' in done.stderr else 'the compiler ends with %d' % done.returncode
+    if level != 'baseline':
+        with lock:
+            functions.update(counts.of(done.stdout + done.stderr))
+    done = subprocess.run([os.path.join(here, '..', 'link-image.sh'), image, os.path.join(folder, level)],
+                          capture_output=True, text=True, errors='replace')
+    return 'not linked: ' + (done.stdout + done.stderr)[-300:] if done.returncode else None
 
 def run(folder, level):
     try:
@@ -74,14 +85,16 @@ def check(seed):
     with open(os.path.join(folder, 'program.rt'), 'w') as file:
         subprocess.run([sys.executable, os.path.join(here, 'random', script[0]), *script[1:]], stdout=file, check=True)
     problems = {level: build(folder, level) for level in ('baseline', options['level'])}
-    if problems['baseline']:
-        found = 'not a program' if problems[options['level']] else 'compiled at one level only'
-    elif problems[options['level']]:
-        found = 'compiled at one level only'
+    if set(problems.values()) == {'refused'}:
+        found = 'not a program'
+    elif any(problems.values()):
+        found = 'not built: ' + ', '.join('%s: %s' % it for it in problems.items() if it[1])
     else:
         ends = [run(folder, level) for level in problems]
         found = 'the same, with status %s' % ends[0][2] if ends[0] == ends[1] else 'DIFFERENT'
-    if found.startswith(('the same', 'not')):
+        if (b'', b'', 'too slow') in ends:
+            found = 'too slow'
+    if found.startswith(('the same', 'not a program')):
         shutil.rmtree(folder)
     else:
         place = os.path.join(keep, f'{kind}-{seed}')
@@ -91,7 +104,8 @@ def check(seed):
     return found
 
 with ThreadPoolExecutor(int(options['jobs'])) as pool:
-    counts = collections.Counter(pool.map(check, range(first, last + 1)))
-for found, count in counts.most_common():
+    outcomes = collections.Counter(pool.map(check, range(first, last + 1)))
+for found, count in outcomes.most_common():
     print(f'{kind}: {count} {found}')
-sys.exit(any(not found.startswith(('the same', 'not')) for found in counts))
+compiles = counts.tell(options['level'], functions)
+sys.exit(not compiles or any(not found.startswith(('the same', 'not a program')) for found in outcomes))

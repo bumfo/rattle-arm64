@@ -564,4 +564,9 @@ for whose, is_library in [("the library's", True), ("the tests'", False)]:
         for reason, times in sum((it[3] for it in found), collections.Counter()).most_common(8):
             print('%9d  %s' % (times, reason))
 print('%d of %d programs fail, and %d are passed over' % (failed, len(labels), passed))
+# A generator that declines everything would pass every test.
+own = [it for it in counts.values() if it[0] not in library]
+if level != 'baseline' and len(labels) > passed and all(it[1] == it[2] for it in own):
+    print('error: %s compiled none of the functions of the tests' % level)
+    failed += 1
 sys.exit(1 if failed else 0)

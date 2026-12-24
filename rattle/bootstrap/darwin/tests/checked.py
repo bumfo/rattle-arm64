@@ -88,5 +88,8 @@ for where in ('compiler', 'library/darwin'):
                 if not is_checked(path) and re.search(r'\w\[|[\w)] ([-+*/%]|<<|>>) [\w(]', re.sub(r'//.*', '', text)):
                     failed += 1
                     print('%s is not in the Rust dialect' % os.path.relpath(path, top))
+if not ours:
+    failed += 1
+    print('no module is in %s/build' % top)
 print('%d cases and %d modules, of which %d are wrong' % (len(cases) + 1, ours, failed))
 sys.exit(1 if failed else 0)
