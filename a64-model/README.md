@@ -59,6 +59,8 @@ A theorem about a program will rest on `Syntax`, `Encoding`, `Word`, `Mask`, `Ma
 
 The arithmetic of IEEE 754 isn't written again. `Meaning/Ieee` takes the values of words, rounding, sums, products, fused products, quotients, roots and conversions from `X86.Arith.Ieee` in `../x86-model`, and with it `X86.State.Mxcsr`, `X86.Base` (`Prelude`, `Bits`, `Table`), and some of `X86.Std`. These are shared, and trusted here as they are there. NaNs, zeros, the order of floats and FPSR are Arm's, and aren't shared.
 
+A theorem about threads will also rest on Arm's order counting dependencies as `uses` lists them. That was read in Arm's text and in herd7's model of the instructions. No test shows it: `uses.py` tests values, not order.
+
 `Proofs` needs no trust. It uses no axiom, only AnTT's native numbers (`"native-extensions": ["nat"]`), whose results AnTT doesn't check.
 
 ## Tests
@@ -77,9 +79,9 @@ Check the proofs with `antt check --no-cache A64` in `a64/antt`. For the tests, 
 | `mutants.py` | copies of the model with one mistake each | All 161 mistakes are found, 110 of them in lanes and floats |
 | `uses.py` | what differs on the processor after one register is changed, with `uses` | 624,789 changes in 7,266 words. No difference that the lists don't allow. Of their 2,422 entries, all but 4 made a difference: a word of 32 bits that becomes a double is never inexact, so FPSR doesn't depend on it |
 
-The cases of `hardware.py` ran on both processors, with the same results to the last bit. FPCR wasn't 0 in some, and there the model is silent. M5 Max has instructions and bits of FPCR that M1 Max hasn't. They make no difference with FPCR 0.
+The cases of `hardware.py` ran on both processors, with the same results to the last bit. So did 299,607 runs of `uses.py`, but for 3 at addresses without memory, where macOS gave another signal. FPCR wasn't 0 in some, and there the model is silent. M5 Max has instructions and bits of FPCR that M1 Max hasn't. They make no difference with FPCR 0.
 
-`words.py` was run on the compiler, built at the baseline and with O3, and on four programs built with dev and with O3. No linker's list says what is code there, so the script finds it: it follows the text from the starts of functions along branches and tables of jumps. Every word that it reaches is in the model, prints as `llvm-objdump` prints it, and is what clang makes of that text. There are 1.3 million different ones. The rest is padding, constants and tables: in no program are more than 4 words in a row of it instructions.
+`words.py` was run on the compiler that branch dev had on 2026-12-25, built at the baseline and with O3, and on 126 programs that it built: the ray tracer's demo and exprc, and 40 random programs with vectors, floats, loops and accesses to memory, each at the baseline, with dev and with O3. No linker's list says what is code there, so the script finds it: it follows the text from the starts of functions along branches and tables of jumps. Every word that it reaches is in the model, prints as `llvm-objdump` prints it, and is what clang makes of that text. The two compilers have 762,000 and 520,000 different ones. The rest is padding, constants and tables: in one program 8 words in a row of it are instructions, which are two constants for vectors, and in no other more than 4.
 
 To run the hardware tests:
 
@@ -89,5 +91,7 @@ python3 hardware.py make FOLDER FOLDER/cases 100
 FOLDER/processor FOLDER/cases FOLDER/results
 python3 hardware.py compare FOLDER FOLDER/cases FOLDER/results
 ```
+
+For the special numbers, `python3 hardware.py special FOLDER FOLDER/cases` makes the cases. The others are `python3 mutants.py FOLDER FOLDER/cases FOLDER/results` and `python3 uses.py FOLDER FOLDER/processor 6`.
 
 `FOLDER/processor` and the cases can be copied to another Mac. Sources and licenses are in [NOTICE](NOTICE).
