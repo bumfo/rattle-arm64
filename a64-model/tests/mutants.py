@@ -6,6 +6,7 @@ Usage: mutants.py FOLDER CASES RESULTS, with files of hardware.py."""
 
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -70,6 +71,14 @@ MISTAKES = [
 ]
 
 
+def replaced(text, right, mistake):
+    """The text with the mistake. Line breaks may stand elsewhere in it than in `right`."""
+    pattern = r"\s+".join(map(re.escape, right.split()))
+    text, count = re.subn("^" + pattern if right[0] == "\n" else pattern, lambda _: mistake.strip("\n"), text, flags=re.M)
+    assert count == 1, right
+    return text
+
+
 def main():
     folder, cases, results = sys.argv[1:]
     pairs = list(zip(hardware.read(cases), hardware.read(results)))
@@ -83,9 +92,8 @@ def main():
                 "std": os.path.realpath(terms.LIBRARY), "native": os.path.realpath(terms.LIBRARY) + "/native"}}))
         with open(os.path.join(model, "A64", path)) as f:
             text = f.read()
-        assert not right or text.count(right) == 1, right
         with open(os.path.join(model, "A64", path), "w") as f:
-            f.write(text.replace(right, mistake) if right else text)
+            f.write(replaced(text, right, mistake) if right else text)
         original, terms.MODEL = terms.MODEL, model
         found = hardware.judge(os.path.join(folder, "mutant"), pairs)
         terms.MODEL = original
