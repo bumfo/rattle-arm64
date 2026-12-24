@@ -2,13 +2,12 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# rebuild.sh [COMPILER]: builds build/quick/rattle again after a change of some crates, in seconds.
+# rebuild.sh OUTPUT [CRATE..]: makes a compiler from stage 4 of ../../bootstrap-darwin.sh in which only these crates are
+# built again, by default those with files in overlay/. A crate is named by its Bazel label, without the leading slashes.
 #
-# The first time, build/quick starts as a copy of build/stage2, which bootstrap-darwin.sh made. After that this compiles each
-# crate whose sources differ from those that build/quick was built from, and each crate that uses one whose
-# interface changed. COMPILER, by default build/stage1/bootstrap, compiles them with the baseline generator. The new compiler keeps
-# the source hash of stage 2, so it takes the library's files of an older one. It is for tests: only the stages
-# of bootstrap-darwin.sh show that a compiler builds itself. OUT names another folder than build/quick.
+# This is for trying a change of a generator, in seconds. The compiler still has the old hash of the sources, so it takes the
+# library's files that stage 4's wrote. Build them again for a test of the change, as tests/programs.py does with FRESH=1.
+# The script refuses a crate whose interface has changed, since the crates above it would need a build too.
 
 if [ -z "${RATTLE_DARWIN_SHELL:-}" ]; then
   export PATH=${GNU:-$HOME/opt/gnu}/bin:$HOME/.cargo/bin:$PATH RATTLE_DARWIN_SHELL=1
@@ -16,58 +15,40 @@ if [ -z "${RATTLE_DARWIN_SHELL:-}" ]; then
 fi
 
 set -euo pipefail
+shopt -s inherit_errexit
+[ $# -gt 0 ] || { echo "usage: $0 OUTPUT [CRATE..]" >&2; exit 2; }
+output=$(realpath -m "$1") changed=("${@:2}")
 cd "$(dirname "$0")/../.."
 source bootstrap/steps.sh
-compiler=$(realpath "${1:-build/stage1/bootstrap}")
 export TARGET=aarch64-darwin
-out=${OUT:-build/quick}
+folder=build/rebuilt
 
-sum_of() {
-  find "$1" -name '*.r[ts]' | sort | xargs cat | shasum | cut -d ' ' -f 1
-}
-
-# Where the sources of a crate come from: its overlay on top of the rest.
-folders_of() {
-  echo "$1/src"
-  [ ! -d "bootstrap/darwin/overlay/$1/src" ] || echo "bootstrap/darwin/overlay/$1/src"
-}
-
-all=$(crates compiler/cli/rattle)
-if [ ! -d $out ]; then
-  mkdir -p $out.new/sums
-  /bin/cp -c build/stage2/*.{interface,codegen-interface,object} $out.new
-  mv $out.new $out
+lay_overlay
+if [ ${#changed[@]} = 0 ]; then
+  for crate in $(crates compiler/cli/rattle); do
+    [ ! -d "bootstrap/darwin/overlay/${crate%:*}/src" ] || changed+=("$crate")
+  done
 fi
 
-# The sums of each crate's two interfaces. The crates come after all that they use.
-declare -A interfaces
-built=0
-for crate in $all; do
-  folder=${crate%:*} own=$out/$(name "$crate")
-  if [ -d "$folder/src" ]; then
-    used=$(for it in $(dependencies "$crate"); do echo "${interfaces[$(name "$it")]:-}"; done | cksum)
-    now=$({ for it in $(folders_of "$folder"); do sum_of "$it"; done; echo "$used"; } | xargs)
-    last=$(cat "$out/sums/$(name "$crate")" 2> /dev/null || :)
-    # The first time, only crates with an overlay may differ from stage 2.
-    if [ "$now" != "$last" ] && { [ "$last" ] || [ "${FRESH:-}" ] || [ -d "bootstrap/darwin/overlay/$folder/src" ]; }; then
-      echo "  $(name "$crate")"
-      if [ -d "bootstrap/darwin/overlay/$folder/src" ]; then
-        rm -rf "build/$folder/src"
-        mkdir -p "build/$folder"
-        cp -RL "$folder/src" "build/$folder"
-        cp -R "bootstrap/darwin/overlay/$folder/src" "build/$folder"
-      fi
-      for it in interface codegen-interface object; do
-        source_step "$compiler" $out "$crate" $it
-      done
-      built=$((built + 1))
-    fi
-    echo "$now" > "$out/sums/$(name "$crate")"
-  fi
-  interfaces[$(name "$crate")]=$(cat "$own".{interface,codegen-interface} 2> /dev/null | cksum)
-done
-echo "compiled $built crates"
+rm -rf $folder
+mkdir $folder
+# Copies that share their blocks with the originals.
+/bin/cp -c build/stage4/*.{object,interface,codegen-interface} $folder
 
-link "$compiler" $out rattle --target $TARGET
-mv --no-target-directory $out/rattle $out/rattle.image
-bootstrap/darwin/link-image.sh $out/rattle.image $out/rattle $image
+jobs=()
+for crate in "${changed[@]}"; do
+  source_step build/rattle $folder "$crate" object &
+  jobs+=($!)
+done
+for job in "${jobs[@]}"; do wait "$job"; done
+
+# These are the inputs of the steps above, so they are written after those.
+for crate in "${changed[@]}"; do
+  for step in interface codegen-interface; do
+    source_step build/rattle $folder "$crate" $step
+    cmp "$folder/$(name "$crate").$step" "build/stage4/$(name "$crate").$step" ||
+      { echo "error: the interface of $crate has changed, so run ./bootstrap-darwin.sh build/rattle" >&2; exit 1; }
+  done
+done
+link_native build/rattle $folder rattle $image
+install $folder/rattle "$output"

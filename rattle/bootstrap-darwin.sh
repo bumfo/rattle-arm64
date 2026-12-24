@@ -54,13 +54,6 @@ fi
 # Every step is for this Mac, but for AnTT's, which take upstream's std and translate its system calls.
 export TARGET=aarch64-darwin
 
-# link_native COMPILER FOLDER NAME [LIBRARY]: links a macOS program, with what Cargo built if that is given.
-link_native() {
-  link "$1" "$2" "$3" --target $TARGET
-  mv --no-target-directory "$2/$3" "$2/$3.image"
-  bootstrap/darwin/link-image.sh "$2/$3.image" "$2/$3" "${@:4}"
-}
-
 echo "Stage 1"
 if [ "$given" ]; then
   compile "$given" build/stage1 compiler/cli/bootstrap

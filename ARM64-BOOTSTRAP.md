@@ -540,6 +540,8 @@ rattle/bootstrap/darwin/host.sh            D10 (sourced by steps.sh)
 rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo)
 rattle/bootstrap/backend-a64/              D7
 rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static library, built by Cargo)
+rattle/bootstrap/darwin/rebuild.sh         D1 (builds only some crates of stage 4 again, to try a change)
+rattle/bootstrap/darwin/rebuild-changed.sh D1 (the same for whatever changed since the last time, with its users)
 rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
 rattle/bootstrap/darwin/build-target.py    D1 (makes a macOS program of a `rattle_binary` of this repository, with the crates that it uses)
 rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs), of whether
@@ -547,6 +549,7 @@ rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and
 rattle/bootstrap/darwin/prove.py           checks the x86-64 proofs on a Mac (see the follow-ups)
 rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target as the proofs have it)
 rattle/bootstrap/darwin/overlay/           D8 (what a compiler that is built on a Mac has in place of the proved files)
+rattle/compiler/backend/a64_lower/         D8 (an empty crate, whose files in overlay/ are to have the A64 code that dev and O3 share)
 rattle/compiler/backend/x86/assembler/src/a64.rt   D8 (native code for each instruction)
 rattle/compiler/backend/link/src/image.rt  D3 (the descriptor image)
 rattle/compiler/backend/runtime/src/darwin.rt      D8 (start, threads, pages, calls of libSystem)
