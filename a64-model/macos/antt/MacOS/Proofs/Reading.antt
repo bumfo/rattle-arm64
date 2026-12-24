@@ -1,0 +1,947 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A file has only one layout: if `encode` gives the same bytes for two valid descriptions, a loader does
+-- the same with both. So nobody can choose a description that fits the bytes and means something else.
+
+from MacOS.Bytes use bytes_of, has_zero, number_of, padded_to, repeat, text
+from MacOS.File.Plain use
+    Plain, Segment, Shape, are_segments, base_address, code_from, command, commands, content_bytes,
+    encode, filled_up, fixups, has_slots, head_bytes, header, import_entries, info_at, is_in_code,
+    is_valid, join, layout_of, link_at, link_command, longs, nothing_allowed, only_reading,
+    protection, round_up, segment_at, segment_command, segment_commands, segment_contents,
+    segment_count, shapes, signature, signature_at, signature_bytes, size_of, slot_pointers, starts,
+    symbols, version, words
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, chdir, chmod, chown, clock_gettime, close,
+    create_thread, errno_address, executable_path, exit, fchmod, fchown, fcntl, flock, fstat,
+    fstatat, fsync, ftruncate, futimens, getcwd, getdirentries, getentropy, getpid, getuid, isatty,
+    lchown, linkat, listed, lseek, mkdirat, mmap, mprotect, munmap, nanosleep, openat, pipe, pread,
+    preadv, pwrite, pwritev, read, readlink, readv, recvmsg, renameat, rmdir, sched_yield, sendmsg,
+    sigaction, symbol, symlink, sysconf, unlinkat, wait_on, wait_on_with_timeout, wake_all,
+    wake_any, write, writev
+from MacOS.Machine.Environment use Rights
+from MacOS.Numbers use page_bytes
+from MacOS.Proofs.Loading use left, right, sizes_same
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, get_or, length, length-append, length-drop, take
+from native.Nat use div-lt_iff_lt-mul, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+cancel : (a b : List ℕ) {c d : List ℕ} → length a ≡ length b → a ++ c ≡ b ++ d → (a ≡ b) × (c ≡ d)
+cancel [] [] _ e = (refl, e)
+cancel [] (_ ∷ _) h _ = absurd omega
+cancel (_ ∷ _) [] h _ = absurd omega
+cancel (x ∷ a) (y ∷ b) h e =
+    let rest = cancel a b omega (cc e) in
+    let same : x ≡ y = cc e in (rw (same, rest.0) refl, rest.1)
+
+append_same : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_same [] _ _ = refl
+append_same (x ∷ a) b c = ap (λ it. x ∷ it) (append_same a b c)
+
+length_repeat : (count byte : ℕ) → length (repeat count byte) ≡ count
+length_repeat zero _ = refl
+length_repeat (suc count) byte = ap suc (length_repeat count byte)
+
+length_padded :
+    (size : ℕ) (bytes : List ℕ) → length bytes ≤ size → length (padded_to size bytes) ≡ size
+length_padded size bytes h =
+    omega
+      (length-append bytes (repeat (size - length bytes) 0), length_repeat (size - length bytes) 0)
+
+length_bytes : (count number : ℕ) → length (bytes_of count number) ≡ count
+length_bytes zero _ = refl
+length_bytes (suc count) number = ap suc (length_bytes count (number / 256))
+
+-- ## Numbers
+
+number_back : (count number : ℕ) → number < 256 ^ count → number_of (bytes_of count number) ≡ number
+number_back zero number h = omega
+number_back (suc count) number h =
+    let small : number / 256 < 256 ^ count =
+      (div-lt_iff_lt-mul {k = 256} {x = number} {y = 256 ^ count} omega).1
+        (omega (h, pow-suc 256 count)) in
+    omega (number_back count (number / 256) small)
+
+same_number : (count a b : ℕ)
+    → a < 256 ^ count
+    → b < 256 ^ count
+    → bytes_of count a ≡ bytes_of count b
+    → a ≡ b
+same_number count a b h k e = sym (number_back count a h) ∙ ap number_of e ∙ number_back count b k
+
+-- The same with more bytes after each.
+next_number : (count a b : ℕ) {c d : List ℕ}
+    → a < 256 ^ count
+    → b < 256 ^ count
+    → bytes_of count a ++ c ≡ bytes_of count b ++ d
+    → (a ≡ b) × (c ≡ d)
+next_number count a b h k e =
+    let parts =
+      cancel (bytes_of count a) (bytes_of count b)
+        (length_bytes count a ∙ sym (length_bytes count b)) e in
+    (same_number count a b h k parts.0, parts.1)
+
+after_number :
+    (count a b : ℕ) {c d : List ℕ} → bytes_of count a ++ c ≡ bytes_of count b ++ d → c ≡ d
+after_number count a b e =
+    (cancel (bytes_of count a) (bytes_of count b)
+      (length_bytes count a ∙ sym (length_bytes count b)) e).1
+
+-- ## Commands
+
+length_command :
+    (number : ℕ) (body : List ℕ) → length (command number body) ≡ 8 + round_up 8 (length body)
+length_command number body = omega (length_padded (round_up 8 (length body)) body omega)
+
+after_command : (number other : ℕ) (a b : List ℕ) {c d : List ℕ}
+    → length a ≡ length b
+    → command number a ++ c ≡ command other b ++ d
+    → c ≡ d
+after_command number other a b same e =
+    let lengths : length (command number a) ≡ length (command other b) =
+      length_command number a ∙ ap (λ it. 8 + round_up 8 it) same ∙ sym (length_command other b) in
+    (cancel (command number a) (command other b) lengths e).1
+
+same_body : (number : ℕ) (a b : List ℕ) {c d : List ℕ}
+    → length a ≡ length b
+    → command number a ++ c ≡ command number b ++ d
+    → a ≡ b
+same_body number a b {c} {d} same e =
+    let whole =
+      after_number 4 (8 + length (filled_up 8 a)) (8 + length (filled_up 8 b))
+        (after_number 4 number number e) in
+    (cancel a b same (
+      sym (append_same a (repeat (round_up 8 (length a) - length a) 0) c)
+      ∙ whole
+      ∙ append_same b (repeat (round_up 8 (length b) - length b) 0) d)).0
+
+rights_from : ℕ → Rights
+rights_from number = record {
+  readable = eqb (number % 2) 1;
+  writable = eqb (number / 2 % 2) 1;
+  executable = eqb (number / 4 % 2) 1;
+}
+
+rights_back : (it : Rights) → rights_from (protection it) ≡ it
+unfolding rights_from
+rights_back it = go it.readable it.writable it.executable
+  where
+    go : (r w x : Bool)
+        → rights_from (protection (record { readable = r; writable = w; executable = x }))
+          ≡ record { readable = r; writable = w; executable = x }
+    go true true true = refl
+    go true true false = refl
+    go true false true = refl
+    go true false false = refl
+    go false true true = refl
+    go false true false = refl
+    go false false true = refl
+    go false false false = refl
+
+small_protection : (it : Rights) → protection it < 8
+small_protection it = go it.readable it.writable it.executable
+  where
+    go : (r w x : Bool) → protection (record { readable = r; writable = w; executable = x }) < 8
+    go true true true = omega
+    go true true false = omega
+    go true false true = omega
+    go true false false = omega
+    go false true true = omega
+    go false true false = omega
+    go false false true = omega
+    go false false false = omega
+
+-- ## Segments
+
+pub record SameSegment (memory memory' size size' : ℕ) (rights rights' : Rights) (c d : List ℕ)
+    : Type 0 where
+  pub memory_bytes : memory ≡ memory'
+  pub file_bytes : size ≡ size'
+  pub rights_same : rights ≡ rights'
+  pub after : c ≡ d
+
+same_segment :
+    (name name' : List ℕ) (address address' memory memory' at at' size size' : ℕ)
+    (rights rights' : Rights) {c d : List ℕ}
+    → length name ≤ 16
+    → length name' ≤ 16
+    → memory < 2 ^ 64
+    → memory' < 2 ^ 64
+    → size < 2 ^ 64
+    → size' < 2 ^ 64
+    → segment_command name address memory at size rights ++ c
+      ≡ segment_command name' address' memory' at' size' rights' ++ d
+    → SameSegment memory memory' size size' rights rights' c d
+same_segment name name' address address' memory memory' at at' size size' rights rights' {c} {d} n
+      n' m m' f f' e =
+    let numbers = λ (address memory at size : ℕ) (rights : Rights).
+      longs [ address, memory, at, size ] ++ words [ protection rights, protection rights, 0, 0 ] in
+    let one = numbers address memory at size rights in
+    let other = numbers address' memory' at' size' rights' in
+    let lengths : length (padded_to 16 name ++ one) ≡ length (padded_to 16 name' ++ other) =
+      omega (length-append (padded_to 16 name) one, length-append (padded_to 16 name') other,
+        length_padded 16 name n, length_padded 16 name' n') in
+    let bodies =
+      same_body 0x19 (padded_to 16 name ++ one) (padded_to 16 name' ++ other) lengths e in
+    let after_name =
+      (cancel (padded_to 16 name) (padded_to 16 name')
+        (length_padded 16 name n ∙ sym (length_padded 16 name' n')) bodies).1 in
+    let at_memory =
+      next_number 8 memory memory' omega omega (after_number 8 address address' after_name) in
+    let at_size = next_number 8 size size' omega omega (after_number 8 at at' at_memory.1) in
+    let at_rights =
+      next_number 4 (protection rights) (protection rights') (omega (small_protection rights))
+        (omega (small_protection rights')) at_size.1 in
+    record {
+      memory_bytes = at_memory.0;
+      file_bytes = at_size.0;
+      rights_same = sym (rights_back rights) ∙ ap rights_from at_rights.0 ∙ rights_back rights';
+      after =
+          after_command 0x19 0x19 (padded_to 16 name ++ one) (padded_to 16 name' ++ other) lengths
+            e;
+    }
+
+abbrev names_fit : List Segment → Type 0
+names_fit [] = Unit
+names_fit (first ∷ rest) = (length first.name ≤ 16) × names_fit rest
+
+names_of : (plain : Plain) (segments : List Segment)
+    → are_segments plain segments ≡ true
+    → names_fit segments
+names_of _ [] _ = tt
+names_of plain (first ∷ rest) h =
+    ((leb-eq-true_iff (length first.name) 16).0
+        (right (left (left (left (left (left (left (left h)))))))),
+      names_of plain rest (right h))
+
+count_of_commands : (segments : List Segment) (at zero_pages : ℕ)
+    → length (segment_commands at zero_pages segments) ≡ length segments
+count_of_commands [] _ _ = refl
+count_of_commands [ _ ] _ _ = refl
+count_of_commands (first ∷ next ∷ rest) at zero_pages =
+    ap suc (count_of_commands (next ∷ rest) (at + length first.content) zero_pages)
+
+pub record SameSegments (segments other : List Segment) (zero_pages other_zeros : ℕ) (c d : List ℕ)
+    : Type 0 where
+  pub shapes_same : shapes segments ≡ shapes other
+  pub zeros_same : zero_pages ≡ other_zeros
+  pub after : c ≡ d
+
+-- The commands of the program's segments, of which there is one at least.
+same_segments : (segments other : List Segment) (at at' more more' : ℕ) {c d : List ℕ}
+    → length segments ≡ length other
+    → 0 < length segments
+    → names_fit segments
+    → names_fit other
+    → content_bytes segments + more * page_bytes < 2 ^ 31
+    → content_bytes other + more' * page_bytes < 2 ^ 31
+    → join (segment_commands at more segments) ++ c ≡ join (segment_commands at' more' other) ++ d
+    → SameSegments segments other more more' c d
+same_segments [] _ _ _ _ _ _ some_there _ _ _ _ _ = absurd omega
+same_segments [ _ ] [] _ _ _ _ same _ _ _ _ _ _ = absurd omega
+same_segments [ one ] [ other ] at at' more more' {c} {d} _ _ n n' f f' e =
+    let it =
+      same_segment one.name other.name (base_address + at) (base_address + at')
+        (length one.content + more * page_bytes) (length other.content + more' * page_bytes) at at'
+        (length one.content) (length other.content) one.rights other.rights n.0 n'.0 (omega f)
+        (omega f') (omega f) (omega f')
+        (sym (append_same (command_of one at more) [] c)
+          ∙ e
+          ∙ append_same (command_of other at' more') [] d) in
+    record {
+      shapes_same = rw (it.file_bytes, it.rights_same) refl;
+      zeros_same = omega (it.memory_bytes, it.file_bytes);
+      after = it.after;
+    }
+  where
+    command_of : Segment → (at more : ℕ) → List ℕ
+    command_of it at more =
+        segment_command it.name (base_address + at) (length it.content + more * page_bytes) at
+          (length it.content) it.rights
+same_segments [ _ ] (_ ∷ _ ∷ _) _ _ _ _ same _ _ _ _ _ _ = absurd omega
+same_segments (_ ∷ _ ∷ _) [] _ _ _ _ same _ _ _ _ _ _ = absurd omega
+same_segments (_ ∷ _ ∷ _) [ _ ] _ _ _ _ same _ _ _ _ _ _ = absurd omega
+same_segments (one ∷ next ∷ rest) (other ∷ next' ∷ rest') at at' more more' {c} {d} same _ n n' f f'
+      e =
+    let size = length one.content in
+    let size' = length other.content in
+    let here = segment_command one.name (base_address + at) size at size one.rights in
+    let here' = segment_command other.name (base_address + at') size' at' size' other.rights in
+    let after = join (segment_commands (at + size) more (next ∷ rest)) in
+    let after' = join (segment_commands (at' + size') more' (next' ∷ rest')) in
+    let it =
+      same_segment one.name other.name (base_address + at) (base_address + at') size size' at at'
+        size size' one.rights other.rights n.0 n'.0 (omega f) (omega f') (omega f) (omega f')
+        (sym (append_same here after c) ∙ e ∙ append_same here' after' d) in
+    let others =
+      same_segments (next ∷ rest) (next' ∷ rest') (at + size) (at' + size') more more' omega omega
+        n.1 n'.1 (omega f) (omega f') it.after in
+    record {
+      shapes_same = rw (it.file_bytes, it.rights_same, others.shapes_same) refl;
+      zeros_same = others.zeros_same;
+      after = others.after;
+    }
+
+-- ## The first part of a file
+
+join_append : (a b : List (List ℕ)) → join (a ++ b) ≡ join a ++ join b
+join_append [] _ = refl
+join_append (first ∷ rest) b =
+    ap (λ it. first ++ it) (join_append rest b) ∙ sym (append_same first (join rest) (join b))
+
+five_after :
+    (a b c d e f : List ℕ) → ((((a ++ b) ++ c) ++ d) ++ e) ++ f ≡ a ++ (b ++ (c ++ (d ++ (e ++ f))))
+five_after a b c d e f =
+    append_same (((a ++ b) ++ c) ++ d) e f
+    ∙ append_same ((a ++ b) ++ c) d (e ++ f)
+    ∙ append_same (a ++ b) c (d ++ (e ++ f))
+    ∙ append_same a b (c ++ (d ++ (e ++ f)))
+
+seven_after : (p a b c d e f g : List ℕ)
+    → ((((((p ++ a) ++ b) ++ c) ++ d) ++ e) ++ f) ++ g
+      ≡ p ++ (a ++ (b ++ (c ++ (d ++ (e ++ (f ++ g))))))
+seven_after p a b c d e f g =
+    append_same (((((p ++ a) ++ b) ++ c) ++ d) ++ e) f g
+    ∙ append_same ((((p ++ a) ++ b) ++ c) ++ d) e (f ++ g)
+    ∙ append_same (((p ++ a) ++ b) ++ c) d (e ++ (f ++ g))
+    ∙ append_same ((p ++ a) ++ b) c (d ++ (e ++ (f ++ g)))
+    ∙ append_same (p ++ a) b (c ++ (d ++ (e ++ (f ++ g))))
+    ∙ append_same p a (b ++ (c ++ (d ++ (e ++ (f ++ g)))))
+
+four_first : (a b c d e : List ℕ) → (a ++ ((b ++ c) ++ d)) ++ e ≡ a ++ (b ++ (c ++ (d ++ e)))
+four_first a b c d e =
+    append_same a ((b ++ c) ++ d) e
+    ∙ ap (λ it. a ++ it) (append_same (b ++ c) d e ∙ append_same b c (d ++ e))
+
+mod _ (it : Plain) where
+  abbrev first_two : List (List ℕ)
+  first_two = [ segment_command (text "__PAGEZERO") 0 base_address 0 0 nothing_allowed,
+      segment_command it.head_name base_address (head_bytes it) 0 (head_bytes it) it.head_rights ]
+
+  abbrev own_commands : List (List ℕ)
+  own_commands = segment_commands (head_bytes it) it.zero_pages it.segments
+
+  abbrev later_commands : List (List ℕ)
+  later_commands = [ link_command it, command 0x80000034 (words [ link_at it, length (fixups it) ]),
+      command 0x2 (repeat 16 0), command 0xb (repeat 72 0),
+      command 0xe (bytes_of 4 12 ++ text "/usr/lib/dyld" ++ [ 0 ]), command 0x1b it.uuid,
+      command 0x32 (words [ 1, version, version, 0 ]),
+      command 0x80000028 (longs [ it.entry, it.stack_bytes ]),
+      command 0xc
+        (words [ 24, 2, 0x05000000, 0x00010000 ] ++ text "/usr/lib/libSystem.B.dylib" ++ [ 0 ]),
+      command 0x1d (words [ signature_at it, signature_bytes it ]) ]
+
+  abbrev first_numbers : List ℕ
+  first_numbers = words [ 0xfeedfacf, 0x0100000c, 0, 2, length (commands it),
+      length (join (commands it)), 0x200085, 0 ]
+
+  abbrev contents : List ℕ
+  contents = join (segment_contents it 0 it.segments)
+
+  abbrev after_header : List ℕ
+  after_header =
+      repeat (it.constants_at - length (header it)) 0
+      ++ (it.constants ++ (contents ++ (fixups it ++ signature it)))
+
+  header_first :
+      encode it
+      ≡ first_numbers
+        ++ (join first_two ++ (join own_commands ++ (join later_commands ++ after_header)))
+  header_first =
+      five_after (header it) (repeat (it.constants_at - length (header it)) 0) it.constants contents
+        (fixups it) (signature it)
+      ∙ ap (λ all. (first_numbers ++ all) ++ after_header)
+          (join_append (first_two ++ own_commands) later_commands
+            ∙ ap (λ some. some ++ join later_commands) (join_append first_two own_commands))
+      ∙ four_first first_numbers (join first_two) (join own_commands) (join later_commands)
+          after_header
+
+  abbrev before_fixups : List ℕ
+  before_fixups = padded_to it.constants_at (header it) ++ it.constants ++ contents
+
+  fixups_later : encode it ≡ before_fixups ++ (fixups it ++ signature it)
+  fixups_later = append_same before_fixups (fixups it) (signature it)
+
+-- ## The second part: which functions are in which slots
+
+abbrev same_text : List ℕ → List ℕ → Bool
+same_text [] [] = true
+same_text (a ∷ rest) (b ∷ others) = eqb a b && same_text rest others
+same_text _ _ = false
+
+function_named : (bytes : List ℕ) → List Function → Option Function
+function_named _ [] = none
+function_named bytes (first ∷ rest) =
+    cond (same_text bytes (text (symbol first))) (some first) (function_named bytes rest)
+
+-- Each function is the one that its symbol names, and no symbol has a zero.
+name_back : (it : Function)
+    → (function_named (text (symbol it)) listed ≡ some it) × (has_zero (text (symbol it)) ≡ false)
+unfolding text function_named
+name_back read = (refl, refl)
+name_back write = (refl, refl)
+name_back pread = (refl, refl)
+name_back pwrite = (refl, refl)
+name_back readv = (refl, refl)
+name_back writev = (refl, refl)
+name_back preadv = (refl, refl)
+name_back pwritev = (refl, refl)
+name_back openat = (refl, refl)
+name_back close = (refl, refl)
+name_back fstat = (refl, refl)
+name_back fstatat = (refl, refl)
+name_back fsync = (refl, refl)
+name_back fcntl = (refl, refl)
+name_back ftruncate = (refl, refl)
+name_back lseek = (refl, refl)
+name_back renameat = (refl, refl)
+name_back unlinkat = (refl, refl)
+name_back mkdirat = (refl, refl)
+name_back getdirentries = (refl, refl)
+name_back recvmsg = (refl, refl)
+name_back sendmsg = (refl, refl)
+name_back rmdir = (refl, refl)
+name_back linkat = (refl, refl)
+name_back symlink = (refl, refl)
+name_back readlink = (refl, refl)
+name_back chmod = (refl, refl)
+name_back fchmod = (refl, refl)
+name_back chown = (refl, refl)
+name_back fchown = (refl, refl)
+name_back lchown = (refl, refl)
+name_back flock = (refl, refl)
+name_back futimens = (refl, refl)
+name_back getcwd = (refl, refl)
+name_back chdir = (refl, refl)
+name_back executable_path = (refl, refl)
+name_back isatty = (refl, refl)
+name_back pipe = (refl, refl)
+name_back clock_gettime = (refl, refl)
+name_back nanosleep = (refl, refl)
+name_back getentropy = (refl, refl)
+name_back sysconf = (refl, refl)
+name_back exit = (refl, refl)
+name_back getpid = (refl, refl)
+name_back getuid = (refl, refl)
+name_back mmap = (refl, refl)
+name_back munmap = (refl, refl)
+name_back mprotect = (refl, refl)
+name_back attribute_init = (refl, refl)
+name_back attribute_set_detached = (refl, refl)
+name_back create_thread = (refl, refl)
+name_back wait_on = (refl, refl)
+name_back wait_on_with_timeout = (refl, refl)
+name_back wake_any = (refl, refl)
+name_back wake_all = (refl, refl)
+name_back sched_yield = (refl, refl)
+name_back sigaction = (refl, refl)
+name_back errno_address = (refl, refl)
+
+none_later : (test : Bool) {other : Bool} → cond test true other ≡ false → other ≡ false
+none_later true h = absurd (cc h)
+none_later false h = h
+
+until_zero : (a b : List ℕ) {c d : List ℕ}
+    → has_zero a ≡ false
+    → has_zero b ≡ false
+    → (a ++ [ 0 ]) ++ c ≡ (b ++ [ 0 ]) ++ d
+    → (a ≡ b) × (c ≡ d)
+until_zero [] [] _ _ e = (refl, cc e)
+until_zero [] (zero ∷ _) _ k _ = absurd (cc k)
+until_zero [] (suc _ ∷ _) _ _ e = absurd (cc e)
+until_zero (zero ∷ _) _ h _ _ = absurd (cc h)
+until_zero (suc _ ∷ _) [] _ _ e = absurd (cc e)
+until_zero (suc _ ∷ _) (zero ∷ _) _ k _ = absurd (cc k)
+until_zero (suc x ∷ a) (suc y ∷ b) h k e =
+    let rest =
+      until_zero a b (none_later (eqb (suc x) 0) h) (none_later (eqb (suc y) 0) k) (cc e) in
+    let same : suc x ≡ suc y = cc e in (rw (same, rest.0) refl, rest.1)
+
+same_functions : (all other : List Function) {c d : List ℕ}
+    → length all ≡ length other
+    → join (symbols all) ++ c ≡ join (symbols other) ++ d
+    → all ≡ other
+same_functions [] [] _ _ = refl
+same_functions [] (_ ∷ _) h _ = absurd omega
+same_functions (_ ∷ _) [] h _ = absurd omega
+same_functions (one ∷ all) (two ∷ other) {c} {d} h e =
+    let rest = join (symbols all) in
+    let rest' = join (symbols other) in
+    let name = text (symbol one) in
+    let name' = text (symbol two) in
+    let parts =
+      until_zero name name' (name_back one).1 (name_back two).1
+        (sym (append_same (name ++ [ 0 ]) rest c) ∙ e ∙ append_same (name' ++ [ 0 ]) rest' d) in
+    let found : some one ≡ some two =
+      sym (name_back one).0 ∙ ap (λ it. function_named it listed) parts.0 ∙ (name_back two).0 in
+    let same : one ≡ two = cc found in rw (same, same_functions all other omega parts.1) refl
+
+-- The slots' segment, by where it starts. No segment is empty.
+abbrev none_empty : List Shape → Type 0
+none_empty [] = Unit
+none_empty (first ∷ rest) = (0 < first.size) × none_empty rest
+
+same_index : (segments : List Shape) (a b : ℕ)
+    → none_empty segments
+    → a < length segments
+    → b < length segments
+    → size_of (take a segments) ≡ size_of (take b segments)
+    → a ≡ b
+same_index [] _ _ _ h _ _ = absurd omega
+same_index _ zero zero _ _ _ _ = refl
+same_index (first ∷ _) zero (suc b) h _ _ e = absurd (omega (h.0, e))
+same_index (first ∷ _) (suc a) zero h _ _ e = absurd (omega (h.0, e))
+same_index (first ∷ rest) (suc a) (suc b) h k k' e =
+    ap suc (same_index rest a b h.1 omega omega (omega e))
+
+-- ## One reading
+
+no_empty : (plain : Plain) (segments : List Segment)
+    → are_segments plain segments ≡ true
+    → none_empty (shapes segments)
+no_empty _ [] _ = tt
+no_empty plain (first ∷ rest) h =
+    ((ltb-eq-true_iff 0 (length first.content)).0 (right (left (left h))),
+      no_empty plain rest (right h))
+
+slot_there : (plain : Plain) (segments : List Segment) (index : ℕ)
+    → has_slots plain (drop index segments) ≡ true
+    → index < length segments
+slot_there _ [] zero h = absurd (cc h)
+slot_there _ [] (suc _) h = absurd (cc h)
+slot_there _ (_ ∷ _) zero _ = omega
+slot_there plain (_ ∷ rest) (suc index) h = omega (slot_there plain rest index h)
+
+entry_in : (plain : Plain) (segments : List Segment) (at : ℕ)
+    → is_in_code plain (code_from plain at segments) ≡ true
+    → plain.entry < at + content_bytes segments
+entry_in plain [] at h = absurd (omega ((ltb-eq-true_iff plain.entry (0 + 0)).0 (right h)))
+entry_in plain (first ∷ rest) at h =
+    go first.rights.executable (entry_in plain rest (at + length first.content)) h
+  where
+    go : (test : Bool)
+        → (is_in_code plain (code_from plain (at + length first.content) rest) ≡ true
+            → plain.entry < at + length first.content + content_bytes rest)
+        → is_in_code plain (
+            cond test
+              [ at, length first.content ]
+              (code_from plain (at + length first.content) rest))
+          ≡ true
+        → plain.entry < at + (length first.content + content_bytes rest)
+    go true _ h = omega ((ltb-eq-true_iff plain.entry (at + length first.content)).0 (right h))
+    go false later h = omega (later h)
+
+-- What `is_valid` says that matters here.
+record Facts (it : Plain) : Type 0 where
+  name_fits : length it.head_name ≤ 16
+  header_fits : length (header it) ≤ it.constants_at
+  segments_fit : are_segments it it.segments ≡ true
+  few_imports : length it.imports ≤ 2048
+  has_slot : has_slots it (drop it.slots_in it.segments) ≡ true
+  entry_inside : it.entry < link_at it
+  has_uuid : length it.uuid ≡ 16
+  is_small : link_at it + it.zero_pages * page_bytes < 2 ^ 31
+
+facts : (it : Plain) → is_valid it ≡ true → Facts it
+facts it h = record {
+  name_fits = (leb-eq-true_iff _ _).0 (
+      right (left (left (left (left (left (left (left (left (left (left (left (left (left (left (
+      left (left (left (left (left (left (left (left h)))))))))))))))))))))));
+  header_fits = (leb-eq-true_iff _ _).0 (
+      right (left (left (left (left (left (left (left (left (left (left (left (left (left (left (
+      left (left h)))))))))))))))));
+  segments_fit = right (left (left (left (left (left (left (left (left (left (left (left (left (
+      left (left h))))))))))))));
+  few_imports =
+      (leb-eq-true_iff _ _).0 (
+        right (left (left (left (left (left (left (left (left (left (left (left
+          (left h)))))))))))));
+  has_slot = right (left (left (left (left (left (left (left (left (left (left (left h)))))))))));
+  entry_inside =
+      go it.head_rights.executable
+        (right (left (left (left (left (left (left (left (left (left h))))))))));
+  has_uuid = (eqb-eq-true_iff _ _).0 (right (left (left (left (left (left (left h)))))));
+  is_small = small _ (right h);
+}
+  where
+    go : (test : Bool)
+        → is_in_code it (cond test [ 0, head_bytes it ] (code_from it (head_bytes it) it.segments))
+          ≡ true
+        → it.entry < link_at it
+    go true h = omega ((ltb-eq-true_iff it.entry (0 + head_bytes it)).0 (right h))
+    go false h = entry_in it it.segments (head_bytes it) h
+
+    small : (others : ℕ)
+        → ltb (link_at it + others + it.zero_pages * page_bytes) (2 ^ 31) ≡ true
+        → link_at it + it.zero_pages * page_bytes < 2 ^ 31
+    small others h = omega ((ltb-eq-true_iff _ (2 ^ 31)).0 h)
+
+-- ## Lengths
+
+command_lengths : (number other : ℕ) (a b : List ℕ)
+    → length a ≡ length b
+    → length (command number a) ≡ length (command other b)
+command_lengths number other a b same =
+    length_command number a ∙ ap (λ it. 8 + round_up 8 it) same ∙ sym (length_command other b)
+
+length_segment : (name : List ℕ) (address memory at size : ℕ) (rights : Rights)
+    → length name ≤ 16
+    → length (segment_command name address memory at size rights) ≡ 72
+length_segment name address memory at size rights h =
+    let numbers =
+      longs [ address, memory, at, size ] ++ words [ protection rights, protection rights, 0, 0 ] in
+    length_command 0x19 (padded_to 16 name ++ numbers)
+    ∙ ap (λ it. 8 + round_up 8 it)
+        (length-append (padded_to 16 name) numbers ∙ ap (λ it. it + 48) (length_padded 16 name h))
+
+length_pointers : (functions : List Function) (index : ℕ)
+    → length (slot_pointers index functions) ≡ 8 * length functions
+length_pointers [] _ = refl
+length_pointers [ _ ] _ = refl
+length_pointers (_ ∷ next ∷ rest) index = omega (length_pointers (next ∷ rest) (suc index))
+
+length_contents : (plain : Plain) (segments : List Segment) (index : ℕ)
+    → ((offset : ℕ)
+        → index + offset ≡ plain.slots_in
+        → has_slots plain (drop offset segments) ≡ true)
+    → length (join (segment_contents plain index segments)) ≡ content_bytes segments
+length_contents _ [] _ _ = refl
+length_contents plain (first ∷ rest) index h =
+    let filled = slot_pointers 0 plain.imports ++ drop (8 * length plain.imports) first.content in
+    let others =
+      length_contents plain rest (suc index) λ offset same. h (suc offset) (omega same) in
+    omega
+      (length-append (cond (eqb index plain.slots_in) filled first.content)
+          (join (segment_contents plain (suc index) rest)),
+        go (eqb index plain.slots_in) refl, others)
+  where
+    go : (test : Bool)
+        → eqb index plain.slots_in ≡ test
+        → length (
+            cond test
+              (slot_pointers 0 plain.imports ++ drop (8 * length plain.imports) first.content)
+              first.content)
+          ≡ length first.content
+    go false _ = refl
+    go true same =
+        let is_here : index ≡ plain.slots_in = (eqb-eq-true_iff index plain.slots_in).0 same in
+        let fits =
+          (leb-eq-true_iff (8 * length plain.imports) (length first.content)).0
+            (right (h 0 (omega is_here))) in
+        omega
+          (length-append (slot_pointers 0 plain.imports)
+              (drop (8 * length plain.imports) first.content),
+            length_pointers plain.imports 0, length-drop (8 * length plain.imports) first.content,
+            fits)
+
+length_before : (it : Plain) → Facts it → length (before_fixups it) ≡ link_at it
+length_before it f =
+    let start = padded_to it.constants_at (header it) in
+    omega (length-append (start ++ it.constants) (contents it), length-append start it.constants,
+      length_padded it.constants_at (header it) f.header_fits,
+      length_contents it it.segments 0 λ offset same.
+        subst (λ at. has_slots it (drop at it.segments) ≡ true) (omega same) f.has_slot)
+
+length_entries :
+    (names : List (List ℕ)) (at : ℕ) → length (import_entries at names) ≡ 4 * length names
+length_entries [] _ = refl
+length_entries (name ∷ names) at = omega (length_entries names (at + length name))
+
+length_symbols : (functions : List Function) → length (symbols functions) ≡ length functions
+length_symbols [] = refl
+length_symbols (_ ∷ rest) = ap suc (length_symbols rest)
+
+sizes_taken : (segments : List Segment) (count : ℕ)
+    → content_bytes (take count segments) ≡ size_of (take count (shapes segments))
+sizes_taken [] zero = refl
+sizes_taken [] (suc _) = refl
+sizes_taken (_ ∷ _) zero = refl
+sizes_taken (first ∷ rest) (suc count) =
+    ap (λ it. length first.content + it) (sizes_taken rest count)
+
+length_shapes : (segments : List Segment) → length (shapes segments) ≡ length segments
+length_shapes [] = refl
+length_shapes (_ ∷ rest) = ap suc (length_shapes rest)
+
+few_segments : (segments : List Segment)
+    → none_empty (shapes segments)
+    → length segments ≤ content_bytes segments
+few_segments [] _ = omega
+few_segments (_ ∷ rest) h = omega (h.0, few_segments rest h.1)
+
+-- ## One reading
+
+join_two : (a b x : List ℕ) → join [ a, b ] ++ x ≡ a ++ (b ++ x)
+join_two a b x = append_same a (b ++ []) x ∙ ap (λ it. a ++ it) (append_same b [] x)
+
+abbrev same_lengths : List (List ℕ) → List (List ℕ) → Type 0
+same_lengths [] [] = Unit
+same_lengths (a ∷ all) (b ∷ other) = (length a ≡ length b) × same_lengths all other
+same_lengths _ _ = ⊥
+
+all_same : (all other : List (List ℕ)) {c d : List ℕ}
+    → same_lengths all other
+    → join all ++ c ≡ join other ++ d
+    → all ≡ other
+all_same [] [] _ _ = refl
+all_same [] (_ ∷ _) h _ = absurd h
+all_same (_ ∷ _) [] h _ = absurd h
+all_same (a ∷ all) (b ∷ other) {c} {d} h e =
+    let parts =
+      cancel a b h.0 (sym (append_same a (join all) c) ∙ e ∙ append_same b (join other) d) in
+    rw (parts.0, all_same all other h.1 parts.1) refl
+
+short_link : length (text "__LINKEDIT") ≤ 16
+unfolding text
+short_link = omega
+
+short_zero : length (text "__PAGEZERO") ≤ 16
+unfolding text
+short_zero = omega
+
+mod _ (one other : Plain) (f : Facts one) (f' : Facts other) (e : encode one ≡ encode other) where
+  from_header :
+      first_numbers one
+        ++ (join (first_two one)
+            ++ (join (own_commands one) ++ (join (later_commands one) ++ after_header one)))
+      ≡ first_numbers other
+        ++ (join (first_two other)
+            ++ (join (own_commands other) ++ (join (later_commands other) ++ after_header other)))
+  from_header = sym (header_first one) ∙ e ∙ header_first other
+
+  command_count : (it : Plain) → length (commands it) ≡ 12 + length it.segments
+  command_count it = omega (length-append (first_two it ++ own_commands it) (later_commands it),
+      length-append (first_two it) (own_commands it),
+      count_of_commands it.segments (head_bytes it) it.zero_pages)
+
+  segment_bound : (it : Plain) → Facts it → length it.segments < 2 ^ 31
+  segment_bound it f =
+      omega (few_segments it.segments (no_empty it it.segments f.segments_fit), f.is_small)
+
+  as_many : length one.segments ≡ length other.segments
+  as_many =
+      let e1 = after_number 4 0xfeedfacf 0xfeedfacf from_header in
+      let e2 = after_number 4 0x0100000c 0x0100000c e1 in
+      let e3 = after_number 4 0 0 e2 in
+      let e4 = after_number 4 2 2 e3 in
+      let it =
+        next_number 4 (length (commands one)) (length (commands other))
+          (omega (command_count one, segment_bound one f))
+          (omega (command_count other, segment_bound other f')) e4 in
+      omega (command_count one, command_count other, it.0)
+
+  after_two : (it : Plain) → List ℕ
+  after_two it = join (own_commands it) ++ (join (later_commands it) ++ after_header it)
+
+  heads :
+      SameSegment
+        (head_bytes one)
+        (head_bytes other)
+        (head_bytes one)
+        (head_bytes other)
+        one.head_rights other.head_rights
+        (after_two one)
+        (after_two other)
+  unfolding after_two
+  heads =
+      let after_numbers = (cancel (first_numbers one) (first_numbers other) refl from_header).1 in
+      let head_of = λ (it : Plain).
+        segment_command it.head_name base_address (head_bytes it) 0 (head_bytes it)
+          it.head_rights in
+      let zero_of : List ℕ =
+        segment_command (text "__PAGEZERO") 0 base_address 0 0 nothing_allowed in
+      let split =
+        sym (join_two zero_of (head_of one) (after_two one))
+        ∙ after_numbers
+        ∙ join_two zero_of (head_of other) (after_two other) in
+      same_segment one.head_name other.head_name base_address base_address (head_bytes one)
+        (head_bytes other) 0 0 (head_bytes one) (head_bytes other) one.head_rights other.head_rights
+        f.name_fits f'.name_fits (omega f.is_small) (omega f'.is_small) (omega f.is_small)
+        (omega f'.is_small) (cancel zero_of zero_of refl split).1
+
+  segments_same :
+      SameSegments one.segments other.segments one.zero_pages other.zero_pages
+        (join (later_commands one) ++ after_header one)
+        (join (later_commands other) ++ after_header other)
+  unfolding after_two
+  segments_same =
+      same_segments one.segments other.segments (head_bytes one) (head_bytes other) one.zero_pages
+        other.zero_pages as_many (omega (slot_there one one.segments one.slots_in f.has_slot))
+        (names_of one one.segments f.segments_fit) (names_of other other.segments f'.segments_fit)
+        (omega f.is_small) (omega f'.is_small) heads.after
+
+  entry_same : one.entry ≡ other.entry
+  entry_same =
+      let link = λ (it : Plain).
+        length_segment (text "__LINKEDIT") (base_address + link_at it + it.zero_pages * page_bytes)
+          (round_up page_bytes (length (fixups it) + signature_bytes it)) (link_at it)
+          (length (fixups it) + signature_bytes it) only_reading short_link in
+      let same =
+        all_same (later_commands one) (later_commands other) (link one ∙ sym (link other), (refl,
+            (refl, (refl, (refl,
+            (command_lengths 0x1b 0x1b one.uuid other.uuid (f.has_uuid ∙ sym f'.has_uuid), (refl,
+            (refl, (refl, (refl, tt))))))))))
+          segments_same.after in
+      let main = ap (λ all. get_or all 7 []) same in
+      let numbers =
+        same_body 0x80000028 (longs [ one.entry, one.stack_bytes ])
+          (longs [ other.entry, other.stack_bytes ]) {c = []} {d = []} refl
+          (ap (λ it. it ++ []) main) in
+      (next_number 8 one.entry other.entry (omega (f.entry_inside, f.is_small))
+        (omega (f'.entry_inside, f'.is_small)) numbers).0
+
+  -- ## After the program's segments
+
+  link_same : link_at one ≡ link_at other
+  link_same = omega (heads.file_bytes, sizes_same one.segments, sizes_same other.segments,
+      ap size_of segments_same.shapes_same)
+
+  from_fixups : fixups one ++ signature one ≡ fixups other ++ signature other
+  from_fixups =
+      (cancel (before_fixups one) (before_fixups other)
+        (length_before one f ∙ link_same ∙ sym (length_before other f'))
+        (sym (fixups_later one) ∙ e ∙ fixups_later other)).1
+
+  abbrev fixup_numbers : Plain → List ℕ
+  fixup_numbers it =
+      let imports_at = 32 + length (starts it) in
+      let count = length it.imports in
+      words [ 0, 32, imports_at, imports_at + 4 * count, count, 1, 0, 0 ]
+
+  -- What says where slots start, and then how many segments there are.
+  abbrev before_place : Plain → List ℕ
+  before_place it =
+      padded_to (info_at it) (
+        bytes_of 4 (segment_count it)
+        ++ repeat (4 * (2 + it.slots_in)) 0
+        ++ bytes_of 4 (info_at it))
+
+  abbrev place : Plain → List ℕ
+  place it =
+      bytes_of 4 24
+      ++ (bytes_of 2 page_bytes
+          ++ (bytes_of 2 6
+              ++ (bytes_of 8 (segment_at it it.slots_in)
+                  ++ (bytes_of 4 0 ++ (bytes_of 2 1 ++ bytes_of 2 0)))))
+
+  abbrev after_names : Plain → List ℕ
+  after_names it =
+      let all =
+        fixup_numbers it
+        ++ starts it
+        ++ import_entries 1 (symbols it.imports)
+        ++ 0 ∷ join (symbols it.imports) in
+      repeat (round_up 16 (length all) - length all) 0 ++ signature it
+
+  fixups_split : (it : Plain)
+      → fixups it ++ signature it
+        ≡ fixup_numbers it
+          ++ (before_place it
+              ++ (place it
+                  ++ (import_entries 1 (symbols it.imports)
+                      ++ ((0 ∷ join (symbols it.imports)) ++ after_names it))))
+  fixups_split it =
+      let names = 0 ∷ join (symbols it.imports) in
+      let entries = import_entries 1 (symbols it.imports) in
+      let all = fixup_numbers it ++ starts it ++ entries ++ names in
+      five_after (fixup_numbers it) (starts it) entries names
+        (repeat (round_up 16 (length all) - length all) 0) (signature it)
+      ∙ ap (λ those. fixup_numbers it ++ (those ++ (entries ++ (names ++ after_names it))))
+          (starts_split it)
+      ∙ ap (λ those. fixup_numbers it ++ those)
+          (append_same (before_place it) (place it) (entries ++ (names ++ after_names it)))
+    where
+      starts_split : (it : Plain) → starts it ≡ before_place it ++ place it
+      starts_split it =
+          seven_after (before_place it) (bytes_of 4 24) (bytes_of 2 page_bytes) (bytes_of 2 6)
+            (bytes_of 8 (segment_at it it.slots_in)) (bytes_of 4 0) (bytes_of 2 1) (bytes_of 2 0)
+
+  length_place : (it : Plain) → Facts it → length (before_place it) ≡ info_at it
+  length_place it f =
+      let count = bytes_of 4 (segment_count it) in
+      let zeros = repeat (4 * (2 + it.slots_in)) 0 in
+      let inner = count ++ zeros ++ bytes_of 4 (info_at it) in
+      length_padded (info_at it) inner (
+        omega (length-append (count ++ zeros) (bytes_of 4 (info_at it)), length-append count zeros,
+          length_repeat (4 * (2 + it.slots_in)) 0,
+          slot_there it it.segments it.slots_in f.has_slot))
+
+  taken_small : (it : Plain) → Facts it → segment_at it it.slots_in < 2 ^ 31
+  taken_small it f = omega (taken_less it.segments it.slots_in, f.is_small)
+    where
+      taken_less : (segments : List Segment) (count : ℕ)
+          → content_bytes (take count segments) ≤ content_bytes segments
+      taken_less _ zero = omega
+      taken_less [] (suc _) = omega
+      taken_less (_ ∷ rest) (suc count) = omega (taken_less rest count)
+
+  slots_same : (one.slots_in ≡ other.slots_in) × (one.imports ≡ other.imports)
+  slots_same =
+      let split = sym (fixups_split one) ∙ from_fixups ∙ fixups_split other in
+      let n1 = after_number 4 0 0 split in
+      let n2 = after_number 4 32 32 n1 in
+      let n3 = after_number 4 (32 + length (starts one)) (32 + length (starts other)) n2 in
+      let n4 =
+        after_number 4 (32 + length (starts one) + 4 * length one.imports)
+          (32 + length (starts other) + 4 * length other.imports) n3 in
+      let count =
+        next_number 4 (length one.imports) (length other.imports) (omega f.few_imports)
+          (omega f'.few_imports) n4 in
+      let n5 = after_number 4 1 1 count.1 in
+      let n6 = after_number 4 0 0 n5 in
+      let n7 = after_number 4 0 0 n6 in
+      let same_info : info_at one ≡ info_at other =
+        ap (λ it. round_up 8 (4 + 4 * (3 + it))) as_many in
+      let at_place =
+        (cancel (before_place one) (before_place other)
+          (length_place one f ∙ same_info ∙ sym (length_place other f')) n7).1 in
+      let p1 = after_number 4 24 24 at_place in
+      let p2 = after_number 2 page_bytes page_bytes p1 in
+      let p3 = after_number 2 6 6 p2 in
+      let place =
+        next_number 8 (segment_at one one.slots_in) (segment_at other other.slots_in)
+          (omega (taken_small one f)) (omega (taken_small other f')) p3 in
+      let p4 = after_number 4 0 0 place.1 in
+      let p5 = after_number 2 1 1 p4 in
+      let p6 = after_number 2 0 0 p5 in
+      let names =
+        (cancel (import_entries 1 (symbols one.imports)) (import_entries 1 (symbols other.imports))
+          (omega (length_entries (symbols one.imports) 1, length_entries (symbols other.imports) 1,
+            length_symbols one.imports, length_symbols other.imports, count.0))
+          p6).1 in
+      let is_same_size : size_of (take one.slots_in (shapes one.segments))
+          ≡ size_of (take other.slots_in (shapes one.segments)) =
+        omega (place.0, heads.file_bytes, sizes_taken one.segments one.slots_in,
+          sizes_taken other.segments other.slots_in,
+          ap (λ it. size_of (take other.slots_in it)) segments_same.shapes_same) in
+      (same_index (shapes one.segments) one.slots_in other.slots_in
+          (no_empty one one.segments f.segments_fit)
+          (omega (length_shapes one.segments, slot_there one one.segments one.slots_in f.has_slot))
+          (omega (length_shapes one.segments, as_many,
+            slot_there other other.segments other.slots_in f'.has_slot))
+          is_same_size,
+        same_functions one.imports other.imports count.0 (after_number 1 0 0 names))
+
+-- Two valid descriptions of the same bytes mean the same to a loader.
+pub layout_is_unique : (one other : Plain)
+    → is_valid one ≡ true
+    → is_valid other ≡ true
+    → encode one ≡ encode other
+    → layout_of one ≡ layout_of other
+layout_is_unique one other h k e =
+    let f = facts one h in
+    let f' = facts other k in
+    let head = heads one other f f' e in
+    let segments = segments_same one other f f' e in
+    let slots = slots_same one other f f' e in
+    rw (head.file_bytes, head.rights_same, segments.shapes_same, segments.zeros_same, slots.0,
+        slots.1, entry_same one other f f' e)
+      refl

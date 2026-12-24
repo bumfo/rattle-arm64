@@ -4,12 +4,15 @@
 """Checks the statement about programs for macOS with plain antt.
 
 usage: check.py [arguments of `antt check`]
+       check.py --calls FILE    compares `darwin_calls` with the calls in a file that
+                                a64-model/macos/tests/check.py has written
 
 It writes two folders below rattle/build for antt to load: call-table, as bootstrap/steps.sh does, and
 behavior-darwin, which is refinement/behavior with the target of behavior/TheTarget.antt. ANTT names
 another antt than ../antt/target/release/antt.
 """
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -84,9 +87,53 @@ def write_behavior():
                 os.remove(path)
 
 
+def compare_calls(antt, file):
+    """Each recorded call that the outside answers has to be one that MIR allows, if MIR can make it."""
+    sys.path.insert(0, os.path.join(RATTLE, "../a64-model/macos/tests"))
+    import check as records
+    folder = os.path.join(BUILD, "calls-darwin")
+    project = json.load(open(os.path.join(HERE, "antt-project.json")))
+    mounts = {name: os.path.normpath(os.path.join(HERE, path)) for name, path in project["mounts"].items()}
+    project.update(name="DarwinCalls", src="src", mounts={**mounts, "RattleDarwin": HERE})
+    calls = [json.loads(line) for line in open(file)]
+    # The memory here is a list, which is too slow for a list of 1,024 buffers.
+    calls = [it for it in calls if "arguments" in it]
+    calls = [it for it in calls if all(len(a.get("inputs", [])) < 100 for a in it["arguments"])]
+    functions, table = records.names(), records.rows()
+    text = ("from DarwinCalls.Agree use Seen, code\nuse MacOS.Machine.Interface.{Arg}\n"
+            "from MacOS.Machine.Interface use null\n"
+            f"from MacOS.Function use {', '.join(sorted(set(functions.values())))}\n"
+            "from Prim.Native.Nat use ℕ\nfrom std.List use List, [], ◌∷◌\n\n")
+    for number, it in enumerate(calls):
+        function = functions[it["call"]]
+        text += (f"abbrev r{number} : Seen\nr{number} = record {{ asked = {records.request(it, function)};"
+                 f" reply = {records.reply(it, table.get(function, 'long'))};"
+                 f" registers = {records.numbers(it['x'])}; before = {records.areas(it, 'before')} }}\n\n")
+    text += f"abbrev codes : List ℕ\ncodes = [ {', '.join(f'code r{n}' for n in range(len(calls)))} ]\n"
+    write(os.path.join(folder, "antt-project.json"), json.dumps(project))
+    write(os.path.join(folder, "src/Lib.antt"), "mod Agree\nmod Records\n")
+    write(os.path.join(folder, "src/Agree.antt"), open(os.path.join(HERE, "tests/Agree.antt")).read())
+    write(os.path.join(folder, "src/Records.antt"), text)
+    out = subprocess.run([antt, "nf", "src/Records.antt", "codes"], cwd=folder, capture_output=True, text=True)
+    if out.returncode:
+        sys.exit(out.stdout + out.stderr)
+    codes = [int(n) for n in re.findall(r"\d+", out.stdout.split("=", 1)[-1])]
+    if len(codes) != len(calls):
+        sys.exit(out.stdout)
+    meaning = ["agree", "can't be made by MIR", "other arguments", "other sizes sent",
+               "other sizes to fill", "an answer that MIR doesn't allow"]
+    for code, it in zip(codes, calls):
+        if code:
+            print(f"{meaning[code]}: {it['call']}", str([str(a)[:60] for a in it["arguments"]])[:200], it["result"], it["error"])
+    print(len(calls), "calls:", ", ".join(f"{codes.count(n)} {text}" for n, text in enumerate(meaning) if n in codes))
+    return any(code > 1 for code in codes)
+
+
 write_call_table()
 write_behavior()
 if sys.argv[1:] == ["--only-write"]:
     sys.exit()
 antt = os.environ.get("ANTT", os.path.join(RATTLE, "../antt/target/release/antt"))
+if sys.argv[1:2] == ["--calls"]:
+    sys.exit(compare_calls(antt, sys.argv[2]))
 sys.exit(subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=HERE).returncode)

@@ -79,14 +79,21 @@ def shown_result(row, it):
     return it.get("result", 0) % (1 << 32) if row in INTS else it.get("result", 0)
 
 
+def request(it, function):
+    first = it["arguments"][0] if it["arguments"] else {}
+    mark = it["x"][0] >> 32 if "value" in first else 0
+    return (f"record {{ function = {function}; arguments = {list_of(map(arg, it['arguments']))};"
+            f" mark = {it.get('mark', mark)} }}")
+
+
+def reply(it, row):
+    return (f"record {{ result = {shown_result(row, it)}; error = {it.get('error', 0)};"
+            f" outputs = {list_of(map(numbers, it.get('outputs', [])))} }}")
+
+
 def term(it, functions, table):
     function = functions[it["call"]]
-    asked = "none"
-    if "arguments" in it:
-        first = it["arguments"][0] if it["arguments"] else {}
-        mark = it["x"][0] >> 32 if "value" in first else 0
-        asked = (f"some (record {{ function = {function}; arguments = {list_of(map(arg, it['arguments']))};"
-                 f" mark = {it.get('mark', mark)} }})")
+    asked = f"some ({request(it, function)})" if "arguments" in it else "none"
     result = it.get("result", 0)
     row = table.get(function, "long")
     # What a function leaves in memory may be its choice.
@@ -100,8 +107,7 @@ def term(it, functions, table):
     return (f"record {{ function = {function}; registers = {numbers(it['x'])};"
             f" stack = {numbers(it['stack'].to_bytes(8, 'little'))};"
             f" before = {areas(it, 'before')}; after = {areas(it, 'after')}; asked = {asked};"
-            f" reply = record {{ result = {shown_result(row, it)}; error = {it.get('error', 0)};"
-            f" outputs = {list_of(map(numbers, it.get('outputs', [])))} }};"
+            f" reply = {reply(it, row)};"
             f" result = {result}; error = {it.get('error', 0)}; exited = {exited};"
             f" candidates = {numbers(sorted(choices))}; errno_at = {it.get('errno_at', 0)};"
             f" attribute = {attribute}; has_sleeper = {str(it.get('has_sleeper', False)).lower()} }}")

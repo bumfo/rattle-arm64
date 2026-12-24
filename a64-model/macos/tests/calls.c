@@ -234,7 +234,8 @@ static void area_of(const struct arg *it) {
     if (it->kind != INPUTS && it->kind != OUTPUTS) { area(it->start, it->size + (it->kind == STRING)); return; }
     const struct iovec *list = it->start;
     if (it->size) area(list, it->size * 16);
-    for (long i = 0; i < it->size; i++) area(list[i].iov_base, (long)list[i].iov_len);
+    for (long i = 0; i < it->size; i++)
+        if (list[i].iov_len) area(list[i].iov_base, (long)list[i].iov_len);
 }
 
 static void print_arg(const struct arg *it, int as_long) {
@@ -307,6 +308,7 @@ static uint64_t record_call(const char *name, void *function, const struct arg *
 #define CALL_STACKED(f, ...) \
     record_call(#f, (void *)f, (struct arg[]){ __VA_ARGS__ }, COUNT(__VA_ARGS__), COUNT(__VA_ARGS__) - 1, NULL)
 
+// An empty buffer in a list is at address 1, as in our programs.
 static uint8_t buffer[4096], other[4096], small[64];
 
 static void fresh(void) {
@@ -354,7 +356,7 @@ static void files(void) {
     CALL(pwrite, V(f), I("HELLO", 5), V(5), V(0));
     CALL(pwrite, V(f), I("HELLO", 5), V(5), V(-1));
     CALL(pwrite, V(99), I("HELLO", 5), V(5), V(0));
-    struct iovec sent[] = { { "ab", 2 }, { "", 0 }, { "cdefg", 5 } };
+    struct iovec sent[] = { { "ab", 2 }, { (void *)1, 0 }, { "cdefg", 5 } };
     CALL(writev, V(f), IS(sent, 3), V(3));
     CALL(writev, V(99), IS(sent, 3), V(3));
     CALL(writev, V(f), IS(sent, 0), V(0));
@@ -381,7 +383,7 @@ static void files(void) {
     fresh(), CALL(pread, V(f), O(buffer, 5), V(5), V(1000));
     fresh(), CALL(pread, V(f), O(buffer, 5), V(5), V(-1));
     fresh();
-    struct iovec filled[] = { { buffer, 4 }, { buffer + 100, 0 }, { buffer + 200, 7 }, { other, 60 } };
+    struct iovec filled[] = { { buffer, 4 }, { (void *)1, 0 }, { buffer + 200, 7 }, { other, 60 } };
     lseek(f, 0, SEEK_SET);
     CALL(readv, V(f), OS(filled, 4), V(4));
     CALL(readv, V(f), OS(filled, 4), V(4));
@@ -398,7 +400,7 @@ static void files(void) {
         (uint64_t[8]){ (uint64_t)f, (uint64_t)many, 0xffffffff });
     record_call("writev", (void *)writev, (struct arg[]){ V(f), IS(many, 0), V(1025) }, 3, 0,
         (uint64_t[8]){ (uint64_t)f, 0x10, 1025 });
-    for (int i = 0; i < 1024; i++) many[i] = (struct iovec){ "x", i % 300 == 0 };
+    for (int i = 0; i < 1024; i++) many[i] = i % 300 == 0 ? (struct iovec){ "x", 1 } : (struct iovec){ (void *)1, 0 };
     CALL(writev, V(f), IS(many, 1024), V(1024));
 
     fresh(), CALL(fstat, V(f), O(buffer, 144));
