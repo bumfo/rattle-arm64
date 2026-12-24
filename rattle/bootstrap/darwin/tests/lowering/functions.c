@@ -399,7 +399,10 @@ static int begin_lanes(const s64 *p, struct machine_state *s) {
     for (int i = 0; i < 2; i++) {
         if (floats) {
             s->v[n][i] = any_float(f64), s->v[m][i] = any_float(f64);
-            if ((next() & 3) == 0) s->v[m][i] = s->v[n][i];
+            u64 some = next(), signs = f64 ? 1ull << 63 : 0x8000000080000000;
+            if ((some & 3) == 0) s->v[m][i] = s->v[n][i];
+            // Zeros of either sign.
+            if ((some & 3) == 1) s->v[n][i] = next() & signs, s->v[m][i] = next() & signs;
         }
         if (how >= 27 && how <= 34 && r & 1) s->v[m][i] = count_near();
         if (how >= 35 && how <= 39 && r & 1) s->v[m][i] = (how - 35) % 2 ? count_near() : (u32)count_near() | count_near() << 32;

@@ -15,10 +15,10 @@
 #    lowering/functions.c compares the code with a model of each function in C. It needs no recorded results.
 # 4. Every word has to be an instruction, and none may name x18, which belongs to macOS.
 #
-# `record` makes lowering/expected.bin and lowering/refused.txt again, after a change of cases.rt that gives other x86-64 code. It needs the running VM
-# of ../harness, where QEMU gives the results and Apple's translator is asked too. The two differ in `vpsllvq` and `vpsrlvq`
-# with counts from 256 on, where Apple's is wrong by Intel's manual. `host rules` compares the results with the manual where
-# processors and emulators are most likely to differ.
+# `record` makes lowering/expected.bin and lowering/refused.txt again, after a change of cases.rt that gives other x86-64 code.
+# It needs the running VM of ../harness, where QEMU gives the results and Apple's translator is asked too. The two differ in
+# `vpsllvq` and `vpsrlvq` with counts from 256 on, where Apple's is wrong by Intel's manual. `host rules` compares the results
+# with the manual where processors and emulators are most likely to differ.
 #
 # RATTLE is the compiler, build/rattle if it isn't set, and LIBRARY the folder with the compiled crates that belong to it,
 # build/stage4. WORK is a folder for what this makes, and a new one if it isn't set.
