@@ -6,11 +6,12 @@
     refused.py FILE FOLDER [NAME]
 
 FILE is one that `check.py run` wrote. A wrong contract must refuse a recorded call, or allow a changed
-one, or make Proofs/Answers.antt fail. A wrong file format must not give the bytes of the tiny file, or
+one, or make Proofs/Answers.antt fail. A wrong process, start or rule must make a proof fail. A wrong file format must not give the bytes of the tiny file, or
 else macOS must refuse to run what files.py makes with it, so this needs a Mac. ANTT names the `antt`
 program. FOLDER gets a changed copy of the model. With NAME only that change is tried."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -75,6 +76,60 @@ FILES = {
     "sums keep their carry": ("File/Sha256.antt", "(a % 2 ^ 32 + b % 2 ^ 32) % 2 ^ 32", "(a % 2 ^ 32 + b % 2 ^ 32)"),
 }
 
+# After each of these a proof must fail.
+MACHINE = {
+    "room may hold buffers": ("Machine/Process.antt", "      (size ≡ 0) ⊎ (address + size ≤ caller.sp - room) ⊎ (caller.sp ≤ address)", "      (size ≡ 0) ⊎ (address + size ≤ caller.sp) ⊎ (caller.sp ≤ address)"),
+    "thread ends under a buffer": ("Machine/Process.antt", "      → IsUndisturbed true (page * page_bytes) page_bytes\n\n", "      → Unit\n\n"),
+    "munmap of others' pages": ("Machine/Process.antt", "      AreOwn first count × IsOutsideRoom caller (first * page_bytes) (count * page_bytes)\n  IsAskDefined caller (forbid", "      IsOutsideRoom caller (first * page_bytes) (count * page_bytes)\n  IsAskDefined caller (forbid"),
+    "a call needs no room": ("Machine/Process.antt", "(s.sp % 16 ≡ 0) × (room ≤ s.sp) × MayLend (s.sp - room) room", "(s.sp % 16 ≡ 0) × (room ≤ s.sp)"),
+    "an unaligned sp": ("Machine/Process.antt", "(s.sp % 16 ≡ 0) × (room ≤ s.sp) × MayLend (s.sp - room) room", "(room ≤ s.sp) × MayLend (s.sp - room) room"),
+    "everything is defined": ("Machine/Process.antt", "  IsNextDefined _ unknown = ⊥", "  IsNextDefined _ unknown = Unit"),
+    "undefined calls are defined": ("Machine/Process.antt", "  IsServiceDefined _ undefined = ⊥", "  IsServiceDefined _ undefined = Unit"),
+    "the first thread may return": ("Machine/Process.antt", "¬ (id ≡ 0) × IsKept (now.environment.first_registers id) s × IsStackFree", "IsKept (now.environment.first_registers id) s × IsStackFree"),
+    "nothing keeps x19": ("Machine/Process.antt", "(n : ℕ) → 19 ≤ n → n ≤ 29", "(n : ℕ) → 20 ≤ n → n ≤ 29"),
+    "x18 is kept": ("Machine/Process.antt", "(n : ℕ) → 19 ≤ n → n ≤ 29", "(n : ℕ) → 18 ≤ n → n ≤ 29"),
+    "all of v8 is kept": ("Machine/Process.antt", "after.v n % 2 ^ 64 ≡ before.v n % 2 ^ 64", "after.v n ≡ before.v n"),
+    "sp isn't kept": ("Machine/Process.antt", "  pub stack : after.sp ≡ before.sp\n", ""),
+    "a lent buffer may be read": ("Machine/Process.antt", "overlaps address size pin.address pin.size && (writes || pin.is_lent)", "overlaps address size pin.address pin.size && writes"),
+    "faults are undefined": ("Machine/Process.antt", "(cond is_allowed allowed (cond is_refused faults unclear)) unclear", "(cond is_allowed allowed unclear) unclear"),
+    "code may be any page": ("Machine/Process.antt", "cond (allows_first now (λ it. it.executable) address 4 &&", "cond (allows_first now (λ it. it.readable) address 4 &&"),
+    "finish goes elsewhere": ("Machine/Process.antt", "((now.first_registers id).x 30)) finish", "((now.first_registers id).x 29)) finish"),
+    "steps go on after the end": ("Machine/Step.antt", "      → now.status ≡ none\n      → RawStep now label after\n", "      → RawStep now label after\n"),
+    "a return goes to x29": ("Machine/Step.antt", "after.pc ≡ before.x 30", "after.pc ≡ before.x 29"),
+    "a store needs no right": ("Machine/Step.antt", "        → verdict now.environment id asked ≡ allowed\n", ""),
+    "spawn learns nothing": ("Machine/Step.antt", "(M.learns known M.first_view)", "M.first_view"),
+    "fpcr of a new thread": ("Machine/Step.antt", "  pub fpcr : registers.fpcr ≡ 0\n", ""),
+    "a new thread's stack isn't free": ("Machine/Step.antt", "  pub is_free : IsFree now first_page page_count\n", ""),
+    "mmap takes used pages": ("Machine/Step.antt", "        → IsFree now.environment first count\n", ""),
+    "mmap gives any bytes": ("Machine/Step.antt", "(repeat (count * page_bytes) 0)\n", "(repeat (count * page_bytes) 1)\n"),
+    "the room isn't spoiled": ("Machine/Step.antt", "        → length left ≡ room\n", "        → length left ≡ 0\n"),
+    "no signal kills": ("Machine/Step.antt", "        → now.environment.is_deadly signal ≡ true\n", "        → false ≡ true\n"),
+    "any signal kills": ("Machine/Step.antt", "        → now.environment.is_deadly signal ≡ true\n", ""),
+    "wake finds nobody": ("Machine/Step.antt", "        → any_sleeper (is_asleep_at address) now.environment.sleepers ≡ false\n", ""),
+    "udf is a trap": ("Machine/Step.antt", "(crashed SIGILL)", "(crashed SIGTRAP)"),
+    "an answer that the row forbids": ("Machine/Step.antt", "  pub is_allowed : allows row asked.arguments reply ≡ true\n", ""),
+    "an old descriptor": ("Machine/Step.antt", "are_all_new now.is_open (new_descriptors asked.function asked.arguments reply) ≡ true", "are_all_new now.is_open (new_descriptors asked.function asked.arguments reply) ≡ are_all_new now.is_open (new_descriptors asked.function asked.arguments reply)"),
+    "any file is loaded": ("Start.antt", "        → byte (at + offset) ≡ get_or bytes offset 0\n", "        → byte (at + offset) ≡ byte (at + offset)\n"),
+    "argc is wrong": ("Start.antt", "registers.x 0 % 2 ^ 32 ≡ length launch.arguments", "registers.x 0 ≡ length launch.arguments"),
+    "argc is in x1": ("Start.antt", "registers.x 0 % 2 ^ 32 ≡ length launch.arguments", "registers.x 1 % 2 ^ 32 ≡ length launch.arguments"),
+    "envp is in x3": ("Start.antt", "HasStrings byte (registers.x 2) launch.environment", "HasStrings byte (registers.x 3) launch.environment"),
+    "the entry is the file's start": ("Start.antt", "registers.pc ≡ at + layout.entry", "registers.pc ≡ at"),
+    "other threads at the start": ("Start.antt", "    pub is_only : now.thread_count ≡ 1\n", "    pub is_only : now.thread_count ≡ 2\n"),
+    "the first stack is small": ("Start.antt", "now.environment.stack_from 0 + main_stack ≤ registers.sp", "now.environment.stack_from 0 ≤ registers.sp"),
+    "pages lie anywhere": ("Start.antt", "        → page * page_bytes < address_end\n", "        → page * page_bytes < 2 ^ 64\n"),
+    "other pages at the start": ("Start.antt", "        → it ≡ first_thread_page\n", "        → it ≡ it\n"),
+    "fair threads may stop": ("Machine/Run.antt", "    | ended ↦ true\n    | calling _ _ _ rest ↦ waits_in now id may_hang rest\n    | _ ↦ false\n", "    | ended ↦ true\n    | calling _ _ _ rest ↦ waits_in now id may_hang rest\n    | _ ↦ true\n"),
+    "every call may hang": ("Machine/Run.antt", "  waits_in _ _ _ _ = false\n", "  waits_in _ _ _ _ = true\n"),
+    "any status is fair": ("Machine/Run.antt", "          ⊎ (is_some (run.state time).status ≡ true)", "          ⊎ (is_some (run.state time).status ≡ is_some (run.state time).status)"),
+    "the main stack is small": ("Numbers.antt", "main_stack = 262144", "main_stack = 32768"),
+    "zeros after code": ("File/Plain.antt", "eqb it.zero_pages 0 || not last.rights.executable", "true"),
+    "any name": ("File/Plain.antt", "      && not (is_taken name)\n", "\n"),
+    "small stacks": ("File/Plain.antt", "leb (2 ^ 21) it.stack_bytes && ", ""),
+    "writable code": ("File/Plain.antt", "are_rights segment.rights", "true"),
+    "slots in read-only data": ("File/Plain.antt", "segment.rights.writable && leb (8", "leb (8"),
+    "a function uses 1 MiB of the stack": ("Numbers.antt", "room = 65536", "room = 0x100000"),
+}
+
 
 def runs(file):
     """How macOS refuses to run the file, or nothing."""
@@ -85,7 +140,7 @@ def runs(file):
 
 def main(file, folder, only):
     wrong = 0
-    for name, (path, old, new) in [*CONTRACTS.items(), *FILES.items()]:
+    for name, (path, old, new) in [*CONTRACTS.items(), *MACHINE.items(), *FILES.items()]:
         if only not in (None, name) or old is None:
             continue
         copy = folder / "changed/a64-model"
@@ -98,7 +153,18 @@ def main(file, folder, only):
         if text.count(old) != 1:
             sys.exit(f"{name}: {path} has {text.count(old)} times {old}")
         target.write_text(text.replace(old, new))
-        if name in FILES:
+        if name in MACHINE:
+            env = dict(os.environ, ANTT_CACHE_DIR=str(folder / "cache"))
+            result = subprocess.run([env.get("ANTT", "antt"), "check", "-j", "4", "."], cwd=copy / "macos/antt", env=env,
+                                    capture_output=True, text=True)
+            shown = result.stdout + result.stderr
+            failed = [m for m in re.findall(r"MacOS/(\S+)\.antt:\d+:\d+: (\w+)[^\n]*?in `([^`]+)`", shown) if m[1] not in ("note", "warning")]
+            # A change that is no AnTT any more shows nothing.
+            broken = re.search(r"\.antt:\d+:\d+: (Scope|Parse)", shown)
+            how = f"{failed[0][2]} of {failed[0][0]} fails" if result.returncode and failed and not broken else ""
+            if not how:
+                print(shown[-600:])
+        elif name in FILES:
             env = dict(os.environ, ANTT_CACHE_DIR=str(folder / "cache"), PYTHONDONTWRITEBYTECODE="1")
             result = subprocess.run([env.get("ANTT", "antt"), "check", "-j", "4", "MacOS/Proofs/Tiny.antt"], cwd=copy / "macos/antt",
                                     env=env, capture_output=True, text=True)
