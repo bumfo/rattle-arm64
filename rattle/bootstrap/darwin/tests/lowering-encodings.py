@@ -143,6 +143,7 @@ case('words::CFINV', 'cfinv')
 case('words::AXFLAG', 'axflag')
 case('words::setf8({n})', 'setf8 w{n}')
 case('words::setf16({n})', 'setf16 w{n}')
+case('words::rmif({n}, {i}, {k})', 'rmif x{n}, #{i}, #{k}', i=[0, 1, 31, 62, 63], k=[1, 2, 4, 8, 15])
 case('words::mrs_nzcv({t})', 'mrs x{t}, nzcv')
 case('words::msr_nzcv({t})', 'msr nzcv, x{t}')
 near, far = '{k - 2**32 if k >= 2**31 else k}', [v % 2**32 for v in (0, 4, -4, 2**27 - 4, -2**27)]
@@ -268,6 +269,8 @@ for size in range(4):
              'uzp1', 'uzp2', 'trn1', 'trn2', 'zip1', 'zip2']
     if size < 3:
         three += ['mul', 'mla', 'mls', 'smax', 'umax', 'smin', 'umin', 'uminp', 'umaxp', 'uabd', 'uaba']
+    if size in (1, 2):
+        three.append('sqdmulh')
     for name in three:
         case(f'vectors::{name}({size}, {{d}}, {{n}}, {{m}})', f'{name} v{{d}}.{t}, v{{n}}.{t}, v{{m}}.{t}')
     for name in ['abs', 'neg'] + (['rev64'] if size < 3 else []) + (['rev32'] if size < 2 else []):
