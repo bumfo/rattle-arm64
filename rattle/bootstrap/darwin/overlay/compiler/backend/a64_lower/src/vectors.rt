@@ -1,0 +1,323 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operations on vectors of 128 bits that take more than one A64 instruction. Each does what one x86-64 instruction does, with
+//! `n` for its first operand and `m` for its second. The others are in `encode::vectors`.
+//!
+//! All registers may be the same. `m` may be `VECTOR`, for an operand from memory; the other scratch registers
+//! are free. None of this touches the flags.
+
+#![dialect(Rust)]
+
+use crate::encode::vectors as v;
+use crate::encode::words as w;
+use crate::registers::{VALUE, VECTOR, VECTOR_2, VECTOR_3};
+use crate::shuffles;
+use crate::sink::Sink;
+
+// ---- Floats.
+
+/// In each lane `n < m ? n : m`, so `m` if one of the two is a NaN or both are zeros: `minps`. 2 instructions. `fmin` differs
+/// there.
+pub fn least<S: Sink>(out: &mut S, double: bool, d: u32, n: u32, m: u32) {
+    let mask = if d == n || d == m { VECTOR_2 } else { d };
+    out.word(v::fcmgt(double, mask, m, n));
+    choose(out, d, mask, n, m);
+}
+
+/// `n > m ? n : m`: `maxps`.
+pub fn greatest<S: Sink>(out: &mut S, double: bool, d: u32, n: u32, m: u32) {
+    let mask = if d == n || d == m { VECTOR_2 } else { d };
+    out.word(v::fcmgt(double, mask, n, m));
+    choose(out, d, mask, n, m);
+}
+
+/// All ones where the two differ or one is a NaN: 2 instructions.
+pub fn differ<S: Sink>(out: &mut S, double: bool, d: u32, n: u32, m: u32) {
+    out.word(v::fcmeq(double, d, n, m));
+    out.word(v::mvn(d, d));
+}
+
+/// Integers of the floats' size, toward zero, with the smallest one for a NaN and for a number out of range: 2 instructions.
+pub fn singles_to_ints<S: Sink>(out: &mut S, d: u32, m: u32) {
+    out.word(v::frint32z(false, d, m));
+    out.word(v::fcvtzs(false, d, d));
+}
+
+/// The same from two floats of 64 bits to the low two lanes of 32, with zeros above: 3 instructions.
+pub fn doubles_to_ints<S: Sink>(out: &mut S, d: u32, m: u32) {
+    out.word(v::frint32z(true, d, m));
+    out.word(v::fcvtzs(true, d, d));
+    out.word(v::xtn(false, 2, d, d));
+}
+
+/// The low two integers of 32 bits as floats of 64: 2 instructions.
+pub fn ints_to_doubles<S: Sink>(out: &mut S, d: u32, m: u32) {
+    out.word(v::sxtl(false, 2, d, m));
+    out.word(v::scvtf(true, d, d));
+}
+
+// ---- Choices.
+
+/// The bits of `n` where `mask` has ones, and of `m` elsewhere: 1 instruction if `d` is one of the three, and else 2.
+pub fn choose<S: Sink>(out: &mut S, d: u32, mask: u32, n: u32, m: u32) {
+    if d == mask {
+        out.word(v::bsl(d, n, m));
+    } else if d == m {
+        out.word(v::bit(d, n, mask));
+    } else if d == n {
+        out.word(v::bif(d, m, mask));
+    } else {
+        out.word(v::mov(d, mask));
+        out.word(v::bsl(d, n, m));
+    }
+}
+
+/// The bytes of `n` where those of `mask` have their top bit set, and of `m` elsewhere: `vpblendvb`. 2 instructions. Where
+/// the mask's bytes are all ones or zero, as after a comparison, `choose` is enough.
+pub fn choose_by_top_bits<S: Sink>(out: &mut S, d: u32, mask: u32, n: u32, m: u32) {
+    let held = if d == n || d == m { VECTOR_2 } else { d };
+    out.word(v::cmlt_zero(0, held, mask));
+    choose(out, d, held, n, m);
+}
+
+/// For each byte of `m`, the byte of `n` that its low 4 bits name, or 0 if its top bit is set: `pshufb`. 3 instructions, or one
+/// if the caller knows that each byte is below 16 or has its top bit set, which is `exact`.
+pub fn pick_bytes<S: Sink>(out: &mut S, d: u32, n: u32, m: u32, exact: bool) {
+    if exact {
+        out.word(v::tbl(d, n, m));
+        return;
+    }
+    out.word(v::movi_bytes(VECTOR_2, 0x8F));
+    out.word(v::and(VECTOR_2, m, VECTOR_2));
+    out.word(v::tbl(d, n, VECTOR_2));
+}
+
+/// Lanes of 32 bits in the order that `order` has 2 bits for each: `pshufd`. 1 to 3 instructions.
+pub fn shuffle<S: Sink>(out: &mut S, d: u32, m: u32, order: u32) {
+    shuffles::shuffle(out, d, m, order);
+}
+
+/// The same where later code reads only the lanes with a bit in `read`.
+pub fn shuffle_partly<S: Sink>(out: &mut S, d: u32, m: u32, order: u32, read: u32) {
+    shuffles::shuffle(out, d, m, shuffles::shortest(order, read));
+}
+
+// ---- Lanes of another width.
+
+/// How `pack` brings a lane into the range of its half.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Packing {
+    /// Signed from signed: `packsswb` and `packssdw`.
+    Signed,
+    /// Unsigned from signed: `packuswb` and `packusdw`.
+    Unsigned,
+    /// The low half, whatever the high one has.
+    Low,
+}
+
+/// The lanes of `n` and then of `m`, at half their width, which is `size`: 2 instructions, or 3 if `d` is `m`.
+pub fn pack<S: Sink>(out: &mut S, how: Packing, size: u32, d: u32, n: u32, m: u32) {
+    if how == Packing::Low {
+        out.word(v::uzp1(size, d, n, m));
+        return;
+    }
+    let held = if d == m { VECTOR_2 } else { d };
+    if how == Packing::Signed {
+        out.word(v::sqxtn(false, size, held, n));
+        out.word(v::sqxtn(true, size, held, m));
+    } else {
+        out.word(v::sqxtun(false, size, held, n));
+        out.word(v::sqxtun(true, size, held, m));
+    }
+    if held != d {
+        out.word(v::mov(d, held));
+    }
+}
+
+// ---- Products.
+
+/// The high halves of the products of lanes of 16 bits: `pmulhw` and `pmulhuw`. 3 instructions.
+pub fn high_products<S: Sink>(out: &mut S, signed: bool, d: u32, n: u32, m: u32) {
+    products(out, signed, n, m);
+    out.word(v::uzp2(1, d, VECTOR_2, VECTOR_3));
+}
+
+/// All eight products of 16 bits by 16, in `VECTOR_2` and `VECTOR_3`.
+fn products<S: Sink>(out: &mut S, signed: bool, n: u32, m: u32) {
+    if signed {
+        out.word(v::smull(false, 1, VECTOR_2, n, m));
+        out.word(v::smull(true, 1, VECTOR_3, n, m));
+    } else {
+        out.word(v::umull(false, 1, VECTOR_2, n, m));
+        out.word(v::umull(true, 1, VECTOR_3, n, m));
+    }
+}
+
+/// The sums of neighbouring products of 16 bits by 16, signed: `pmaddwd`. 3 instructions.
+pub fn sums_of_products<S: Sink>(out: &mut S, d: u32, n: u32, m: u32) {
+    products(out, true, n, m);
+    out.word(v::addp(2, d, VECTOR_2, VECTOR_3));
+}
+
+/// The sums of neighbouring products of an unsigned byte of `n` and a signed one of `m`, which stop at the ends of
+/// the range of 16 bits: `pmaddubsw`. 9 instructions.
+pub fn sums_of_byte_products<S: Sink>(out: &mut S, d: u32, n: u32, m: u32) {
+    // The odd bytes, in `VECTOR_2`.
+    out.word(v::ushr(1, VECTOR_2, n, 8));
+    out.word(v::sshr(1, VECTOR_3, m, 8));
+    out.word(v::mul(1, VECTOR_2, VECTOR_2, VECTOR_3));
+    // The even ones.
+    out.word(v::shl(1, VECTOR_3, m, 8));
+    out.word(v::sshr(1, VECTOR_3, VECTOR_3, 8));
+    out.word(v::movi_halves(VECTOR, 0xFF, 0));
+    out.word(v::and(VECTOR, n, VECTOR));
+    out.word(v::mul(1, VECTOR_3, VECTOR_3, VECTOR));
+    out.word(v::sqadd(1, d, VECTOR_2, VECTOR_3));
+}
+
+/// The products of the lanes 0 and 2 of 32 bits: `pmuludq` and `pmuldq`. 3 instructions, or 2 if `n` is `m`.
+pub fn even_products<S: Sink>(out: &mut S, signed: bool, d: u32, n: u32, m: u32) {
+    out.word(v::xtn(false, 2, VECTOR_2, n));
+    let other = if n == m { VECTOR_2 } else { VECTOR_3 };
+    if n != m {
+        out.word(v::xtn(false, 2, VECTOR_3, m));
+    }
+    out.word(if signed {
+        v::smull(false, 2, d, VECTOR_2, other)
+    } else {
+        v::umull(false, 2, d, VECTOR_2, other)
+    });
+}
+
+/// The sum of the distances of 8 bytes, in each half: `psadbw`. 4 instructions. With zeros for `m` the
+/// last 3, `sums_of_bytes`, are enough.
+pub fn sums_of_distances<S: Sink>(out: &mut S, d: u32, n: u32, m: u32) {
+    out.word(v::uabd(0, d, n, m));
+    sums_of_bytes(out, d, d);
+}
+
+/// The sum of 8 bytes, in each half.
+pub fn sums_of_bytes<S: Sink>(out: &mut S, d: u32, n: u32) {
+    out.word(v::uaddlp(0, d, n));
+    out.word(v::uaddlp(1, d, d));
+    out.word(v::uaddlp(2, d, d));
+}
+
+// ---- Shifts.
+
+/// How lanes are shifted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    Left,
+    Right,
+    /// With copies of the sign.
+    RightSigned,
+}
+
+/// Each lane by a constant: 1 instruction. A count of at least the lane's width gives 0, or copies of the sign.
+pub fn shift<S: Sink>(out: &mut S, way: Way, size: u32, d: u32, n: u32, count: u32) {
+    let bits = 8 << size;
+    if count == 0 {
+        if d != n {
+            out.word(v::mov(d, n));
+        }
+    } else if way == Way::RightSigned {
+        out.word(v::sshr(size, d, n, if count < bits { count } else { bits }));
+    } else if count >= bits {
+        out.word(v::movi_mask(d, 0));
+    } else if way == Way::Left {
+        out.word(v::shl(size, d, n, count));
+    } else {
+        out.word(v::ushr(size, d, n, count));
+    }
+}
+
+/// Each lane by the low 64 bits of `m`, where too large a count gives 0, or copies of the sign: `psllw` and its
+/// relatives. 4 instructions to the left, and 5 to the right.
+pub fn shift_all<S: Sink>(out: &mut S, way: Way, size: u32, d: u32, n: u32, m: u32) {
+    // The count, or 127 if it is larger.
+    out.word(v::uqshl_d(VECTOR_2, m, 57));
+    out.word(v::ushr_d(VECTOR_2, VECTOR_2, 57));
+    out.word(v::dup(size, VECTOR_2, VECTOR_2, 0));
+    by_counts(out, way, size, d, n, VECTOR_2);
+}
+
+/// Each lane by its own lane of `m`, likewise, for lanes of 32 and 64 bits: `vpsllvd` and its relatives. 3 instructions
+/// to the left and 4 to the right, or 1 and 2 if the caller knows that no count is above 127, which is `small`.
+pub fn shift_each<S: Sink>(out: &mut S, way: Way, size: u32, d: u32, n: u32, m: u32, small: bool) {
+    if small {
+        by_counts(out, way, size, d, n, m);
+        return;
+    }
+    let spare = (8 << size) - 7;
+    out.word(v::uqshl_number(size, VECTOR_2, m, spare));
+    out.word(v::ushr(size, VECTOR_2, VECTOR_2, spare));
+    by_counts(out, way, size, d, n, VECTOR_2);
+}
+
+/// The counts are at most 127.
+fn by_counts<S: Sink>(out: &mut S, way: Way, size: u32, d: u32, n: u32, counts: u32) {
+    if way == Way::Left {
+        out.word(v::ushl(size, d, n, counts));
+        return;
+    }
+    out.word(v::neg(size, VECTOR_2, counts));
+    out.word(if way == Way::Right {
+        v::ushl(size, d, n, VECTOR_2)
+    } else {
+        v::sshl(size, d, n, VECTOR_2)
+    });
+}
+
+// ---- Vectors to words.
+
+/// The top bits of the lanes, from the lowest up, in the low bits of the general register `d`: `pmovmskb`, `movmskps` and
+/// `movmskpd`, for a `size` of 0, 2 and 3. 6, 5 and 4 instructions. Where only a comparison with 0 or all ones or
+/// the first one is asked for, `any`, `all` and `nibbles` do it in fewer.
+pub fn signs<S: Sink>(out: &mut S, size: u32, d: u32, m: u32) {
+    let held = VECTOR_2;
+    match size {
+        0 => {
+            // Each step adds the bits of the higher half of a lane to those of the lower.
+            out.word(v::ushr(0, held, m, 7));
+            out.word(v::usra(1, held, held, 7));
+            out.word(v::usra(2, held, held, 14));
+            out.word(v::usra(3, held, held, 28));
+            out.word(v::ins(0, held, 1, held, 8));
+            out.word(v::umov(1, d, held, 0));
+        }
+        2 => {
+            out.word(v::ushr(2, held, m, 31));
+            out.word(v::usra(3, held, held, 31));
+            out.word(v::umov(0, VALUE, held, 0));
+            out.word(v::umov(0, d, held, 8));
+            out.word(w::orr_shifted(false, d, VALUE, d, w::Shift::Lsl, 2));
+        }
+        _ => {
+            out.word(v::ushr(3, held, m, 63));
+            out.word(v::umov(3, VALUE, held, 0));
+            out.word(v::umov(3, d, held, 1));
+            out.word(w::orr_shifted(false, d, VALUE, d, w::Shift::Lsl, 1));
+        }
+    }
+}
+
+/// `d` isn't 0 if some lane has its top bit set, where each lane is all ones or 0: 2 instructions.
+pub fn any<S: Sink>(out: &mut S, d: u32, m: u32) {
+    out.word(v::umaxp(2, VECTOR_2, m, m));
+    out.word(crate::encode::floats::fmov_to_word(true, d, VECTOR_2));
+}
+
+/// `d` is all ones if every lane is all ones, and something else if one is 0: 2 instructions.
+pub fn all<S: Sink>(out: &mut S, d: u32, m: u32) {
+    out.word(v::uminp(2, VECTOR_2, m, m));
+    out.word(crate::encode::floats::fmov_to_word(true, d, VECTOR_2));
+}
+
+/// 4 bits for each byte, from the lowest up, where each byte is all ones or 0: 2 instructions. The first byte that is all ones is
+/// `(rbit; clz) >> 2`.
+pub fn nibbles<S: Sink>(out: &mut S, d: u32, m: u32) {
+    out.word(v::shrn(0, VECTOR_2, m, 4));
+    out.word(crate::encode::floats::fmov_to_word(true, d, VECTOR_2));
+}
