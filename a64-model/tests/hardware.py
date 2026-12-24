@@ -5,6 +5,7 @@
 
   hardware.py make FOLDER CASES [N [SEED [PART...]]]   N random cases of each form of the parts integer, memory,
                                              vector and float, or of all
+  hardware.py special FOLDER CASES           all combinations of special numbers in the lanes of vectors and in floats
   processor CASES RESULTS                    runs them. Compile processor.c on the Mac to test
   hardware.py compare FOLDER CASES RESULTS [wrong]
 
@@ -14,6 +15,7 @@ for that, so the model's requests are compared with `requests` below, which read
 
 import collections
 import concurrent.futures
+import itertools
 import os
 import random
 import struct
@@ -246,6 +248,89 @@ def prepare_vectors(r, m, term):
     if is_float or name in ON_INTEGERS or name == "float_one":
         # The model is silent for others.
         m.fpcr = m.fpcr if r.randrange(40) == 0 else 0
+
+
+def operand_bits(term):
+    """How wide the lanes or floats are that the instruction reads, and whether they are floats."""
+    name, *a = term
+    bits = next((LANES[x[0]] for x in a if isinstance(x, tuple) and x[0] in LANES), 64)
+    if name in ("convert", "float_long", "float_narrow"):
+        return {"convert": 96 - bits, "float_long": 32, "float_narrow": 64}[name], True
+    return bits, name in ON_FLOATS and a[0] not in (("scvtf",), ("ucvtf",))
+
+
+def special_values(bits, is_float, count):
+    """Numbers to combine for `count` operands, fewer if there are more operands."""
+    top, sign = 1 << bits, 1 << bits - 1
+    if not is_float:
+        few = [0, 1, sign - 1, sign, sign + 1, top - 1]
+        shifts = [2, bits - 1, bits, bits + 1, top - 2, top - bits + 1, top - bits, top - bits - 1, 0x7F, 0x80 % top]
+        near = [x + d for k in (22, 23, 24, 31, 32, 51, 52, 53, 62) if k < bits for x in (1 << k, 3 << k - 1, top - (1 << k))
+                for d in (-1, 0, 1)]
+        return few if count > 2 else few + shifts if count == 2 else sorted({x % top for x in few + shifts + near})
+    fraction, infinity, _ = fields(bits)
+    quiet, normal = 1 << fraction - 1, 1 << fraction
+    # NaNs of both kinds, which differ in sign and payload.
+    few = [0, sign, infinity, sign | infinity, infinity | quiet | 0x11, sign | infinity | quiet | 0x22, infinity | 0x33,
+           sign | infinity | 0x44, word_of(1.5, bits), word_of(-1.5, bits)]
+    more = [1, sign | normal - 1, normal, sign | normal + 1, infinity - 1, sign | infinity - 1, word_of(1.0, bits) + 1]
+    if count > 2:
+        return few
+    if count == 2:
+        return few + more
+    halves = [word_of(x / 4, bits) for x in range(1, 14)]
+    limits = [word_of(float(x), bits) + d for x in LIMITS for d in (-2, -1, 0, 1, 2)]
+    between = [word_of(value_of(x, 32), 64) + d for x in (1, 2, 0x7FFFFF, 0x800000, 0x3F800001, 0x7F7FFFFF)
+               for d in (0, (1 << 28) - 1, 1 << 28, (1 << 28) + 1)] if bits == 64 else []
+    tiny = [word_of(2.0 ** -150, 64), word_of(2.0 ** -150, 64) + 1, word_of(2.0 ** -126, 64) - 1] if bits == 64 else []
+    all_ = few + more + [x ^ s for x in halves + limits + between + tiny for s in (0, sign)]
+    return list(dict.fromkeys(all_))
+
+
+def make_special(folder, path, seed):
+    """For each form of the instructions on lanes and floats, one word with different registers, and all combinations of
+    the special values in the lanes of its operands, the destination's old value included."""
+    r = random.Random(seed)
+    each_form = [(name, bits, value) for name, allowed, bits, value in forms.read(folder)
+                 if allowed and name.strip("(").startswith(("vector", "float"))]
+    drawn = [(name, value | r.getrandbits(32) & ~bits) for name, bits, value in each_form for _ in range(40)]
+    done, cases = set(), []
+    for (form, word), result in zip(drawn, words.decode(folder, [(w, 0) for _, w in drawn])):
+        if form in done or result is None:
+            continue
+        term = result[3]
+        registers = [x[1] for x in term[1:] if isinstance(x, tuple) and x[0] == "vec"]
+        general = [x[1] for x in term[1:] if isinstance(x, tuple) and x[0] == "reg"]
+        if len(set(registers)) < len(registers) or 18 in general or (
+                term[0] in ON_INTEGERS and not general and len(registers) < 2):
+            continue
+        done.add(form)
+        bits, is_float = operand_bits(term)
+        # A scalar has one lane. Its destination isn't an operand.
+        is_scalar = result[0][0] == "float"
+        fixed = registers[:1] if is_scalar and term[0] not in ("compare", "compare_zero", "compare_if", "to_integer") else []
+        varied = [x for x in registers if x not in fixed]
+        shared = any_machine(r)
+        combinations = [()]
+        if term[0] in ("from_integer", "from_fixed"):
+            combinations = [(x,) for x in special_values(64, False, 1) + special_values(32, False, 1)]
+        elif varied:
+            combinations = list(itertools.product(special_values(bits, is_float, len(varied)), repeat=len(varied)))
+        r.shuffle(combinations)
+        lanes = 1 if is_scalar else 128 // bits
+        for at in range(0, len(combinations), lanes):
+            m = Machine(shared.x, shared.sp, CODE + 4 * r.randrange(HALF // 4), r.getrandbits(4), shared.v,
+                        bytes(WINDOW_SIZE), word)
+            for i, some in enumerate(combinations[at:at + lanes]):
+                if term[0] in ("from_integer", "from_fixed"):
+                    m.x[general[0]] = some[0]
+                    continue
+                for n, x in zip(varied, some):
+                    m.v[n] = m.v[n] & ~((1 << bits) - 1 << i * bits) | x << i * bits
+            cases.append(m)
+    with open(path, "wb") as f:
+        f.writelines(m.pack() for m in cases)
+    print(f"{len(cases)} cases of {len(done)} forms, of {len(each_form)}")
 
 
 # ### Memory
@@ -556,6 +641,8 @@ def main():
     if command == "make":
         path, each, seed, *which = rest + ["20", "1"][len(rest) - 1:]
         return make(folder, path, int(each), int(seed), tuple(which) or ("integer", "memory", "vector", "float"))
+    if command == "special":
+        return make_special(folder, rest[0], 1)
     return compare(folder, rest[0], rest[1], rest[2:] == ["wrong"])
 
 
