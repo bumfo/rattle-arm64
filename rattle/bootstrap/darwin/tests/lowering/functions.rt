@@ -1,0 +1,1212 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls the functions of `a64_lower` with the operands that `lower` can't give them, or gives them only sometimes: other shapes of
+//! operands with flags, a destination that is no source, every count, constants and offsets at the limits of each form, extended
+//! indexes, and the atomic operations and constants that only the generators call. `functions.c` runs the code from random states,
+//! and compares with its own model of each function. `cases.rt` has x86-64's instructions.
+//!
+//! A line is a letter for the kind, the arguments, a colon, and the words. A condition is x86-64's number, whose value is read into
+//! x10, or 16 for none. x12 and x13 then hold the flags before and after that, so that the host sees whether they stayed. 255 is no
+//! register.
+//!
+//! | | Arguments |
+//! |---|---|
+//! | A | sum or logic: operation, wide, d, n, kind of operand, its register, shift or extension, count, number, condition |
+//! | B | `adc` and `sbb`: wide, how the carry was set, its bit, less, d, n, kind of operand, register, number, condition or 17 for `adc` |
+//! | C | narrow comparison or test: bits, function, n, m, number, condition |
+//! | D | shift: wide, function, kind, d, n, m, count, condition |
+//! | E | product or quotient: wide, function, registers, then a number or whether it is signed, condition |
+//! | F | bits and moves: wide, function, d, n, m, position |
+//! | G | vectors: function, d, n, m, size or order, count or lanes that are read |
+//! | H | float comparison: double, n, m, condition, function, d, first, second |
+//! | I | access: kind, log, t, base, index, extension, scale, offset |
+//! | J | sum of an address: wide, d, base, index, extension, scale, offset |
+//! | K | atomic: function, log, old, new, base, index, offset, operation |
+//! | L | constant: function, wide or size, d, number, high half |
+//! | M | choice by integer flags: wide, d, n, m, condition |
+//! | N | pair: kind, log, t, t2, base, offset |
+//! | O | stack: function, size or log, condition |
+//! | R | a condition that is refused and shouldn't be |
+
+#![dialect(Rust)]
+
+use a64_lower::addresses::{self, Address};
+use a64_lower::encode::memory::{self as m, Access, Fetch, Pair};
+use a64_lower::encode::words::{self as w, Extend, Shift};
+use a64_lower::flags::{self, Flags, Reads, condition};
+use a64_lower::integers::{self, Operand};
+use a64_lower::vectors::{self, Packing, Way};
+use a64_lower::{atomics, constants, floats};
+
+fn show(head: String, words: &Vec<u32>) {
+    let mut text = head;
+    text.push_str(" :");
+    for word in words.iter() {
+        text.push_str(format!(" {word:08x}").as_str());
+    }
+    println!("{text}");
+}
+
+const NUMBERS: [u64; 40] = [
+    0, 1, 2, 3, 5, 31, 63, 0x7F, 0x80, 0xFF, 0x100, 0xFFE, 0xFFF, 0x1000, 0x1001, 0x1FFF, 0x2000,
+    0xFFFF, 0x10000, 0x12345, 0xFFEFFF, 0xFFF000, 0xFFF001, 0xFFFFFF, 0x100_0000, 0x100_0001,
+    0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFFF, 0x1_0000_0000, 0x5555_5555_5555_5555,
+    0x00FF_00FF_00FF_00FF, 0x1234_5678_9ABC_DEF0, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000,
+    0x8000_0000_0000_0001, 0x0F0F_0F0F_0F0F_0F0F, 0xFFFF_0000_FFFF_0000, 0xABCD_ABCD_ABCD_ABCD,
+];
+
+const PATTERNS: [[u32; 3]; 5] = [[0, 1, 2], [1, 1, 2], [2, 1, 2], [1, 1, 1], [0, 1, 1]];
+const EXTENDS: [Extend; 8] = [
+    Extend::Uxtb,
+    Extend::Uxth,
+    Extend::Uxtw,
+    Extend::Uxtx,
+    Extend::Sxtb,
+    Extend::Sxth,
+    Extend::Sxtw,
+    Extend::Sxtx,
+];
+const SHIFTS: [Shift; 4] = [Shift::Lsl, Shift::Lsr, Shift::Asr, Shift::Ror];
+const BOTH: [bool; 2] = [false, true];
+
+fn reads_for(cond: u32, all: bool) -> Reads {
+    if cond == 16 {
+        Reads::NONE
+    } else if all {
+        Reads::ALL
+    } else {
+        Reads::of(cond)
+    }
+}
+
+/// Reads `cond` into x10, if there is one. False if it is refused.
+fn read(words: &mut Vec<u32>, cond: u32, after: Flags) -> bool {
+    if cond == 16 {
+        return true;
+    }
+    words.push(w::mrs_nzcv(12));
+    if integers::set(words, 10, cond, after).is_none() {
+        return false;
+    }
+    words.push(w::mrs_nzcv(13));
+    true
+}
+
+/// Tells the host of a refusal that nothing explains.
+fn refused(what: String, explained: bool) {
+    if !explained {
+        println!("R {what}");
+    }
+}
+
+fn sums() {
+    let mut k = 0;
+    for wide in BOTH {
+        for op in 0..6u32 {
+            for kind in 0..4u32 {
+                let count = match kind {
+                    0 => 1,
+                    1 => 80,
+                    2 => 28,
+                    _ => 40
+                };
+                for which in 0..count {
+                    let last = if wide { 63 } else { 31 };
+                    let mut a = 0u32;
+                    let mut b = 0u32;
+                    let mut value = 0u64;
+                    if kind == 1 {
+                        value = NUMBERS[(which % 40) as usize];
+                        if which >= 40 {
+                            value = 0u64.wrapping_sub(value);
+                        }
+                    }
+                    if kind == 2 {
+                        a = which % 4;
+                        b = [1, 2, 7, 12, 30, 31, last][(which / 4) as usize];
+                        if a == 3 && (op < 2 || op == 5) {
+                            continue;
+                        }
+                    }
+                    if kind == 3 {
+                        a = which % 8;
+                        b = which / 8;
+                    }
+                    for cond in 0..17u32 {
+                        if cond == 10 || cond == 11 {
+                            continue;
+                        }
+                        for all in BOTH {
+                            if cond == 16 && (all || op == 5) {
+                                continue;
+                            }
+                            k += 1;
+                            let p = PATTERNS[(k % 5) as usize];
+                            let (d, n, r) = (p[0], p[1], p[2]);
+                            let operand = match kind {
+                                0 => Operand::Reg { reg: r },
+                                1 => Operand::Number { value },
+                                2 => Operand::Shifted {
+                                    reg: r,
+                                    shift: SHIFTS[a as usize],
+                                    count: b,
+                                },
+                                _ => Operand::Extended {
+                                    reg: r,
+                                    extend: EXTENDS[a as usize],
+                                    count: b,
+                                },
+                            };
+                            let reads = reads_for(cond, all);
+                            let mut words: Vec<u32> = Vec::new();
+                            let out = &mut words;
+                            let after = match op {
+                                0 => integers::add(out, wide, d, n, operand, reads),
+                                1 => integers::sub(out, wide, d, n, operand, reads),
+                                2 => integers::and(out, wide, d, n, operand, reads),
+                                3 => integers::or(out, wide, d, n, operand, reads),
+                                4 => integers::xor(out, wide, d, n, operand, reads),
+                                _ => integers::compare(out, wide, n, operand, reads),
+                            };
+                            if !read(out, cond, after) {
+                                // A64 has no condition for `BE` and `A` after an addition.
+                                refused(
+                                    format!("A {op} {cond}"),
+                                    op == 0 && cond & 14 == flags::BE,
+                                );
+                                continue;
+                            }
+                            show(
+                                format!("A {op} {} {d} {n} {kind} {r} {a} {b} {value} {cond}", wide as u32),
+                                &words,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A setter of the carry, then `adc` or `sbb`, then a reader or another of them.
+fn carries() {
+    let mut k = 0;
+    for wide in BOTH {
+        for setter in 0..8u32 {
+            for less in BOTH {
+                for kind in 0..7u32 {
+                    for cond in 0..18u32 {
+                        if cond == 10 || cond == 11 {
+                            continue;
+                        }
+                        for all in BOTH {
+                            k += 1;
+                            let p = PATTERNS[(k % 5) as usize];
+                            let (d, n, r) = (p[0], p[1], p[2]);
+                            let mut words: Vec<u32> = Vec::new();
+                            let out = &mut words;
+                            // Over x3 and x4.
+                            let with = if all {
+                                Reads::ALL
+                            } else {
+                                Reads::CARRY.and(Reads::of(flags::B))
+                            };
+                            let before = match setter {
+                                0 => integers::compare(out, wide, 3, Operand::Reg { reg: 4 }, with),
+                                1 => integers::add(out, wide, 5, 3, Operand::Reg { reg: 4 }, with),
+                                2 => integers::sub(out, wide, 5, 3, Operand::Reg { reg: 4 }, with),
+                                3 => integers::negate(out, wide, 5, 3, with),
+                                4 => integers::test_bit(out, wide, 3, 4, with),
+                                5 => integers::test_bit_at(out, wide, 3, k % 32, with),
+                                6 => integers::test_self(out, wide, 3),
+                                _ => integers::and(out, wide, 5, 3, Operand::Reg { reg: 4 }, with),
+                            };
+                            let at = if setter == 5 { k % 32 } else { 0 };
+                            let value = match kind {
+                                0 => 0,
+                                1 => u64::MAX,
+                                2 => 1,
+                                3 => 0x12345,
+                                _ => 0x7FFF_FFFF_FFFF_FFFF
+                            };
+                            let operand = match kind {
+                                0 | 1 | 2 | 3 | 4 => Operand::Number { value },
+                                5 => Operand::Reg { reg: r },
+                                _ => Operand::Shifted {
+                                    reg: r,
+                                    shift: Shift::Lsl,
+                                    count: 3,
+                                },
+                            };
+                            // 17: an adc of zeros reads the new carry.
+                            let reads = if cond == 17 {
+                                Reads::CARRY
+                            } else {
+                                reads_for(cond, all)
+                            };
+                            let found = if less {
+                                integers::sub_with_borrow(out, wide, d, n, operand, before, reads)
+                            } else {
+                                integers::add_with_carry(out, wide, d, n, operand, before, reads)
+                            };
+                            let Some(after) = found else {
+                                refused(format!("B {setter} {cond}"), false);
+                                continue;
+                            };
+                            if cond == 17 {
+                                let zero = Operand::Number { value: 0 };
+                                if integers::add_with_carry(
+                                    out,
+                                    true,
+                                    10,
+                                    11,
+                                    zero,
+                                    after,
+                                    Reads::NONE,
+                                ).is_none()
+                                {
+                                    refused(format!("B {setter} {cond}"), false);
+                                    continue;
+                                }
+                            } else if !read(out, cond, after) {
+                                refused(
+                                    format!("B {setter} {cond}"),
+                                    !less && cond & 14 == flags::BE,
+                                );
+                                continue;
+                            }
+                            show(
+                                format!("B {} {setter} {at} {} {d} {n} {kind} {r} {value} {cond}", wide as u32, less as u32),
+                                &words,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn narrow() {
+    for bits in [8u32, 16] {
+        for how in 0..9u32 {
+            for which in 0..300u32 {
+                let value = if which < 256 && bits == 8 {
+                    which as u64
+                } else {
+                    NUMBERS[(which % 40) as usize]
+                };
+                let by_number = how == 1 || how == 4 || how == 5 || how == 8;
+                if !by_number && which > 3 {
+                    continue;
+                }
+                for cond in 0..16u32 {
+                    if cond == 10 || cond == 11 {
+                        continue;
+                    }
+                    for all in BOTH {
+                        if all && by_number && which % 16 != 0 {
+                            continue;
+                        }
+                        let reads = reads_for(cond, all);
+                        let (n, r) = (1, if which == 1 && !by_number { 1 } else { 2 });
+                        let mut words: Vec<u32> = Vec::new();
+                        let out = &mut words;
+                        let after = match how {
+                            0 => integers::compare_narrow(out, bits, n, r),
+                            1 => integers::compare_narrow_number(out, bits, n, value, reads),
+                            2 => integers::compare_extended(
+                                out,
+                                bits,
+                                true,
+                                n,
+                                Operand::Reg { reg: r },
+                                reads,
+                            ),
+                            3 => integers::compare_extended(
+                                out,
+                                bits,
+                                false,
+                                n,
+                                Operand::Reg { reg: r },
+                                reads,
+                            ),
+                            4 => integers::compare_extended(
+                                out,
+                                bits,
+                                true,
+                                n,
+                                Operand::Number { value },
+                                reads,
+                            ),
+                            5 => integers::compare_extended(
+                                out,
+                                bits,
+                                false,
+                                n,
+                                Operand::Number { value },
+                                reads,
+                            ),
+                            6 => integers::test_narrow(out, bits, n, reads),
+                            7 => integers::test_narrow_registers(out, bits, n, r),
+                            _ => integers::test_narrow_mask(out, bits, n, value, reads),
+                        };
+                        if !read(out, cond, after) {
+                            refused(format!("C {bits} {how} {value} {cond}"), false);
+                            continue;
+                        }
+                        show(format!("C {bits} {how} {n} {r} {value} {cond}"), &words);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn shifts() {
+    for wide in BOTH {
+        for kind in 0..4u32 {
+            for p in [[0u32, 1, 2], [1, 1, 2], [2, 1, 2], [1, 1, 1], [0, 1, 1]] {
+                let (d, n, r) = (p[0], p[1], p[2]);
+                let mut words: Vec<u32> = Vec::new();
+                integers::shift_by(&mut words, SHIFTS[kind as usize], wide, d, n, r);
+                show(
+                    format!("D {} 0 {kind} {d} {n} {r} 0 16", wide as u32),
+                    &words,
+                );
+                if kind == 0 {
+                    words.clear();
+                    integers::turn_left_by(&mut words, wide, d, n, r);
+                    show(format!("D {} 1 0 {d} {n} {r} 0 16", wide as u32), &words);
+                }
+                if n == r {
+                    continue;
+                }
+                for count in 0..130u32 {
+                    words.clear();
+                    integers::turn(&mut words, wide, d, n, count);
+                    show(
+                        format!("D {} 2 3 {d} {n} 0 {count} 16", wide as u32),
+                        &words,
+                    );
+                    for cond in [16u32, 4, 5, 8, 9] {
+                        // The flags before are those of a comparison, which a count of 0 leaves.
+                        words.clear();
+                        let before = integers::compare(
+                            &mut words,
+                            true,
+                            3,
+                            Operand::Reg { reg: 4 },
+                            Reads::ALL,
+                        );
+                        let after = integers::shift(
+                            &mut words,
+                            SHIFTS[kind as usize],
+                            wide,
+                            d,
+                            n,
+                            count,
+                            before,
+                            reads_for(cond, false),
+                        );
+                        if kind == 3 {
+                            continue;
+                        }
+                        if !read(&mut words, cond, after) {
+                            refused(format!("D {kind} {count} {cond}"), false);
+                            continue;
+                        }
+                        show(
+                            format!("D {} 3 {kind} {d} {n} 0 {count} {cond}", wide as u32),
+                            &words,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn products() {
+    for wide in BOTH {
+        let s = wide as u32;
+        for p in PATTERNS {
+            let (d, n, r) = (p[0], p[1], p[2]);
+            let mut words: Vec<u32> = Vec::new();
+            integers::multiply(&mut words, wide, d, n, r);
+            show(format!("E {s} 0 {d} {n} {r} 0 0"), &words);
+            for cond in [0u32, 1, 2, 3] {
+                words.clear();
+                let after = integers::multiply_checked(&mut words, wide, d, n, r);
+                read(&mut words, cond, after);
+                show(format!("E {s} 1 {d} {n} {r} 0 {cond}"), &words);
+            }
+            if n != r {
+                for k in 0..200u32 {
+                    let value = if k < 40 {
+                        NUMBERS[k as usize]
+                    } else if k < 80 {
+                        0u64.wrapping_sub(NUMBERS[(k - 40) as usize])
+                    } else if k < 144 {
+                        (1u64 << (k - 80)) + (1u64 << ((k * 7) % 64))
+                    } else {
+                        (1u64 << ((k * 11) % 64)).wrapping_sub(1u64 << ((k * 5) % 63))
+                    };
+                    words.clear();
+                    integers::multiply_by(&mut words, wide, d, n, value);
+                    show(format!("E {s} 2 {d} {n} 0 {value} 0"), &words);
+                    words.clear();
+                    let after = integers::multiply_by_checked(&mut words, wide, d, n, value);
+                    read(&mut words, k & 3, after);
+                    show(format!("E {s} 3 {d} {n} 0 {value} {}", k & 3), &words);
+                }
+            }
+        }
+        // low, high, n, m in all patterns, and m in the scratch register.
+        for low in 0..4u32 {
+            for high in 0..4u32 {
+                for n in 0..4u32 {
+                    for k in 0..5u32 {
+                        let r = if k == 4 { 17 } else { k };
+                        for signed in BOTH {
+                            let mut words: Vec<u32> = Vec::new();
+                            integers::multiply_long(&mut words, wide, signed, low, high, n, r);
+                            show(
+                                format!("E {s} 4 {low} {high} {n} {r} {}", signed as u32),
+                                &words,
+                            );
+                            for which in 0..3u32 {
+                                if which == 0 && low == high {
+                                    continue;
+                                }
+                                let (q, rest) = (
+                                    if which == 2 { 255 } else { low },
+                                    if which == 1 { 255 } else { high },
+                                );
+                                words.clear();
+                                integers::divide(&mut words, wide, signed, q, rest, n, r);
+                                show(
+                                    format!("E {s} 5 {q} {rest} {n} {r} {}", signed as u32),
+                                    &words,
+                                );
+                            }
+                            if n == 0 && low != high {
+                                words.clear();
+                                if wide {
+                                    if signed {
+                                        integers::divide_long_signed(&mut words, low, high, r);
+                                    } else if r != high {
+                                        integers::divide_long(&mut words, low, high, r);
+                                    } else {
+                                        continue;
+                                    }
+                                } else {
+                                    integers::divide_pair(&mut words, signed, low, high, r);
+                                }
+                                show(
+                                    format!("E {s} 6 {low} {high} 0 {r} {}", signed as u32),
+                                    &words,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn bits() {
+    for wide in BOTH {
+        let s = wide as u32;
+        for p in [
+            [0u32, 1, 2],
+            [1, 1, 2],
+            [2, 1, 2],
+            [1, 1, 1],
+            [0, 1, 1],
+            [0, 17, 2],
+            [0, 1, 17],
+            [1, 1, 17],
+            [2, 17, 2],
+        ] {
+            let (d, n, r) = (p[0], p[1], p[2]);
+            for how in 0..21u32 {
+                let mut words: Vec<u32> = Vec::new();
+                let out = &mut words;
+                let at = 5 + 24 * (n & 1);
+                match how {
+                    0 => integers::count_ones(out, wide, d, n),
+                    1 => integers::leading_zeros(out, wide, d, n),
+                    2 => integers::trailing_zeros(out, wide, d, n),
+                    3 => integers::lowest_one(out, wide, d, n),
+                    4 => {
+                        let after = integers::without_lowest_one(out, wide, d, n, Reads::ALL);
+                        read(out, 4, after);
+                    }
+                    5 => integers::swap_bytes(out, wide, d, n),
+                    6 => integers::change_bit(out, wide, false, d, n, r),
+                    7 => integers::change_bit(out, wide, true, d, n, r),
+                    8 => integers::change_bit_at(out, wide, false, d, n, at),
+                    9 => integers::change_bit_at(out, wide, true, d, n, at),
+                    10 if n != 17 => integers::deposit(out, wide, d, n, r),
+                    11 if n != 17 => integers::extract(out, wide, d, n, r),
+                    12 => integers::and_not(out, wide, d, n, r),
+                    16 => integers::not(out, wide, d, n),
+                    17 => integers::sign(out, wide, d, n),
+                    18 => {
+                        let after = integers::negate(out, wide, d, n, Reads::ALL);
+                        read(out, 2, after);
+                    }
+                    19 => {
+                        integers::negate(out, wide, d, n, Reads::NONE);
+                    }
+                    20 => addresses::copy(out, wide, d, n),
+                    _ => continue,
+                }
+                show(format!("F {s} {how} {d} {n} {r} {at}"), &words);
+            }
+            for log in 0..3u32 {
+                for signed in BOTH {
+                    let mut words: Vec<u32> = Vec::new();
+                    integers::extend(&mut words, wide, signed, log, d, n);
+                    show(
+                        format!("F {s} {} {d} {n} 0 {log}", 13 + signed as u32),
+                        &words,
+                    );
+                }
+            }
+            if d != n && n != 17 {
+                let mut words: Vec<u32> = Vec::new();
+                integers::exchange(&mut words, d, n);
+                show(format!("F {s} 15 {d} {n} 0 0"), &words);
+            }
+        }
+    }
+}
+
+const VPATTERNS: [[u32; 3]; 8] = [
+    [0, 1, 2],
+    [1, 1, 2],
+    [2, 1, 2],
+    [1, 1, 1],
+    [0, 1, 1],
+    [0, 1, 31],
+    [1, 1, 31],
+    [3, 0, 3],
+];
+
+fn lanes() {
+    for p in VPATTERNS {
+        let (d, n, r) = (p[0], p[1], p[2]);
+        for how in 0..60u32 {
+            let mut words: Vec<u32> = Vec::new();
+            let o = &mut words;
+            match how {
+                0 => vectors::least(o, false, d, n, r),
+                1 => vectors::least(o, true, d, n, r),
+                2 => vectors::greatest(o, false, d, n, r),
+                3 => vectors::greatest(o, true, d, n, r),
+                4 => vectors::differ(o, false, d, n, r),
+                5 => vectors::differ(o, true, d, n, r),
+                6 => vectors::singles_to_ints(o, d, r),
+                7 => vectors::doubles_to_ints(o, d, r),
+                8 => vectors::ints_to_doubles(o, d, r),
+                9 => vectors::choose(o, d, 4, n, r),
+                10 => vectors::choose_by_top_bits(o, d, 4, n, r),
+                11 => vectors::pick_bytes(o, d, n, r, false),
+                12 => vectors::pack(o, Packing::Signed, 0, d, n, r),
+                13 => vectors::pack(o, Packing::Signed, 1, d, n, r),
+                14 => vectors::pack(o, Packing::Unsigned, 0, d, n, r),
+                15 => vectors::pack(o, Packing::Unsigned, 1, d, n, r),
+                16 => vectors::pack(o, Packing::Low, 0, d, n, r),
+                17 => vectors::pack(o, Packing::Low, 1, d, n, r),
+                18 => vectors::pack(o, Packing::Low, 2, d, n, r),
+                19 => vectors::high_products(o, false, d, n, r),
+                20 => vectors::high_products(o, true, d, n, r),
+                21 => vectors::sums_of_products(o, d, n, r),
+                22 => vectors::sums_of_byte_products(o, d, n, r),
+                23 => vectors::even_products(o, false, d, n, r),
+                24 => vectors::even_products(o, true, d, n, r),
+                25 => vectors::sums_of_distances(o, d, n, r),
+                26 => vectors::sums_of_bytes(o, d, r),
+                27 => vectors::shift_all(o, Way::Left, 1, d, n, r),
+                28 => vectors::shift_all(o, Way::Left, 2, d, n, r),
+                29 => vectors::shift_all(o, Way::Left, 3, d, n, r),
+                30 => vectors::shift_all(o, Way::Right, 1, d, n, r),
+                31 => vectors::shift_all(o, Way::Right, 2, d, n, r),
+                32 => vectors::shift_all(o, Way::Right, 3, d, n, r),
+                33 => vectors::shift_all(o, Way::RightSigned, 1, d, n, r),
+                34 => vectors::shift_all(o, Way::RightSigned, 2, d, n, r),
+                35 => vectors::shift_each(o, Way::Left, 2, d, n, r, false),
+                36 => vectors::shift_each(o, Way::Left, 3, d, n, r, false),
+                37 => vectors::shift_each(o, Way::Right, 2, d, n, r, false),
+                38 => vectors::shift_each(o, Way::Right, 3, d, n, r, false),
+                39 => vectors::shift_each(o, Way::RightSigned, 2, d, n, r, false),
+                40 => vectors::signs(o, 0, d, r),
+                41 => vectors::signs(o, 2, d, r),
+                42 => vectors::signs(o, 3, d, r),
+                43 => vectors::any(o, d, r),
+                44 => vectors::all(o, d, r),
+                45 => vectors::nibbles(o, d, r),
+                46 => vectors::choose(o, 4, 4, n, r),
+                47 => vectors::choose_by_top_bits(o, 4, 4, n, r),
+                48 => vectors::choose(o, d, d, n, r),
+                49 => vectors::choose_by_top_bits(o, d, d, n, r),
+                50 => vectors::shift_each(o, Way::Left, 2, d, n, r, true),
+                51 => vectors::shift_each(o, Way::Right, 3, d, n, r, true),
+                52 => vectors::shift_each(o, Way::RightSigned, 2, d, n, r, true),
+                53 => floats::to_int(o, false, false, d, r),
+                54 => floats::to_int(o, false, true, d, r),
+                55 => floats::to_int(o, true, false, d, r),
+                56 => floats::to_int(o, true, true, d, r),
+                57 => vectors::pick_bytes(o, d, n, r, true),
+                _ => continue,
+            }
+            show(format!("G {how} {d} {n} {r} 0 0"), &words);
+        }
+        for (way, it) in [Way::Left, Way::Right, Way::RightSigned].iter().enumerate() {
+            for size in 0..4u32 {
+                for count in [
+                    0u32, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 200, 255,
+                ] {
+                    let mut words: Vec<u32> = Vec::new();
+                    vectors::shift(&mut words, *it, size, d, n, count);
+                    show(format!("G {} {d} {n} {r} {size} {count}", 60 + way), &words);
+                }
+            }
+        }
+        for order in 0..256u32 {
+            let mut words: Vec<u32> = Vec::new();
+            vectors::shuffle(&mut words, d, r, order);
+            show(format!("G 63 {d} {n} {r} {order} 15"), &words);
+            for read in 1..16u32 {
+                if p[0] == 0 && p[2] == 2 || read == order % 16 {
+                    words.clear();
+                    vectors::shuffle_partly(&mut words, d, r, order, read);
+                    show(format!("G 63 {d} {n} {r} {order} {read}"), &words);
+                }
+            }
+        }
+    }
+}
+
+fn compares() {
+    for double in BOTH {
+        for (n, r) in [(1u32, 2u32), (1, 1), (1, 31)] {
+            for how in 0..3u32 {
+                for cond in 2..12u32 {
+                    if cond == 8 || cond == 9 {
+                        continue;
+                    }
+                    let reads = match how {
+                        0 => Reads::of(cond),
+                        1 => Reads::ALL,
+                        _ => Reads::of(cond).and(Reads::of(flags::P))
+                    };
+                    let mut words: Vec<u32> = Vec::new();
+                    let after = floats::compare(&mut words, double, n, r, reads);
+                    if !read(&mut words, cond, after) {
+                        continue;
+                    }
+                    show(format!("H {} {n} {r} {cond} 0", double as u32), &words);
+                    for wide in BOTH {
+                        for q in [[0u32, 1, 2], [1, 1, 2], [2, 1, 2]] {
+                            words.clear();
+                            let after = floats::compare(&mut words, double, n, r, reads);
+                            words.push(w::mrs_nzcv(12));
+                            integers::choose(&mut words, wide, q[0], q[1], q[2], cond, after);
+                            words.push(w::mrs_nzcv(13));
+                            show(
+                                format!("H {} {n} {r} {cond} {} {} {} {}", double as u32, 1 + wide as u32, q[0], q[1], q[2]),
+                                &words,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const PAIRS: [(Pair, u32); 11] = [
+    (m::STP_W, 0),
+    (m::STP_X, 0),
+    (m::LDP_W, 1),
+    (m::LDP_X, 1),
+    (m::LDPSW, 2),
+    (m::STP_S, 4),
+    (m::STP_D, 4),
+    (m::STP_Q, 4),
+    (m::LDP_S, 5),
+    (m::LDP_D, 5),
+    (m::LDP_Q, 5),
+];
+
+fn pairs() {
+    for (it, kind) in PAIRS {
+        let unit = 1i64 << it.log;
+        for base in [1u32, 31] {
+            for (t, t2) in [(0u32, 2u32), (1, 2), (2, 1)] {
+                for offset in [
+                    0,
+                    unit,
+                    -unit,
+                    1,
+                    -1,
+                    62 * unit,
+                    63 * unit,
+                    64 * unit,
+                    65 * unit,
+                    -63 * unit,
+                    -64 * unit,
+                    -65 * unit,
+                    63 * unit + 1,
+                    63 * unit - 1,
+                    4096,
+                    -4096,
+                    0x12345,
+                    -0x12345,
+                    0x1234567,
+                    -0x1234567,
+                ] {
+                    let mut words: Vec<u32> = Vec::new();
+                    addresses::access_pair(&mut words, it, t, t2, base, offset);
+                    show(
+                        format!("N {kind} {} {t} {t2} {base} {offset}", it.log),
+                        &words,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn stack() {
+    for k in 0..80u32 {
+        let size = if k < 40 {
+            NUMBERS[k as usize] & 0x7FFF_FFF0
+        } else {
+            16 << (k % 28)
+        };
+        for cond in [flags::L, flags::GE] {
+            let mut words: Vec<u32> = Vec::new();
+            let after = addresses::check_stack(&mut words, size);
+            read(&mut words, cond, after);
+            show(format!("O 0 {size} {cond}"), &words);
+        }
+    }
+    for log in 4..13u32 {
+        let mut words: Vec<u32> = Vec::new();
+        addresses::align_stack(&mut words, log);
+        show(format!("O 1 {log} 0"), &words);
+    }
+}
+
+fn choices() {
+    for wide in BOTH {
+        for p in [
+            [0u32, 1, 2],
+            [1, 1, 2],
+            [2, 1, 2],
+            [0, 1, 31],
+            [0, 31, 1],
+            [0, 31, 31],
+        ] {
+            for cond in 0..16u32 {
+                if cond == 10 || cond == 11 {
+                    continue;
+                }
+                let mut words: Vec<u32> = Vec::new();
+                let after = integers::compare(
+                    &mut words,
+                    true,
+                    3,
+                    Operand::Reg { reg: 4 },
+                    Reads::ALL,
+                );
+                words.push(w::mrs_nzcv(12));
+                if integers::choose(&mut words, wide, p[0], p[1], p[2], cond, after).is_none() {
+                    refused(format!("M {cond}"), false);
+                    continue;
+                }
+                words.push(w::mrs_nzcv(13));
+                show(
+                    format!("M {} {} {} {} {cond}", wide as u32, p[0], p[1], p[2]),
+                    &words,
+                );
+                if p[0] != 0 {
+                    continue;
+                }
+                words.clear();
+                let after = integers::compare(
+                    &mut words,
+                    wide,
+                    3,
+                    Operand::Reg { reg: 4 },
+                    Reads::ALL,
+                );
+                words.push(w::mrs_nzcv(12));
+                integers::set_low_byte(&mut words, 0, cond, after);
+                words.push(w::mrs_nzcv(13));
+                show(format!("M {} 0 255 255 {cond}", wide as u32), &words);
+            }
+        }
+    }
+}
+
+const ACCESSES: [(Access, u32); 23] = [
+    (m::STRB, 0),
+    (m::STRH, 0),
+    (m::STR_W, 0),
+    (m::STR_X, 0),
+    (m::LDRB, 1),
+    (m::LDRH, 1),
+    (m::LDR_W, 1),
+    (m::LDR_X, 1),
+    (m::LDRSB_X, 2),
+    (m::LDRSH_X, 2),
+    (m::LDRSW, 2),
+    (m::LDRSB_W, 3),
+    (m::LDRSH_W, 3),
+    (m::STR_B, 4),
+    (m::STR_H, 4),
+    (m::STR_S, 4),
+    (m::STR_D, 4),
+    (m::STR_Q, 4),
+    (m::LDR_B, 5),
+    (m::LDR_H, 5),
+    (m::LDR_S, 5),
+    (m::LDR_D, 5),
+    (m::LDR_Q, 5),
+];
+
+fn offsets(log: u32, k: u32) -> i64 {
+    let unit = 1i64 << log;
+    match k {
+        0 => 0,
+        1 => 1,
+        2 => unit,
+        3 => -1,
+        4 => -unit,
+        5 => 254,
+        6 => 255,
+        7 => 256,
+        8 => 257,
+        9 => -255,
+        10 => -256,
+        11 => -257,
+        12 => 4095,
+        13 => 4096,
+        14 => 4095 * unit,
+        15 => 4096 * unit,
+        16 => 4095 * unit - 1,
+        17 => 4095 * unit + 1,
+        18 => 4094 * unit,
+        19 => 4097 * unit,
+        20 => -4095,
+        21 => -4096,
+        22 => -4097,
+        23 => 0xFFF000,
+        24 => 0xFFFFFF,
+        25 => 0x1000000,
+        26 => 0x1000001,
+        27 => -0xFFF000,
+        28 => -0xFFFFFF,
+        29 => -0x1000000,
+        30 => -0x1000001,
+        31 => 0x7FFFFFFF,
+        32 => -0x80000000,
+        33 => 0x12345678,
+        34 => -0x12345678,
+        35 => 0xFFF,
+        36 => 0x10010,
+        37 => 0x8000,
+        38 => -0x8000,
+        39 => 0xFFF0F8,
+        40 => -0xFFEF08,
+        41 => 0xFFF0FF,
+        42 => 0x1000010,
+        43 => 0xFFFFF8,
+        44 => 0xFFFFF0,
+        45 => -0xFFFFF0,
+        46 => 0x1000 + 255,
+        47 => 0x1000 + 257,
+        _ => -0xFF1,
+    }
+}
+
+fn place_of(k: u32) -> (u32, u32, Extend) {
+    match k {
+        0 => (1, 255, Extend::Uxtx),
+        1 => (31, 255, Extend::Uxtx),
+        2 => (1, 2, Extend::Uxtx),
+        3 => (31, 2, Extend::Uxtx),
+        4 => (255, 2, Extend::Uxtx),
+        5 => (1, 1, Extend::Uxtx),
+        6 => (1, 2, Extend::Uxtw),
+        7 => (31, 2, Extend::Uxtw),
+        8 => (1, 2, Extend::Sxtw),
+        9 => (31, 2, Extend::Sxtw),
+        10 => (255, 2, Extend::Uxtw),
+        11 => (255, 2, Extend::Sxtw),
+        _ => (255, 255, Extend::Uxtx),
+    }
+}
+
+fn places() {
+    for (it, kind) in ACCESSES {
+        for form in 0..12u32 {
+            let (base, index, extend) = place_of(form);
+            // Half an index alone doesn't reach the memory.
+            if form > 9 {
+                continue;
+            }
+            for scale in 0..5u32 {
+                if index == 255 && scale > 0 {
+                    continue;
+                }
+                for k in 0..49u32 {
+                    let offset = offsets(it.log, k);
+                    let at = Address {
+                        base,
+                        index,
+                        extend,
+                        scale,
+                        offset,
+                    };
+                    for t in [0u32, 1, 2] {
+                        if t > 0 && kind > 3 {
+                            continue;
+                        }
+                        let mut words: Vec<u32> = Vec::new();
+                        addresses::access(&mut words, it, t, at);
+                        show(
+                            format!("I {kind} {} {t} {base} {index} {} {scale} {offset}", it.log, extend as u32),
+                            &words,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for wide in BOTH {
+        for form in 0..13u32 {
+            let (base, index, extend) = place_of(form);
+            for scale in 0..5u32 {
+                if index == 255 && scale > 0 {
+                    continue;
+                }
+                for k in 0..49u32 {
+                    let offset = offsets(3, k);
+                    let at = Address {
+                        base,
+                        index,
+                        extend,
+                        scale,
+                        offset,
+                    };
+                    for d in [0u32, 1, 2, 31] {
+                        if d == 31 && index != 255 || d == 31 && base == 255 {
+                            continue;
+                        }
+                        let mut words: Vec<u32> = Vec::new();
+                        addresses::address_of(&mut words, wide, d, at);
+                        show(
+                            format!("J {} {d} {base} {index} {} {scale} {offset}", wide as u32, extend as u32),
+                            &words,
+                        );
+                    }
+                }
+            }
+        }
+        // d = n + number, where both may be sp.
+        for d in [0u32, 1, 31] {
+            for n in [1u32, 31] {
+                for k in 0..80u32 {
+                    let value = NUMBERS[(k % 40) as usize];
+                    let value = if k < 40 {
+                        value
+                    } else {
+                        0u64.wrapping_sub(value)
+                    } as i64;
+                    let mut words: Vec<u32> = Vec::new();
+                    addresses::add_constant(&mut words, wide, d, n, value, 17);
+                    show(format!("J {} {d} {n} 255 3 0 {value}", wide as u32), &words);
+                }
+            }
+        }
+    }
+}
+
+fn shared() {
+    for log in 0..4u32 {
+        for form in 0..5u32 {
+            let (base, index, extend) = place_of(form);
+            for offset in [0i64, 8, 4096, -8, 0x1234568] {
+                let at = Address {
+                    base,
+                    index,
+                    extend,
+                    scale: 0,
+                    offset,
+                };
+                for (a, b) in [
+                    (0u32, 3u32),
+                    (3, 0),
+                    (0, 0),
+                    (1, 3),
+                    (3, 1),
+                    (2, 3),
+                    (3, 2),
+                    (1, 2),
+                    (31, 3),
+                    (3, 17),
+                ] {
+                    let mut words: Vec<u32> = Vec::new();
+                    // a: the old value, b: the new one.
+                    if a != 31 && b != 17 {
+                        atomics::load(&mut words, log, a, at);
+                        show(
+                            format!("K 0 {log} {a} {b} {base} {index} {offset} 0"),
+                            &words,
+                        );
+                        words.clear();
+                        atomics::store(&mut words, log, b, at);
+                        show(
+                            format!("K 1 {log} {a} {b} {base} {index} {offset} 0"),
+                            &words,
+                        );
+                        words.clear();
+                        if a != b {
+                            atomics::compare_swap(&mut words, log, a, b, at);
+                            show(
+                                format!("K 3 {log} {a} {b} {base} {index} {offset} 0"),
+                                &words,
+                            );
+                            words.clear();
+                        }
+                    }
+                    atomics::swap(&mut words, log, a, b, at);
+                    show(
+                        format!("K 2 {log} {a} {b} {base} {index} {offset} 0"),
+                        &words,
+                    );
+                    let all = [
+                        Fetch::Add,
+                        Fetch::Clear,
+                        Fetch::Xor,
+                        Fetch::Or,
+                        Fetch::MaxSigned,
+                        Fetch::MinSigned,
+                        Fetch::MaxUnsigned,
+                        Fetch::MinUnsigned,
+                    ];
+                    for (k, it) in all.iter().enumerate() {
+                        words.clear();
+                        atomics::fetch(&mut words, *it, log, a, b, at);
+                        show(
+                            format!("K 4 {log} {a} {b} {base} {index} {offset} {k}"),
+                            &words,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn some(seed: &mut u64) -> u64 {
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+fn numbers() {
+    let mut seed = 0x1234_5678_9ABC_DEF1u64;
+    for k in 0..3000u32 {
+        let (a, b) = (some(&mut seed), some(&mut seed));
+        let run = ((1u64 << (1 + (a & 63) % 63)) - 1).rotate_right(((a >> 8) & 63) as u32);
+        let at = 16 * ((a >> 16) & 3);
+        let value = match k % 10 {
+            0 => b,
+            1 => run,
+            2 => run & !(0xFFFFu64 << at) | ((b & 0xFFFF) << at),
+            3 => b & 0xFFFF_FFFF,
+            4 => (b & 0xFFFF) << at,
+            5 => !((b & 0xFFFF) << at),
+            6 => (b & 0xFFFF_FFFF) * 0x1_0000_0001,
+            7 => (b & 0xFFFF) * 0x0001_0001_0001_0001,
+            8 => b & (0xFFFFu64 << at) | (a & 0xFFFF),
+            _ => if k % 20 == 9 {
+                NUMBERS[(b % 40) as usize]
+            } else {
+                run ^ ((1u64 << ((b & 63) % 63)) - 1).rotate_right((b >> 8 & 63) as u32)
+            },
+        };
+        for wide in BOTH {
+            let mut words: Vec<u32> = Vec::new();
+            constants::constant(&mut words, wide, 0, value);
+            show(format!("L 0 {} 0 {value} 0", wide as u32), &words);
+        }
+        for size in 0..4u32 {
+            let small = match k % 5 {
+                0 => b & 0xFF,
+                1 => (b & 0xFF) << 8,
+                2 => !(b & 0xFF00),
+                3 => (b & 0xFF) * 0x0101_0101_0101_0101,
+                _ => value
+            };
+            let mut words: Vec<u32> = Vec::new();
+            constants::spread_constant(&mut words, size, 0, small);
+            show(format!("L 1 {size} 0 {small} 0"), &words);
+        }
+        for double in BOTH {
+            let exponent = 1020 + (a & 7);
+            let float = ((b >> 7) & 1) << 63 | exponent << 52 | (b & 15) << 48;
+            let single = ((b >> 7) & 1) << 31 | (exponent - 896) << 23 | (b & 15) << 19;
+            let bits = if k % 3 == 0 {
+                value
+            } else if double {
+                float
+            } else {
+                single | (b & 0xFFFF_FFFF_0000_0000)
+            };
+            let mut words: Vec<u32> = Vec::new();
+            constants::float_constant(&mut words, double, 0, bits);
+            show(format!("L 2 {} 0 {bits} 0", double as u32), &words);
+            // One instruction, if there is one that does it.
+            for high in [0, bits, !bits] {
+                words.clear();
+                if constants::vector_constant(&mut words, 0, bits, high) {
+                    show(format!("L 3 1 0 {bits} {high}"), &words);
+                }
+            }
+        }
+    }
+}
+
+fn main() -> u8 {
+    sums();
+    carries();
+    choices();
+    narrow();
+    shifts();
+    products();
+    bits();
+    lanes();
+    compares();
+    places();
+    pairs();
+    stack();
+    shared();
+    numbers();
+    let mut fence: Vec<u32> = Vec::new();
+    atomics::fence(&mut fence);
+    show(String::from("K 5 0 0 0 0 0 0 0"), &fence);
+    0
+}
