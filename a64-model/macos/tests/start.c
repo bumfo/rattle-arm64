@@ -15,7 +15,7 @@ struct first {
 };
 
 // files.py sets these, by -D: where the entry is in the file, how large the head and the segments are, and
-// which slots are whose.
+// which slots are whose, and whether the zeros after the last segment may be written.
 #define CALL(slot, type) ((type)slots[slot])
 
 __asm__(".globl _entry\n_entry:\n"
@@ -47,8 +47,11 @@ __attribute__((noreturn)) void look(struct first *first, uint8_t *entry) {
     same &= base[SLOTS_AT + i] == 7;
   HOLDS(same);
   int none = 1;
-  for (int i = 0; i < ZERO_BYTES; i++)
-    none &= !zeros[i], zeros[i] = 1;
+  for (int i = 0; i < ZERO_BYTES; i++) {
+    none &= !zeros[i];
+    if (MAY_WRITE)
+      zeros[i] = 1;
+  }
   HOLDS(none); // 8
   HOLDS(first->x30 && !(first->x30 >= (word)base && first->x30 < (word)zeros + ZERO_BYTES));
   // `errno` lies above the stack that is left, or below it.

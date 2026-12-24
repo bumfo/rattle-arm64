@@ -56,8 +56,9 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Running` | In the model that file can end with status 42 |
 | `Always` | It always does: on every run, from every `Loaded` state, unless it is killed |
 | `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
-| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses |
+| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it |
 | `Refused` | 26 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
+| `Steps` | Of single steps: new pages are none that the program has, `mmap` gives zeros, a new thread sees what its maker did, an answer follows its row, what is kept over a call and what is lost, and which accesses fault |
 | `Answers` | Examples of answers that `allows` accepts and refuses |
 
 No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings compute without a check (`"native-extensions"`). Check it with `antt check --no-cache .` in `antt`.
@@ -70,7 +71,7 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 |---|---|---|
 | `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
 | `tiny.py FILE` | writes the file of `Proofs/Tiny` without AnTT and runs it | Ends with 42 |
-| `files.py make FOLDER`, `files.py run FOLDER` | makes files with `encode`, whose program looks at 15 properties of its first state | 5 files end with 42. 3 with one changed byte are killed. That the first `sp` lies below 2^47 was looked at on the M1 Max only |
-| `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 49 mistakes are found |
+| `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42. 3 with one changed byte are killed. That the first `sp` lies below 2^47 was looked at on the M1 Max only |
+| `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 99 mistakes are found, 50 of them by a proof that fails |
 
 What the tests don't show: a wait that ended early without a reason, which the contract allows; a `munmap`, `mprotect` or `pthread_create` that fails for lack of memory, because no test uses up a limit; a signal that arrives in a call; and any other build.

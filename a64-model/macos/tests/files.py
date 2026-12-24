@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lets macOS run files that AnTT made with `encode` of ../antt/MacOS/File/Plain.antt.
 
-    files.py make FOLDER   writes the files, for which it needs `clang` and AnTT (ANTT names the program)
+    files.py make FOLDER [COUNT [SEED]]
+                           writes the files, for which it needs `clang` and AnTT (ANTT names the program),
+                           and COUNT random ones besides
     files.py run FOLDER    runs them, on this Mac or on another to which FOLDER was copied
 
 The program is start.c, which looks at what `Start.antt` says of its first state."""
@@ -11,6 +13,7 @@ The program is start.c, which looks at what `Start.antt` says of its first state
 import json
 import os
 import platform
+import random
 import re
 import struct
 import subprocess
@@ -28,10 +31,11 @@ def listed():
     return re.findall(r"\w+", text.split("\nlisted = [", 1)[1].split("]", 1)[0])
 
 
-def code(folder, entry, functions, slots_at, end, zero_bytes):
+def code(folder, entry, functions, slots_at, end, zero_bytes, may_write=True):
     """The program's instructions, without the file in which the linker puts them."""
     slot = functions.index
     defines = {"ENTRY": entry, "SLOTS_AT": slots_at, "END": end, "ZERO_BYTES": zero_bytes, "IMPORTS": len(functions),
+               "MAY_WRITE": int(may_write),
                "ERRNO": slot("errno_address"), "SYSCONF": slot("sysconf"), "PATH": slot("executable_path"),
                "OPENAT": slot("openat"), "PREAD": slot("pread"), "EXIT": slot("exit")}
     linked = folder / "linked"
@@ -107,6 +111,34 @@ def descriptions(folder):
     yield "apart", [PAGE - 8, bytes(8), [("__CODE", "rx", text), *others], 2, functions, 2, entry, 0, 14]
 
 
+def random_description(folder, source):
+    """Segments in any order, with any rights and names that `is_valid` allows, and any imports."""
+    needed = ["errno_address", "sysconf", "executable_path", "openat", "pread", "exit"]
+    functions = needed + source.choices(listed(), k=source.choice([0, 9, 300, 1500]))
+    source.shuffle(functions)
+    zero_pages = source.choice([0, 1, 5])
+    names = ["__DATA", "__CONST", "x", "a.b", "0123456789abcdef", "__OBJC", "__AUTH", "__DATA_CONST", "__RESTRICT", "~"]
+    others = [(source.choice(names), source.choice(["r", "rw", "rx"]), bytes([source.randrange(256)]) * PAGE * source.choice([1, 2, 3]))
+              for _ in range(source.randrange(5))]
+    # The code has a page of its own, or is in the head.
+    segments = [*others, ("__SLOTS", "rw", bytes([7]) * 2 * PAGE), *source.choice([[], [("__CODE", "rx", bytes(PAGE))]])]
+    source.shuffle(segments)
+    if "x" in segments[-1][1]:
+        zero_pages = 0
+    starts = [PAGE + sum(len(it[2]) for it in segments[:i]) for i in range(len(segments) + 1)]
+    at = {it[0]: i for i, it in enumerate(segments)}
+    head_at, skipped = source.choice([0x1000, 0x2000, 0x3000]), 4 * source.randrange(64)
+    entry = (starts[at["__CODE"]] if "__CODE" in at else head_at) + skipped
+    made = bytes(skipped) + code(folder, entry, functions, starts[at["__SLOTS"]], starts[-1], zero_pages * PAGE, "w" in segments[-1][1])
+    constants = bytes([1]) * (PAGE - head_at)
+    if "__CODE" in at:
+        segments[at["__CODE"]] = ("__CODE", "rx", filled(made, PAGE))
+    else:
+        constants = filled(made, PAGE - head_at)
+    stack = source.choice([0, 0x200000, 0x204000, 0x10000000])
+    return [head_at, constants, segments, zero_pages, functions, at["__SLOTS"], entry, stack, source.choice([12, 14])]
+
+
 HEAD = """from MacOS.Bytes use repeat, text
 from MacOS.File.Plain use Plain, encode, hashes, is_valid
 use MacOS.File.Sha256
@@ -130,7 +162,7 @@ runs_from byte count (next ∷ rest) =
 """
 
 
-def make(folder):
+def make(folder, count=0, seed=1):
     folder.mkdir(parents=True, exist_ok=True)
     project = folder / "made"
     (project / "src").mkdir(parents=True, exist_ok=True)
@@ -142,7 +174,8 @@ def make(folder):
     (project / "src/Lib.antt").write_text("mod Files\n")
     env = dict(os.environ)
     env.setdefault("ANTT_CACHE_DIR", str(folder / "cache"))
-    described = list(descriptions(folder))
+    source = random.Random(seed)
+    described = [*descriptions(folder), *((f"random-{seed}-{i}", random_description(folder, source)) for i in range(count))]
     text = HEAD % ", ".join(sorted(listed()))
     for i, (_, it) in enumerate(described):
         text += f"""abbrev plain{i} : Plain
@@ -186,6 +219,6 @@ def run(folder):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("make", "run"):
+    if len(sys.argv) not in {"make": (3, 4, 5), "run": (3,)}.get(sys.argv[1] if len(sys.argv) > 1 else "", ()):
         sys.exit(__doc__)
-    sys.exit((make if sys.argv[1] == "make" else run)(Path(sys.argv[2]).resolve()))
+    sys.exit((make if sys.argv[1] == "make" else run)(Path(sys.argv[2]).resolve(), *map(int, sys.argv[3:])))
