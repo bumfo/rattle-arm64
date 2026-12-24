@@ -186,10 +186,14 @@ fn is_own(e: &Emitter<'_>, op: Op, position: u32) -> bool {
         Kind::FloatMulAdd => op.x == 0,
         Kind::Select => op.class != FLOAT,
         Kind::Branch => op.d == 0 && turns::label_after(e, 0, op, position) == NONE,
-        // emit/pointers.rt takes the others.
-        Kind::Load | Kind::Store | Kind::Address => op.b != ANY || !matches!(places::place(e, op.a), Place::Slot(_)),
+        Kind::Load | Kind::Store | Kind::Address => !is_through_slot(e, op),
         _ => false,
     }
+}
+
+/// Whether emit/pointers.rt takes the access, before `operation` could.
+fn is_through_slot(e: &Emitter<'_>, op: Op) -> bool {
+    op.b == ANY && matches!(places::place(e, op.a), Place::Slot(_))
 }
 
 fn meets(one: (u8, u32), other: (u8, u32)) -> bool {
@@ -297,29 +301,44 @@ fn fits_pair(e: &Emitter<'_>, op: Op, position: u32) -> bool {
     next.kind == Kind::Store && next.width == VECTOR_BYTES && next.c == position && words_of(e, position).is_some()
 }
 
-/// The operations that take the two words of the vector that is loaded at `position`, if nothing else reads it and no code is
-/// between them. `NONE` stands for a word that isn't taken.
-fn halves(e: &Emitter<'_>, position: u32) -> Option<[u32; 2]> {
+/// The operations that move what is loaded at `position` to the other kind of register, if nothing else reads it and no code
+/// is between them. The load then goes there at once. Two may take the words of a vector, and `NONE` stands for one that
+/// isn't taken.
+fn takers(e: &Emitter<'_>, position: u32) -> Option<[u32; 2]> {
     let (op, own) = (e.b.op(position), life(e, position));
-    if op.kind != Kind::Load || op.width != VECTOR_BYTES || own.shared != 0 || own.end <= position || own.end > position + REACH {
+    if op.kind != Kind::Load || own.shared != 0 || own.end <= position || own.end > position + REACH {
         return None;
     }
     let mut found = [NONE; 2];
     for later in position + 1..own.end + 1 {
-        let op = e.b.op(later);
+        let taker = e.b.op(later);
         if is_quiet(e, later) {
             continue;
-        } else if op.kind != Kind::GetLane || op.width != 8 || op.x > 1 || op.a != position || found[op.x as usize] != NONE {
+        }
+        let takes = match taker.kind {
+            Kind::GetLane => op.width == VECTOR_BYTES && taker.width == 8 && taker.x <= 1,
+            Kind::FromFloat => op.class == FLOAT && op.width == taker.width && op.width >= 4,
+            Kind::ToFloat => op.class != FLOAT && op.width == taker.width && op.width >= 4 && op.c == 0,
+            _ => false,
+        };
+        let half = if taker.kind == Kind::GetLane { taker.x as usize } else { 0 };
+        if !takes || taker.a != position || found[half] != NONE {
             return None;
         }
-        found[op.x as usize] = later;
+        found[half] = later;
     }
-    Some(found)
+    let is_here = op.width == VECTOR_BYTES || !is_through_slot(e, op);
+    if is_here && found != [NONE; 2] { Some(found) } else { None }
+}
+
+/// Whether the load that gives its operand did its work.
+fn is_loaded(e: &Emitter<'_>, op: Op, position: u32) -> bool {
+    matches!(op.kind, Kind::GetLane | Kind::FromFloat | Kind::ToFloat) && op.a < position && takers(e, op.a).is_some()
 }
 
 fn fits(e: &Emitter<'_>, position: u32) -> bool {
     let op = e.b.op(position);
-    if !matches!(op.kind, Kind::Alu | Kind::Shift | Kind::Extend | Kind::Compare | Kind::Multiply | Kind::SetLane) {
+    if !matches!(op.kind, Kind::Alu | Kind::Shift | Kind::Extend | Kind::Compare | Kind::Multiply | Kind::SetLane | Kind::ToFloat | Kind::FromFloat) {
         return false;
     }
     let own = life(e, position);
@@ -329,6 +348,16 @@ fn fits(e: &Emitter<'_>, position: u32) -> bool {
     let (later, next) = (own.end, e.b.op(own.end));
     match next.kind {
         _ if op.kind == Kind::SetLane => fits_pair(e, op, position),
+        // The other kind of register can be stored too.
+        _ if matches!(op.kind, Kind::ToFloat | Kind::FromFloat) => {
+            next.kind == Kind::Store
+                && next.c == position
+                && next.a != position
+                && next.b != position
+                && next.width == op.width
+                && !is_through_slot(e, next)
+                && !is_loaded(e, op, position)
+        }
         Kind::Alu => fits_alu(e, op, position, next),
         // `ubfiz`, and `sbfiz`.
         Kind::Shift => {
@@ -346,7 +375,8 @@ fn fits(e: &Emitter<'_>, position: u32) -> bool {
                 }
         }
         Kind::Branch => next.d == 0 && fits_test(e, op, position, next) && turns::label_after(e, 0, next, later) == NONE,
-        Kind::Compare => fits_test(e, op, position, next),
+        // Not if the comparison is itself a part of the one after it, which is worth more.
+        Kind::Compare => fits_test(e, op, position, next) && !fits(e, later),
         // `ubfx` and `sbfx`.
         Kind::Extend => {
             shifts(op)
@@ -424,6 +454,18 @@ fn fits_test(e: &Emitter<'_>, op: Op, position: u32, next: Op) -> bool {
     }
     let is_zero = !is_right && matches!(number(e, other), Some(0));
     match op.kind {
+        // The same comparison of fewer bits, if the constant has no more.
+        Kind::Extend if !is_right && let Some(word) = number(e, other) => {
+            let (word, left) = (fitted(next.width, word), 64 - 8 * op.width as u32);
+            op.width < next.width
+                && if op.x == 0 {
+                    word << left >> left == word
+                        && matches!(next.x, EQUAL | NOT_EQUAL | BELOW | ABOVE_OR_EQUAL | BELOW_OR_EQUAL | ABOVE)
+                } else {
+                    fitted(next.width, ((word << left) as i64 >> left) as u64) == word
+                        && matches!(next.x, EQUAL | NOT_EQUAL | LESS | GREATER_OR_EQUAL | LESS_OR_EQUAL | GREATER)
+                }
+        }
         Kind::Extend => is_right && op.width < next.width && next.width >= 4 && number(e, other).is_none(),
         Kind::Shift => is_right && shifts(op) && op.width == next.width && number(e, other).is_none(),
         Kind::Compare => is_zero && matches!(next.x, EQUAL | NOT_EQUAL),
@@ -453,6 +495,7 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
     }
     match op.kind {
         Kind::Get if is_alias(e, position) => {}
+        _ if is_loaded(e, *op, position) => {}
         Kind::Get if op.class == FLOAT => moves::get(e, *op, position),
         Kind::Get => {
             let (home, source) = (home(e, position), home(e, variable(e, *op)));
@@ -562,8 +605,6 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
             to_float(e, op.width == 8, to, word);
             finish_vector(e, home, to);
         }
-        // The load did it.
-        Kind::GetLane if op.a < position && halves(e, op.a).is_some() => {}
         Kind::GetLane if op.width == 8 && op.x <= 1 => {
             let home = home(e, position);
             let to = target(e, home);
@@ -904,6 +945,11 @@ fn compare(e: &mut Emitter<'_>, op: Op, position: u32) -> u8 {
     }
     let (wide, mut hands) = (op.width == 8, EMPTY);
     let inner = place(e, own.a);
+    if own.kind == Kind::Extend && op.a == earlier {
+        let right = place(e, op.b);
+        weigh_words(e, own.width, op.x, inner, right, &mut hands);
+        return op.x;
+    }
     if own.kind != Kind::Alu {
         let left = place(e, op.a);
         let left = bring(e, left, &mut hands);
@@ -1038,7 +1084,7 @@ fn load_halves(e: &mut Emitter<'_>, takers: [u32; 2], at: Address) {
     let at = code::with_constant(e.out, at);
     let homes = takers.map(|it| if it == NONE { (NO_REGISTER, NONE) } else { home(e, it) });
     let mut to = homes.map(|it| if it.0 == NO_REGISTER && it.1 == NONE { ZR } else { target(e, it) });
-    if to[0] == to[1] && to[0] != ZR {
+    if to[0] == to[1] {
         to[1] = code::other_spare(e.out, to[0]);
     }
     // The base may be overwritten, but only by the last load.
@@ -1056,9 +1102,21 @@ fn load_halves(e: &mut Emitter<'_>, takers: [u32; 2], at: Address) {
 }
 
 fn load(e: &mut Emitter<'_>, op: Op, position: u32) {
-    if let Some(takers) = halves(e, position) {
+    if let Some(takers) = takers(e, position) {
         let at = address(e, op, position, &mut EMPTY);
-        return load_halves(e, takers, at);
+        if op.width == VECTOR_BYTES {
+            return load_halves(e, takers, at);
+        }
+        let home = home(e, takers[0]);
+        return if op.class == FLOAT {
+            let to = target(e, home);
+            code::touch(e.out, loading(op.width, false), to, at);
+            finish(e, home, to);
+        } else {
+            let to = vector_target(home);
+            code::touch(e.out, if op.width == 8 { m::LDR_D } else { m::LDR_S }, to, at);
+            finish_vector(e, home, to);
+        };
     }
     let (home, at) = (home(e, position), address(e, op, position, &mut EMPTY));
     if op.class == FLOAT {
@@ -1079,17 +1137,18 @@ fn load(e: &mut Emitter<'_>, op: Op, position: u32) {
 fn store(e: &mut Emitter<'_>, op: Op, position: u32) {
     let mut hands = EMPTY;
     let at = address(e, op, position, &mut hands);
-    if let Some(earlier) = part(e, position)
-        && op.c == earlier
-        && let Some((first, second)) = words_of(e, earlier)
-    {
-        let (first, second) = (place(e, first), place(e, second));
-        let first = bring_or_zero(e, first, &mut hands);
-        let second = bring_or_zero(e, second, &mut hands);
-        return code::store_words(e.out, first, second, at);
+    let mut from = op.c;
+    if part(e, position) == Some(op.c) {
+        if let Some((first, second)) = words_of(e, op.c) {
+            let (first, second) = (place(e, first), place(e, second));
+            let first = bring_or_zero(e, first, &mut hands);
+            let second = bring_or_zero(e, second, &mut hands);
+            return code::store_words(e.out, first, second, at);
+        }
+        from = e.b.op(op.c).a;
     }
-    let value = place(e, op.c);
-    if e.b.op(op.c).class == FLOAT || matches!(value, Place::Register(own) if own >= XMM0) {
+    let value = place(e, from);
+    if e.b.op(from).class == FLOAT || matches!(value, Place::Register(own) if own >= XMM0) {
         let from = bring_vector(e, value, op.width == VECTOR_BYTES, &mut EMPTY);
         let it = match op.width {
             VECTOR_BYTES => m::STR_Q,
