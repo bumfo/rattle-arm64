@@ -7,7 +7,8 @@
 #
 # The files in assembler take the place of those with the same path in compiler/backend/x86/assembler. All other
 # files are the ones that x86-64's proof uses. They know few instructions, so this proves nothing about the code that
-# the compiler writes for a Mac.
+# the compiler writes for a Mac. The page size is still x86-64's: with `lp64 16384` in
+# compiler/backend/refinement/behavior/src/TheTarget.antt, this check passes too.
 
 set -euo pipefail
 shopt -s inherit_errexit
