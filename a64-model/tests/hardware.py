@@ -8,7 +8,8 @@
   hardware.py compare FOLDER CASES RESULTS [wrong]
 
 `compare` has AnTT compute each case with Alone.antt. It compares all registers but x18, and 64 bytes of memory around
-what the instruction accesses. With `wrong`, one thing in each result is changed first, and each change must be found."""
+what the instruction accesses. No processor shows in what order and by which kinds of requests an instruction asks memory
+for that, so the model's requests are compared with `requests` below, which reads them from the word by itself. With `wrong`, one thing in each result is changed first, and each change must be found."""
 
 import collections
 import concurrent.futures
@@ -226,6 +227,51 @@ def kind(case, result):
     return (2 if result.signal == 4 else 3), 0
 
 
+def requests(word):
+    """What an instruction asks of memory, by the diagrams and the text of Arm's manual: the kind, by its number in
+    Alone.antt, and the bytes of each access, with the lowest address first."""
+    def has(bits, value):
+        return word & bits == value
+
+    LOAD, ACQUIRE, ACQUIRE_PC, STORE, RELEASE, UPDATE = range(6)
+    size, opc, is_vector = word >> 30, word >> 22 & 3, word >> 26 & 1
+    barriers = {0xD5033BBF: 6, 0xD50339BF: 7, 0xD5033ABF: 8, 0xD5033FDF: 9}
+    if word in barriers:
+        return [(barriers[word], 0)]
+    if has(0x3FFFFC00, 0x08DFFC00):  # LDAR
+        return [(ACQUIRE, 1 << size)]
+    if has(0x3FFFFC00, 0x38BFC000):  # LDAPR
+        return [(ACQUIRE_PC, 1 << size)]
+    if has(0x3FFFFC00, 0x089FFC00):  # STLR
+        return [(RELEASE, 1 << size)]
+    if has(0x3FE0FC00, 0x08E0FC00) or has(0x3FE08C00, 0x38E00000) or has(0x3FE0FC00, 0x38E08000):  # CASAL, LDADDAL, SWPAL
+        return [(UPDATE, 1 << size)]
+    if has(0xFFFFF000, 0x4D40C000):  # LD1R
+        return [(LOAD, 1 << (word >> 10 & 3))]
+    if has(0xBFBF0000, 0x0D000000):  # LD1 and ST1 of one lane, with the opcode in bits 13 to 15
+        bytes_ = {0: 1, 2: 2, 4: 8 if word >> 10 & 1 else 4}[word >> 13 & 7]
+        return [(LOAD if word >> 22 & 1 else STORE, bytes_)]
+    if has(0x3B000000, 0x18000000):  # LDR (literal)
+        kind, bytes_, count = LOAD, 4 << size if is_vector else (4, 8, 4)[size], 1
+    elif has(0x3A000000, 0x28000000):  # LDP, LDPSW and STP
+        kind, bytes_, count = LOAD if word >> 22 & 1 else STORE, 4 << size if is_vector else (4, 4, 8)[size], 2
+    elif has(0x3A000000, 0x38000000):  # LDR, STR and the like
+        if not is_vector and (size, opc) == (3, 2):  # PRFM
+            return []
+        is_load = opc & 1 if is_vector else opc > 0
+        kind, bytes_, count = LOAD if is_load else STORE, 16 if is_vector and opc > 1 else 1 << size, 1
+    else:
+        return []
+    return [(kind, 8)] * 2 * count if bytes_ == 16 else [(kind, bytes_)] * count
+
+
+def asks_right(word, asked):
+    """Whether these are the model's requests, of which `asked` has the last first, one behind the other in memory."""
+    asked = [(kind, address, bytes_) for _, kind, (_, address, bytes_) in reversed(asked)]
+    return [(kind, bytes_) for kind, _, bytes_ in asked] == requests(word) and all(
+        p[1] + p[2] == q[1] for p, q in zip(asked, asked[1:]))
+
+
 def antt_list(items):
     return "[ %s ]" % ", ".join(items) if items else "[]"
 
@@ -246,7 +292,7 @@ def judge_part(job):
             text.append(f"abbrev shared{i} : (sp pc nzcv fpcr fpsr : ℕ) → State\n"
                         f"shared{i} = state\n  {antt_list(list(map(str, c.x)))}\n  {antt_list(list(map(str, c.v)))}\n")
             names.append(f"group{i}")
-            text.append(f"unfoldable group{i} : List ℕ\ngroup{i} = [")
+            text.append(f"unfoldable group{i} : List (ℕ × List Asked)\ngroup{i} = [")
         k, code = kind(c, e)
         start = f"(with_registers {changes(first.x, c.x)} {changes(first.v, c.v, False)} " \
                 f"(shared{i - i % GROUP} {c.sp} {c.pc} {c.nzcv} {c.fpcr} {c.fpsr}))"
@@ -255,10 +301,12 @@ def judge_part(job):
         text.append(f"  try {c.word} {start} {memory}\n    (expect {k} {code} {changes(c.x, e.x)} "
                     f"{changes(c.v, e.v, False)} {e.sp} {e.pc} {e.nzcv} {e.fpcr} {e.fpsr} {after})"
                     + (" ]\n" if is_last else ","))
-    text.append("unfoldable all : List (List ℕ)\nall = " + antt_list(names) + "\n")
-    out = [x for group in terms.normal_form(folder, "Cases", "\n".join(text), "all") for x in group]
+    text.append("unfoldable every : List (List (ℕ × List Asked))\nevery = " + antt_list(names) + "\n")
+    out = [x for group in terms.normal_form(folder, "Cases", "\n".join(text), "every") for x in group]
     assert len(out) == len(pairs)
-    return out
+    # Where the model says nothing, or the instruction ends in an exception, there are no requests.
+    return [bits if bits in SILENCE or kind(c, e)[0] or asks_right(c.word, asked) else bits | 1 << 70
+            for (c, e), (_, bits, asked) in zip(pairs, out)]
 
 
 def judge(folder, pairs, part=1000, jobs=5):
@@ -300,7 +348,7 @@ def spoil(r, c, e):
 
 def differences_of(bits):
     names = [f"x{i}" for i in range(31)] + ["sp"] + [f"v{i}" for i in range(32)] + [
-        "pc", "flags", "fpcr", "fpsr", "memory", "how it ends"] + [""] * 13 + [
+        "pc", "flags", "fpcr", "fpsr", "memory", "how it ends", "requests"] + [""] * 12 + [
         "an access outside the window", "the word, which isn't decoded"]
     return [n for i, n in enumerate(names) if bits >> i & 1]
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Puts mistakes into a copy of the model, one at a time, and checks that the comparison with a processor finds each.
+"""Puts mistakes into a copy of the model, one at a time, and checks that `hardware.py compare` finds each.
 Usage: mutants.py FOLDER CASES RESULTS, with files of hardware.py."""
 
 import json
@@ -65,6 +65,20 @@ MISTAKES = [
     (M, "repeat (8 * bytes) 128", "repeat (8 * bytes) 64"),
     (M, "replace (8 * bytes * index) (8 * bytes) (truncate (8 * bytes) answer) (get_vector s t)",
      "replace (8 * bytes * index) (8 * bytes) (truncate (8 * bytes) answer) 0"),
+    # Found by the requests only.
+    (I, "ask (barrier kind) λ _. ret (next s)", "ret (next s)"),
+    (M, "order_kind ldar = acquires", "order_kind ldar = plain"),
+    (M, "order_kind ldapr = acquires_pc", "order_kind ldapr = acquires"),
+    (M, "store releases address", "store plain address"),
+    (M, "ask (update address bytes λ old. some (f old operand)) λ answer. ret (set",
+     "ask (load acquires address bytes) λ answer. "
+     "ask (store releases address bytes (f (truncate (8 * bytes) answer) operand)) λ _. ret (set"),
+    (M, "move_one (loads size bytes) t address old s = ask (load plain",
+     "move_one (loads size bytes) t address old s = ask (load acquires"),
+    (M, "(ask (load plain address 8) λ low. ask (load plain (truncate 64 (address + 8)) 8) λ high.",
+     "(ask (load plain (truncate 64 (address + 8)) 8) λ high. ask (load plain address 8) λ low."),
+    (M, "prefetch hint base units) s = ret (next s)",
+     "prefetch hint base units) s = with_base base s λ b. ask (load plain b 1) λ _. ret (next s)"),
     (S, "set size (reg n) value s = record s { x = change s.x n (truncate (bits_of size) value)",
      "set size (reg n) value s = record s { x = change s.x n (truncate 64 value)"),
     (S, "get_sp s size sp = truncate (bits_of size) s.sp", "get_sp s size sp = 0"),
