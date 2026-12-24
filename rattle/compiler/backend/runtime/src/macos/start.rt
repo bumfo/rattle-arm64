@@ -4,9 +4,9 @@
 //! What dyld calls once it has bound the program and set up libSystem.
 
 use super::library::{self, Function};
-use super::{RESERVE, pages, threads};
+use super::{pages, threads};
 use crate::{Fills, at, inputs, thread};
-use assembler::AluOp::{Add, Cmp, Sub};
+use assembler::AluOp::{Add, Cmp};
 use assembler::Instruction::{Alu, Lea, Mov, MovAbs, ZeroExtend};
 use assembler::Register::{
     R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
@@ -20,16 +20,15 @@ const SC_PAGESIZE: i32 = 29;
 
 const SIGPIPE: i32 = 13;
 
-/// How much of the main thread's stack may lie above `rsp` here: the strings that the program got, of which
-/// macOS takes at most 1 MiB, and dyld's own frames.
-const ABOVE_BYTES: u64 = 16 << 20;
+/// The size of the main thread's stack. It takes memory only where it is used.
+const STACK_BYTES: u64 = 4 << 30;
 
-/// How far the limit of the main thread's stack is below its first `rsp`.
-const STACK_BYTES: u64 = aarch64::MAIN_STACK_BYTES - ABOVE_BYTES - RESERVE as u64;
+/// Where the main thread's stack ends in its region.
+const STACK_END: u64 = STACK_BYTES + threads::BELOW_LIMIT as u64;
 
 /// `Start`, which dyld calls with the arguments of C's `main`: their number in x0, which is `rax`, and in `rcx`
 /// and `rdx` the lists of the arguments and of the variables. It doesn't return. If macOS isn't as this program
-/// needs it, or has no memory for the strings, the process ends as if its stack had overflowed.
+/// needs it, or refuses the memory for the main thread, the process ends as if its stack had overflowed.
 pub fn start(main: Symbol, stack: u64, tables: u64, fills: &Fills) -> Code
     requires { ⊥ }
 {
@@ -45,16 +44,14 @@ pub fn start(main: Symbol, stack: u64, tables: u64, fills: &Fills) -> Code
     asm.jump(JumpIf(Condition::NotEqual), to_failed);
 
     thread::fill_in_pointers(&mut asm);
-    copy_strings(&mut asm, to_failed);
+    enter_region(&mut asm, to_failed);
+    copy_strings(&mut asm);
     inputs::record_bounds(&mut asm);
     asm.emit(MovAbs(R12, stack));
     thread::record_settings(&mut asm, tables);
     ignore_broken_pipes(&mut asm);
     threads::prepare(&mut asm, to_failed);
 
-    asm.emit(MovAbs(Rax, STACK_BYTES));
-    asm.emit(Mov(R15, Reg(Rsp)));
-    asm.emit(Alu(Sub, R15, Reg(Rax)));
     asm.emit(Mov(Rbp, Imm(0)));
     asm.emit(Mov(R14, Imm(0)));
     fills.make_tables(&mut asm);
@@ -69,10 +66,10 @@ pub fn start(main: Symbol, stack: u64, tables: u64, fills: &Fills) -> Code
     asm.finish_short()
 }
 
-/// Copies the strings into a new mapping, after a list of their addresses, and leaves the bounds for
-/// `record_bounds`, as `inputs::copy_strings` does for a program that libc starts. `r12` and `r13` have the
-/// lists. dyld takes out some variables, so the strings needn't lie one after another.
-fn copy_strings(asm: &mut Assembler, to_failed: Label)
+/// Maps a region for the main thread and goes over to it. It is as those of other threads, but has the program's
+/// strings above the stack in the place of thread locals. `r12` and `r13` have the lists of the strings. This
+/// leaves the size of the two lists in `r12`, and in `rbx` the address of the first, less 8.
+fn enter_region(asm: &mut Assembler, to_failed: Label)
     requires { ⊥ }
 {
     asm.emit(Lea(Rbx, at(R12, -8)));
@@ -83,14 +80,31 @@ fn copy_strings(asm: &mut Assembler, to_failed: Label)
     asm.emit(Lea(Rdi, at(R13, -8)));
     inputs::pass_list(asm, false);
     asm.emit(Mov(R12, Reg(R11)));
-    asm.emit(Alu(Add, Rsi, Reg(R12)));
 
+    asm.emit(Alu(Add, Rsi, Reg(R12)));
+    asm.emit(MovAbs(Rax, STACK_END));
+    asm.emit(Alu(Add, Rsi, Reg(Rax)));
     pages::call_mmap(asm);
     asm.emit(Alu(Cmp, Rax, Imm(pages::MAP_FAILED)));
     asm.jump(JumpIf(Condition::Equal), to_failed);
+    asm.emit(Mov(R15, Reg(Rax)));
+    threads::protect_first_page(asm, to_failed);
 
-    asm.emit(Mov(R9, Reg(Rax)));
-    asm.emit(Mov(R11, Reg(Rax)));
+    asm.emit(MovAbs(Rax, STACK_END));
+    asm.emit(Alu(Add, Rax, Reg(R15)));
+    asm.emit(Mov(Rsp, Reg(Rax)));
+    asm.emit(Alu(Add, R15, Imm(threads::BELOW_LIMIT)));
+}
+
+/// Copies the strings to where the stack ends, after a list of their addresses, and leaves the bounds for
+/// `record_bounds`, as `inputs::copy_strings` does for a program that libc starts. dyld takes out some variables,
+/// so the strings needn't lie one after another.
+fn copy_strings(asm: &mut Assembler)
+    requires { ⊥ }
+{
+    asm.emit(Mov(R9, Reg(Rsp)));
+    asm.emit(Mov(R11, Reg(R9)));
+    asm.emit(Mov(Rax, Reg(R9)));
     asm.emit(Alu(Add, Rax, Reg(R12)));
     asm.emit(Mov(Rdx, Reg(Rax)));
     asm.emit(Mov(Rsi, Reg(Rax)));
