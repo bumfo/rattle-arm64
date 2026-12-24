@@ -9,6 +9,7 @@
 #   --compiler FILE  what compiles the crates, by default build/rattle
 #   --level LEVEL    baseline (the default), dev or o3
 #   --work DIR       keeps the files of each crate, by default build/rebuild-LEVEL
+#   --overlay DIR    lays this folder over the sources after overlay/, for a change that stays out of the tree
 #   --jobs N         how many steps run at the same time, by default 8
 #   --program CRATE  by default compiler/cli/rattle
 #   --image FILE     the Rust part, by default what bootstrap-darwin.sh built. It fits as long as the crate
@@ -24,7 +25,7 @@ import filecmp, hashlib, os, re, shutil, subprocess, sys, threading, time
 here = os.path.dirname(os.path.realpath(__file__))
 tree = os.path.realpath(os.path.join(here, '..', '..'))
 given = os.getcwd()
-options = {'compiler': None, 'level': 'baseline', 'work': None, 'jobs': '8', 'program': 'compiler/cli/rattle',
+options = {'compiler': None, 'level': 'baseline', 'work': None, 'overlay': None, 'jobs': '8', 'program': 'compiler/cli/rattle',
            'image': 'build/cargo/aarch64-apple-darwin/release/examples/libimage.a'}
 flags, words, named = {'sources': False, 'notes': False}, sys.argv[1:], []
 while words:
@@ -36,12 +37,13 @@ while words:
     else:
         named.append(word)
 if len(named) != 1 or named[0].startswith('-') or options['level'] not in ('baseline', 'dev', 'o3'):
-    sys.exit('usage: rebuild.py [--compiler FILE] [--level baseline|dev|o3] [--work DIR] [--jobs N] [--program CRATE] [--image FILE] [--sources] [--notes] OUTPUT')
+    sys.exit('usage: rebuild.py [--compiler FILE] [--level baseline|dev|o3] [--work DIR] [--overlay DIR] [--jobs N] [--program CRATE] [--image FILE] [--sources] [--notes] OUTPUT')
 output = os.path.join(given, named[0])
 if options['compiler']:
     options['compiler'] = os.path.join(given, options['compiler'])
-if options['work']:
-    options['work'] = os.path.join(given, options['work'])
+for option in ('work', 'overlay'):
+    if options[option]:
+        options[option] = os.path.join(given, options[option])
 os.chdir(tree)
 level, program = options['level'], options['program']
 compiler = os.path.realpath(options['compiler'] or 'build/rattle')
@@ -50,7 +52,7 @@ os.makedirs(work, exist_ok=True)
 
 LIBRARY = 'core,os,access,heap,global,alloc,std'
 TARGET = ['--target', 'aarch64-darwin']
-OVERLAY = 'bootstrap/darwin/overlay'
+OVERLAYS = ['bootstrap/darwin/overlay'] + ([options['overlay']] if options['overlay'] else [])
 
 if flags['sources']:
     subprocess.run(['bash', '-c', 'set -euo pipefail; source bootstrap/steps.sh; generate_sources'], check=True)
@@ -58,7 +60,7 @@ if flags['sources']:
 # The copy of a crate with its overlay, as generate_sources_for_mac in host.sh makes it. Only what differs is written.
 def lay(crate):
     wanted = {}
-    for top in (crate + '/src', '%s/%s/src' % (OVERLAY, crate)):
+    for top in [crate + '/src'] + ['%s/%s/src' % (overlay, crate) for overlay in OVERLAYS]:
         for folder, _, files in os.walk(top, followlinks=True):
             for file in files:
                 path = os.path.join(folder, file)
@@ -74,7 +76,7 @@ def lay(crate):
             os.makedirs(os.path.dirname(own), exist_ok=True)
             shutil.copyfile(path, own)
 
-overlaid = {os.path.relpath(folder, OVERLAY) for folder, folders, _ in os.walk(OVERLAY) if 'src' in folders}
+overlaid = {os.path.relpath(folder, overlay) for overlay in OVERLAYS for folder, folders, _ in os.walk(overlay) if 'src' in folders}
 for crate in overlaid:
     lay(crate)
 
