@@ -7,7 +7,9 @@
 #   Stage 0 is antt, which Cargo builds for aarch64-apple-darwin.
 #   Stage 1 is a slow compiler with no prover, which antt builds with the reference and the A64 backend.
 #   Stage 2 is the whole compiler in native A64 code, which stage 1 builds with the baseline code generator.
-#   Stages 3 and 4 are the same, each built by the one before. The two have to be equal, byte for byte.
+#   Stage 3 is a dev build of the same, which stage 2 builds. It is fast enough to run O3.
+#   Stage 4 is the same at O3, which stage 3 builds. A checked-in profile guides it, as in bootstrap.sh.
+#   Stage 5 is that again, which stage 4 builds. The two have to be equal, byte for byte.
 #
 # No stage has a theorem: there is no model of AArch64 or of macOS.
 #
@@ -33,9 +35,9 @@ given=${1:+$(realpath "$1")}
 cd "$(dirname "$0")"
 source bootstrap/steps.sh
 
-rm -rf build/stage{1..4}
+rm -rf build/stage{1..5}
 [ "$given" ] || rm -f build/rattle
-mkdir -p build/stage{1..4}
+mkdir -p build/stage{1..5}
 
 # antt trusts its cache, and two builds that share one overwrite each other's modules.
 export ANTT_CACHE_DIR=$PWD/build/stage1/antt-cache
@@ -73,15 +75,20 @@ compile_with_prover build/stage1/bootstrap build/stage2
 build_image
 link_native build/stage1/bootstrap build/stage2 rattle $image
 
-for stage in 3 4; do
+echo "Stage 3"
+optimize build/stage2/rattle build/stage3
+link_native build/stage2/rattle build/stage3 rattle $image
+
+for stage in 4 5; do
   echo "Stage $stage"
-  compile build/stage$((stage - 1))/rattle build/stage$stage compiler/cli/rattle
+  optimize build/stage$((stage - 1))/rattle build/stage$stage -O3 --profile compiler/cli/rattle/profile.txt
   link_native build/stage$((stage - 1))/rattle build/stage$stage rattle $image
 done
 
-diff --recursive --brief build/stage3 build/stage4
-install build/stage4/rattle build/rattle
-# bootstrap/darwin/build-target.py takes these from there, for programs at dev and O3.
-write_library build/rattle build/stage4
-echo "Stages 3 and 4 are equal. The compiler is build/rattle, and no theorem covers it."
+diff --recursive --brief build/stage4 build/stage5
+install build/stage5/rattle build/rattle
+
+echo "The library"
+write_library build/rattle build/stage2
+echo "Stages 4 and 5 are equal. The compiler is build/rattle, and no theorem covers it."
 shasum -a 256 build/rattle

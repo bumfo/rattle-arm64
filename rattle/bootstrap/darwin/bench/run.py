@@ -7,7 +7,7 @@
 #
 #   --level LEVEL     baseline (the default), dev or o3, for build-target.py
 #   --rattle PATH     the compiler: by default RATTLE from the environment, or the tree's build/rattle
-#   --library DIR     the library's files, by default the tree's build/stage4
+#   --library DIR     the library's files, by default the tree's build/stage2
 #   --side NAME=LEVEL[,RATTLE[,LIBRARY]]   a Rattle build to compare, in place of the three options above. It can be
 #                     given many times, as for an old and a new compiler. The ratios are always over LLVM's
 #   --only NAMES      benchmarks or groups, with commas between them. A name also takes in those that start with it
@@ -508,7 +508,7 @@ def main():
     os.makedirs(options.work, exist_ok=True)
 
     rattle = options.rattle or os.environ.get('RATTLE') or os.path.join(options.tree, 'build/rattle')
-    library = options.library or os.path.join(options.tree, 'build/stage4')
+    library = options.library or os.path.join(options.tree, 'build/stage2')
     sides = []
     for text in options.side or ['%s=%s' % (options.level, options.level)]:
         name, _, rest = text.partition('=')

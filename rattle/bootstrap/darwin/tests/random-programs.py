@@ -7,7 +7,7 @@
 # lists, or one of the other scripts in random/: pointers, loops, generic, tails, structs.
 #
 #   --level LEVEL   o3 (the default) or dev
-#   --library DIR   the library's files, by default build/stage4
+#   --library DIR   the library's files, by default build/stage2
 #   --jobs N        how many programs at a time, by default 4. Each needs about two processors
 #   --keep DIR      where to put the programs that differ, by default a new folder
 #
@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 here = os.path.dirname(os.path.realpath(__file__))
 tree = os.path.realpath(os.path.join(here, '..', '..', '..'))
 rattle = os.path.realpath(os.environ.get('RATTLE') or os.path.join(tree, 'build/rattle'))
-options, words = {'level': 'o3', 'library': os.path.join(tree, 'build/stage4'), 'jobs': '4', 'keep': None}, sys.argv[1:]
+options, words = {'level': 'o3', 'library': os.path.join(tree, 'build/stage2'), 'jobs': '4', 'keep': None}, sys.argv[1:]
 while len(words) > 1 and words[0].startswith('--') and words[0][2:] in options:
     options[words[0][2:]] = words[1]
     words = words[2:]
