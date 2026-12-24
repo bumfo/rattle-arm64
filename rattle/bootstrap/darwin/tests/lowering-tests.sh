@@ -10,12 +10,15 @@
 #    has the crate translate them. lowering/host.c runs the A64 code from many states, and compares registers, memory and
 #    what later instructions read of the flags with what the x86-64 code left. lowering/expected.bin has a hash of that for
 #    each piece. It also checks that no other register changes, but for the crate's scratch registers.
-# 3. Every word has to be an instruction, and none may name x18, which belongs to macOS.
+#    The shapes that the crate refuses have to be those of lowering/refused.txt.
+# 3. lowering/functions.rt calls the crate's functions with the operands that `lower` never or seldom gives them, and
+#    lowering/functions.c compares the code with a model of each function in C. It needs no recorded results.
+# 4. Every word has to be an instruction, and none may name x18, which belongs to macOS.
 #
-# `record` makes lowering/expected.bin again, after a change of cases.rt that gives other x86-64 code. It needs the running VM
-# of ../harness, where QEMU gives the results and Apple's translator is asked too. The two differ in `vpsllvq` and `vpsrlvq`
-# with counts from 256 on, where Apple's is wrong by Intel's manual. `host rules` compares the results with the manual where
-# processors and emulators are most likely to differ.
+# `record` makes lowering/expected.bin and lowering/refused.txt again, after a change of cases.rt that gives other x86-64 code.
+# It needs the running VM of ../harness, where QEMU gives the results and Apple's translator is asked too. The two differ in
+# `vpsllvq` and `vpsrlvq` with counts from 256 on, where Apple's is wrong by Intel's manual. `host rules` compares the results
+# with the manual where processors and emulators are most likely to differ.
 #
 # RATTLE is the compiler, build/rattle if it isn't set, and LIBRARY the folder with the compiled crates that belong to it,
 # build/stage4. WORK is a folder for what this makes, and a new one if it isn't set.
@@ -72,6 +75,12 @@ python3 "$here/lowering-encodings.py" check "$work/encodings" "$work/encodings/w
 program "$here/lowering/cases.rt" "$work/cases"
 "$work/cases" > "$work/cases.txt"
 clang -O1 -o "$work/host" "$here/lowering/host.c"
+program "$here/lowering/functions.rt" "$work/functions"
+"$work/functions" > "$work/functions.txt"
+clang -O1 -o "$work/functions-host" "$here/lowering/functions.c"
+
+# The shapes with a piece that is refused.
+awk '$1 != "M" && $3 == "-" { print $1 }' "$work/cases.txt" | LC_ALL=C sort -u > "$work/refused.txt"
 
 if [ "$mode" = record ]; then
   clang -target x86_64-linux-gnu -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -fno-asynchronous-unwind-tables \
@@ -86,10 +95,13 @@ if [ "$mode" = record ]; then
   EMULATOR=qemu-x86_64 "$here/../harness/run-x86.sh" "$work/x86" plan > "$work/qemu"
   "$here/../harness/run-x86.sh" "$work/x86" plan > "$work/rosetta"
   "$work/host" record "$work/cases.txt" "$work/qemu" "$work/rosetta" "$here/lowering/expected.bin"
+  cp "$work/refused.txt" "$here/lowering/refused.txt"
 fi
 
-awk '$1 != "M" && $3 !~ /[-.]/ { for (i = 1; i < length($3); i += 8) print ".inst 0x" substr($3, i, 8) }' "$work/cases.txt" |
-  sort -u > "$work/words.s"
+{
+  awk '$1 != "M" && $3 !~ /[-.]/ { for (i = 1; i < length($3); i += 8) print ".inst 0x" substr($3, i, 8) }' "$work/cases.txt"
+  awk '$1 != "R" { for (i = NF; $i != ":"; i--) print ".inst 0x" $i }' "$work/functions.txt"
+} | sort -u > "$work/words.s"
 clang -arch arm64 -march=armv8.5-a -c -o "$work/words.o" "$work/words.s"
 objdump -d --no-show-raw-insn --mattr=+v8.5a,+sha3 "$work/words.o" > "$work/words"
 if grep -E 'unknown|\b[wx]18\b' "$work/words"; then
@@ -98,5 +110,10 @@ if grep -E 'unknown|\b[wx]18\b' "$work/words"; then
 fi
 echo "$(wc -l < "$work/words.s" | tr -d ' ') different words, all of them instructions, and none with x18"
 
+if ! diff "$here/lowering/refused.txt" "$work/refused.txt"; then
+  echo "error: the crate refuses other shapes than those of lowering/refused.txt" >&2
+  exit 1
+fi
+"$work/functions-host" "$work/functions.txt"
 "$work/host" rules "$work/cases.txt" "$here/lowering/expected.bin"
 "$work/host" check "$work/cases.txt" "$here/lowering/expected.bin"
