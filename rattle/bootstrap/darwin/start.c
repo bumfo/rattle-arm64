@@ -157,6 +157,8 @@ struct thread {
     uint64_t top;
     uint64_t limit;
     uint64_t pointer;
+    // Null if the image has no thread locals.
+    void *locals;
 };
 
 typedef void trampoline_fn(uint64_t top, uint64_t limit, uint64_t pointer, void *entry, void *argument);
@@ -169,6 +171,18 @@ static void take_crash_stack(uint8_t *room, size_t size) {
     sigaltstack(&alternate, NULL);
 }
 
+static void unmap_stack(uint64_t top, uint64_t limit) {
+    uint64_t low = limit - reserve - (uint64_t)getpagesize();
+    munmap((void *)low, top - low);
+}
+
+static void unmap_locals(void *locals) {
+    if (locals) {
+        munmap(locals, about->end - about->locals);
+    }
+}
+
+// This runs on the stack that pthread_create made, so the thread's own can go once its code has returned.
 static void *run_thread(void *it) {
     struct thread thread = *(struct thread *)it;
     free(it);
@@ -177,6 +191,13 @@ static void *run_thread(void *it) {
         take_crash_stack(room, 64 * 1024);
     }
     ((trampoline_fn *)thread.trampoline)(thread.top, thread.limit, thread.pointer, thread.entry, thread.argument);
+    if (room) {
+        stack_t none = { .ss_flags = SS_DISABLE };
+        sigaltstack(&none, NULL);
+        free(room);
+    }
+    unmap_stack(thread.top, thread.limit);
+    unmap_locals(thread.locals);
     return NULL;
 }
 
@@ -188,11 +209,17 @@ static long spawn(void *entry, void *argument, uint64_t stack_bytes, void *tramp
         return 0;
     }
     uint64_t locals_bytes = about->end - about->locals;
-    uint8_t *locals = locals_bytes ? map_pages(locals_bytes) : image + about->locals;
-    if (locals == NULL || !new_stack(stack_bytes ? stack_bytes : 8 << 20, &thread->top, &thread->limit)) {
+    thread->locals = locals_bytes ? map_pages(locals_bytes) : NULL;
+    if (locals_bytes && thread->locals == NULL) {
         free(thread);
         return 0;
     }
+    if (!new_stack(stack_bytes ? stack_bytes : 8 << 20, &thread->top, &thread->limit)) {
+        unmap_locals(thread->locals);
+        free(thread);
+        return 0;
+    }
+    uint8_t *locals = thread->locals ? thread->locals : image + about->locals;
     thread->trampoline = trampoline;
     thread->entry = entry;
     thread->argument = argument;
@@ -204,6 +231,8 @@ static long spawn(void *entry, void *argument, uint64_t stack_bytes, void *tramp
     int refused = pthread_create(&id, &attributes, run_thread, thread);
     pthread_attr_destroy(&attributes);
     if (refused) {
+        unmap_stack(thread->top, thread->limit);
+        unmap_locals(thread->locals);
         free(thread);
         return 0;
     }

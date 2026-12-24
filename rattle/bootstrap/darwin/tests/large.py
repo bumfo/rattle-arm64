@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # large.py [CASE ..]: programs whose code, frames, statics or imports are so large that a short form of an A64
-# instruction doesn't reach. Each program prints what it computed, and this script computes the same. Run it on a
-# Mac with the GNU tools first on PATH, RATTLE set to the compiler, and LIBRARY to a folder with the library's
-# files, as programs.py leaves in SCRATCH/rattle.
+# instruction doesn't reach, and one with many threads. Each program prints what it computed, and this script
+# computes the same. Run it on a Mac with the GNU tools first on PATH, RATTLE set to the compiler, and LIBRARY to a
+# folder with the library's files, as programs.py leaves in SCRATCH/rattle.
 
 import os, random, subprocess, sys, tempfile, time
 
@@ -196,6 +196,25 @@ fn show%d() {
         lines.append('%d: [0, 0, 0, 0]' % align)
     return code + 'fn main() {\n    show32();\n    show1024();\n    show4096();\n}\n', lines, ''
 
+# Many threads, one after another. Each has to give its stack and its thread locals back when it ends.
+def threads():
+    c = '''#include <stdint.h>
+#include <sys/resource.h>
+uint64_t peak(void) { struct rusage it; getrusage(RUSAGE_SELF, &it); return it.ru_maxrss; }
+'''
+    return '''use std::cell::Cell;
+unsafe extern "C" { fn peak() -> u64; }
+thread_local! { static OWN: Cell<[u64; 5000]> = const { Cell::new([1; 5000]) }; }
+fn main() {
+    let mut sum = 0;
+    for i in 0..5000u64 {
+        sum += std::thread::spawn(move || OWN.with(|it| it.get()[i as usize]) + i).join().unwrap();
+    }
+    let bytes = unsafe { peak() };
+    println!("{sum} {}", if bytes < 100 << 20 { 0 } else { bytes });
+}
+''', ['%d 0' % (5000 + 5000 * 4999 // 2)], c
+
 # More than 128 MiB of code, which is as far as a branch reaches, so some calls go through a register.
 # This case takes 3 minutes.
 def calls():
@@ -214,7 +233,7 @@ def calls():
     for i in range(count): x = run(i, x)
     return code + 'fn main() {\n    let mut x = 3u64;\n%s    println!("{x}");\n}\n' % ''.join('    x = far%d(x);\n' % i for i in range(count)), [str(x)], ''
 
-cases = {it.__name__: it for it in [branches, arms, frames, arguments, statics, zeros, more_zeros, imports, alignments, calls]}
+cases = {it.__name__: it for it in [branches, arms, frames, arguments, statics, zeros, more_zeros, imports, alignments, threads, calls]}
 
 def build_and_run(name, folder):
     code, wanted, c = cases[name]()
