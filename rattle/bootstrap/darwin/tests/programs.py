@@ -37,7 +37,7 @@ if words[:1] == ['--level']:
 
 default = [
     'bootstrap/darwin/tests/m2.rt',
-    *([f'bootstrap/darwin/tests/{it}.rt' for it in ('m3s', 'races', 'casts')] if os.environ.get('RATTLE') else []),
+    *([f'bootstrap/darwin/tests/{it}.rt' for it in ('m3s', 'races', 'casts', 'ways', 'atomics')] if os.environ.get('RATTLE') else []),
     'tests/files:files',
     'tests/library/io:standard', 'tests/library/io:threads', 'tests/library/io:pipes',
     'tests/library/sync:sync', 'tests/library/locks:shared_guards',
