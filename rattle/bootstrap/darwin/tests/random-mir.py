@@ -9,7 +9,8 @@
 #   FIRST        the first seed. From 1000000000 on, the programs have functions as dev likes them
 #   COUNT        how many seeds, by default 100
 #   --find       for one seed that fails, finds the first function that is wrong if dev compiles it
-#   --program F  tests/random-mir, which rebuild.py --program bootstrap/darwin/tests/random-mir builds. Otherwise it is built
+#   --program F  the program of tests/random-mir, if it is built already:
+#                rebuild.py --program bootstrap/darwin/tests/random-mir:random F
 #   --compiler F what builds it, by default build/rattle
 #   --jobs N     by default 8
 #
@@ -36,7 +37,7 @@ program = options['program'] and os.path.abspath(options['program'])
 if not program:
     program = os.path.join(tree, 'build/random-mir')
     subprocess.run([os.path.join(tree, 'bootstrap/darwin/rebuild.py'), '--compiler', os.path.join(tree, options['compiler']), '--work', os.path.join(tree, 'build/rebuild-random-mir'),
-                    '--program', 'bootstrap/darwin/tests/random-mir', program], check=True)
+                    '--program', 'bootstrap/darwin/tests/random-mir:random', program], check=True)
 folder = tempfile.mkdtemp()
 
 def write(first, count, *part):

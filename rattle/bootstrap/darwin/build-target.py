@@ -132,8 +132,8 @@ with tempfile.TemporaryDirectory() as work:
         words += ['--no-debug-assertions', short] if rule.get('debug_assertions') is False else []
         words += ['--edition', '%s/%s' % (short, rule['crate_edition'])] if rule.get('crate_edition') else []
     words += ['%s=%s' % (crate, ','.join([os.path.join(work, crate + '.rti')] + below)) for crate, below in
-              zip(LIBRARY, [[], ['core'], ['core'], ['core', 'os', 'access'], ['core', 'os', 'access', 'heap'],
-                            ['core', 'access', 'heap', 'global'], ['core', 'os', 'access', 'heap', 'global', 'alloc']])]
+              zip(LIBRARY, [[], ['core'], ['core', 'os'], ['core', 'os', 'access'], ['core'], ['core', 'global'],
+                            ['core', 'os', 'access', 'heap', 'global', 'alloc']])]
     words += ['%s=%s' % (short, ','.join([root] + below)) for short, (_, root, below, _) in crates.items()]
     begun = time.time()
     if subprocess.run(words).returncode:
