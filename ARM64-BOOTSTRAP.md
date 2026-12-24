@@ -105,10 +105,10 @@ Both scripts need what `./bootstrap-darwin.sh` left, and the GNU tools first on 
 
 | To build | Run in `rattle/` |
 |---|---|
-| One crate that uses only the standard library | `bootstrap/darwin/build-program.sh [--level LEVEL] FILE OUTPUT` |
+| One crate that uses only the standard library | `bootstrap/darwin/build-program.sh [--level LEVEL] [--notes] FILE OUTPUT` |
 | A `rattle_binary` or `program_test` of this repository, with the crates that it uses | `bootstrap/darwin/build-target.py [--level LEVEL] //FOLDER:NAME OUTPUT` |
 
-`LEVEL` is `dev`, the default as for `rattle build`, `o3` or `baseline`. Both end with `link-image.sh`. A crate that calls C gets the C files' objects as further arguments of `build-program.sh`. At `o3` it is then compiled with `rattle object -O3 --whole-program`, since `rattle build -O3` takes no foreign code, on x86-64 too.
+`LEVEL` is `dev`, the default as for `rattle build`, `o3` or `baseline`. `build-program.sh --notes` also names each function that dev or O3 leaves to the baseline. Both end with `link-image.sh`. A crate that calls C gets the C files' objects as further arguments of `build-program.sh`. At `o3` it is then compiled with `rattle object -O3 --whole-program`, since `rattle build -O3` takes no foreign code, on x86-64 too.
 
 ### D2. System calls: libSystem, and a translation layer for stage 1
 
@@ -352,11 +352,13 @@ None of these checks a proof, and a pass isn't one. Run them in `rattle/` after 
 | `RATTLE=build/rattle T/programs.py --level LEVEL [PACKAGE..]` | The status and output of upstream's test programs with what their `program_test` expects. It prints how many functions the generator compiled and declined, and which programs it passes over and why. `RATTLE` has to be set here. With no names it takes a short list, so name each package whose `BUILD.bazel` has a `program_test` to run them all |
 | `T/checked.py` | How a program ends that calls functions of the compiler with arguments that don't fit. It also checks that each module for AArch64 or macOS alone is in the Rust dialect |
 | `T/lowering-tests.sh` | The code of `a64_lower` with clang's words, with recorded results of x86-64's instructions, and with a model in C. Also that a number that doesn't fit in its field makes the encoder panic |
-| `T/aarch64-encodings.py` | The assembler of the baseline with clang's words. Its first lines say how to run it |
+| `T/aarch64-encodings.py` | The assembler of the baseline with clang's words |
 | `T/foreign-calls.py --level LEVEL SEED COUNT` | Arguments and results of C functions with random signatures, as clang passes them |
 | `T/large.py --level LEVEL` | Programs with code, frames, statics or imports beyond the reach of A64's short forms |
 | `T/random-mir.py WAY FIRST COUNT` | Upstream's random programs with the interpreter's answers, at the baseline and at dev |
 | `T/random-sources.py --level LEVEL KIND FIRST COUNT`, `T/random-programs.py --level LEVEL KIND FROM TO` | Random programs at dev or O3 with the same at the baseline. They can't find a mistake that both levels make |
+
+Those with programs at dev or O3 print how many functions the generator compiled and declined, and fail if it compiled none: a declined function goes to the baseline, so a program passes without it.
 
 After a change to a generator, run all of these at the levels that it reaches. A change to a crate in `compiler/` also needs [the proofs](#follow-up-the-x86-64-proofs).
 
