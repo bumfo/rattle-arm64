@@ -1,0 +1,245 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Follows a function's contract through a call that was really made, and says whether the contract
+-- allows what the call left. `calls.c` makes the records, and `check.py` this file's inputs. Where the
+-- contract leaves something open, all candidates are tried that the record suggests.
+
+from A64.Machine.State use State
+from MacOS.Bytes use number_of, repeat, are_bytes
+from MacOS.Contracts.Allowed use allows
+from MacOS.Contracts.Contract use contract
+from MacOS.Contracts.Table use row_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment
+use MacOS.Machine.Interface.{Arg}
+from MacOS.Machine.Interface use
+    Arg, Reply, Request, input, inputs, null, output, outputs, string, update, value
+use MacOS.Machine.Service.{Service}
+from MacOS.Machine.Service use
+    Errno, Service, answer, anything, as_before, ask, change, choose, fill, forbid, give, holds,
+    lend, look, map, notify, read, read_string, request, sleep, spawn, undefined, unmap, wait, wake
+from MacOS.Numbers use address_end, page_bytes, pagezero_end, path_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## A record
+
+-- Bytes that the call may use, with 16 after them that it may not.
+pub record Area : Type 0 where
+  pub start : ℕ
+  pub bytes : List ℕ
+
+pub record Seen : Type 0 where
+  pub function : Function
+  pub registers : List ℕ
+  pub stack : List ℕ
+  pub before : List Area
+  pub after : List Area
+  -- What the call was meant to ask, if the outside answers it, and what the outside gave.
+  pub asked : Option Request
+  pub reply : Reply
+  -- x0 and `errno` afterwards. `errno` was 0 before.
+  pub result : ℕ
+  pub error : ℕ
+  pub exited : Option ℕ
+  -- For what the model answers: numbers that may be a choice, `errno`'s address, the attribute that was
+  -- made before, and whether a thread slept at the address.
+  pub candidates : List ℕ
+  pub errno_at : ℕ
+  pub attribute : Option (ℕ × (List ℕ × Bool))
+  pub has_sleeper : Bool
+
+-- ## Equality
+
+abbrev pub same_numbers : List ℕ → List ℕ → Bool
+same_numbers [] [] = true
+same_numbers (a ∷ left) (b ∷ right) = eqb a b && same_numbers left right
+same_numbers _ _ = false
+
+abbrev same_lists : List (List ℕ) → List (List ℕ) → Bool
+same_lists [] [] = true
+same_lists (a ∷ left) (b ∷ right) = same_numbers a b && same_lists left right
+same_lists _ _ = false
+
+abbrev same_arg : Arg → Arg → Bool
+same_arg (value a) (value b) = eqb a b
+same_arg null null = true
+same_arg (string a) (string b) = same_numbers a b
+same_arg (Arg.input a) (Arg.input b) = same_numbers a b
+same_arg (Arg.output a) (Arg.output b) = eqb a b
+same_arg (Arg.update a) (Arg.update b) = same_numbers a b
+same_arg (Arg.inputs a) (Arg.inputs b) = same_lists a b
+same_arg (Arg.outputs a) (Arg.outputs b) = same_numbers a b
+same_arg _ _ = false
+
+abbrev same_args : List Arg → List Arg → Bool
+same_args [] [] = true
+same_args (a ∷ left) (b ∷ right) = same_arg a b && same_args left right
+same_args _ _ = false
+
+abbrev same_areas : List Area → List Area → Bool
+same_areas [] [] = true
+same_areas (a ∷ left) (b ∷ right) =
+    eqb a.start b.start && same_numbers a.bytes b.bytes && same_areas left right
+same_areas _ _ = false
+
+-- ## Memory
+
+-- The area has 16 bytes more than the call may use.
+abbrev has : Area → (address size : ℕ) → Bool
+has it address size = leb it.start address && leb (address + size + 16) (it.start + length it.bytes)
+
+abbrev bytes_in : List Area → (address size : ℕ) → Option (List ℕ)
+bytes_in _ _ zero = some []
+bytes_in [] _ _ = none
+bytes_in (it ∷ rest) address size =
+    cond (has it address size) (some (take size (drop (address - it.start) it.bytes)))
+      (bytes_in rest address size)
+
+abbrev until_zero : (most : ℕ) → List ℕ → List ℕ
+until_zero zero _ = []
+until_zero _ [] = []
+until_zero (suc most) (first ∷ rest) = cond (eqb first 0) [] (first ∷ until_zero most rest)
+
+abbrev string_in : List Area → (address : ℕ) → Option (List ℕ)
+string_in [] _ = none
+string_in (it ∷ rest) address =
+    cond (has it address 1) (some (until_zero path_bytes (drop (address - it.start) it.bytes)))
+      (string_in rest address)
+
+abbrev put : (at : ℕ) (bytes old : List ℕ) → List ℕ
+put at bytes old = take at old ++ bytes ++ drop (at + length bytes) old
+
+abbrev filled : List Area → (address : ℕ) (bytes : List ℕ) → List Area
+filled [] _ _ = []
+filled (it ∷ rest) address bytes =
+    cond (has it address (length bytes))
+      (record it { bytes = put (address - it.start) bytes it.bytes } ∷ rest)
+      (it ∷ filled rest address bytes)
+
+-- ## The call
+
+abbrev nth : List ℕ → (at : ℕ) → ℕ
+nth [] _ = 0
+nth (first ∷ _) zero = first
+nth (_ ∷ rest) (suc at) = nth rest at
+
+-- The argument on the stack is at this address.
+abbrev stack_at : ℕ
+stack_at = 16
+
+mod _ (seen : Seen) where
+  abbrev registers : State
+  registers = record {
+    x = nth seen.registers;
+    sp = stack_at;
+    pc = 0;
+    flags = record { n = false; z = false; c = false; v = false };
+    v = λ _. 0;
+    fpcr = 0;
+    fpsr = 0;
+  }
+
+  abbrev environment : Environment
+  environment = record {
+    pages = λ _. none;
+    code = λ _. 0;
+    entries = λ _. none;
+    first_registers = λ _. registers;
+    stack_from = λ _. 0;
+    errno_at = λ _. seen.errno_at;
+    is_input = λ _. false;
+    sleepers = [];
+    attributes = λ address. elim seen.attribute [
+      | some (at, it) ↦ cond (eqb at address) (some it) none
+      | none ↦ none
+    ];
+    is_open = λ _. false;
+    is_deadly = λ _. true;
+  }
+
+  abbrev fits_errno : Errno → Bool
+  fits_errno (holds error) = eqb seen.error error
+  fits_errno anything = true
+  fits_errno as_before = eqb seen.error 0
+
+  abbrev try_all : List ℕ → (ℕ → Bool) → (ℕ → Bool) → Bool
+  try_all [] _ _ = false
+  try_all (first ∷ rest) test next = test first && next first || try_all rest test next
+
+  abbrev is_as_meant : Request → Bool
+  is_as_meant it = elim seen.asked [
+    | some meant ↦ same_args it.arguments meant.arguments && eqb it.mark meant.mark
+    | none ↦ false
+  ]
+
+  abbrev is_allowed : Request → Bool
+  is_allowed it = elim (row_of it.function) [
+    | some row ↦ allows row it.arguments seen.reply
+    | none ↦ false
+  ]
+
+  -- Whether whole pages may be there: see `Step`.
+  abbrev is_place : (address pages : ℕ) → Bool
+  is_place address pages =
+      eqb (address % page_bytes) 0
+      && leb pagezero_end address
+      && leb (address + pages * page_bytes) address_end
+
+  -- `areas` has the memory as it is so far.
+  abbrev follow : (areas : List Area) → Service → Bool
+  follow areas (ask (read address size) next) = elim (bytes_in areas address size) [
+    | some bytes ↦ follow areas (next bytes)
+    | none ↦ false
+  ]
+  follow areas (ask (read_string address) next) = elim (string_in areas address) [
+    | some bytes ↦ follow areas (next bytes)
+    | none ↦ false
+  ]
+  follow areas (ask (lend address size) next) = elim (bytes_in areas address size) [
+    | some _ ↦ follow areas (next tt)
+    | none ↦ false
+  ]
+  follow areas (ask (fill address bytes) next) = elim (bytes_in areas address (length bytes)) [
+    | some _ ↦ are_bytes bytes && follow (filled areas address bytes) (next tt)
+    | none ↦ false
+  ]
+  follow areas (ask (request it) next) = is_as_meant it && follow areas (next tt)
+  follow areas (ask (answer it) next) = is_allowed it && follow areas (next seen.reply)
+  follow areas (ask (choose test) next) =
+      try_all seen.candidates test λ choice. follow areas (next choice)
+  follow areas (ask look next) = follow areas (next environment)
+  follow areas (ask (change _) next) = follow areas (next tt)
+  follow areas (ask (notify _) next) = follow areas (next tt)
+  follow areas (ask (unmap _ _) next) = follow areas (next tt)
+  follow areas (ask (forbid _ _) next) = follow areas (next tt)
+  follow areas (ask (map _ pages) next) =
+      is_place seen.result pages && follow areas (next (some seen.result))
+      || follow areas (next none)
+  follow areas (ask (spawn _ _) next) = follow areas (next true) || follow areas (next false)
+  follow areas (ask (sleep address wanted) next) = elim (bytes_in areas address 4) [
+    | some bytes ↦ follow areas (next (eqb (number_of bytes) wanted))
+    | none ↦ false
+  ]
+  follow areas (ask (wait _) next) = follow areas (next true) || follow areas (next false)
+  follow areas (ask (wake _ _) next) = follow areas (next seen.has_sleeper)
+  follow areas (give is_int result error) =
+      eqb (cond is_int (seen.result % 2 ^ 32) seen.result) result
+      && fits_errno error
+      && same_areas areas seen.after
+  follow _ (Service.exit code) = elim seen.exited [ some it ↦ eqb it code | none ↦ false ]
+  follow _ undefined = false
+
+  -- What is on the stack is memory too, but for the call only.
+  abbrev with_stack : List Area → List Area
+  with_stack areas = record { start = stack_at; bytes = seen.stack ++ repeat 16 0 } ∷ areas
+
+abbrev pub is_followed : Seen → Bool
+is_followed seen =
+    let whole = record seen { after = with_stack seen seen.after } in
+    follow whole (with_stack seen seen.before) (contract seen.function 0 (registers whole))
