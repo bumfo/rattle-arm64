@@ -1,0 +1,133 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run on Arm's model as one run for each thread, which goes on against the whole memory of the
+-- end. All promises are then made before anything runs.
+
+from A64Order.Language use Instruction, Program, ThreadId, casal, instruction_at, set
+from A64Order.Promising use
+    Arm, ArmReaches, ArmStep, CanRead, CanWrite, Executes, Memory, Message, Views, branches,
+    computes, exchanges, executes, fails, first_views, goes_on, latest, loads, loads_acquire,
+    promises, seen, starts, stores, stores_release, with_message
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Nat use le_trans
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (memory : Memory) (new : Message) where
+  same_message : (time : ℕ)
+      → time ≤ memory.length
+      → (with_message memory new).message time ≡ memory.message time
+  same_message time past = grind_qf
+
+  same_latest : (time address : ℕ)
+      → time ≤ memory.length
+      → latest (with_message memory new) time address ≡ latest memory time address
+  same_latest zero _ _ = refl
+  same_latest (suc time) address past =
+      grind_qf (same_message (suc time) past, same_latest time address omega)
+
+  same_seen : (time address : ℕ)
+      → time ≤ memory.length
+      → seen (with_message memory new) time address ≡ seen memory time address
+  same_seen zero _ _ = refl
+  same_seen (suc time) address past =
+      grind_qf (same_message (suc time) past, same_seen time address omega)
+
+  mod _ (id : ThreadId) where
+    still_reads : {s : Views} {address before stamp value : ℕ}
+        → CanRead memory id s address before stamp value
+        → CanRead (with_message memory new) id s address before stamp value
+    still_reads {address} it = record {
+      time = it.time;
+      is_past = omega (it.is_past);
+      after_needs = it.after_needs;
+      after_own = it.after_own;
+      takes = it.takes ∙ sym (same_latest it.time address it.is_past);
+      finds = it.finds ∙ sym (same_seen it.time address it.is_past);
+    }
+
+    still_writes : {s : Views} {address value before time : ℕ}
+        → CanWrite memory id s address value before time
+        → CanWrite (with_message memory new) id s address value before time
+    still_writes {time} it =
+        let same = same_message time it.is_past in
+        record {
+          is_past = omega (it.is_past);
+          is_mine = ap (λ it. it.by) same ∙ it.is_mine;
+          is_there = ap (λ it. it.at) same ∙ it.is_there;
+          is_value = ap (λ it. it.value) same ∙ it.is_value;
+          is_new = it.is_new;
+          after_needs = it.after_needs;
+          after_own = it.after_own;
+        }
+
+    still_executes : {s after : Views} {instruction : Instruction}
+        → Executes memory id s instruction after
+        → Executes (with_message memory new) id s instruction after
+    still_executes (loads stamp value can) = loads stamp value (still_reads can)
+    still_executes (loads_acquire stamp value can) = loads_acquire stamp value (still_reads can)
+    still_executes (stores time can) = stores time (still_writes can)
+    still_executes (stores_release time can) = stores_release time (still_writes can)
+    still_executes (fails stamp value can differs) = fails stamp value (still_reads can) differs
+    still_executes (exchanges stamp value time can same writes alone) =
+        exchanges stamp value time (still_reads can) same (still_writes writes)
+          (λ other after before there.
+            let same = same_message other (omega (writes.is_past, before)) in
+            ap (λ it. it.by) same
+            ∙ alone other after before (sym (ap (λ it. it.at) same) ∙ there))
+    still_executes computes = computes
+    still_executes branches = branches
+
+mod _ (program : Program) (memory : Memory) (id : ThreadId) where
+  pub data Alone : Views → Views → Type 0 where
+    done : {s : Views} → Alone s s
+    next : {s middle last : Views} (instruction : Instruction)
+        → instruction_at program id s.own.pc ≡ some instruction
+        → Executes memory id s instruction middle
+        → Alone middle last
+        → Alone s last
+
+  one_more : {s middle last : Views} {instruction : Instruction}
+      → Alone s middle
+      → instruction_at program id middle.own.pc ≡ some instruction
+      → Executes memory id middle instruction last
+      → Alone s last
+  one_more {instruction} done here step = next instruction here step done
+  one_more (next instruction first step rest) here last =
+      next instruction first step (one_more rest here last)
+
+still_alone : {program : Program} {memory : Memory} {id : ThreadId} (new : Message) {s last : Views}
+    → Alone program memory id s last
+    → Alone program (with_message memory new) id s last
+still_alone _ done = done
+still_alone {memory} {id} new (next instruction here step rest) =
+    next instruction here (still_executes memory new id step) (still_alone new rest)
+
+pub alone : {program : Program} {now : Arm}
+    → ArmReaches program now
+    → (id : ThreadId)
+    → Alone program now.memory id (first_views program id) (now.threads id)
+alone starts id = done
+alone (goes_on reached (promises new)) id = still_alone new (alone reached id)
+alone {program} (goes_on {before} reached (executes who {after} here step)) id =
+    go (eqb id who) refl (alone reached id) (alone reached who)
+  where
+    go : (own : Bool)
+        → eqb id who ≡ own
+        → Alone program before.memory id (first_views program id) (before.threads id)
+        → Alone program before.memory who (first_views program who) (before.threads who)
+        → Alone program before.memory id (first_views program id) (set before.threads who after id)
+    go true own _ his =
+        subst (λ it. Alone program before.memory it (first_views program it)
+            (set before.threads who after it))
+          (sym (the_same own))
+          (subst (Alone program before.memory who (first_views program who)) grind_qf
+            (one_more program before.memory who his here step))
+      where
+        the_same : eqb id who ≡ true → id ≡ who
+        the_same _ = grind_qf
+    go false theirs mine _ =
+        subst (Alone program before.memory id (first_views program id)) grind_qf mine
