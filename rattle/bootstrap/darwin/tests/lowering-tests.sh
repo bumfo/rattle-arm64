@@ -5,8 +5,8 @@
 # lowering-tests.sh [check|record]: tests the crate a64_lower of ../overlay, which has the A64 code for x86-64's instructions. It
 # runs on any Mac with Apple silicon, in about a minute.
 #
-# 1. lowering-encodings.py compares each encoding with clang's, and checks that a number which doesn't fit in its field
-#    changes no other bits: the encoder panics.
+# 1. lowering-encodings.py compares each encoding with clang's, and checks that the encoder panics if a number doesn't fit in its
+#    field.
 # 2. lowering/cases.rt makes pieces of x86-64 code for each shape of instruction that the dev and O3 generators can write, and
 #    has the crate translate them. lowering/host.c runs the A64 code from many states, and compares registers, memory and
 #    what later instructions read of the flags with what the x86-64 code left. lowering/expected.bin has a hash of that for
