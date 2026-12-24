@@ -2,16 +2,19 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# foreign-calls.py [SEED [COUNT]]: checks that Rattle calls C functions as Apple's clang expects. It writes
-# COUNT random signatures, of numbers, floats, enums and structs, as C functions and as Rattle imports. Each side
-# checks every value that the other passes. Run it on a Mac with the GNU tools first on PATH, RATTLE set to
-# the compiler, and LIBRARY to a folder with the library's files, as programs.py leaves in SCRATCH/rattle.
+# foreign-calls.py [--level baseline|dev|o3] [SEED [COUNT]]: checks that Rattle calls C functions as Apple's clang expects. It
+# writes COUNT random signatures, of numbers, floats, enums and structs, as C functions and as Rattle imports. Each side
+# checks every value that the other passes. Run it on a Mac with the GNU tools first on PATH. ../build-program.sh builds the
+# program, by default at the baseline, with the compiler RATTLE and the library's files in LIBRARY.
 
 import os, random, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.realpath(__file__))
-seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
-count = int(sys.argv[2]) if len(sys.argv) > 2 else 400
+level, words = 'baseline', sys.argv[1:]
+if words[:1] == ['--level']:
+    level, words = words[1], words[2:]
+seed = int(words[0]) if words else 1
+count = int(words[1]) if len(words) > 1 else 400
 rng = random.Random(seed)
 
 C = {'i8': 'int8_t', 'u8': 'uint8_t', 'i16': 'int16_t', 'u16': 'uint16_t', 'i32': 'int32_t', 'u32': 'uint32_t',
@@ -134,18 +137,10 @@ work = tempfile.mkdtemp()
 with open(work + '/calls.c', 'w') as f: f.write('\n'.join(c) + '\n')
 with open(work + '/main.rt', 'w') as f: f.write('\n'.join(r) + '\n')
 
-library = ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']
-options = ['--target', 'aarch64-darwin', '--library-crates', ','.join(library), '--crate-name', 'calls']
-uses = [word for crate in library for step in ['interface', 'codegen-interface']
-        for word in ['--' + step, '%s/%s.%s' % (os.environ['LIBRARY'], crate, step)]]
-compiler = os.environ['RATTLE']
 subprocess.run(['clang', '-O2', '-w', '-mmacosx-version-min=14.4', '-c', work + '/calls.c', '-o', work + '/calls.o'], check=True)
-subprocess.run([compiler, 'object', '--baseline', *options, '--output', work + '/calls.object', *uses, work + '/main.rt'], check=True)
-subprocess.run([compiler, 'link', '--unproved', *options, '--output', work + '/image',
-                *['%s/%s.object' % (os.environ['LIBRARY'], crate) for crate in library], work + '/calls.object'], check=True)
-subprocess.run([os.path.join(here, '..', 'link-image.sh'), work + '/image', work + '/calls', work + '/calls.o'], check=True)
+subprocess.run([os.path.join(here, '..', 'build-program.sh'), '--level', level, work + '/main.rt', work + '/calls', work + '/calls.o'], check=True)
 ran = subprocess.run([work + '/calls'], capture_output=True, text=True)
 print(ran.stdout + ran.stderr, end='')
 fine = ran.returncode == 0 and '%d functions: 0 arguments and 0 results are wrong' % count in ran.stdout
-print('seed %d: %s, in %s' % (seed, 'ok' if fine else 'FAILED (status %d)' % ran.returncode, work))
+print('seed %d at %s: %s, in %s' % (seed, level, 'ok' if fine else 'FAILED (status %d)' % ran.returncode, work))
 sys.exit(0 if fine else 1)

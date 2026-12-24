@@ -2,17 +2,19 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# large.py [CASE ..]: programs whose code, frames, statics or imports are so large that a short form of an A64
+# large.py [--level baseline|dev|o3] [CASE ..]: programs whose code, frames, statics or imports are so large that a short form of an A64
 # instruction doesn't reach, and one with many threads. Each program prints what it computed, and this script
-# computes the same. Run it on a Mac with the GNU tools first on PATH, RATTLE set to the compiler, and LIBRARY to a
-# folder with the library's files, as programs.py leaves in SCRATCH/rattle.
+# computes the same. Run it on a Mac with the GNU tools first on PATH. ../build-program.sh builds the programs, by default
+# at the baseline, with the compiler RATTLE and the library's files in LIBRARY.
 
 import os, random, subprocess, sys, tempfile, time
 
 here = os.path.dirname(os.path.realpath(__file__))
 rng = random.Random(7)
 MASK = (1 << 64) - 1
-library = ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']
+level, words = 'baseline', sys.argv[1:]
+if words[:1] == ['--level']:
+    level, words = words[1], words[2:]
 
 # COUNT statements that change `x`, and the function that does the same to a number.
 def steps(count):
@@ -216,9 +218,9 @@ fn main() {
 ''', ['%d 0' % (5000 + 5000 * 4999 // 2)], c
 
 # More than 128 MiB of code, which is as far as a branch reaches, so some calls go through a register.
-# This case takes 3 minutes.
+# The better a level's code is, the more functions that takes.
 def calls():
-    count, each = 330, 4096
+    count, each = {'baseline': 330, 'dev': 1500, 'o3': 4500}[level], 4096
     def run(i, x):
         for _ in range(each):
             x = (x * 0x9E3779B97F4A7C15 & MASK) ^ x >> 7
@@ -243,30 +245,23 @@ def build_and_run(name, folder):
         with open(folder + '/part.c', 'w') as f: f.write(c)
         subprocess.run(['clang', '-w', '-mmacosx-version-min=14.4', '-c', folder + '/part.c', '-o', folder + '/part.o'], check=True)
         objects = [folder + '/part.o']
-    options = ['--target', 'aarch64-darwin', '--library-crates', ','.join(library), '--crate-name', 'large']
-    uses = [word for crate in library for step in ['interface', 'codegen-interface']
-            for word in ['--' + step, '%s/%s.%s' % (os.environ['LIBRARY'], crate, step)]]
-    compiler = os.environ['RATTLE']
-    for command in [[compiler, 'object', '--baseline', *options, '--output', folder + '/object', *uses, folder + '/main.rt'],
-                    [compiler, 'link', '--unproved', *options, '--output', folder + '/image',
-                     *['%s/%s.object' % (os.environ['LIBRARY'], crate) for crate in library], folder + '/object'],
-                    [os.path.join(here, '..', 'link-image.sh'), folder + '/image', folder + '/program', *objects]]:
-        ran = subprocess.run(command, capture_output=True, text=True)
-        if wanted is None and command[1] == 'link':
-            return None if ran.returncode == 1 and "don't fit in" in ran.stderr else 'link: status %d, not a refusal' % ran.returncode
-        if ran.returncode != 0:
-            return '%s: status %d: %s' % (command[1] if command[0] == compiler else 'link-image.sh', ran.returncode,
-                                          (ran.stdout + ran.stderr)[-600:])
+    ran = subprocess.run([os.path.join(here, '..', 'build-program.sh'), '--level', level, folder + '/main.rt', folder + '/program', *objects],
+                         capture_output=True, text=True)
+    said = (ran.stdout + ran.stderr)[-600:]
+    if wanted is None:
+        return None if ran.returncode and "don't fit in" in said else 'status %d, not a refusal: %s' % (ran.returncode, said)
+    if ran.returncode != 0:
+        return 'not built, status %d: %s' % (ran.returncode, said)
     ran = subprocess.run([folder + '/program'], capture_output=True, text=True)
     if ran.returncode != 0: return 'status %d: %s' % (ran.returncode, (ran.stdout + ran.stderr)[-600:])
     if ran.stdout.split('\n')[:-1] != wanted: return 'printed\n%s\nnot\n%s' % (ran.stdout, '\n'.join(wanted))
 
 failed = 0
-for name in sys.argv[1:] or cases:
+for name in words or cases:
     start, folder = time.time(), tempfile.mkdtemp()
     problem = build_and_run(name, folder)
-    size = os.path.getsize(folder + '/image') if os.path.exists(folder + '/image') else 0
-    print('%-10s %s (image of %d bytes, %.0f s, in %s)' % (name, 'ok' if not problem else 'FAILED: ' + problem, size, time.time() - start, folder), flush=True)
+    size = os.path.getsize(folder + '/program') if os.path.exists(folder + '/program') else 0
+    print('%-10s %s (%d bytes, %.0f s, in %s)' % (name, 'ok' if not problem else 'FAILED: ' + problem, size, time.time() - start, folder), flush=True)
     failed += bool(problem)
-print('%d of %d cases fail' % (failed, len(sys.argv[1:] or cases)))
+print('%d of %d cases fail' % (failed, len(words or cases)))
 sys.exit(1 if failed else 0)

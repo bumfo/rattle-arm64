@@ -5,9 +5,9 @@
 # build-target.py [OPTION..] LABEL OUTPUT: makes a macOS program of a `rattle_binary` or `program_test` of this
 # repository, such as //examples/ray_tracer/demo, with no proofs. No theorem covers it.
 #
-#   --level LEVEL   baseline (the default), dev or o3
+#   --level LEVEL   baseline, dev (the default, as for `rattle build`) or o3
 #   --define N=V    chooses in the `select`s of the build files, as --define does for Bazel: variant=lean-zip
-#   --library DIR   the library's files, by default build/stage4
+#   --library DIR   the library's files, by default build/stage2
 #
 # It takes RATTLE, the compiler (build/rattle by default), from the environment. Put the GNU tools first on PATH.
 # `rattle build` compiles all crates but the library's in one process. The library is the one that the bootstrap built.
@@ -17,7 +17,7 @@ import builtins, os, pathlib, re, subprocess, sys, tempfile, time
 here = os.path.dirname(os.path.realpath(__file__))
 tree = os.path.realpath(os.path.join(here, '..', '..'))
 rattle = os.path.realpath(os.environ.get('RATTLE') or os.path.join(tree, 'build/rattle'))
-level, library, defines, words = 'baseline', os.path.join(tree, 'build/stage4'), {}, sys.argv[1:]
+level, library, defines, words = 'dev', os.path.join(tree, 'build/stage2'), {}, sys.argv[1:]
 named = []
 while words:
     word = words.pop(0)
