@@ -1,0 +1,256 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The values in a block, each with what made it, so that a pass can look for a result that several instructions make together,
+//! whatever stands between them.
+//!
+//! A value is known by its number. A copy has that of the original. What comes from before the block, from memory or from a
+//! call is a value of its own.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Inst};
+use crate::fold::{gives_word, number_of};
+use crate::shape::{Class, Memory, Set, shape};
+use crate::values::after;
+use crate::view::{At, MOVK, View, copied, copied_vector, view};
+use a64_lower::encode::memory as m;
+
+/// The place of the flags after the 64 registers.
+const FLAGS: usize = 64;
+
+/// The value of the zero register.
+pub const ZERO: u32 = 65;
+
+/// The most values that an instruction reads, with the flags.
+const MOST: usize = 5;
+
+#[derive(Clone, Copy)]
+pub struct Node {
+    /// What made it, as `plain` gives it, or 0 if that isn't known.
+    pub word: u32,
+    /// The values that this read, in the order of the fields in `shape`, and then the flags if it read them.
+    pub inputs: [u32; MOST],
+    /// The place of that instruction in the block.
+    pub at: usize,
+    /// What a constant is. Of a vector these are the lowest 64 bits.
+    pub number: Option<u64>,
+    /// If it is an address among the function's constants, its distance from the first one.
+    offset: Option<i32>,
+    /// Whether it is an integer that has zeros above its low 32 bits.
+    pub is_narrow: bool,
+}
+
+const UNKNOWN: Node = Node {
+    word: 0,
+    inputs: [0; MOST],
+    at: 0,
+    number: None,
+    offset: None,
+    is_narrow: false,
+};
+
+/// The value in each register, general ones from 0 and vector ones from 32 on, and that of the flags.
+#[derive(Clone, Copy)]
+pub struct Held {
+    values: [u32; FLAGS + 1],
+}
+
+impl Held {
+    pub fn get(&self, r: u32) -> u32 {
+        self.values[r as usize]
+    }
+
+    /// The general register that has a value, or the vector register if `is_vector`, from 0 to 30.
+    pub fn holder(&self, value: u32, is_vector: bool) -> Option<u32> {
+        let first = if is_vector { 32 } else { 0 };
+        (0..31).find(|&r| self.values[first + r as usize] == value)
+    }
+}
+
+pub struct Nodes<'a> {
+    code: &'a Code,
+    list: Vec<Node>,
+    pub held: Held,
+}
+
+/// An instruction with zeros in the place of all its registers.
+pub fn plain(word: u32) -> u32 {
+    let mut own = word;
+    for field in shape(word).unwrap().fields() {
+        own = field.with(own, 0);
+    }
+    own
+}
+
+fn is_zeroed_vector(word: u32) -> bool {
+    let (n, m) = ((word >> 5) & 31, (word >> 16) & 31);
+    // eor of a register with itself, and movi with 0.
+    (word & 0xFFE0_FC00 == 0x6E20_1C00 && n == m) || word & !31 == 0x6F00_E400
+}
+
+/// The constants in the 64 registers.
+pub type Numbers = [Option<u64>; FLAGS];
+
+/// The constants in the registers at the start of each block.
+pub fn numbers(code: &Code) -> Vec<Numbers> {
+    let count = code.blocks.len();
+    let mut starts = vec![[None; FLAGS]; count];
+    // Whether anything is known to come to a block yet.
+    let mut is_reached = vec![false; count];
+    let mut waiting = vec![code.entry];
+    is_reached[code.entry as usize] = true;
+    while let Some(b) = waiting.pop() {
+        let mut nodes = Nodes::new(code, &starts[b as usize]);
+        for (k, &inst) in code.blocks[b as usize].insts.iter().enumerate() {
+            nodes.step(k, inst);
+        }
+        for to in after(code, b as usize) {
+            let mut has_changed = !is_reached[to as usize];
+            for r in 0..FLAGS {
+                let own = nodes.get(nodes.held.values[r]).number;
+                let old = starts[to as usize][r];
+                let new = if !is_reached[to as usize] || own == old { own } else { None };
+                has_changed = has_changed || new != old;
+                starts[to as usize][r] = new;
+            }
+            is_reached[to as usize] = true;
+            if has_changed && !waiting.contains(&to) {
+                waiting.push(to);
+            }
+        }
+    }
+    starts
+}
+
+impl<'a> Nodes<'a> {
+    /// The values at the start of a block, of which these are constants.
+    pub fn new(code: &'a Code, numbers: &Numbers) -> Nodes<'a> {
+        let mut list = vec![UNKNOWN; ZERO as usize + 1];
+        for r in 0..FLAGS {
+            list[r].number = numbers[r];
+        }
+        list[ZERO as usize].number = Some(0);
+        list[ZERO as usize].is_narrow = true;
+        let mut now = [0; FLAGS + 1];
+        for r in 0..FLAGS + 1 {
+            now[r] = r as u32;
+        }
+        Nodes {
+            code,
+            list,
+            held: Held { values: now },
+        }
+    }
+
+    pub fn get(&self, value: u32) -> Node {
+        self.list[value as usize]
+    }
+
+    fn add(&mut self, node: Node) -> u32 {
+        self.list.push(node);
+        self.list.len() as u32 - 1
+    }
+
+    fn set_all(&mut self, writes: Set, writes_flags: bool, node: Node) {
+        let is_alone = writes.count_ones() <= 1;
+        let own = self.add(node);
+        for r in 0..FLAGS {
+            if writes >> r & 1 == 1 {
+                self.held.values[r] = if is_alone { own } else { self.add(UNKNOWN) };
+            }
+        }
+        if writes_flags {
+            self.held.values[FLAGS] = own;
+        }
+    }
+
+    /// The number that `movk` makes of another one.
+    fn with_piece(&self, word: u32) -> Option<u64> {
+        let View::Move { wide, op: MOVK, d, piece, hw } = view(word)? else {
+            return None;
+        };
+        let value = self.get(self.held.values[d as usize]).number? & !(0xFFFF << (16 * hw)) | (piece as u64) << (16 * hw);
+        Some(if wide { value } else { value & 0xFFFF_FFFF })
+    }
+
+    fn word(&mut self, k: usize, word: u32) {
+        let it = shape(word).unwrap();
+        match copied(word) {
+            Some((d, n, wide)) if d != 31 => {
+                let from = if n == 31 { ZERO } else { self.held.values[n as usize] };
+                if wide || self.get(from).is_narrow {
+                    self.held.values[d as usize] = from;
+                    return;
+                }
+            }
+            _ => {}
+        }
+        if let Some((d, n)) = copied_vector(word) {
+            self.held.values[32 + d as usize] = self.held.values[32 + n as usize];
+            return;
+        }
+        let mut node = Node {
+            word: plain(word),
+            at: k,
+            number: number_of(word).or_else(|| self.with_piece(word)),
+            is_narrow: gives_word(word),
+            ..UNKNOWN
+        };
+        if is_zeroed_vector(word) {
+            node.number = Some(0);
+        }
+        let mut count = 0;
+        for field in it.fields() {
+            if field.reads {
+                let n = field.register(word);
+                node.inputs[count] = match field.class {
+                    Class::General if n == 31 => ZERO,
+                    Class::Vector => self.held.values[32 + n as usize],
+                    _ => self.held.values[n as usize],
+                };
+                count += 1;
+            }
+        }
+        if it.reads_flags {
+            node.inputs[count] = self.held.values[FLAGS];
+        }
+        if it.memory != Memory::None || it.more != 0 {
+            node = UNKNOWN;
+            node.number = self.loaded(word);
+        }
+        self.set_all(it.written(word), it.writes_flags, node);
+    }
+
+    /// The constant that an instruction loads through an address among them.
+    fn loaded(&self, word: u32) -> Option<u64> {
+        let View::Access { log, loads: true, is_vector: true, n, at: At::Offset { offset }, .. } = view(word)? else {
+            return None;
+        };
+        if log < 2 { None } else { self.constant(self.get(self.held.values[n as usize]).offset? + offset as i32, log == 2) }
+    }
+
+    fn constant(&self, offset: i32, is_single: bool) -> Option<u64> {
+        if offset < 0 || offset % 8 != 0 {
+            return None;
+        }
+        let value = *self.code.pool.get(offset as usize / 8)?;
+        Some(if is_single { value & 0xFFFF_FFFF } else { value })
+    }
+
+    /// Goes on past the instruction at place `k` of the block.
+    pub fn step(&mut self, k: usize, inst: Inst) {
+        if let Inst::Word { word } = inst {
+            self.word(k, word);
+            return;
+        }
+        let effects = self.code.effects(inst);
+        let mut node = UNKNOWN;
+        match inst {
+            Inst::Constant { it, offset, .. } => node.number = self.constant(offset, it == m::LDR_S),
+            Inst::Pool { offset, .. } => node.offset = Some(offset),
+            _ => {}
+        }
+        self.set_all(effects.writes, effects.writes_flags, node);
+    }
+}

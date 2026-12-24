@@ -1,0 +1,428 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64's form of each function in this folder whose x86-64 form uses fixed registers, bytes of
+//! registers or the return address on the stack. It replaces the file of the same path in compiler/, which is for
+//! the proofs. No theorem covers it.
+//!
+//! # The frame
+//!
+//! `sp` is always a multiple of 16. The return address is where x86-64 has it, in the word below the place that `sp` had
+//! at the start, if a call may overwrite it. The saved registers are below that, and then the slots, so every slot and
+//! every word that came on the stack is as far from `sp` as from `rsp`. A function without a frame has only its saved
+//! registers there, and up to a word of padding.
+//!
+//! Some slots are registers instead, as encode/a64/slots.rt says.
+
+#![dialect(Rust)]
+
+mod operations;
+mod promotion;
+
+pub use operations::operation;
+
+use crate::builder::Builder;
+use crate::emit::frame::pushed;
+use crate::emit::places::{fetch, home, in_register, store};
+use crate::emit::{Emitter, Place, symbol};
+use crate::encode::floats::store_vector;
+use crate::encode::{Encoder, a64 as code, control, memory};
+use crate::fold::widened;
+use crate::sweep::NO_REGISTER;
+use a64_lower::addresses::{self, Address, access, access_pair, add_constant};
+use a64_lower::encode::floats as f;
+use a64_lower::encode::memory as m;
+use a64_lower::encode::words as w;
+use a64_lower::flags::Reads;
+use a64_lower::integers::{self, Operand};
+use a64_lower::registers::{ADDRESS, GENERAL, SP, THIRD, VALUE, VECTORS};
+use a64_lower::{Sink, atomics, constants};
+use flat_ir::*;
+use limits::MAX_FRAME_TESTED_LATE;
+use object::{Runtime, Symbol};
+
+/// The return address.
+const LINK: u32 = 30;
+
+#[inline(always)]
+fn general(register: u8) -> u32 {
+    GENERAL[(register % 16) as usize]
+}
+
+/// The word itself, or `scratch` with it.
+fn bring(out: &mut Encoder, from: Place, scratch: u32) -> u32 {
+    match from {
+        Place::Register(own) => return general(own),
+        Place::Slot(slot) => match code::promoted(out, slot as i64) {
+            Some(own) => return own,
+            None => access(out, m::LDR_X, scratch, Address::at(SP, slot as i64)),
+        },
+        Place::Frame(offset) => add_constant(out, true, scratch, SP, offset as i32 as i64, scratch),
+        Place::Constant(word) => constants::constant(out, true, scratch, word),
+    }
+    scratch
+}
+
+// Comparisons.
+
+/// The next word reads the flags. If that is a jump or `set_byte`, it knows the flags of `fcmp` by its word.
+pub fn compare_operands(out: &mut Encoder, b: &Builder, op: Op, left: Place, right: Place) {
+    if b.op(op.a).class == FLOAT || b.op(op.b).class == FLOAT {
+        compare_floats(out, op.x, op.width == 8, left, right);
+    } else {
+        compare_words(out, op.x, op.width, left, right);
+    }
+}
+
+fn compare_floats(out: &mut Encoder, condition: u8, double: bool, left: Place, right: Place) {
+    let left = in_register(out, left, XMM15);
+    let right = in_register(out, right, XMM14);
+    compare_registers(out, condition, double, vector(left), vector(right));
+}
+
+fn compare_registers(out: &mut Encoder, condition: u8, double: bool, n: u32, m: u32) {
+    out.word(f::fcmp(double, n, m));
+    // On x86-64 a NaN is equal to everything too.
+    if condition == EQUAL || condition == NOT_EQUAL {
+        out.word(w::AXFLAG);
+    }
+}
+
+fn vector(register: u8) -> u32 {
+    VECTORS[(register % 16) as usize]
+}
+
+fn compare_words(out: &mut Encoder, condition: u8, width: u8, left: Place, right: Place) {
+    let left = bring(out, left, general(R11));
+    let right = match right {
+        Place::Constant(value) => Operand::Number { value },
+        _ => Operand::Reg {
+            reg: bring(out, right, general(RAX)),
+        },
+    };
+    compare_operand(out, condition, width, left, right);
+}
+
+/// All of the flags' readers know them as those of `subs`.
+fn compare_operand(out: &mut Encoder, condition: u8, width: u8, n: u32, right: Operand) {
+    let (reads, mask) = (Reads::of(condition as u32), u64::MAX >> (64 - 8 * width as u32));
+    match right {
+        _ if width >= 4 => integers::compare(out, width == 8, n, right, reads),
+        // As in `compare_narrow_number`, but a `match` extends the number once.
+        Operand::Number { value } if value & mask != 0 && (BELOW..=ABOVE).contains(&condition) | (condition >= LESS) => {
+            integers::extend(out, false, true, width.trailing_zeros(), VALUE, n);
+            code::drop_repeated(out, VALUE);
+            let value = if value & mask > mask / 2 { value | !mask } else { value & mask };
+            integers::compare(out, false, VALUE, Operand::Number { value }, reads)
+        }
+        Operand::Number { value } => integers::compare_narrow_number(out, 8 * width as u32, n, value, reads),
+        Operand::Reg { reg } => integers::compare_narrow(out, 8 * width as u32, n, reg),
+        _ => unreachable!(),
+    };
+}
+
+/// Gives the condition that the flags meet if the first operand is chosen.
+pub fn decide(out: &mut Encoder, op: Op, first: Place, second: Place, third: Place) -> u8 {
+    if op.x == 0 {
+        test_byte(out, third);
+        return NOT_EQUAL;
+    }
+    let (left, right) = compared(op, first, second, third);
+    compare_words(out, op.x % 16, op.width, left, right);
+    op.x % 16
+}
+
+/// What a `Select` compares.
+fn compared(op: Op, first: Place, second: Place, third: Place) -> (Place, Place) {
+    let left = match op.x / 16 {
+        B_WITH_C => second,
+        A_WITH_C => first,
+        _ => third,
+    };
+    let right = match op.x / 16 {
+        C_WITH_D => Place::Constant(widened(op.d)),
+        C_WITH_B => second,
+        C_WITH_A => first,
+        _ => third,
+    };
+    (left, right)
+}
+
+/// Compares the low byte with zero, for `NOT_EQUAL`.
+pub fn test_byte(out: &mut Encoder, test: Place) {
+    let own = bring(out, test, VALUE);
+    integers::test_narrow(out, 8, own, Reads::EQUAL);
+}
+
+/// Leaves the smaller of `rax` and the count in `rax`. `enter_table` takes the number of an entry.
+pub fn clamp(out: &mut Encoder, count: u32) {
+    constants::constant(out, true, VALUE, count as u64);
+    let own = general(RAX);
+    integers::compare(out, true, own, Operand::Reg { reg: VALUE }, Reads::ALL);
+    out.word(w::csel(true, own, own, VALUE, aarch64::LO));
+}
+
+// The frame.
+
+/// Which registers to keep, from the lowest place up.
+struct Saved {
+    registers: [u32; 8],
+    count: usize,
+}
+
+impl Saved {
+    fn add(&mut self, register: u32) {
+        self.registers[self.count] = register;
+        self.count += 1;
+    }
+}
+
+/// `more` says how many registers are slots that calls keep.
+fn saved(used: u32, more: u32, keeps_link: bool) -> Saved {
+    let mut it = Saved {
+        registers: [0; 8],
+        count: 0,
+    };
+    for own in 0..more {
+        it.add(code::FIRST_KEPT + own);
+    }
+    for own in [13, 12, 5, 3] {
+        if has(used, own) {
+            it.add(general(own as u8));
+        }
+    }
+    if keeps_link {
+        it.add(LINK);
+    }
+    it
+}
+
+fn round_up(bytes: u32) -> u32 {
+    (bytes + 15) / 16 * 16
+}
+
+fn is_framed(e: &Emitter<'_>) -> bool {
+    e.a.frame_size != 0 || e.a.calls.len() > 0
+}
+
+/// Only a call that comes back has to leave the return address as it was.
+fn keeps_link(e: &Emitter<'_>) -> bool {
+    e.a.calls.len() > 0
+}
+
+/// The bytes above the slots.
+fn above(e: &Emitter<'_>) -> u32 {
+    if is_framed(e) { pushed(e.a.used) + 8 * code::kept(e.out) + 8 } else { round_up(pushed(e.a.used)) }
+}
+
+/// Stores or loads the registers, of which the first is `offset` bytes above `sp`.
+fn move_saved(out: &mut Encoder, it: &Saved, offset: u32, loads: bool) {
+    let mut done = 0;
+    while done < it.count {
+        let place = offset as i64 + 8 * done as i64;
+        let first = it.registers[done];
+        if done + 1 < it.count {
+            let pair = if loads { m::LDP_X } else { m::STP_X };
+            access_pair(out, pair, first, it.registers[done + 1], SP, place);
+        } else {
+            access(out, if loads { m::LDR_X } else { m::STR_X }, first, Address::at(SP, place));
+        }
+        done += 2;
+    }
+}
+
+fn move_sp(out: &mut Encoder, bytes: i64) {
+    if bytes != 0 {
+        add_constant(out, true, SP, SP, bytes, ADDRESS);
+    }
+}
+
+/// How far `sp` moves before the registers are stored, if that is in two steps. They have to be in reach of `stp`.
+fn first_step(size: u32, above: u32) -> u32 {
+    if size + above <= 512 { size + above } else { round_up(above) }
+}
+
+pub fn prologue(e: &mut Emitter<'_>) {
+    code::begin(e.out);
+    if !is_framed(e) {
+        move_sp(e.out, -(above(e) as i64));
+        return move_saved(e.out, &saved(e.a.used, 0, false), 0, false);
+    }
+
+    // A frame that is tested late has to stay as small as on x86-64.
+    let may_check_late = e.a.calls.is_empty() && e.a.frame_size <= MAX_FRAME_TESTED_LATE;
+    let has_room = !may_check_late || e.a.frame_size + 64 <= MAX_FRAME_TESTED_LATE;
+    promotion::choose(e, if has_room { code::KEPT_COUNT } else { 0 });
+    let above = above(e);
+    let size = (e.a.frame_size + above + 15) / 16 * 16 - above;
+    let checks_late = e.a.calls.is_empty() && size <= MAX_FRAME_TESTED_LATE && all_may_wait(e.b);
+    e.frame.size = size;
+    e.frame.checks_late = checks_late;
+
+    let kept = saved(e.a.used, code::kept(e.out), keeps_link(e));
+    let first = first_step(size, above);
+    let rest = size + above - first;
+    if rest == 0 {
+        move_sp(e.out, -(first as i64));
+        if !checks_late {
+            control::check_stack(e.out, RSP);
+        }
+        return move_saved(e.out, &kept, size, false);
+    }
+    move_sp(e.out, -(first as i64));
+    move_saved(e.out, &kept, first - above, false);
+    if size <= MAX_FRAME_TESTED_LATE {
+        move_sp(e.out, -(rest as i64));
+        if !checks_late {
+            control::check_stack(e.out, RSP);
+        }
+        return;
+    }
+    // As on x86-64, `sp` moves after the test. No parameter comes in `rax`.
+    let own = general(RAX);
+    add_constant(e.out, true, own, SP, -(rest as i64), own);
+    control::check_stack(e.out, RAX);
+    addresses::copy(e.out, true, SP, own);
+}
+
+fn all_may_wait(b: &Builder) -> bool {
+    for position in 0..b.ops.len() {
+        if !may_wait(b, position) {
+            return false;
+        }
+    }
+    true
+}
+
+/// As in frame.rt.
+fn may_wait(b: &Builder, position: u32) -> bool {
+    let op = b.ops.item(position);
+    if op.kind != Kind::Call {
+        return true;
+    }
+    if op.x != FOR_GOOD && !crate::allocate::may_jump(b, position) {
+        return false;
+    }
+    matches!(
+        symbol(b, op.c),
+        Symbol::Function(_) | Symbol::Runtime(Runtime::Panic | Runtime::Overflow)
+    )
+}
+
+pub fn epilogue(e: &mut Emitter<'_>) {
+    let above = above(e);
+    let size = e.frame.size;
+    let kept = saved(e.a.used, code::kept(e.out), keeps_link(e));
+    if !is_framed(e) {
+        move_saved(e.out, &kept, 0, true);
+        move_sp(e.out, above as i64);
+        return control::ret(e.out);
+    }
+    let first = first_step(size, above);
+    let rest = size + above - first;
+    move_sp(e.out, rest as i64);
+    move_saved(e.out, &kept, first - above, true);
+    move_sp(e.out, first as i64);
+    control::ret(e.out);
+}
+
+/// The arguments are in place.
+pub fn call(e: &mut Emitter<'_>, op: Op) {
+    if op.x == BY_POINTER {
+        return control::call_pointer(e.out);
+    } else if op.x == BY_DESCRIPTOR {
+        return control::call_descriptor(e.out);
+    }
+    let symbol = symbol(e.b, op.c);
+    if !is_framed(e) {
+        // No run goes on after it.
+        move_sp(e.out, above(e) as i64);
+        return control::jump_to_symbol(e.out, symbol);
+    }
+    if !e.frame.checks_late {
+        return control::call_symbol(e.out, symbol);
+    }
+    if !matches!(symbol, Symbol::Function(_)) {
+        return control::jump_to_symbol(e.out, symbol);
+    }
+    control::check_stack(e.out, RSP);
+    control::call_symbol(e.out, symbol);
+}
+
+/// What a register or the stack holds as the function starts, or as a call returns.
+pub fn incoming(e: &mut Emitter<'_>, op: Op, position: u32) {
+    let (register, slot) = home(e, position);
+    let from = if op.x == ON_STACK {
+        Place::Slot(e.frame.size + above(e) + op.d * 8)
+    } else {
+        Place::Register(op.x)
+    };
+    if slot != NONE {
+        match from {
+            // A float is stored whole, since a whole load of half a store waits.
+            Place::Register(own) if own >= XMM0 => store_vector(e.out, memory(RSP, slot), own),
+            _ => store(e.out, memory(RSP, slot), 8, from, RAX),
+        }
+    }
+    if register != NO_REGISTER && register != op.x {
+        e.moves.push((register, from));
+    }
+}
+
+// What x86-64 does in fixed registers.
+
+/// A64 divides any registers. The result is in `rax`.
+pub fn divide(out: &mut Encoder, op: Op, left: Place, right: Place) -> u8 {
+    let (wide, signed) = (op.width == 8, op.x & SIGNED != 0);
+    let left = bring(out, left, VALUE);
+    let right = bring(out, right, THIRD);
+    let to = general(RAX);
+    if op.x & REMAINDER == 0 {
+        integers::divide(out, wide, signed, to, NONE, left, right);
+    } else {
+        integers::divide(out, wide, signed, NONE, to, left, right);
+    }
+    RAX
+}
+
+/// The allocator keeps all that is needed later out of `rdx` here too.
+pub fn divide_long(out: &mut Encoder, low: Place, divisor: Place, high: Place) -> u8 {
+    fetch(out, R11, divisor);
+    fetch(out, RAX, low);
+    fetch(out, RDX, high);
+    integers::divide_long(out, general(RAX), general(RDX), general(R11));
+    RAX
+}
+
+/// Gives the register with the result, of which only the low bytes mean anything. Loads acquire and stores
+/// release, as all do on x86-64, and the others do both.
+pub fn atomic(out: &mut Encoder, op: Op, pointer: Place, operand: Place, new: Place) -> u8 {
+    let log = op.width.trailing_zeros();
+    let word = match pointer {
+        Place::Frame(offset) => Address::at(SP, offset as i32 as i64),
+        // `VALUE` is free, since what has no register here is brought to `THIRD`.
+        _ => Address::at(bring(out, pointer, VALUE), 0),
+    };
+    let own = general(RAX);
+    match op.x {
+        ATOMIC_LOAD => atomics::load(out, log, own, word),
+        ATOMIC_STORE => {
+            let from = bring(out, operand, THIRD);
+            atomics::store(out, log, from, word);
+        }
+        SWAP => {
+            let from = bring(out, operand, THIRD);
+            atomics::swap(out, log, own, from, word);
+        }
+        FETCH_ADD => {
+            let from = bring(out, operand, THIRD);
+            atomics::fetch(out, m::Fetch::Add, log, own, from, word);
+        }
+        _ => {
+            fetch(out, RAX, operand);
+            let from = bring(out, new, THIRD);
+            atomics::compare_swap(out, log, own, from, word);
+        }
+    }
+    RAX
+}

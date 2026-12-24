@@ -6,9 +6,11 @@
 #
 #   lowering-encodings.py generate FOLDER     writes FOLDER/main.rt, a program that prints the words
 #   lowering-encodings.py check FOLDER OUTPUT compares that program's output with clang's words
+#   lowering-encodings.py beyond FOLDER       writes FOLDER/main.rt, a program that tries numbers which don't fit
+#   lowering-encodings.py stops FOLDER OUTPUT checks that it panics for each, but for the few that fit after all
 #
 # Each register takes all its values, and each other field its smallest, its largest and some between, while
-# the other fields keep one value. `lowering-tests.sh` builds the program and runs both steps.
+# the other fields keep one value. `lowering-tests.sh` builds the programs and runs all steps.
 
 import os, re, subprocess, sys
 
@@ -244,6 +246,8 @@ for double, r in (('true', 'd'), ('false', 's')):
     for wide, x in (('true', 'x'), ('false', 'w')):
         for name in ('scvtf', 'ucvtf'):
             case(f'floats::{name}({double}, {wide}, {{d}}, {{n}})', f'{name} {r}{{d}}, {x}{{n}}')
+            case(f'floats::{name}_divided({double}, {wide}, {{d}}, {{n}}, {{power}})', f'{name} {r}{{d}}, {x}{{n}}, #{{power}}',
+                 power=list(range(1, (64 if wide == 'true' else 32) + 1)))
         for name in ('fcvtzs', 'fcvtzu'):
             case(f'floats::{name}({double}, {wide}, {{d}}, {{n}})', f'{name} {x}{{d}}, {r}{{n}}')
     case(f'floats::scvtf_in_place({double}, {{d}}, {{n}})', f'scvtf {r}{{d}}, {r}{{n}}')
@@ -255,6 +259,10 @@ for double, r in (('true', 'd'), ('false', 's')):
         d = bits % 31
         case(f'floats::fmov_number({double}, {d}, field(vectors::small_float({double}, {bits})))', f'fmov {r}{d}, #{value!r}')
         case(f'vectors::fmov_number({double}, {d}, field(vectors::small_float({double}, {bits})))', f'fmov v{d}.{lanes}, #{value!r}')
+    # The names themselves: a sign, three bits for the power of two and four for the part of 16.
+    value = '#{(-1) ** (k >> 7) * (16 + k % 16) / 16 * 2.0 ** ((k >> 4 & 3) + (-3 if k & 64 else 1))}'
+    case(f'floats::fmov_number({double}, {{d}}, {{k}})', f'fmov {r}{{d}}, {value}', k=list(range(256)))
+    case(f'vectors::fmov_number({double}, {{d}}, {{k}})', f'fmov v{{d}}.{lanes}, {value}', k=list(range(256)))
 case('floats::fmov_high_from_word({d}, {n})', 'fmov v{d}.d[1], x{n}')
 case('floats::fmov_high_to_word({d}, {n})', 'fmov x{d}, v{n}.d[1]')
 case('floats::fcvt(true, {d}, {n})', 'fcvt d{d}, s{n}')
@@ -411,11 +419,111 @@ def generate(folder):
         f.write('    for word in all.iter() {\n        println!("{word:08x}");\n    }\n    0\n}\n')
 
 
+# Numbers that don't fit in a field: the next ones on either side, the next power of two, one between two multiples, and the
+# largest. Those of `fits_after_all` may change only the bits that the field's own do, and for the others the encoder panics.
+def beyond(expression, name, values):
+    if 'bitmask::encode' in expression and name == 'k':
+        return [0]
+    signed = [v - 2**32 if v >= 2**31 else v for v in values]
+    low, high = min(signed), max(signed)
+    step = min((b - a for a, b in zip(sorted(signed), sorted(signed)[1:])), default=1)
+    found = {low - step, high + step, 1 << max(high, 0).bit_length(), 2**31 - 1} | ({high - 1} if step > 1 else set())
+    return sorted(v % 2**32 for v in found - set(signed))
+
+
+# Whether an instruction has such a number, though no case has it: a condition that is always true, a mask of no flags, and more
+# pages. An encoder that takes another number without a panic writes a wrong field.
+def fits_after_all(expression, name, value):
+    if name == 'c' or name == 'k' and 'rmif' in expression:
+        return value < 16
+    return name == 'k' and 'adrp' in expression and (value + 2**20) % 2**32 < 2**21
+
+
+# The calls with such numbers: expression, field, numbers, and the field's own values with those of the others.
+def far_calls():
+    for expression, _, fields in cases:
+        for name, values, start in runs(fields):
+            if name is not None:
+                yield expression, name, beyond(expression, name, values), values, start
+        # Each case has one size of the lanes, or of the bytes in memory, as a number from 0 to 3.
+        # `fmov_number` has a register there.
+        if sized := 'fmov_number' not in expression and re.match(r'((?:memory|vectors)::\w+\((?:(?:true|false|Fetch::\w+), )?)([0-3])(, .*)', expression):
+            start = {name: 0 if name in 'ij' else base(name, values) for name, values in fields.items()}
+            size = int(sized[2])
+            yield sized[1] + '{size}' + sized[3], 'size', [4, 2**31 - 1], [size], {**start, 'size': size}
+
+
+def filled(expression, name, value, start):
+    for other, own in start.items():
+        expression = expression.replace('{%s}' % other, str(value if other == name else own))
+    return expression
+
+
+def generate_beyond(folder):
+    os.makedirs(folder, exist_ok=True)
+    calls, size = list(far_calls()), 40
+    with open(os.path.join(folder, 'main.rt'), 'w') as f:
+        f.write(header)
+        f.write("""
+unsafe extern "C" {
+    fn apart() -> i32;
+}
+
+/// Says what a call gave that didn't panic. It runs in a process of its own.
+fn tell(call: u32, it: u64, word: u32) -> ! {
+    println!("{call} {it} {word:08x}");
+    std::process::exit(0)
+}
+""")
+        for part in range(0, len(calls), size):
+            f.write('\nfn part_%d() {\n' % (part // size))
+            for i, (expression, name, bad, values, start) in enumerate(calls[part:part + size], part):
+                f.write('    for it in [%s] {\n' % ', '.join(map(str, bad)))
+                f.write(f'        if unsafe {{ apart() }} != 0 {{\n            tell({i}, it as u64, {filled(expression, name, "it", start)});\n        }}\n    }}\n')
+                # The words that the field's own values give show which bits are the field's.
+                own = dict.fromkeys([min(values), max(values)] + [v for v in values if v and v & (v - 1) == 0] + values[:3])
+                f.write('    for it in [%s] {\n        println!("{} of {:08x}", %d, %s);\n    }\n' % (
+                    ', '.join(map(str, own)), i, filled(expression, name, 'it', start)))
+            f.write('}\n')
+        f.write('\nfn main() -> u8 {\n')
+        for part in range(0, len(calls), size):
+            f.write('    part_%d();\n' % (part // size))
+        f.write('    println!("finished");\n    0\n}\n')
+
+
+def stops(output):
+    calls = list(far_calls())
+    own, given, lines = {}, [], open(output).read().split('\n')
+    if lines[-2:] != ['finished', '']:
+        sys.exit('the program did not finish')
+    wrong = [line for line in lines if line.startswith('status')]
+    for line in lines:
+        if match := re.fullmatch(r'(\d+) of (\w{8})', line):
+            own.setdefault(int(match[1]), []).append(int(match[2], 16))
+        elif match := re.fullmatch(r'(\d+) (\d+) (\w{8})', line):
+            given.append((int(match[1]), int(match[2]), int(match[3], 16)))
+    for call, value, word in given:
+        expression, name, _, _, start = calls[call]
+        if not fits_after_all(expression, name, value):
+            wrong.append('%s gives %08x, and no panic' % (filled(expression, name, value, start), word))
+            continue
+        first, bits = own[call][0], 0
+        for other in own[call]:
+            bits |= first ^ other
+        if (word ^ first) & ~bits:
+            wrong.append('%s gives %08x, which differs from %08x outside of the field' % (filled(expression, name, value, start), word, first))
+    print('\n'.join(wrong[:50]))
+    count = sum(len(bad) for _, _, bad, _, _ in calls)
+    print('%d calls with a number that no case has: %d panic, %d have one that fits after all, %d are wrong' % (
+        count, count - len(given), len(given) - len(wrong), len(wrong)))
+    return 1 if wrong else 0
+
+
 def check(folder, output):
-    # Every public function and constant of the module has a case.
+    # Every public function and constant of the module has a case. fields.rt has the tests of the fields.
     source = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../overlay/compiler/backend/a64_lower/src/encode')
     missing = []
-    for file in sorted(os.listdir(source)):
+    for file in sorted(set(os.listdir(source)) - {'fields.rt'}):
         for name in re.findall(r'^pub (?:const )?fn (\w+)|^pub const (\w+): u32', open(os.path.join(source, file)).read(), re.M):
             name = '%s::%s' % (file[:-3], name[0] or name[1])
             if name not in covered and name != 'memory::PLDL1KEEP':
@@ -449,5 +557,9 @@ if __name__ == '__main__':
         generate(sys.argv[2])
     elif len(sys.argv) == 4 and sys.argv[1] == 'check':
         sys.exit(check(sys.argv[2], sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'beyond':
+        generate_beyond(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == 'stops':
+        sys.exit(stops(sys.argv[3]))
     else:
-        sys.exit('usage: lowering-encodings.py generate FOLDER | check FOLDER OUTPUT')
+        sys.exit('usage: lowering-encodings.py generate FOLDER | check FOLDER OUTPUT | beyond FOLDER | stops FOLDER OUTPUT')

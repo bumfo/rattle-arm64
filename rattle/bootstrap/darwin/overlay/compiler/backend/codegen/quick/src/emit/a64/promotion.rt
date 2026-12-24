@@ -1,0 +1,130 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Chooses the slots that are registers instead, for encode/a64/slots.rt.
+
+#![dialect(Rust)]
+
+use crate::emit::Emitter;
+use crate::encode::a64 as code;
+use crate::sweep::{Life, NO_REGISTER};
+use flat_ir::*;
+
+/// How many of the registers that calls overwrite may be slots. The others are for words from other slots.
+const MOST_LOST: u32 = 3;
+
+/// A register that calls keep is stored and loaded once itself, so its slot has to be used more often than that.
+const LEAST_USES: u32 = 4;
+
+/// A word of the frame.
+#[derive(Clone, Copy)]
+struct Word {
+    /// About how often it is loaded or stored.
+    uses: u32,
+    /// Some life in it goes on after a call that comes back.
+    crosses: bool,
+    /// It has floats or vectors.
+    is_float: bool,
+}
+
+const UNUSED: Word = Word {
+    uses: 0,
+    crosses: false,
+    is_float: false,
+};
+
+/// How often the calls are taken that come after `start` and before `end`. They are in order, the last one first.
+fn crossings(e: &Emitter<'_>, start: u32, end: u32) -> u32 {
+    let (mut low, mut high) = (0, e.a.calls.len());
+    // The first one below `low` comes at `end` or later.
+    while low < high {
+        let middle = (low + high) / 2;
+        if e.a.calls.item(middle).0 >= end {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let mut sum = 0u32;
+    for index in low..(low + 8).min(e.a.calls.len()) {
+        let (position, often) = e.a.calls.item(index);
+        if position <= start {
+            break;
+        }
+        sum = sum.saturating_add(often.max(1));
+    }
+    sum
+}
+
+/// Counts the uses of one life's slot.
+fn count(e: &Emitter<'_>, words: &mut [Word], index: u32, start: u32, is_float: bool) {
+    let life: Life = e.s.lives.item(index);
+    let own = if life.shared == 0 { life } else { e.s.lives.item(life.shared) };
+    let at = own.slot as usize / 8;
+    if own.slot == NONE || life.end == 0 || at >= words.len() {
+        return;
+    }
+    let crossed = if e.s.may_cross(index) { crossings(e, start, life.end) } else { 0 };
+    let word = &mut words[at];
+    // A life with a register too is only stored, and loaded after calls.
+    word.uses = word.uses.saturating_add(if own.register == NO_REGISTER { life.weight } else { crossed.saturating_add(1) });
+    word.crosses |= crossed != 0;
+    word.is_float |= is_float;
+}
+
+/// The most used slot of those with or without a call.
+fn best(words: &[Word], crosses: bool, least: u32) -> Option<u32> {
+    let (mut found, mut uses) = (None, least);
+    for at in 0..words.len() {
+        let word = words[at];
+        if !word.is_float && word.crosses == crosses && word.uses > uses {
+            (found, uses) = (Some(at as u32), word.uses);
+        }
+    }
+    found
+}
+
+/// `most_kept` says how many of the registers that calls keep the frame has room for.
+pub fn choose(e: &mut Emitter<'_>, most_kept: u32) {
+    let size = e.a.first.min(e.a.frame_size) / 8;
+    if size <= e.s.stack_slots {
+        return;
+    }
+    let mut all = [UNUSED; code::MOST_SLOTS as usize];
+    let words = &mut all[..size.min(code::MOST_SLOTS) as usize];
+    for index in 1..e.count {
+        count(e, words, index, index, e.b.op(index).class == FLOAT);
+    }
+    for number in 0..e.s.assigned.len() {
+        let it = e.s.assigned.item(number);
+        count(e, words, e.count + number, it.start, it.is_float);
+    }
+    for index in 0..e.a.reloaded.len() {
+        let (own, start) = e.a.reloaded.item(index);
+        let (life, at) = (e.s.lives.item(own), e.a.sources.item(index) as usize / 8);
+        if at < words.len() {
+            let crossed = crossings(e, start, life.end);
+            words[at].uses = words[at].uses.saturating_add(crossed.saturating_mul(2));
+            words[at].crosses = true;
+            words[at].is_float |= life.register >= XMM0;
+        }
+    }
+
+    for _ in 0..MOST_LOST {
+        let Some(at) = best(words, false, 1) else {
+            break;
+        };
+        code::promote(e.out, at * 8, false);
+        words[at as usize].uses = 0;
+    }
+    for _ in 0..most_kept {
+        let (with, without) = (best(words, true, LEAST_USES), best(words, false, LEAST_USES));
+        let at = match (with, without) {
+            (Some(one), Some(other)) => if words[one as usize].uses >= words[other as usize].uses { one } else { other },
+            (Some(one), None) | (None, Some(one)) => one,
+            _ => break,
+        };
+        code::promote(e.out, at * 8, true);
+        words[at as usize].uses = 0;
+    }
+}

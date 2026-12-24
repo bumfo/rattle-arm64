@@ -1,0 +1,118 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The frame. From `sp` up lie the words of outgoing arguments, the cells of vector registers, those of general registers, x30
+//! if the function calls, and the area. Then come the caller's: the words of the function's own arguments. The area is last since it may
+//! be large, and an instruction holds only short distances from `sp`.
+//!
+//! In Low the area starts right after the outgoing words. So every distance from `rsp` there grows by `shift`, and the
+//! operands that this module makes up for cells are lower by as much.
+
+#![dialect(Rust)]
+
+use ids::{FnId, Signatures};
+use machine::{Reg, Vreg};
+use o3_graph::{Graph, Target};
+use object::{Runtime, Symbol};
+use wide_x64_low::{FIRST_VIRTUAL, Func, Inst};
+use x64::{Mem, RSP};
+
+/// The stack has room below its limit for the runtime. A function may use this much without a check, as on x86-64.
+pub const UNCHECKED_SIZE: u32 = 3072;
+
+/// No frame is larger, so that every distance from `sp` fits 31 bits.
+const LARGEST: u64 = 1 << 30;
+
+#[derive(Clone, Copy)]
+pub struct Frame {
+    /// Where the cells of vector registers start, and those of general registers.
+    pub vectors: u32,
+    pub cells: u32,
+    /// Where x30 is.
+    pub link: u32,
+    /// How much farther the area is from `sp` than Low has it.
+    pub shift: u32,
+    /// A multiple of 16.
+    pub size: u32,
+    /// Whether the function calls something that comes back, so that x30 has to be saved.
+    pub calls: bool,
+    /// Whether it compares `sp` with the stack's limit.
+    pub checks: bool,
+}
+
+/// What a call needs of the stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// It is written in line.
+    Nothing,
+    /// It ends the program.
+    Trap,
+    /// It is a function, or a routine, which counts on the room below the stack's limit.
+    Return,
+}
+
+pub fn need(graph: &Graph, callee: FnId) -> Need {
+    match graph.callees[callee.id as usize].target {
+        Target::Symbol(Symbol::Runtime(Runtime::Panic | Runtime::Overflow)) => Need::Trap,
+        Target::Symbol(_) | Target::Descriptor | Target::Code => Need::Return,
+        _ => Need::Nothing,
+    }
+}
+
+/// `tails` has the rows of the calls that end the function in place of a return.
+pub fn frame(f: &Func, graph: &Graph, incoming: u32, tails: &[bool]) -> Option<Frame> {
+    let mut calls = false;
+    for row in 0..f.ninsts {
+        if let Inst::Call { callee } = f.insts[row] {
+            calls = calls || (!tails[row] && need(graph, callee) == Need::Return);
+        }
+    }
+    let round = |size: u64| (size + 15) / 16 * 16;
+    let below = 8 * f.outgoing as u64;
+    let vectors = round(below);
+    let cells = vectors + 16 * (f.nxmms - FIRST_VIRTUAL) as u64;
+    let link = cells + 8 * (f.nregs - FIRST_VIRTUAL) as u64;
+    let top = link + if calls { 8 } else { 0 };
+    // Low has the area at a multiple of 16.
+    let area = round(top);
+    let size = round(area + f.area as u64);
+    if size + 8 * incoming as u64 > LARGEST || (f.area > 0 && below % 16 != 0) {
+        return None;
+    }
+    let size = size as u32;
+    Some(Frame {
+        vectors: vectors as u32,
+        cells: cells as u32,
+        link: link as u32,
+        shift: (area - below) as u32,
+        size,
+        calls,
+        checks: calls || size > UNCHECKED_SIZE,
+    })
+}
+
+impl Frame {
+    /// The operand for a distance from `sp`, which gets `shift` added later.
+    fn at(self, offset: u32) -> Mem {
+        Mem::Base {
+            base: RSP,
+            disp: offset as i32 - self.shift as i32,
+        }
+    }
+
+    pub fn cell(self, reg: Reg) -> Mem {
+        self.at(self.cells + 8 * (reg.n - FIRST_VIRTUAL))
+    }
+
+    pub fn vector_cell(self, xmm: Vreg) -> Mem {
+        self.at(self.vectors + 16 * (xmm.n - FIRST_VIRTUAL))
+    }
+
+    pub fn incoming(self, nth: u32) -> Mem {
+        self.at(self.size + 8 * nth)
+    }
+
+    pub fn outgoing(self, nth: u32) -> Mem {
+        self.at(8 * nth)
+    }
+}

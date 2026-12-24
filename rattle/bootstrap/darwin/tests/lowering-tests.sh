@@ -5,7 +5,8 @@
 # lowering-tests.sh [check|record]: tests the crate a64_lower of ../overlay, which has the A64 code for x86-64's instructions. It
 # runs on any Mac with Apple silicon, in about a minute.
 #
-# 1. lowering-encodings.py compares each encoding with clang's.
+# 1. lowering-encodings.py compares each encoding with clang's, and checks that the encoder panics if a number doesn't fit in its
+#    field.
 # 2. lowering/cases.rt makes pieces of x86-64 code for each shape of instruction that the dev and O3 generators can write, and
 #    has the crate translate them. lowering/host.c runs the A64 code from many states, and compares registers, memory and
 #    what later instructions read of the flags with what the x86-64 code left. lowering/expected.bin has a hash of that for
@@ -21,7 +22,7 @@
 # with the manual where processors and emulators are most likely to differ.
 #
 # RATTLE is the compiler, build/rattle if it isn't set, and LIBRARY the folder with the compiled crates that belong to it,
-# build/stage4. WORK is a folder for what this makes, and a new one if it isn't set.
+# build/stage2. WORK is a folder for what this makes, and a new one if it isn't set.
 
 set -euo pipefail
 
@@ -30,7 +31,7 @@ mode=${1:-check}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 rattle=$(cd "$root" && realpath "${RATTLE:-build/rattle}")
-library=$(cd "$root" && realpath "${LIBRARY:-build/stage4}")
+library=$(cd "$root" && realpath "${LIBRARY:-build/stage2}")
 if [ "${WORK:-}" ]; then
   mkdir -p "$WORK"
   work=$(realpath "$WORK")
@@ -48,11 +49,11 @@ use() {
   objects+=("$1.object")
 }
 
-# program FILE OUTPUT: compiles a program that may use all the crates above.
+# program FILE OUTPUT [ARGUMENT..]: compiles a program that may use all the crates above, and links it with the arguments.
 program() {
   "$rattle" object --baseline "${options[@]}" --crate-name main "${used[@]}" --output "$2.o" "$1"
   "$rattle" link --unproved "${options[@]}" --crate-name main --output "$2.image" "${objects[@]}" "$2.o"
-  "$here/../link-image.sh" "$2.image" "$2"
+  "$here/../link-image.sh" "$2.image" "$2" "${@:3}"
 }
 
 for crate in "${below[@]}"; do use "$library/$crate"; done
@@ -71,6 +72,12 @@ python3 "$here/lowering-encodings.py" generate "$work/encodings"
 program "$work/encodings/main.rt" "$work/encodings/main"
 "$work/encodings/main" > "$work/encodings/words"
 python3 "$here/lowering-encodings.py" check "$work/encodings" "$work/encodings/words"
+mkdir -p "$work/beyond"
+python3 "$here/lowering-encodings.py" beyond "$work/beyond"
+clang -O1 -mmacosx-version-min=14.4 -c -o "$work/beyond/apart.o" "$here/lowering/apart.c"
+program "$work/beyond/main.rt" "$work/beyond/main" "$work/beyond/apart.o"
+"$work/beyond/main" > "$work/beyond/words"
+python3 "$here/lowering-encodings.py" stops "$work/beyond" "$work/beyond/words"
 
 program "$here/lowering/cases.rt" "$work/cases"
 "$work/cases" > "$work/cases.txt"

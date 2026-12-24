@@ -1,0 +1,308 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! One instruction for two or three where the results between them are read once: a product and a sum, two parts of a vector, a
+//! comparison and a branch.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Effects, End, Inst, Test, effects_of};
+use crate::fold::{Value, fold, mask_of};
+use crate::live::{Live, lives};
+use crate::shape::{Memory, Set, shape};
+use crate::view::{ANDS, LSL, View, view};
+use a64_lower::encode::vectors as v;
+
+/// A result that nothing has read so far, and whose operands stay as they were.
+#[derive(Clone, Copy)]
+struct Waiting {
+    at: usize,
+    word: u32,
+    /// The registers that it was made from. `r` itself may have been one of them.
+    needs: Set,
+    needs_flags: bool,
+    /// From 0 to 63.
+    r: u32,
+}
+
+/// The result of an instruction that does nothing else, if it has one.
+fn result(k: usize, inst: Inst) -> Option<Waiting> {
+    let word = inst.word()?;
+    let effects = effects_of(word);
+    let is_result = effects.is_plain
+        && !effects.writes_flags
+        && effects.memory == Memory::None
+        && effects.writes == effects.sets
+        && effects.writes.count_ones() == 1;
+    let r = effects.writes.trailing_zeros();
+    if !is_result || r == 31 {
+        return None;
+    }
+    Some(Waiting {
+        at: k,
+        word,
+        needs: effects.reads & !(1 << r),
+        needs_flags: effects.reads_flags,
+        r,
+    })
+}
+
+/// Goes on past an instruction.
+fn pass(waiting: &mut Vec<Waiting>, k: usize, inst: Inst, effects: &Effects) {
+    waiting.retain(|it| {
+        (effects.reads | effects.writes) >> it.r & 1 == 0
+            && effects.writes & it.needs == 0
+            && !(it.needs_flags && effects.writes_flags)
+    });
+    if let Some(it) = result(k, inst) {
+        waiting.push(it);
+    }
+}
+
+fn remove(insts: &mut Vec<Inst>, gone: &[bool]) {
+    let mut k = 0;
+    insts.retain(|_| {
+        k += 1;
+        !gone[k - 1]
+    });
+}
+
+/// How many operands of an instruction are this general register.
+fn count_of(word: u32, r: u32) -> usize {
+    let it = shape(word).unwrap();
+    it.fields().iter().filter(|field| field.reads && field.bit(word) == 1 << r).count()
+}
+
+/// What is read after each instruction of a block.
+pub fn after_each(code: &Code, insts: &[Inst], end: Live) -> Vec<Live> {
+    let mut found = vec![end; insts.len()];
+    let mut live = end;
+    for k in (0..insts.len()).rev() {
+        found[k] = live;
+        live = live.before(&code.effects(insts[k]));
+    }
+    found
+}
+
+/// Folds each result that is read once into what reads it.
+pub fn results(code: &mut Code) {
+    let ends = lives(code).ends;
+    for b in 0..code.blocks.len() {
+        if !code.blocks[b].is_used {
+            continue;
+        }
+        let mut insts = std::mem::take(&mut code.blocks[b].insts);
+        let live = after_each(code, &insts, ends[b]);
+        let mut gone = vec![false; insts.len()];
+        let mut waiting: Vec<Waiting> = Vec::new();
+        for k in 0..insts.len() {
+            if let Inst::Word { word } = insts[k] {
+                let effects = effects_of(word);
+                for nth in 0..waiting.len() {
+                    let it = waiting[nth];
+                    let ends_here = live[k].registers >> it.r & 1 == 0 || effects.sets >> it.r & 1 == 1;
+                    if it.r >= 32 || effects.reads >> it.r & 1 == 0 || !ends_here || count_of(word, it.r) != 1 {
+                        continue;
+                    }
+                    if let Some(better) = fold(word, it.r, Value::Made { word: it.word }, true) {
+                        insts[k] = Inst::Word { word: better };
+                        gone[it.at] = true;
+                        // What the result was made from is read later now than others may think.
+                        waiting.retain(|other| other.needs >> it.r & 1 == 0 && other.r != it.r);
+                        break;
+                    }
+                }
+            }
+            let effects = code.effects(insts[k]);
+            pass(&mut waiting, k, insts[k], &effects);
+        }
+        remove(&mut insts, &gone);
+        code.blocks[b].insts = insts;
+    }
+}
+
+const VECTOR_AND: u32 = 0x4E20_1C00;
+const VECTOR_BIC: u32 = 0x4E60_1C00;
+const VECTOR_ORR: u32 = 0x4EA0_1C00;
+
+/// The two operands, if the word is this operation on whole vectors.
+fn operands(word: u32, opcode: u32) -> Option<(u32, u32)> {
+    if word & 0xFFE0_FC00 == opcode { Some(((word >> 5) & 31, (word >> 16) & 31)) } else { None }
+}
+
+/// `d` = the bits of `yes` where `mask` has ones, and those of `no` elsewhere. `lost` has the registers that nothing reads
+/// later.
+fn select(d: u32, yes: u32, no: u32, mask: u32, lost: Set) -> Vec<Inst> {
+    let is_lost = |n: u32| lost >> (32 + n) & 1 == 1;
+    let (own, word) = if d == no {
+        (no, v::bit(d, yes, mask))
+    } else if d == yes {
+        (yes, v::bif(d, no, mask))
+    } else if d == mask {
+        (mask, v::bsl(d, yes, no))
+    } else if is_lost(no) {
+        (no, v::bit(d, yes, mask))
+    } else if is_lost(yes) {
+        (yes, v::bif(d, no, mask))
+    } else if is_lost(mask) {
+        (mask, v::bsl(d, yes, no))
+    } else {
+        (no, v::bit(d, yes, mask))
+    };
+    let mut found = Vec::new();
+    if own != d {
+        found.push(Inst::Word { word: v::mov(d, own) });
+    }
+    found.push(Inst::Word { word });
+    found
+}
+
+const VECTOR_NOT: u32 = 0x6E20_5800;
+const VECTOR_BSL: u32 = 0x6E60_1C00;
+const VECTOR_BIT: u32 = 0x6EA0_1C00;
+const VECTOR_BIF: u32 = 0x6EE0_1C00;
+
+/// The choice that `bsl`, `bit` or `bif` makes of what is in its fields `d`, `n` and `m`: the mask, and the two that it chooses
+/// from.
+pub fn choice_of(word: u32, d: u32, n: u32, m: u32) -> Option<(u32, u32, u32)> {
+    match word & 0xFFE0_FC00 {
+        VECTOR_BSL => Some((d, n, m)),
+        VECTOR_BIT => Some((m, n, d)),
+        VECTOR_BIF => Some((m, d, n)),
+        _ => None,
+    }
+}
+
+fn choice(word: u32) -> Option<(u32, u32, u32)> {
+    choice_of(word, word & 31, (word >> 5) & 31, (word >> 16) & 31)
+}
+
+/// Two parts of vectors under a mask and its opposite, which `orr` puts together, and choices by the opposite of a mask.
+pub fn selects(code: &mut Code) {
+    let ends = lives(code).ends;
+    for b in 0..code.blocks.len() {
+        if !code.blocks[b].is_used {
+            continue;
+        }
+        let insts = std::mem::take(&mut code.blocks[b].insts);
+        let live = after_each(code, &insts, ends[b]);
+        let mut out: Vec<Vec<Inst>> = Vec::new();
+        let mut waiting: Vec<Waiting> = Vec::new();
+        for k in 0..insts.len() {
+            let mut own = vec![insts[k]];
+            let effects = code.effects(insts[k]);
+            if let Some((n, m)) = insts[k].word().and_then(|word| operands(word, VECTOR_ORR)) {
+                let word = insts[k].word().unwrap();
+                let find = |r: u32| {
+                    let is_last = live[k].registers >> (32 + r) & 1 == 0 || word & 31 == r;
+                    waiting.iter().find(|it| it.r == 32 + r && is_last).copied()
+                };
+                if let (Some(one), Some(other), true) = (find(n), find(m), n != m) {
+                    let (part, rest) = if operands(one.word, VECTOR_AND).is_some() { (one, other) } else { (other, one) };
+                    if let (Some((p, q)), Some((no, mask))) =
+                        (operands(part.word, VECTOR_AND), operands(rest.word, VECTOR_BIC))
+                    {
+                        // Neither part may have been made from a register that the other one overwrote.
+                        let apart = (part.needs >> rest.r | rest.needs >> part.r) & 1 == 0;
+                        if apart && (p == mask || q == mask) {
+                            let yes = if p == mask { q } else { p };
+                            own = select(word & 31, yes, no, mask, !live[k].registers);
+                            out[part.at].clear();
+                            out[rest.at].clear();
+                            waiting.retain(|it| (it.needs >> part.r | it.needs >> rest.r) & 1 == 0);
+                        }
+                    }
+                }
+            }
+            if let Some((mask, yes, no)) = insts[k].word().and_then(choice) {
+                let d = insts[k].word().unwrap() & 31;
+                let is_last = live[k].registers >> (32 + mask) & 1 == 0 || d == mask;
+                let found = waiting.iter().find(|it| it.r == 32 + mask && is_last).copied();
+                if let (Some(it), true) = (found, yes != mask && no != mask) {
+                    if it.word & 0xFFFF_FC00 == VECTOR_NOT {
+                        own = select(d, no, yes, (it.word >> 5) & 31, !live[k].registers);
+                        out[it.at].clear();
+                        waiting.retain(|other| other.needs >> it.r & 1 == 0);
+                    }
+                }
+            }
+            pass(&mut waiting, k, insts[k], &effects);
+            // A choice may be made in the register of an operand that nothing reads later. What waits and needs that register
+            // can't be read later than here.
+            for inst in &own {
+                let writes = code.effects(*inst).writes;
+                waiting.retain(|it| it.at == k || writes & (it.needs | 1 << it.r) == 0);
+            }
+            out.push(own);
+        }
+        code.blocks[b].insts = out.concat();
+    }
+}
+
+const EQ: u32 = 0;
+const NE: u32 = 1;
+const MI: u32 = 4;
+const PL: u32 = 5;
+const GE: u32 = 10;
+const LT: u32 = 11;
+
+/// The test that a comparison and a condition on it come to.
+fn test_of(word: u32, condition: u32) -> Option<Test> {
+    let of_sign = |wide: bool, n: u32| {
+        let bit = if wide { 63 } else { 31 };
+        match condition {
+            MI | LT => Some(Test::Bit { n, bit, is_set: true }),
+            PL | GE => Some(Test::Bit { n, bit, is_set: false }),
+            EQ | NE => Some(Test::Zero { wide, n, differs: condition == NE }),
+            _ => None,
+        }
+    };
+    match view(word)? {
+        View::AddNumber { wide, sets: true, d: 31, n, number: 0, .. } if n != 31 => of_sign(wide, n),
+        View::Logic { wide, op: ANDS, inverts: false, d: 31, n, m, shift: LSL, count: 0 } if n == m && n != 31 => {
+            of_sign(wide, n)
+        }
+        View::LogicNumber { wide, op: ANDS, d: 31, n, field } if n != 31 && (condition == EQ || condition == NE) => {
+            let mask = mask_of(wide, field);
+            if mask.count_ones() != 1 {
+                return None;
+            }
+            Some(Test::Bit { n, bit: mask.trailing_zeros(), is_set: condition == NE })
+        }
+        _ => None,
+    }
+}
+
+/// Puts comparisons with 0 and of single bits into the branches.
+pub fn branches(code: &mut Code) {
+    let lives = lives(code);
+    for b in 0..code.blocks.len() {
+        let block = &code.blocks[b];
+        let End::Branch { test: Test::Flags { condition }, yes, no } = block.end else {
+            continue;
+        };
+        if !block.is_used || lives.starts[yes as usize].flags || lives.starts[no as usize].flags {
+            continue;
+        }
+        let mut changed: Set = 0;
+        let mut found = None;
+        for k in (0..block.insts.len()).rev() {
+            let effects = code.effects(block.insts[k]);
+            if effects.writes_flags {
+                if let (Inst::Word { word }, 0, true) = (block.insts[k], effects.writes, changed & effects.reads == 0) {
+                    found = test_of(word, condition).map(|test| (k, test));
+                }
+                break;
+            }
+            if effects.reads_flags {
+                break;
+            }
+            changed |= effects.writes;
+        }
+        if let Some((k, test)) = found {
+            let block = &mut code.blocks[b];
+            block.insts.remove(k);
+            block.end = End::Branch { test, yes, no };
+        }
+    }
+}

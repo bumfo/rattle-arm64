@@ -1,0 +1,684 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64's form of each function in the files beside this one that writes an instruction, by the
+//! same name. It replaces the file of the same path in compiler/, which is for the proofs. No theorem
+//! covers it.
+//!
+//! The registers keep x86-64's numbers up to here, and `a64_lower::registers` says which A64 register each
+//! number stands for. `a64_lower` uses x16, x17, x9 and v29 to v31 for itself, which have no number.
+//!
+//! No operation reads the flags of another one, and each reader follows its setter with only moves between them. So the
+//! word just before a reader tells the flags' kind: after `fcmp` they are A64's flags of floats, after `cmn` of two
+//! registers they compare the one with the other's complement, and else they are x86-64's own, with the carry inverted.
+//!
+//! Upstream's emitter writes a move before an operation that x86-64 does in place, and gets each slot again. `recent.rt` finds what the
+//! last words left in registers, so that A64 code needs neither.
+
+#![dialect(Rust)]
+
+mod floats;
+mod recent;
+mod slots;
+mod vectors;
+
+pub use floats::*;
+pub use recent::{bind, drop_repeated, float_constant, holder, redirect, word_constant};
+pub use slots::{FIRST_KEPT, KEPT_COUNT, MOST_SLOTS, begin, kept, promote, promoted};
+pub use vectors::*;
+
+use crate::encode::{ALWAYS, DIRECT, ENTRY, Encoder, Jump, NO_INDEX, Point, Rm};
+use crate::table::Table;
+use a64_lower::addresses::{self, Address, access};
+use a64_lower::encode::memory as m;
+use a64_lower::encode::words::{self as w, Extend, Shift};
+use a64_lower::flags::{self, Flags, Reads};
+use a64_lower::integers::{self, Operand};
+use a64_lower::registers::{ADDRESS, GENERAL, LIMIT, NO_REGISTER, SP, VALUE, VECTORS, ZR};
+use a64_lower::{Sink, atomics, constants};
+use flat_ir::{
+    Label, ABOVE, ABOVE_OR_EQUAL, ADD, AND, ATOMIC_LOAD, BELOW, BELOW_OR_EQUAL, CMP, EQUAL, FETCH_ADD,
+    LEADING_ZEROS, NOT_EQUAL, ONES, OR, R10, R11, RAX, RDX, RSP, SAR, SHL, SHR, SUB, SWAP, TRAILING_ZEROS,
+    XOR,
+};
+use object::{Field, Runtime, Symbol};
+
+/// x86's numbers for the operators that only a carry uses.
+const ADC: u8 = 2;
+const SBB: u8 = 3;
+
+/// How far a `b` surely reaches.
+const REACH: usize = (1 << 27) - 64;
+
+/// The same for a `b.cond`.
+const SHORT_REACH: u32 = (1 << 20) - 64;
+
+/// So does code that these write in emit/a64.rt.
+impl Sink for Encoder {
+    #[inline(always)]
+    fn word(&mut self, word: u32) {
+        self.four(word);
+    }
+}
+
+#[inline(always)]
+pub fn general(register: u8) -> u32 {
+    GENERAL[(register % 16) as usize]
+}
+
+#[inline(always)]
+pub fn vector(register: u8) -> u32 {
+    VECTORS[(register % 16) as usize]
+}
+
+/// `rm` isn't a register.
+#[inline(always)]
+pub fn address(rm: Rm) -> Address {
+    let offset = rm.offset as i32 as i64;
+    if rm.index == NO_INDEX {
+        Address::at(general(rm.base), offset)
+    } else {
+        Address::indexed(general(rm.base), general(rm.index), rm.scale as u32, offset)
+    }
+}
+
+/// Loads or stores `t`, which isn't `ADDRESS`.
+#[inline(always)]
+pub fn touch(out: &mut Encoder, it: m::Access, t: u32, at: Address) {
+    if at.base == SP
+        && at.index == NO_REGISTER
+        && let Some(own) = promoted(out, at.offset)
+    {
+        return slots::exchange(out, it, t, own);
+    }
+    let start = out.bytes.len();
+    if is_far_index(at) && addresses::needs_no_constant(it.log, at.offset) {
+        add_index(out, ADDRESS, at);
+        access(out, it, t, Address::at(ADDRESS, at.offset));
+    } else if is_far_index(at) {
+        // The offset first, so that one scratch register is enough.
+        constants::constant(out, true, ADDRESS, at.offset as u64);
+        add_index(out, ADDRESS, Address { base: ADDRESS, ..at });
+        access(out, it, t, Address::indexed(at.base, ADDRESS, 0, 0));
+    } else {
+        access(out, it, t, at);
+    }
+    if out.bytes.len() - start > 4 {
+        recent::reuse_address(out, start, at.base, at.index);
+    }
+    recent::pair(out);
+}
+
+/// The same address without an index. It may be in `ADDRESS`.
+pub fn with_constant(out: &mut Encoder, at: Address) -> Address {
+    if at.index == NO_REGISTER {
+        return at;
+    }
+    point(out, ADDRESS, at);
+    Address::at(ADDRESS, 0)
+}
+
+/// Stores two words next to each other.
+pub fn store_words(out: &mut Encoder, first: u32, second: u32, at: Address) {
+    let at = with_constant(out, at);
+    touch(out, m::STR_X, first, at);
+    touch(out, m::STR_X, second, Address::at(at.base, at.offset + 8));
+}
+
+/// Whether the index has a form that `Address` doesn't allow. The base isn't `sp` then.
+fn is_far_index(at: Address) -> bool {
+    at.index != NO_REGISTER && (at.scale > 4 || matches!(at.extend, Extend::Uxtb | Extend::Uxth | Extend::Sxtb | Extend::Sxth))
+}
+
+/// `to` = the base and the index of such an address.
+fn add_index(out: &mut Encoder, to: u32, at: Address) {
+    out.word(if matches!(at.extend, Extend::Uxtx) {
+        w::add_shifted(true, to, at.base, at.index, Shift::Lsl, at.scale)
+    } else {
+        w::add_extended(true, to, at.base, at.index, at.extend, at.scale)
+    });
+}
+
+/// `to` gets the address itself.
+pub fn point(out: &mut Encoder, to: u32, at: Address) {
+    if !is_far_index(at) {
+        return addresses::address_of(out, true, to, at);
+    }
+    add_index(out, if at.offset == 0 { to } else { ADDRESS }, at);
+    if at.offset != 0 {
+        addresses::add_constant(out, true, to, ADDRESS, at.offset, VALUE);
+    }
+}
+
+/// The slot, if the operand is one: upstream's emitter reads an operand from memory only there.
+#[inline(always)]
+pub fn slot_of(from: Rm) -> Option<u32> {
+    if from.scale != DIRECT && from.index == NO_INDEX && from.base == RSP { Some(from.offset) } else { None }
+}
+
+/// The spare vector register for a slot, and any other one that isn't taken.
+pub fn slot_vector(out: &mut Encoder, slot: u32, is_whole: bool, taken: u32) -> u32 {
+    let (log, it) = if is_whole { (4, m::LDR_Q) } else { (3, m::LDR_D) };
+    if let Some(own) = recent::holder(out, true, log, slot) {
+        return own;
+    }
+    let mut own = recent::FIRST_SPARE_VECTOR + slot / 8 % recent::SPARE_VECTOR_COUNT;
+    while taken >> own & 1 == 1 {
+        own = if own + 1 == recent::FIRST_SPARE_VECTOR + recent::SPARE_VECTOR_COUNT {
+            recent::FIRST_SPARE_VECTOR
+        } else {
+            own + 1
+        };
+    }
+    touch(out, it, own, Address::at(SP, slot as i64));
+    own
+}
+
+/// The register for a result that goes to a slot: the slot's own, or a spare one. Two slots in a row have two.
+#[inline(always)]
+pub fn spare(out: &Encoder, slot: u32) -> u32 {
+    if let Some(own) = promoted(out, slot as i64) {
+        return own;
+    }
+    let (first, count) = recent::spares(out);
+    first + slot / 8 % count
+}
+
+/// A spare register that isn't this one.
+pub fn other_spare(out: &Encoder, own: u32) -> u32 {
+    let (first, count) = recent::spares(out);
+    if own == first { first + count - 1 } else { first }
+}
+
+/// A register with the slot's word, which none of these is. `rax` and `r11` serve too if all spare ones are taken.
+pub fn slot_word(out: &mut Encoder, slot: u32, taken: u32) -> u32 {
+    if let Some(own) = recent::holder(out, false, 3, slot) {
+        return own;
+    }
+    let ((first, count), mut own) = (recent::spares(out), spare(out, slot));
+    for _ in 0..count {
+        if taken >> own & 1 == 0 {
+            break;
+        }
+        own = if own + 1 == first + count { first } else { own + 1 };
+    }
+    if taken >> own & 1 == 1 {
+        own = if taken >> general(R11) & 1 == 0 { general(R11) } else { general(RAX) };
+        assert!(taken >> own & 1 == 0);
+    }
+    touch(out, m::LDR_X, own, Address::at(SP, slot as i64));
+    own
+}
+
+/// The same as `read`, for an operation that writes `to` and whose first operand, once in `to`, is now in `n`.
+#[inline(always)]
+fn read_beside(out: &mut Encoder, width: u8, from: Rm, to: u32, n: u32) -> u32 {
+    if from.scale == DIRECT && general(from.base) == to {
+        n
+    } else if let Some(slot) = slot_of(from) {
+        slot_word(out, slot, 1 << n)
+    } else {
+        read(out, width, from)
+    }
+}
+
+/// The register itself, or another one that has the word from memory. Only the low `width` bytes of it count.
+#[inline(always)]
+fn read(out: &mut Encoder, width: u8, from: Rm) -> u32 {
+    if from.scale == DIRECT {
+        return general(from.base);
+    }
+    if let Some(slot) = slot_of(from) {
+        return slot_word(out, slot, 0);
+    }
+    let it = match width {
+        1 => m::LDRB,
+        2 => m::LDRH,
+        4 => m::LDR_W,
+        _ => m::LDR_X,
+    };
+    touch(out, it, VALUE, address(from));
+    VALUE
+}
+
+fn last_word(bytes: &[u8]) -> u32 {
+    let count = bytes.len();
+    if count < 4 {
+        return 0;
+    }
+    u32::from_le_bytes([bytes[count - 4], bytes[count - 3], bytes[count - 2], bytes[count - 1]])
+}
+
+/// `fcmp` of two registers.
+fn compares_floats(word: u32) -> bool {
+    word & 0xFFA0_FC1F == 0x1E20_2000
+}
+
+/// `cmn` of two registers. Nothing but `compare_with_complement` writes one.
+fn compares_complement(word: u32) -> bool {
+    word & 0x7FE0_FC1F == 0x2B00_001F
+}
+
+/// The flags for the unsigned order of `n` and the complement of `m`, one of which is above the other where their sum has a carry.
+pub fn compare_with_complement(out: &mut Encoder, wide: bool, n: u32, m: u32) {
+    out.word(w::adds(wide, ZR, n, m));
+}
+
+/// The A64 condition for one of x86-64's, right after the word that set the flags.
+fn condition_after(last: u32, condition: u8) -> u32 {
+    if compares_complement(last) {
+        return match condition {
+            BELOW | ABOVE => aarch64::HS,
+            ABOVE_OR_EQUAL | BELOW_OR_EQUAL => aarch64::LO,
+            _ => unreachable!(),
+        };
+    }
+    let flags = if compares_floats(last) { Flags::FLOAT } else { Flags::SUB };
+    flags::condition(condition as u32, flags).unwrap()
+}
+
+/// The same for the word that was just written.
+pub fn condition_now(out: &Encoder, condition: u8) -> u32 {
+    condition_after(last_word(&out.bytes), condition)
+}
+
+/// Whether some code can't be written after all, such as a jump that is too far. It is asked once,
+/// before the jumps get their sizes.
+pub fn cannot_finish(out: &Encoder) -> bool {
+    out.bytes.len() + 8 * out.jumps.len() as usize > REACH
+}
+
+// Of finish.rt.
+
+/// Going forward, the jumps between are taken to be long. A branch on a condition out of reach is one over a `b`.
+#[inline(always)]
+pub fn size_of(jumps: &Table<Jump>, jump: Jump, index: u32, to: Point) -> u32 {
+    let distance = if to.jumps > index {
+        (to.bytes - jump.bytes) as u32 + (to.jumps - index - 1) * 8
+    } else {
+        (jump.bytes - to.bytes) as u32 + (jump.before - jumps.item(to.jumps).before) + 1
+    };
+    if jump.condition == ENTRY {
+        4
+    } else if distance == 0 {
+        0
+    } else if jump.condition == ALWAYS || distance < SHORT_REACH {
+        4
+    } else {
+        8
+    }
+}
+
+/// Added to twice a register's number, and to 64 for all of the register, it stands for a jump if the register is zero, and
+/// with 1 more for one if it isn't.
+const TESTS_ZERO: u8 = 128;
+
+/// Jumps on a condition of the last word. If that only compares a register with zero, the jump does it.
+pub fn jump(out: &mut Encoder, condition: u8, label: Label) {
+    if let Some(word) = recent::last(out)
+        && word & 0x7FFF_FC1F == 0x7100_001F
+        && word >> 5 & 31 != SP
+        && matches!(condition, EQUAL | NOT_EQUAL | BELOW_OR_EQUAL | ABOVE)
+    {
+        recent::drop_last(out);
+        let jumps_if_not = matches!(condition, NOT_EQUAL | ABOVE);
+        let test = TESTS_ZERO + (word >> 31 << 6 | (word >> 5 & 31) << 1) as u8 + jumps_if_not as u8;
+        return out.jump(test, label);
+    }
+    out.jump(condition, label);
+}
+
+/// `distance` counts from the jump's end.
+#[inline(always)]
+pub fn push_jump(out: &mut Vec<u8>, size: u32, condition: u8, distance: u32) {
+    if size == 0 {
+        return;
+    }
+    let rest = distance.wrapping_add(4);
+    if condition >= TESTS_ZERO {
+        let (wide, own) = (condition & 64 != 0, (condition >> 1 & 31) as u32);
+        let test = |jumps_if_not: bool, distance: u32| if jumps_if_not { w::cbnz(wide, own, distance) } else { w::cbz(wide, own, distance) };
+        let jumps_if_not = condition & 1 == 1;
+        if size == 4 {
+            out.word(test(jumps_if_not, rest));
+        } else {
+            out.word(test(!jumps_if_not, 8));
+            out.word(w::b(rest));
+        }
+        return;
+    }
+    if condition >= ALWAYS {
+        return out.word(w::b(rest));
+    }
+    let condition = condition_after(last_word(out), condition);
+    if size == 4 {
+        out.word(w::b_cond(condition, rest));
+    } else {
+        out.word(w::b_cond(aarch64::opposite(condition), 8));
+        out.word(w::b(rest));
+    }
+}
+
+// Of words.rt. None of these but `alu`, `immediate` and `test` for a comparison changes the flags.
+
+#[inline(always)]
+pub fn mov(out: &mut Encoder, width: u8, to: u8, from: Rm) {
+    let (wide, to) = (width == 8, general(to));
+    if from.scale == DIRECT {
+        out.word(w::mov(wide, to, general(from.base)));
+        return;
+    }
+    if let Some(slot) = slot_of(from)
+        && let Some(own) = recent::holder(out, false, 3, slot)
+    {
+        if own != to || !wide {
+            out.word(w::mov(wide, to, own));
+        }
+        return;
+    }
+    touch(out, if wide { m::LDR_X } else { m::LDR_W }, to, address(from));
+}
+
+#[inline(always)]
+pub fn constant(out: &mut Encoder, to: u8, word: u64) {
+    constants::constant(out, true, general(to), word);
+}
+
+#[inline(always)]
+fn storing(width: u8) -> m::Access {
+    match width {
+        1 => m::STRB,
+        2 => m::STRH,
+        4 => m::STR_W,
+        _ => m::STR_X,
+    }
+}
+
+#[inline(always)]
+pub fn store(out: &mut Encoder, width: u8, to: Rm, from: u8) {
+    touch(out, storing(width), general(from), address(to));
+}
+
+pub fn store_constant(out: &mut Encoder, width: u8, to: Rm, word: u64) {
+    let word = match width {
+        1 => word & 0xFF,
+        2 => word & 0xFFFF,
+        4 => word & 0xFFFF_FFFF,
+        _ => word,
+    };
+    let from = if word == 0 {
+        ZR
+    } else {
+        constants::constant(out, true, VALUE, word);
+        VALUE
+    };
+    touch(out, storing(width), from, address(to));
+}
+
+/// A signed number is extended to 64 bits.
+#[inline(always)]
+pub fn extend(out: &mut Encoder, to: u8, from: Rm, width: u8, is_signed: bool) {
+    let to = general(to);
+    if from.scale == DIRECT {
+        let from = general(from.base);
+        out.word(match (width, is_signed) {
+            (1, false) => w::uxtb(to, from),
+            (2, false) => w::uxth(to, from),
+            (4, false) => w::mov(false, to, from),
+            (1, true) => w::sxtb(true, to, from),
+            (2, true) => w::sxth(true, to, from),
+            (4, true) => w::sxtw(to, from),
+            _ => w::mov(true, to, from),
+        });
+        return;
+    }
+    let it = match (width, is_signed) {
+        (1, false) => m::LDRB,
+        (2, false) => m::LDRH,
+        (4, false) => m::LDR_W,
+        (1, true) => m::LDRSB_X,
+        (2, true) => m::LDRSH_X,
+        (4, true) => m::LDRSW,
+        _ => m::LDR_X,
+    };
+    touch(out, it, to, address(from));
+}
+
+#[inline(always)]
+pub fn lea(out: &mut Encoder, width: u8, to: u8, from: Rm) {
+    addresses::address_of(out, width == 8, general(to), address(from));
+}
+
+/// `to = n operator m`. A comparison has no use for `to`.
+pub fn operate(out: &mut Encoder, operator: u8, wide: bool, to: u32, n: u32, m: Operand) {
+    let none = Reads::NONE;
+    match operator {
+        ADD => integers::add(out, wide, to, n, m, none),
+        OR => integers::or(out, wide, to, n, m, none),
+        AND => integers::and(out, wide, to, n, m, none),
+        SUB => integers::sub(out, wide, to, n, m, none),
+        XOR => integers::xor(out, wide, to, n, m, none),
+        CMP => integers::compare(out, wide, n, m, Reads::ALL),
+        // Only a comparison of words comes before these.
+        ADC => integers::add_with_carry(out, wide, to, n, m, Flags::SUB, none).unwrap(),
+        SBB => integers::sub_with_borrow(out, wide, to, n, m, Flags::SUB, none).unwrap(),
+        _ => unreachable!(),
+    };
+}
+
+#[inline(always)]
+pub fn alu(out: &mut Encoder, operator: u8, width: u8, to: u8, from: Rm) {
+    if operator == XOR && from.scale == DIRECT && from.base == to % 16 {
+        return out.word(w::movz(false, general(to), 0, 0));
+    }
+    let (wide, own) = (width == 8, general(to));
+    let n = if operator == CMP { own } else { recent::origin(out, wide, own) };
+    let reg = read_beside(out, width, from, own, n);
+    operate(out, operator, wide, own, n, Operand::Reg { reg });
+}
+
+/// Only a comparison has a place in memory for `to`.
+pub fn immediate(out: &mut Encoder, operator: u8, width: u8, to: Rm, word: u64) {
+    if width < 4 {
+        assert!(operator == CMP);
+        let own = read(out, width, to);
+        integers::compare_narrow_number(out, 8 * width as u32, own, word, Reads::ALL);
+        return;
+    }
+    assert!(operator == CMP || to.scale == DIRECT);
+    let (wide, own) = (width == 8, read(out, width, to));
+    let n = if operator == CMP { own } else { recent::origin(out, wide, own) };
+    operate(out, operator, wide, own, n, Operand::Number { value: word });
+}
+
+#[inline(always)]
+pub fn test(out: &mut Encoder, width: u8, own: u8) {
+    if width < 4 {
+        integers::test_narrow(out, 8 * width as u32, general(own), Reads::ALL);
+    } else {
+        integers::test_self(out, width == 8, general(own));
+    }
+}
+
+#[inline(always)]
+pub fn shift(out: &mut Encoder, operator: u8, width: u8, own: u8, count: u8) {
+    let (wide, own, count) = (width == 8, general(own), count as u32);
+    let bits = 8 * width as u32;
+    let from = recent::origin(out, wide, own);
+    out.word(match operator {
+        SHL => w::lsl(wide, own, from, count),
+        SHR => w::lsr(wide, own, from, count),
+        SAR => w::asr(wide, own, from, count),
+        _ => w::ror(wide, own, from, (bits - count) % bits),
+    });
+}
+
+#[inline(always)]
+pub fn shift_by(out: &mut Encoder, operator: u8, width: u8, to: u8, from: Rm, count: u8) {
+    let kind = match operator {
+        SHL => Shift::Lsl,
+        SHR => Shift::Lsr,
+        _ => Shift::Asr,
+    };
+    let from = read(out, width, from);
+    integers::shift_by(out, kind, width == 8, general(to), from, general(count));
+}
+
+#[inline(always)]
+pub fn multiply(out: &mut Encoder, width: u8, to: u8, from: Rm) {
+    let (wide, to) = (width == 8, general(to));
+    let n = recent::origin(out, wide, to);
+    let m = read_beside(out, width, from, to, n);
+    out.word(w::mul(wide, to, n, m));
+}
+
+pub fn multiply_by(out: &mut Encoder, width: u8, to: u8, from: Rm, word: u64) {
+    let from = read(out, width, from);
+    integers::multiply_by(out, width == 8, general(to), from, word);
+}
+
+pub fn count(out: &mut Encoder, which: u8, width: u8, to: u8, from: Rm) {
+    let (wide, to) = (width == 8, general(to));
+    let from = read(out, width, from);
+    match which {
+        ONES => integers::count_ones(out, wide, to, from),
+        TRAILING_ZEROS => integers::trailing_zeros(out, wide, to, from),
+        LEADING_ZEROS => integers::leading_zeros(out, wide, to, from),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+pub fn swap_bytes(out: &mut Encoder, width: u8, own: u8) {
+    let (wide, own) = (width == 8, general(own));
+    let from = recent::origin(out, wide, own);
+    integers::swap_bytes(out, wide, own, from);
+}
+
+/// Both halves of a product. emit/a64.rt has the divisions.
+pub fn wide(out: &mut Encoder, operator: u8, width: u8, from: Rm) {
+    assert!(operator == 4 || operator == 5);
+    let from = read(out, width, from);
+    let (low, high) = (general(RAX), general(RDX));
+    integers::multiply_long(out, width == 8, operator == 5, low, high, low, from);
+}
+
+pub fn spread_sign(out: &mut Encoder) {
+    integers::sign(out, true, general(RDX), general(RAX));
+}
+
+pub fn move_if(out: &mut Encoder, condition: u8, to: u8, from: Rm) {
+    // Only comparisons of words come before it.
+    let (condition, to) = (condition_after(0, condition), general(to));
+    let other = recent::origin(out, true, to);
+    let from = read_beside(out, 8, from, to, other);
+    out.word(w::csel(true, to, from, other, condition));
+}
+
+pub fn move_unless_below(out: &mut Encoder, to: u8, from: Rm) {
+    move_if(out, flat_ir::ABOVE_OR_EQUAL, to, from);
+}
+
+/// Its caller has just put 0 in the register, which this makes needless: here it sets all of it.
+#[inline(always)]
+pub fn set_byte(out: &mut Encoder, condition: u8, to: u8) {
+    let to = general(to);
+    let count = out.bytes.len();
+    assert!(last_word(&out.bytes) == w::movz(false, to, 0, 0));
+    out.bytes.truncate(count - 4);
+    let condition = condition_after(last_word(&out.bytes), condition);
+    out.word(w::cset(to, condition));
+}
+
+/// The ways to use an atomic word, but for a store, which emit/a64.rt has.
+pub fn sync(out: &mut Encoder, which: u8, width: u8, word: Rm, own: u8) {
+    let (log, own, word) = (width.trailing_zeros(), general(own), address(word));
+    match which {
+        ATOMIC_LOAD => atomics::load(out, log, own, word),
+        SWAP => atomics::swap(out, log, own, own, word),
+        FETCH_ADD => atomics::fetch(out, m::Fetch::Add, log, own, own, word),
+        _ => atomics::compare_swap(out, log, general(RAX), own, word),
+    }
+}
+
+#[inline(always)]
+pub fn exchange(out: &mut Encoder, first: u8, second: u8) {
+    integers::exchange(out, general(first), general(second));
+}
+
+// Of control.rt.
+
+/// emit/a64.rt saves and restores registers, since `sp` stays a multiple of 16.
+pub fn push(_out: &mut Encoder, _own: u8) {
+    unreachable!()
+}
+
+pub fn pop(_out: &mut Encoder, _own: u8) {
+    unreachable!()
+}
+
+#[inline(always)]
+pub fn ret(out: &mut Encoder) {
+    out.word(aarch64::RET);
+}
+
+pub fn pause(out: &mut Encoder) {
+    out.word(aarch64::ISB);
+}
+
+pub fn trap(out: &mut Encoder) {
+    out.word(w::udf(0));
+}
+
+pub fn call_pointer(out: &mut Encoder) {
+    out.word(w::blr(general(R10)));
+}
+
+/// Jumps as many entries of 4 bytes into what follows as `rax` says.
+pub fn enter_table(out: &mut Encoder) {
+    out.word(w::adr(ADDRESS, 12));
+    out.word(w::add_shifted(true, ADDRESS, ADDRESS, general(RAX), Shift::Lsl, 2));
+    out.word(w::br(ADDRESS));
+}
+
+pub fn call_descriptor(out: &mut Encoder) {
+    access(out, m::LDR_X, ADDRESS, Address::at(general(R10), tables::CODE as i64));
+    out.word(w::blr(ADDRESS));
+}
+
+/// The linker writes all three words.
+pub fn call_symbol(out: &mut Encoder, symbol: Symbol) {
+    out.word(aarch64::NOP);
+    out.word(aarch64::NOP);
+    out.refer(Field::Call, symbol);
+}
+
+pub fn jump_to_symbol(out: &mut Encoder, symbol: Symbol) {
+    out.word(aarch64::NOP);
+    out.word(aarch64::NOP);
+    out.refer(Field::Jump, symbol);
+}
+
+/// The linker reads the condition from the first word, and writes both.
+pub fn stop_if_less(out: &mut Encoder) {
+    out.word(w::b_cond(aarch64::LT, 0));
+    out.refer(Field::Branch19, Symbol::Runtime(Runtime::Overflow));
+}
+
+/// `own` may be `rsp`.
+pub fn check_stack(out: &mut Encoder, own: u8) {
+    if own == RSP {
+        addresses::check_stack(out, 0);
+    } else {
+        out.word(w::subs(true, ZR, general(own), LIMIT));
+    }
+    stop_if_less(out);
+}
+
+/// The linker reads the register from the first word, and writes both.
+pub fn address_of(out: &mut Encoder, to: u8, symbol: Symbol) {
+    let to = general(to);
+    assert!(to != SP);
+    out.word(w::adrp(to, 0));
+    out.refer(Field::Page(to as u8), symbol);
+}

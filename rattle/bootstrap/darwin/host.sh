@@ -43,22 +43,27 @@ checked_modules=(
   compiler/cli/src/macos.rt
 )
 
-# Copies each crate that has files in overlay/ or checked modules, and puts the former over its own. The files in
-# compiler/ that they replace are for the proofs of x86-64's code, and refuse to write AArch64 code or have none.
+# lay_overlay [FOLDER [OVERLAY]]: copies each crate that has files in overlay/ or checked modules to a folder, by default
+# build/, and puts the former over its own. The files in compiler/ that they replace are for the proofs of x86-64's code,
+# and refuse to write AArch64 code or have none. A second folder like overlay/ goes over the first.
 lay_overlay() {
-  local crate module
-  for crate in $(printf '%s\n' "${checked_modules[@]%%/src/*}" $(overlaid_crates) | sort -u); do
-    rm -rf "build/$crate/src"
-    mkdir -p "build/$crate"
-    # Some files are links into third_party.
-    cp -RL "$crate/src" "build/$crate"
-    [ ! -d "bootstrap/darwin/overlay/$crate/src" ] || cp -R "bootstrap/darwin/overlay/$crate/src" "build/$crate"
+  local folder=${1:-build} tops=(bootstrap/darwin/overlay ${2:+"$2"}) top crate module
+  for crate in $(printf '%s\n' "${checked_modules[@]%%/src/*}" $(overlaid_crates "${tops[@]}") | sort -u); do
+    rm -rf "$folder/$crate/src"
+    mkdir -p "$folder/$crate"
+    # Some files are links, into third_party or to a file that two crates have.
+    cp -RL "$crate/src" "$folder/$crate"
+    for top in "${tops[@]}"; do
+      [ ! -d "$top/$crate/src" ] || cp -RL "$top/$crate/src" "$folder/$crate"
+    done
   done
-  for module in "${checked_modules[@]}"; do check_module "build/$module"; done
+  for module in "${checked_modules[@]}"; do check_module "$folder/$module"; done
 }
 
+# overlaid_crates FOLDER..: the crates that have files in folders like overlay/.
 overlaid_crates() {
-  (cd bootstrap/darwin/overlay && find * -type d -name src -prune -printf '%h\n')
+  local top
+  for top; do (cd "$top" && find * -type d -name src -prune -printf '%h\n'); done
 }
 
 # check_module FILE: puts the module in the Rust dialect, with a line after the comments that it starts with. The types
@@ -105,11 +110,15 @@ link_native() {
   bootstrap/darwin/link-image.sh "$2/$3.image" "$2/$3" "${@:4}"
 }
 
-# write_library COMPILER FOLDER: what programs at dev and O3 read of the library, beside the files that `compile` wrote
-# there: each crate's bodies, those that it exports, and its O3 object, which upstream ships for dev builds too.
+# write_library COMPILER FOLDER: what programs at dev and O3 read of the library, beside the files at baseline that `compile`
+# wrote there: each crate's bodies, those that it exports, and its O3 object, which upstream ships for dev builds too.
+# Stage 1 wrote those at baseline, and this compiler has to write the same.
 write_library() {
-  local crate own below=()
-  mkdir "$2/o3"
+  local crate own file below=()
+  mkdir "$2/baseline" "$2/o3"
+  compile "$1" "$2/baseline" library/std
+  for file in "$2"/baseline/*; do cmp "$file" "$2/${file##*/}"; done
+  rm -r "$2/baseline"
   for crate in $(crates library/std); do
     own=$2/$(name "$crate")
     source_step "$1" "$2" "$crate" bodies --export-output "$own.rtg"

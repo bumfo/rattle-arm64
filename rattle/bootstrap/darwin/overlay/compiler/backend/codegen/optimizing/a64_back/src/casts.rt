@@ -1,0 +1,390 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Results that x86-64 needs several instructions for and A64 only one or two.
+//!
+//! - `as` from a float to an integer. x86-64's conversion gives the same number for all that is out of range, so upstream brings
+//!   the float into the range before, or chooses another result after, and gives 0 for a NaN (`saturate_float` in
+//!   lowering/src/operator/cast.rt). `fcvtzs` and `fcvtzu` do all of that. Integers of 8 and 16 bits keep the longer way.
+//! - An integer as a float, divided by a power of two.
+//! - The check for overflow of a product with a power of two.
+//!
+//! The new instruction stands in the place of the last one, and nothing reads the others then. This pass is the first, so it sees
+//! the code as `lines` wrote it.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, End, Inst, Test};
+use crate::fuse::{after_each, choice_of};
+use crate::live::{Live, lives};
+use crate::nodes::{Held, Nodes, Numbers, ZERO, numbers, plain};
+use crate::values::after;
+use crate::view::{CSEL, View, view};
+use a64_lower::encode::words::Shift;
+use a64_lower::encode::{floats as f, vectors as v, words as w};
+
+const GE: u32 = 10;
+const GT: u32 = 12;
+
+const SIGN: u64 = 1 << 63;
+
+/// 2 to the power of `power`, as the bits of a float.
+fn power_of_two(double: bool, power: i64) -> u64 {
+    if double { ((1023 + power) as u64) << 52 } else { ((127 + power) as u64) << 23 }
+}
+
+fn negated(double: bool, bits: u64) -> u64 {
+    bits | if double { SIGN } else { 1 << 31 }
+}
+
+/// What a match found: the conversion `word`, without its registers, of a value in a vector register. It gives the same for
+/// `raised`.
+struct Found {
+    word: u32,
+    from: u32,
+    raised: u32,
+}
+
+struct Values<'a, 'b> {
+    nodes: &'b Nodes<'a>,
+    held: &'b Held,
+}
+
+impl Values<'_, '_> {
+    fn is(&self, value: u32, word: u32) -> bool {
+        self.nodes.get(value).word == plain(word)
+    }
+
+    fn input(&self, value: u32, nth: usize) -> u32 {
+        self.nodes.get(value).inputs[nth]
+    }
+
+    /// Whether a value is this float. The rest of its register doesn't count.
+    fn is_float(&self, value: u32, double: bool, bits: u64) -> bool {
+        let mask = if double { u64::MAX } else { 0xFFFF_FFFF };
+        self.nodes.get(value).number.is_some_and(|it| it & mask == bits)
+    }
+
+    fn is_number(&self, value: u32, number: u64) -> bool {
+        self.nodes.get(value).number == Some(number)
+    }
+
+    /// `one`, `other`, `yes` and `no` if a value is `one > other ? yes : no` in the lowest lane.
+    fn picked(&self, value: u32, double: bool) -> Option<(u32, u32, u32, u32)> {
+        let node = self.nodes.get(value);
+        let [d, n, m, ..] = node.inputs;
+        let (mask, yes, no) = choice_of(node.word, d, n, m)?;
+        if !self.is(mask, v::fcmgt(double, 0, 0, 0)) {
+            return None;
+        }
+        Some((self.input(mask, 0), self.input(mask, 1), yes, no))
+    }
+
+    /// The value from which this one is made by taking `least` for all that isn't above it, a NaN too.
+    fn raised(&self, value: u32, double: bool, least: u64) -> Option<u32> {
+        let (one, other, yes, no) = self.picked(value, double)?;
+        if one == yes && other == no && self.is_float(no, double, least) { Some(yes) } else { None }
+    }
+
+    /// The same with `most` for all that isn't below it.
+    fn lowered(&self, value: u32, double: bool, most: u64) -> Option<u32> {
+        let (one, other, yes, no) = self.picked(value, double)?;
+        if one == no && other == yes && self.is_float(no, double, most) { Some(yes) } else { None }
+    }
+
+    /// The float that x86-64's conversion made this integer of.
+    fn converted(&self, value: u32, double: bool, wide: bool) -> Option<u32> {
+        let whole = self.input(value, 0);
+        let rounds = if wide { f::frint64z(double, 0, 0) } else { f::frint32z(double, 0, 0) };
+        let is_one = self.is(value, f::fcvtzs(double, wide, 0, 0)) && self.is(whole, rounds);
+        if is_one { Some(self.input(whole, 0)) } else { None }
+    }
+
+    /// Whether the upper half of a value's register is 0 because of the instruction that made it.
+    fn is_narrow(&self, value: u32) -> bool {
+        self.nodes.get(value).is_narrow
+    }
+
+    /// `yes`, `no` and `flags` of `condition(flags) ? yes : no`. The code may ask for the opposite instead.
+    fn chosen(&self, value: u32, condition: u32) -> Option<(u32, u32, u32)> {
+        let is = |condition: u32| {
+            self.is(value, w::csel(true, 0, 0, 0, condition)) || self.is(value, w::csel(false, 0, 0, 0, condition))
+        };
+        let [n, m, flags, ..] = self.nodes.get(value).inputs;
+        if is(condition) {
+            Some((n, m, flags))
+        } else if is(condition ^ 1) {
+            Some((m, n, flags))
+        } else {
+            None
+        }
+    }
+
+    /// `one` and `other` if flags come from `fcmp one, other`.
+    fn compares(&self, flags: u32, double: bool) -> Option<(u32, u32)> {
+        if self.is(flags, f::fcmp(double, 0, 0)) { Some((self.input(flags, 0), self.input(flags, 1))) } else { None }
+    }
+
+    /// `large` if a float is at least `end`, and otherwise the integer that its conversion gives.
+    fn capped(&self, value: u32, double: bool, wide: bool, large: u64, end: u64) -> Option<u32> {
+        let (yes, no, flags) = self.chosen(value, GE)?;
+        let (from, other) = self.compares(flags, double)?;
+        // A conversion to 64 bits of which 32 are taken.
+        let low = if self.is(no, w::mov(false, 0, 0)) && self.input(no, 0) == ZERO { self.input(no, 1) } else { no };
+        let is_one = self.is_number(yes, large)
+            && self.is_float(other, double, end)
+            && (self.converted(no, double, wide) == Some(from) || (large >> 32 == 0 && self.converted(low, double, true) == Some(from)));
+        if is_one { Some(from) } else { None }
+    }
+
+    fn signed(&self, value: u32, double: bool) -> Option<Found> {
+        let (inner, zero, flags) = self.chosen(value, GE)?;
+        let (from, same) = self.compares(flags, double)?;
+        if from != same || !self.is_number(zero, 0) {
+            return None;
+        }
+        for wide in [true, false] {
+            let bits = if wide { 63 } else { 31 };
+            let end = power_of_two(double, bits);
+            let least = negated(double, end);
+            let largest = (1u64 << bits) - 1;
+            let mut found = self.capped(inner, double, wide, largest, end);
+            if double && !wide {
+                // A float has this integer, so the float is the one that is capped.
+                let below = |it| self.lowered(it, true, (largest as f64).to_bits());
+                found = found.or_else(|| self.converted(inner, true, false).and_then(below));
+            }
+            // `fcvtzs` for 32 bits leaves zeros above them, and the one for 64 bits doesn't.
+            let last = self.chosen(inner, GE).map(|(_, no, _)| no).unwrap_or(inner);
+            let is_short = [value, inner, last].iter().any(|&it| self.is_narrow(it));
+            if let Some(raised) = found {
+                if is_short != wide && self.raised(raised, double, least) == Some(from) {
+                    // A NaN was raised too, so nothing but the first value will do.
+                    return Some(Found {
+                        word: f::fcvtzs(double, wide, 0, 0),
+                        from,
+                        raised: from,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// The conversion for numbers from 2^63 on takes that away before and adds it after.
+    fn halves(&self, value: u32, double: bool) -> Option<u32> {
+        let end = power_of_two(double, 63);
+        let (yes, no, flags) = self.chosen(value, GT)?;
+        let (limit, from) = self.compares(flags, double)?;
+        let node = self.nodes.get(no);
+        let less = self.converted(node.inputs[0], double, true)?;
+        let is_one = self.is(no, w::eor(true, 0, 0, 0))
+            && self.is_number(node.inputs[1], SIGN)
+            && self.is_float(limit, double, end)
+            && self.converted(yes, double, true) == Some(from)
+            && self.is(less, f::fsub(double, 0, 0, 0))
+            && self.input(less, 0) == from
+            && self.is_float(self.input(less, 1), double, end);
+        if is_one { Some(from) } else { None }
+    }
+
+    fn unsigned(&self, value: u32, double: bool) -> Option<Found> {
+        let mut wide = false;
+        let mut found = self.capped(value, double, true, 0xFFFF_FFFF, power_of_two(double, 32));
+        if found.is_none() && double {
+            let below = |it| self.lowered(it, true, (0xFFFF_FFFFu32 as f64).to_bits());
+            found = self.converted(value, true, true).and_then(below);
+        }
+        if found.is_none() {
+            wide = true;
+            let (large, inner, flags) = self.chosen(value, GE)?;
+            let (from, end) = self.compares(flags, double)?;
+            let is_one = self.is_number(large, u64::MAX)
+                && !self.is_narrow(value)
+                && !self.is_narrow(inner)
+                && self.is_float(end, double, power_of_two(double, 64))
+                && self.halves(inner, double) == Some(from);
+            found = if is_one { Some(from) } else { None };
+        }
+        let raised = found?;
+        Some(Found {
+            word: f::fcvtzu(double, wide, 0, 0),
+            from: self.raised(raised, double, 0)?,
+            raised,
+        })
+    }
+
+    /// `scvtf` and then `fmul` by 1 over a power of two, which are exact but for the first one's rounding.
+    fn divided(&self, value: u32, double: bool) -> Option<u32> {
+        if !self.is(value, f::fmul(double, 0, 0, 0)) {
+            return None;
+        }
+        for nth in [0, 1] {
+            let (whole, by) = (self.input(value, nth), self.input(value, 1 - nth));
+            for (signed, wide) in [(true, true), (true, false), (false, true), (false, false)] {
+                let plain_word = if signed { f::scvtf(double, wide, 0, 0) } else { f::ucvtf(double, wide, 0, 0) };
+                if !self.is(whole, plain_word) {
+                    continue;
+                }
+                let n = self.held.holder(self.input(whole, 0), false)?;
+                for power in 1..if wide { 65 } else { 33 } {
+                    if self.is_float(by, double, power_of_two(double, 0 - power as i64)) {
+                        return Some(if signed {
+                            f::scvtf_divided(double, wide, 0, n, power)
+                        } else {
+                            f::ucvtf_divided(double, wide, 0, n, power)
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The instruction that alone gives `value`, the result of `word`. `held` is from before that.
+fn shorter(nodes: &Nodes, held: &Held, word: u32, value: u32) -> Option<u32> {
+    let values = Values { nodes, held };
+    let d = word & 31;
+    let is_choice = matches!(view(word), Some(View::Select { op: CSEL, .. }));
+    let is_conversion = plain(word) == plain(f::fcvtzs(true, true, 0, 0));
+    for double in [true, false] {
+        if let Some(it) = values.divided(value, double) {
+            return Some(it | d);
+        }
+        if !is_choice && !is_conversion {
+            continue;
+        }
+        if let Some(it) = values.signed(value, double).or_else(|| values.unsigned(value, double)) {
+            let n = held.holder(it.from, true).or_else(|| held.holder(it.raised, true))?;
+            return Some(it.word | n << 5 | d);
+        }
+    }
+    None
+}
+
+/// Whether all that reads the flags of the instruction at `k` asks only whether its result was 0.
+fn asks_only_zero(code: &Code, insts: &[Inst], k: usize, end: &End, starts: &[Live], b: usize) -> bool {
+    let is_equal = |condition: u32| condition < 2;
+    for &inst in &insts[k + 1..] {
+        let effects = code.effects(inst);
+        if effects.reads_flags {
+            match inst.word().and_then(view) {
+                Some(View::Select { condition, .. }) if is_equal(condition) => {}
+                _ => return false,
+            }
+        }
+        if effects.writes_flags {
+            return true;
+        }
+    }
+    if let End::Branch { test: Test::Flags { condition }, .. } = *end {
+        if !is_equal(condition) {
+            return false;
+        }
+    }
+    after(code, b).iter().all(|&to| !starts[to as usize].flags)
+}
+
+/// A product with a power of two whose high half is compared with the sign of the low one.
+struct Product {
+    /// The places of `mul` and `smulh`, and the registers where they read the other factor.
+    low: (usize, u32),
+    high: (usize, u32),
+    /// The other factor.
+    factor: u32,
+    power: u32,
+}
+
+fn product(nodes: &Nodes, insts: &[Inst], word: u32) -> Option<Product> {
+    if word & 31 != 31 || plain(word) != plain(w::subs_shifted(true, 31, 0, 0, Shift::Asr, 63)) {
+        return None;
+    }
+    let (h, l) = (nodes.get(nodes.held.get((word >> 5) & 31)), nodes.get(nodes.held.get((word >> 16) & 31)));
+    if h.word != plain(w::smulh(0, 0, 0)) || l.word != plain(w::mul(true, 0, 0, 0)) || l.inputs[2] != ZERO {
+        return None;
+    }
+    let (high, low) = (insts[h.at].word()?, insts[l.at].word()?);
+    // This may have changed them before.
+    if plain(high) != h.word || plain(low) != l.word {
+        return None;
+    }
+    let factors = |word: u32| [(word >> 5) & 31, (word >> 16) & 31];
+    for nth in [0, 1] {
+        let (factor, by) = (l.inputs[nth], l.inputs[1 - nth]);
+        let own = if h.inputs[0] == factor { 0 } else { 1 };
+        let number = nodes.get(by).number.unwrap_or(0);
+        let is_same = h.inputs[own] == factor && h.inputs[1 - own] == by;
+        if factor != ZERO && is_same && number.count_ones() == 1 && number > 1 && number < SIGN {
+            return Some(Product {
+                low: (l.at, factors(low)[nth]),
+                high: (h.at, factors(high)[own]),
+                factor,
+                power: number.trailing_zeros(),
+            });
+        }
+    }
+    None
+}
+
+/// Shifts instead of multiplying, and compares the factor with the product shifted back. `live` is what is read after `k`.
+fn shift(code: &Code, nodes: &Nodes, insts: &mut Vec<Inst>, k: usize, it: &Product, live: Live) {
+    let word = insts[k].word().unwrap();
+    let (n, m) = ((word >> 5) & 31, (word >> 16) & 31);
+    let factor = match nodes.held.holder(it.factor, false) {
+        Some(r) => r,
+        None => {
+            // The product is where its factor was. The register of the high half can keep that.
+            let is_read = insts[it.high.0 + 1..k].iter().any(|&own| code.effects(own).reads >> n & 1 == 1);
+            if is_read || live.registers >> n & 1 == 1 {
+                return;
+            }
+            insts[it.high.0] = Inst::Word { word: w::mov(true, n, it.high.1) };
+            n
+        }
+    };
+    let d = insts[it.low.0].word().unwrap() & 31;
+    insts[it.low.0] = Inst::Word { word: w::lsl(true, d, it.low.1, it.power) };
+    insts[k] = Inst::Word { word: w::subs_shifted(true, 31, factor, m, Shift::Asr, it.power) };
+}
+
+fn shorten_in(code: &Code, b: usize, insts: &mut Vec<Inst>, end: Live, starts: &[Live], numbers: &Numbers) {
+    let mut nodes = Nodes::new(code, numbers);
+    for k in 0..insts.len() {
+        let Inst::Word { word } = insts[k] else {
+            nodes.step(k, insts[k]);
+            continue;
+        };
+        if let Some(it) = product(&nodes, insts, word) {
+            if asks_only_zero(code, insts, k, &code.blocks[b].end, starts, b) {
+                let live = after_each(code, insts, end)[k];
+                shift(code, &nodes, insts, k, &it, live);
+            }
+        }
+        let held = nodes.held;
+        nodes.step(k, insts[k]);
+        let d = word & 31;
+        let own = plain(word);
+        let is_product = own == plain(f::fmul(true, 0, 0, 0)) || own == plain(f::fmul(false, 0, 0, 0));
+        let is_conversion = own == plain(f::fcvtzs(true, true, 0, 0));
+        let is_choice = matches!(view(word), Some(View::Select { op: CSEL, .. }));
+        if is_product || (d != 31 && (is_conversion || is_choice)) {
+            let value = nodes.held.get(if is_product { 32 + d } else { d });
+            if let Some(word) = shorter(&nodes, &held, word, value) {
+                insts[k] = Inst::Word { word };
+            }
+        }
+    }
+}
+
+pub fn shorten(code: &mut Code) {
+    let lives = lives(code);
+    let numbers = numbers(code);
+    for b in 0..code.blocks.len() {
+        if code.blocks[b].is_used {
+            let mut insts = std::mem::take(&mut code.blocks[b].insts);
+            shorten_in(code, b, &mut insts, lives.ends[b], &lives.starts, &numbers[b]);
+            code.blocks[b].insts = insts;
+        }
+    }
+}

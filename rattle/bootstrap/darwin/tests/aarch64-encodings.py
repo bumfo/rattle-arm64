@@ -5,14 +5,16 @@
 # aarch64-encodings.py: checks the AArch64 code that the compiler's assembler writes for each case here
 # against the words that clang assembles from the A64 code beside it.
 #
+#   aarch64-encodings.py                     does both of the steps below, and builds and runs the program between them
 #   aarch64-encodings.py generate FOLDER     writes FOLDER/main.rt, a program that prints each case's words
 #   aarch64-encodings.py check FOLDER OUTPUT compares that program's output with clang's words
 #
 # The program uses the crate `assembler` and those below it, as they are for a compiler that is built on a
 # Mac (../overlay): the cases choose AArch64 code for themselves. The check needs clang for arm64, and runs on
-# a Mac.
+# a Mac after ../../../bootstrap-darwin.sh, with the GNU tools first on PATH. RATTLE is the compiler (build/rattle by
+# default), and LIBRARY the folder with its crates (build/stage2).
 
-import os, re, subprocess, sys
+import os, re, subprocess, sys, tempfile
 
 # Each case: Rattle statements on `asm`, an Assembler that writes AArch64 code, and the A64 code that
 # they must give. "unsure" means that `finish` must refuse the code. Labels 1 and 2 are local to a case.
@@ -352,10 +354,32 @@ def check(folder, output):
     return 1 if wrong else 0
 
 
+def run():
+    top = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..'))
+    compiler, crates = (os.path.realpath(os.environ.get(name) or top + own) for name, own in (('RATTLE', '/build/rattle'), ('LIBRARY', '/build/stage2')))
+    names = subprocess.run(['bash', '-c', 'source bootstrap/steps.sh; for c in $(crates compiler/backend/x86/assembler); do name $c; done'],
+                           cwd=top, env=dict(os.environ, TARGET='aarch64-darwin'), capture_output=True, text=True, check=True).stdout.split()
+    options = ['--target', 'aarch64-darwin', '--library-crates', 'core,os,access,heap,global,alloc,std', '--crate-name', 'encodings']
+    uses = [word for name in names for step in ('interface', 'codegen-interface') for word in ('--' + step, '%s/%s.%s' % (crates, name, step))]
+    with tempfile.TemporaryDirectory() as folder:
+        generate(folder)
+        subprocess.run([compiler, 'object', '--baseline', *options, *uses, '--output', folder + '/object', folder + '/main.rt'], check=True)
+        subprocess.run([compiler, 'link', '--unproved', *options, '--output', folder + '/image',
+                        *['%s/%s.object' % (crates, name) for name in names], folder + '/object'], check=True)
+        subprocess.run([top + '/bootstrap/darwin/link-image.sh', folder + '/image', folder + '/program'], check=True)
+        with open(folder + '/output', 'w') as output:
+            ended = subprocess.run([folder + '/program'], stdout=output).returncode
+        if ended:
+            print('the program ends with %d' % ended)
+        return check(folder, folder + '/output') or (1 if ended else 0)
+
+
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == 'generate':
+    if len(sys.argv) == 1:
+        sys.exit(run())
+    elif len(sys.argv) == 3 and sys.argv[1] == 'generate':
         generate(sys.argv[2])
     elif len(sys.argv) == 4 and sys.argv[1] == 'check':
         sys.exit(check(sys.argv[2], sys.argv[3]))
     else:
-        sys.exit(__doc__ or 'usage: aarch64-encodings.py generate FOLDER | check FOLDER OUTPUT')
+        sys.exit('usage: aarch64-encodings.py [generate FOLDER | check FOLDER OUTPUT]')

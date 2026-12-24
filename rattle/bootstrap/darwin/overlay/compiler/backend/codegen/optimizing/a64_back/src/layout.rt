@@ -1,0 +1,496 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Blocks in their order as bytes: which jumps are needed, how far each one reaches, and the tables and constants after the
+//! code.
+
+#![dialect(Rust)]
+
+use crate::code::{Callee, Code, End, Inst, Test};
+use crate::reasons::Reason;
+use a64_lower::encode::memory as m;
+use a64_lower::encode::words as w;
+use object::{Field, Relocation, Runtime, Symbol};
+
+/// How many blocks may be copied, one after another, in the place of a jump.
+const MAX_COPIES: u32 = 2;
+
+/// The same on the way to a jump through a table, which is predicted better where it has copies.
+const COPIES_TO_TABLE: u32 = 4;
+
+/// How many instructions a copied block may have: one that is rare or outside loops, and any other. The
+/// end counts too, unless it only goes on.
+const COPIED_OUTSIDE: usize = 1;
+const COPIED_IN_LOOPS: usize = 4;
+
+/// A return with the end of the frame is copied up to this size.
+const COPIED_RETURN: usize = 3;
+
+/// How many empty blocks a jump is followed through.
+const MAX_THREADED: u32 = 16;
+
+/// How far `tbz`, and the other jumps with a condition, reach in bytes, with room for the constants' alignment.
+const BIT_REACH: i64 = (1 << 15) - 64;
+const REACH: i64 = (1 << 20) - 64;
+
+/// How far a `b` reaches.
+const LONG_REACH: u32 = 1 << 27;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Label {
+    Block { b: u32 },
+    Table { b: u32 },
+    /// Where the program ends because the stack has no room.
+    Overflow,
+    Pool,
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    Word { word: u32 },
+    Here { label: Label },
+    Symbol { d: u32, symbol: Symbol },
+    /// `d` = the address `offset` bytes after the label.
+    Near { d: u32, label: Label, offset: i32 },
+    Constant { it: m::Access, t: u32, offset: i32 },
+    Call { symbol: Symbol },
+    Leap { symbol: Symbol },
+    Jump { to: Label },
+    /// `is_long` if the jump goes around a `b`.
+    Branch { test: Test, to: Label, is_long: bool },
+    /// The distance from the table to the block.
+    Entry { table: u32, to: u32 },
+    /// Up to 12 bytes to a multiple of 16.
+    Align,
+}
+
+struct Layout<'a> {
+    code: &'a Code,
+    /// How warm each block is. A branch that can't fall through goes on to the colder side with a second jump.
+    ranks: &'a [u32],
+    items: Vec<Item>,
+    /// The blocks that some jump goes to, or that the order has.
+    placed: Vec<bool>,
+    wanted: Vec<u32>,
+    has_overflow: bool,
+}
+
+/// How many instructions a block's end takes, if it is copied.
+fn end_size(end: &End) -> usize {
+    match end {
+        End::Jump { .. } => 0,
+        _ => 1,
+    }
+}
+
+impl<'a> Layout<'a> {
+    /// Where a jump to `to` ends up, past empty blocks.
+    fn target(&self, to: u32) -> u32 {
+        let mut at = to;
+        for _ in 0..MAX_THREADED {
+            let block = &self.code.blocks[at as usize];
+            match block.end {
+                End::Jump { to } if block.insts.is_empty() => at = to,
+                _ => break,
+            }
+        }
+        at
+    }
+
+    fn can_copy(&self, b: u32) -> bool {
+        let block = &self.code.blocks[b as usize];
+        for inst in &block.insts {
+            if matches!(inst, Inst::Call { .. } | Inst::Run { .. } | Inst::Check) {
+                return false;
+            }
+        }
+        let most = if matches!(block.end, End::Return | End::Tail { .. }) {
+            COPIED_RETURN
+        } else if block.depth / 2 + block.depth % 2 < 2 {
+            COPIED_OUTSIDE
+        } else {
+            COPIED_IN_LOOPS
+        };
+        block.insts.len() + end_size(&block.end) <= most
+    }
+
+    fn copies_after(&self, b: u32) -> u32 {
+        let mut at = b;
+        for _ in 0..COPIES_TO_TABLE + 2 {
+            at = match self.code.blocks[at as usize].end {
+                End::Jump { to } => to,
+                End::Branch { yes, no, .. } => self.colder(yes, no),
+                End::Table { .. } => return COPIES_TO_TABLE,
+                _ => break,
+            };
+        }
+        MAX_COPIES
+    }
+
+    fn rank(&self, b: u32) -> u32 {
+        if (b as usize) < self.ranks.len() { self.ranks[b as usize] } else { 1 }
+    }
+
+    fn colder(&self, yes: u32, no: u32) -> u32 {
+        if self.rank(yes) < self.rank(no) { yes } else { no }
+    }
+
+    fn want(&mut self, b: u32) -> Label {
+        if !self.placed[b as usize] {
+            self.wanted.push(b);
+        }
+        Label::Block { b }
+    }
+
+    /// Writes the block, and reaches what follows it by falling through, a jump or a copy.
+    fn block(&mut self, b: u32, next: Option<u32>) {
+        self.items.push(Item::Here {
+            label: Label::Block { b },
+        });
+        let (mut at, mut copies) = (b, self.copies_after(b));
+        while let Some(to) = self.body(at, next) {
+            if next == Some(to) {
+                return;
+            }
+            if copies == 0 || !self.can_copy(to) {
+                let to = self.want(to);
+                self.items.push(Item::Jump { to });
+                return;
+            }
+            at = to;
+            copies -= 1;
+        }
+    }
+
+    /// Writes the block, and gives the one that is still to reach.
+    fn body(&mut self, b: u32, next: Option<u32>) -> Option<u32> {
+        let code = self.code;
+        let block = &code.blocks[b as usize];
+        for &inst in &block.insts {
+            self.inst(inst);
+        }
+        match block.end {
+            End::Jump { to } => Some(self.target(to)),
+            End::Branch { test, yes, no } => {
+                let (yes, no) = (self.target(yes), self.target(no));
+                if yes == no {
+                    return Some(yes);
+                }
+                let reaches_yes = next == Some(yes) || (next != Some(no) && self.rank(yes) < self.rank(no));
+                let (test, to, rest) = if reaches_yes { (test.opposite(), no, yes) } else { (test, yes, no) };
+                let to = self.want(to);
+                self.items.push(Item::Branch {
+                    test,
+                    to,
+                    is_long: false,
+                });
+                Some(rest)
+            }
+            End::Table { target } => {
+                self.word(w::br(target));
+                None
+            }
+            End::Return => {
+                self.word(w::RET);
+                None
+            }
+            End::Tail { call } => {
+                self.items.push(match call.callee {
+                    Callee::Symbol { symbol } => Item::Leap { symbol },
+                    Callee::Register { n } => Item::Word { word: w::br(n) },
+                });
+                None
+            }
+            End::Stop => {
+                self.word(w::udf(0));
+                None
+            }
+        }
+    }
+
+    fn word(&mut self, word: u32) {
+        self.items.push(Item::Word { word });
+    }
+
+    fn inst(&mut self, inst: Inst) {
+        let code = self.code;
+        self.items.push(match inst {
+            Inst::Word { word } => Item::Word { word },
+            Inst::Symbol { d, symbol } => Item::Symbol { d, symbol },
+            Inst::Pool { d, offset } => Item::Near {
+                d,
+                label: Label::Pool,
+                offset,
+            },
+            Inst::Constant { it, t, offset } => Item::Constant { it, t, offset },
+            Inst::Table { d, table } => Item::Near {
+                d,
+                label: Label::Table { b: table },
+                offset: 0,
+            },
+            Inst::Call { call } => match code.calls[call as usize].callee {
+                Callee::Symbol { symbol } => Item::Call { symbol },
+                Callee::Register { n } => Item::Word { word: w::blr(n) },
+            },
+            Inst::Run { run } => {
+                for &word in &code.runs[run as usize].words {
+                    self.items.push(Item::Word { word });
+                }
+                return;
+            }
+            Inst::Check => {
+                self.has_overflow = true;
+                Item::Branch {
+                    test: Test::Flags {
+                        condition: aarch64::LT,
+                    },
+                    to: Label::Overflow,
+                    is_long: false,
+                }
+            }
+        });
+    }
+}
+
+fn size_of(item: &Item, at: u32) -> u32 {
+    match *item {
+        Item::Here { .. } => 0,
+        Item::Word { .. } | Item::Near { .. } | Item::Constant { .. } | Item::Jump { .. } | Item::Entry { .. } => 4,
+        Item::Symbol { .. } => 8,
+        Item::Call { .. } | Item::Leap { .. } => 12,
+        Item::Branch { is_long, .. } => if is_long { 8 } else { 4 },
+        Item::Align => (16 - at % 16) % 16,
+    }
+}
+
+/// Where the labels are.
+struct Places {
+    blocks: Vec<u32>,
+    tables: Vec<u32>,
+    overflow: u32,
+    pool: u32,
+}
+
+impl Places {
+    fn of(&self, label: Label) -> i64 {
+        (match label {
+            Label::Block { b } => self.blocks[b as usize],
+            Label::Table { b } => self.tables[b as usize],
+            Label::Overflow => self.overflow,
+            Label::Pool => self.pool,
+        }) as i64
+    }
+}
+
+fn measure(items: &[Item], count: usize) -> Places {
+    let mut places = Places {
+        blocks: vec![0; count],
+        tables: vec![0; count],
+        overflow: 0,
+        pool: 0,
+    };
+    let mut at = 0;
+    for item in items {
+        if let Item::Here { label } = *item {
+            match label {
+                Label::Block { b } => places.blocks[b as usize] = at,
+                Label::Table { b } => places.tables[b as usize] = at,
+                Label::Overflow => places.overflow = at,
+                Label::Pool => places.pool = at,
+            }
+        }
+        at += size_of(item, at);
+    }
+    places
+}
+
+fn reach(test: Test) -> i64 {
+    match test {
+        Test::Bit { .. } => BIT_REACH,
+        _ => REACH,
+    }
+}
+
+/// Makes every jump long that doesn't reach its target, until all do.
+fn relax(items: &mut Vec<Item>, count: usize) -> Places {
+    loop {
+        let places = measure(items, count);
+        let mut changed = false;
+        let mut at = 0;
+        for item in items.iter_mut() {
+            let size = size_of(item, at);
+            if let Item::Branch { test, to, is_long: false } = *item {
+                let distance = places.of(to) - at as i64;
+                if distance.abs() >= reach(test) {
+                    *item = Item::Branch {
+                        test,
+                        to,
+                        is_long: true,
+                    };
+                    changed = true;
+                }
+            }
+            at += size;
+        }
+        if !changed {
+            return places;
+        }
+    }
+}
+
+fn jump_word(test: Test, distance: i64) -> u32 {
+    let distance = distance as u32;
+    match test {
+        Test::Flags { condition } => w::b_cond(condition, distance),
+        Test::Zero { wide, n, differs: false } => w::cbz(wide, n, distance),
+        Test::Zero { wide, n, differs: true } => w::cbnz(wide, n, distance),
+        Test::Bit { n, bit, is_set: false } => w::tbz(n, bit, distance),
+        Test::Bit { n, bit, is_set: true } => w::tbnz(n, bit, distance),
+    }
+}
+
+struct Output {
+    bytes: Vec<u8>,
+    relocations: Vec<Relocation<Symbol>>,
+}
+
+impl Output {
+    fn word(&mut self, word: u32) {
+        self.bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    fn relocated(&mut self, field: Field, symbol: Symbol, words: &[u32]) {
+        self.relocations.push(Relocation::new(self.bytes.len() as u32, field, symbol));
+        for &word in words {
+            self.word(word);
+        }
+    }
+}
+
+/// The function's code.
+pub fn lay_out(code: &Code, pool: &[u64]) -> Result<object::Code, Reason> {
+    let count = code.blocks.len();
+    let mut it = Layout {
+        code,
+        ranks: &code.ranks,
+        items: Vec::new(),
+        placed: vec![false; count],
+        wanted: Vec::new(),
+        has_overflow: false,
+    };
+    let order = &code.order;
+    // The function starts at the first block.
+    if order.first() != Some(&code.entry) {
+        return Err(Reason::Order);
+    }
+    for &b in order {
+        it.placed[b as usize] = true;
+    }
+    for k in 0..order.len() {
+        let next = if k + 1 < order.len() { Some(order[k + 1]) } else { None };
+        it.block(order[k], next);
+    }
+    // Tables go to blocks that nothing else may have placed.
+    for b in 0..count {
+        if code.blocks[b].is_used && !code.tables[b].is_empty() {
+            for &to in &code.tables[b] {
+                let to = it.target(to);
+                it.want(to);
+            }
+        }
+    }
+    while let Some(b) = it.wanted.pop() {
+        if !it.placed[b as usize] {
+            it.placed[b as usize] = true;
+            it.block(b, None);
+        }
+    }
+    if it.has_overflow {
+        it.items.push(Item::Here { label: Label::Overflow });
+        it.items.push(Item::Leap {
+            symbol: Symbol::Runtime(Runtime::Overflow),
+        });
+    }
+    for b in 0..count {
+        if code.blocks[b].is_used && !code.tables[b].is_empty() {
+            let table = b as u32;
+            it.items.push(Item::Here {
+                label: Label::Table { b: table },
+            });
+            for &to in &code.tables[b] {
+                let to = it.target(to);
+                it.items.push(Item::Entry { table, to });
+            }
+        }
+    }
+    if !pool.is_empty() {
+        it.items.push(Item::Align);
+    }
+    it.items.push(Item::Here { label: Label::Pool });
+
+    let mut items = it.items;
+    let places = relax(&mut items, count);
+    // The constants come last.
+    if places.pool >= LONG_REACH {
+        return Err(Reason::Distance);
+    }
+    let mut out = Output {
+        bytes: Vec::new(),
+        relocations: Vec::new(),
+    };
+    for item in &items {
+        let at = out.bytes.len() as i64;
+        match *item {
+            Item::Here { .. } => {}
+            Item::Word { word } => out.word(word),
+            Item::Symbol { d, symbol } => {
+                let words = [w::adrp(d, 0), w::add_number(true, d, d, 0, false)];
+                out.relocated(Field::Page(d as u8), symbol, &words);
+            }
+            Item::Near { d, label, offset } => {
+                let distance = places.of(label) + offset as i64 - at;
+                if distance.abs() >= REACH {
+                    return Err(Reason::Distance);
+                }
+                out.word(w::adr(d, distance as u32));
+            }
+            Item::Constant { it, t, offset } => {
+                let distance = places.pool as i64 + offset as i64 - at;
+                if distance.abs() >= REACH {
+                    return Err(Reason::Distance);
+                }
+                out.word(m::literal(it, t, distance as u32));
+            }
+            Item::Call { symbol } => {
+                let words = [w::adrp(16, 0), w::add_number(true, 16, 16, 0, false), w::blr(16)];
+                out.relocated(Field::Call, symbol, &words);
+            }
+            Item::Leap { symbol } => {
+                let words = [w::adrp(16, 0), w::add_number(true, 16, 16, 0, false), w::br(16)];
+                out.relocated(Field::Jump, symbol, &words);
+            }
+            Item::Jump { to } => out.word(w::b((places.of(to) - at) as u32)),
+            Item::Branch { test, to, is_long } => {
+                let distance = places.of(to) - at;
+                if is_long {
+                    out.word(jump_word(test.opposite(), 8));
+                    out.word(w::b((distance - 4) as u32));
+                } else {
+                    out.word(jump_word(test, distance));
+                }
+            }
+            Item::Entry { table, to } => {
+                out.word((places.blocks[to as usize] as i64 - places.tables[table as usize] as i64) as u32);
+            }
+            Item::Align => {
+                while out.bytes.len() % 16 != 0 {
+                    out.word(w::udf(0));
+                }
+            }
+        }
+    }
+    for value in pool {
+        out.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(object::Code::new(out.bytes, out.relocations))
+}

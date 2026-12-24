@@ -5,9 +5,9 @@
 # build-target.py [OPTION..] LABEL OUTPUT: makes a macOS program of a `rattle_binary` or `program_test` of this
 # repository, such as //examples/ray_tracer/demo, with no proofs. No theorem covers it.
 #
-#   --level LEVEL   baseline (the default), dev or o3
+#   --level LEVEL   baseline, dev (the default, as for `rattle build`) or o3
 #   --define N=V    chooses in the `select`s of the build files, as --define does for Bazel: variant=lean-zip
-#   --library DIR   the library's files, by default build/stage4
+#   --library DIR   the library's files, by default build/stage2
 #
 # It takes RATTLE, the compiler (build/rattle by default), from the environment. Put the GNU tools first on PATH.
 # `rattle build` compiles all crates but the library's in one process. The library is the one that the bootstrap built.
@@ -17,7 +17,7 @@ import builtins, os, pathlib, re, subprocess, sys, tempfile, time
 here = os.path.dirname(os.path.realpath(__file__))
 tree = os.path.realpath(os.path.join(here, '..', '..'))
 rattle = os.path.realpath(os.environ.get('RATTLE') or os.path.join(tree, 'build/rattle'))
-level, library, defines, words = 'baseline', os.path.join(tree, 'build/stage4'), {}, sys.argv[1:]
+level, library, defines, words = 'dev', os.path.join(tree, 'build/stage2'), {}, sys.argv[1:]
 named = []
 while words:
     word = words.pop(0)
@@ -97,8 +97,10 @@ def add(label, package=''):
     if rule.get('cc_deps') is not None or rule.get('rust_deps') is not None:
         sys.exit('error: //%s:%s calls foreign code, which this script does not link' % (at, name))
     below = [add(it, at) for it in (['//library/core'] if rule.get('uses_core', True) else []) + (rule.get('deps') or [])]
-    stem = 'src/lib' if rule['kind'] == 'rattle_library' else 'src/main'
-    roots = [os.path.join(at, it) for it in ([rule['root']] if rule.get('root') else [stem + '.rs', stem + '.rt'])]
+    stem = 'src/lib' if rule['kind'] in ('rattle_library', 'printed_crate') else 'src/main'
+    # The sources that a bootstrap wrote come first: those of printed crates, and of crates with files in overlay/.
+    roots = [os.path.join(top, it) for top in (os.path.join('build', at), at)
+             for it in ([rule['root']] if rule.get('root') else [stem + '.rs', stem + '.rt'])]
     root = next((it for it in roots if os.path.exists(it)), None)
     if not root:
         sys.exit('error: //%s:%s has no %s' % (at, name, roots[-1]))
@@ -130,8 +132,8 @@ with tempfile.TemporaryDirectory() as work:
         words += ['--no-debug-assertions', short] if rule.get('debug_assertions') is False else []
         words += ['--edition', '%s/%s' % (short, rule['crate_edition'])] if rule.get('crate_edition') else []
     words += ['%s=%s' % (crate, ','.join([os.path.join(work, crate + '.rti')] + below)) for crate, below in
-              zip(LIBRARY, [[], ['core'], ['core'], ['core', 'os', 'access'], ['core', 'os', 'access', 'heap'],
-                            ['core', 'access', 'heap', 'global'], ['core', 'os', 'access', 'heap', 'global', 'alloc']])]
+              zip(LIBRARY, [[], ['core'], ['core', 'os'], ['core', 'os', 'access'], ['core'], ['core', 'global'],
+                            ['core', 'os', 'access', 'heap', 'global', 'alloc']])]
     words += ['%s=%s' % (short, ','.join([root] + below)) for short, (_, root, below, _) in crates.items()]
     begun = time.time()
     if subprocess.run(words).returncode:

@@ -7,14 +7,14 @@
 # that no caller gives, and looks at how each program ends. It also checks that every module for AArch64 or macOS alone
 # has these tests, and that a call of an imported C function keeps x8, however many are imported. Run it on a Mac after
 # ../../../bootstrap-darwin.sh, with the GNU tools first on PATH. RATTLE is the compiler (build/rattle by default), and
-# LIBRARY the folder with its crates (build/stage4).
+# LIBRARY the folder with its crates (build/stage2).
 
 import os, re, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.realpath(__file__))
 top = os.path.realpath(os.path.join(here, '..', '..', '..'))
 compiler = os.environ.get('RATTLE') or top + '/build/rattle'
-crates = os.environ.get('LIBRARY') or top + '/build/stage4'
+crates = os.environ.get('LIBRARY') or top + '/build/stage2'
 
 # What each case does, and the status of a program that stops there, which is a panic's.
 cases = [
@@ -88,5 +88,8 @@ for where in ('compiler', 'library/darwin'):
                 if not is_checked(path) and re.search(r'\w\[|[\w)] ([-+*/%]|<<|>>) [\w(]', re.sub(r'//.*', '', text)):
                     failed += 1
                     print('%s is not in the Rust dialect' % os.path.relpath(path, top))
+if not ours:
+    failed += 1
+    print('no module is in %s/build' % top)
 print('%d cases and %d modules, of which %d are wrong' % (len(cases) + 1, ours, failed))
 sys.exit(1 if failed else 0)

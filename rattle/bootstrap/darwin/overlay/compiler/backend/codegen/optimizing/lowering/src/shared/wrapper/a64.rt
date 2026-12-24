@@ -1,0 +1,275 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The wrapper as AArch64 code: the same steps in the same order as `super::code`, and the same list below the frame
+//! pointer, which the body reads. No theorem says that it is right.
+//!
+//! Three things differ. `sp` is a multiple of 16 whenever it is used, so each buffer is rounded down to that. There is no
+//! return address on the stack, and x30 lies where it would be. And the slot that says whether the table is ready is read
+//! with an order, as every load is on x86-64.
+
+#![dialect(Rust)]
+
+use super::{CODE_ALIGN, STORAGE_OFFSET, Saved, TABLE_OFFSET, Wrapper};
+use a64_lower::addresses::{self, Address};
+use a64_lower::encode::memory as m;
+use a64_lower::encode::words as w;
+use a64_lower::registers::{ADDRESS, LIMIT, SP, VALUE};
+use assembler::{Register, Xmm};
+use object::{Code, Field, Relocation, Runtime, Symbol};
+use tables::{ALIGN_LOG, FIRST_SLOT, INFO, Routine, SIZE};
+
+// The registers of the x86-64 code.
+const RAX: u32 = 0;
+const RSI: u32 = 3;
+const RDI: u32 = 4;
+const R10: u32 = 7;
+const R11: u32 = 8;
+const RBP: u32 = 25;
+
+const LINK: u32 = 30;
+
+const EQ: u32 = 0;
+const NE: u32 = 1;
+const LO: u32 = 3;
+const LT: u32 = 11;
+
+fn general(register: Register) -> u32 {
+    match register {
+        Register::Rcx => 1,
+        Register::Rdx => 2,
+        Register::Rsi => RSI,
+        Register::Rdi => RDI,
+        Register::R8 => 5,
+        Register::R9 => 6,
+        Register::R11 => R11,
+        _ => unreachable!(),
+    }
+}
+
+fn vector(register: Xmm) -> u32 {
+    match register {
+        Xmm::Xmm0 => 0,
+        Xmm::Xmm1 => 1,
+        Xmm::Xmm2 => 2,
+        Xmm::Xmm3 => 3,
+        Xmm::Xmm4 => 4,
+        Xmm::Xmm5 => 5,
+        Xmm::Xmm6 => 6,
+        Xmm::Xmm7 => 7,
+        _ => unreachable!(),
+    }
+}
+
+/// The depths below the frame pointer that `super` gives them.
+fn buffer_depth(position: usize) -> i64 {
+    24 + 8 * position as i64
+}
+
+fn descriptor_depth(it: &Wrapper) -> i64 {
+    buffer_depth(it.buffers.len())
+}
+
+fn list_size(it: &Wrapper) -> i64 {
+    (descriptor_depth(it) + 8 + 8 * it.saved.len() as i64 + 15) / 16 * 16
+}
+
+struct Output {
+    words: Vec<u32>,
+    relocations: Vec<Relocation<Symbol>>,
+    /// The words that jump away if the stack has no room.
+    overflows: Vec<usize>,
+}
+
+impl Output {
+    fn word(&mut self, word: u32) {
+        self.words.push(word);
+    }
+
+    fn load(&mut self, t: u32, base: u32, offset: i64) {
+        addresses::access(&mut self.words, m::LDR_X, t, Address::at(base, offset));
+    }
+
+    fn store(&mut self, t: u32, base: u32, offset: i64) {
+        addresses::access(&mut self.words, m::STR_X, t, Address::at(base, offset));
+    }
+
+    fn relocated(&mut self, field: Field, symbol: Symbol, words: &[u32]) {
+        self.relocations.push(Relocation::new(4 * self.words.len() as u32, field, symbol));
+        self.words.extend_from_slice(words);
+    }
+
+    fn far(&mut self, field: Field, symbol: Symbol, jump: u32) {
+        let address = [w::adrp(ADDRESS, 0), w::add_number(true, ADDRESS, ADDRESS, 0, false)];
+        self.relocated(field, symbol, &[address[0], address[1], jump]);
+    }
+
+    /// Leaves room for a jump to the end if `n` is below the stack's limit, which was compared.
+    fn check(&mut self) {
+        self.overflows.push(self.words.len());
+        self.word(w::NOP);
+    }
+
+    /// `sp` moves only after the test, so that a signal's handler never runs far off the stack.
+    fn lower_stack(&mut self, to: u32) {
+        self.word(w::subs(true, SP, to, LIMIT));
+        self.check();
+        self.word(w::add_number(true, SP, to, 0, false));
+    }
+
+    /// Puts a jump to here in the place of the word at `from`.
+    fn land(&mut self, from: usize, condition: u32) {
+        self.words[from] = w::b_cond(condition, 4 * (self.words.len() - from) as u32);
+    }
+
+    fn open_list(&mut self, it: &Wrapper) {
+        self.word(m::pair_before(m::STP_X, RBP, LINK, SP, 0u32.wrapping_sub(16)));
+        self.word(w::add_number(true, RBP, SP, 0, false));
+        addresses::add_constant(&mut self.words, true, RAX, RBP, -list_size(it), RAX);
+        self.lower_stack(RAX);
+    }
+
+    fn move_all(&mut self, it: &Wrapper, stores: bool) {
+        let mut depth = descriptor_depth(it) + 16;
+        for &place in &it.saved {
+            let place_of = Address::at(RBP, -depth);
+            let (access, t) = match (place, stores) {
+                (Saved::Word(register), true) => (m::STR_X, general(register)),
+                (Saved::Word(register), false) => (m::LDR_X, general(register)),
+                (Saved::Float(register), true) => (m::STR_D, vector(register)),
+                (Saved::Float(register), false) => (m::LDR_D, vector(register)),
+            };
+            addresses::access(&mut self.words, access, t, place_of);
+            depth += 8;
+        }
+    }
+
+    /// Fills the descriptor's slots if no thread has done so.
+    fn fill_slots(&mut self, it: &Wrapper) {
+        addresses::add_constant(&mut self.words, true, ADDRESS, R10, FIRST_SLOT as i64, ADDRESS);
+        self.word(m::ldar(3, RAX, ADDRESS));
+        self.word(w::subs_number(true, SP, RAX, 0, false));
+        let from = self.words.len();
+        self.word(w::NOP);
+        self.move_all(it, true);
+        let page = [w::adrp(RDI, 0), w::add_number(true, RDI, RDI, 0, false)];
+        self.relocated(Field::Page(RDI as u8), Symbol::Recipe(it.id), &page);
+        self.word(w::mov(true, RSI, R10));
+        self.far(Field::Call, Routine::Start.symbol(), w::blr(ADDRESS));
+        self.move_all(it, false);
+        self.word(w::mov(true, R10, RAX));
+        self.land(from, NE);
+    }
+
+    fn take_buffer(&mut self, position: usize, slot: i32) {
+        self.load(R10, RAX, slot as i64);
+        self.load(R10, R10, SIZE as i64);
+        self.word(w::add_number(true, VALUE, SP, 0, false));
+        self.word(w::sub(true, R10, VALUE, R10));
+        self.round(R10, R10);
+        self.lower_stack(R10);
+        self.store(R10, RBP, -buffer_depth(position));
+    }
+
+    /// `d` = `n` rounded down to a multiple of 16. `d` may be `sp`.
+    fn round(&mut self, d: u32, n: u32) {
+        let field = (1 << 12) | (60 << 6) | 59;
+        self.word(w::and_mask(true, d, n, field));
+    }
+
+    /// Lowers `r11` to where the storage starts. A type with no layout takes no room.
+    fn lower(&mut self, slot: i32) {
+        self.load(RAX, RBP, TABLE_OFFSET as i64);
+        self.load(RAX, RAX, slot as i64);
+        self.load(R10, RAX, INFO as i64);
+        self.word(w::subs_number(true, SP, R10, 0, false));
+        let from = self.words.len();
+        self.word(w::NOP);
+        self.load(VALUE, RAX, SIZE as i64);
+        self.word(w::sub(true, R11, R11, VALUE));
+        addresses::access(&mut self.words, m::LDRB, VALUE, Address::at(RAX, ALIGN_LOG as i64));
+        self.word(w::lsrv(true, R11, R11, VALUE));
+        self.word(w::lslv(true, R11, R11, VALUE));
+        self.word(w::subs(true, SP, R11, LIMIT));
+        self.check();
+        self.land(from, EQ);
+    }
+
+    fn take_storage(&mut self, it: &Wrapper) {
+        addresses::check_stack(&mut self.words, 0);
+        self.check();
+        self.word(w::add_number(true, VALUE, SP, 0, false));
+        self.store(VALUE, RBP, STORAGE_OFFSET as i64);
+        for chain in &it.chains {
+            self.load(R11, RBP, STORAGE_OFFSET as i64);
+            // From the outermost storage inward.
+            for &slot in chain.each.iter().rev() {
+                self.lower(slot);
+            }
+            self.word(w::add_number(true, VALUE, SP, 0, false));
+            self.word(w::subs(true, SP, R11, VALUE));
+            self.word(w::csel(true, VALUE, R11, VALUE, LO));
+            self.round(SP, VALUE);
+        }
+        self.load(R11, RBP, -(descriptor_depth(it) + 8));
+    }
+
+    fn forward_all(&mut self, it: &Wrapper) {
+        let words = it.stack_words as i64;
+        addresses::add_constant(&mut self.words, true, RAX, SP, -8 * words, RAX);
+        self.round(RAX, RAX);
+        self.lower_stack(RAX);
+        for index in 0..words {
+            self.load(RAX, RBP, 16 + 8 * index);
+            self.store(RAX, SP, 8 * index);
+        }
+    }
+}
+
+/// The body follows this.
+pub fn code(it: &Wrapper) -> Code {
+    let mut out = Output {
+        words: Vec::new(),
+        relocations: Vec::new(),
+        overflows: Vec::new(),
+    };
+    out.open_list(it);
+    if !it.chains.is_empty() {
+        out.store(R10, RBP, -descriptor_depth(it));
+        out.store(R11, RBP, -(descriptor_depth(it) + 8));
+    }
+    if it.has_steps {
+        out.fill_slots(it);
+    }
+    out.word(w::mov(true, RAX, R10));
+    out.store(RAX, RBP, TABLE_OFFSET as i64);
+    for position in 0..it.buffers.len() {
+        out.take_buffer(position, it.buffers[position]);
+    }
+    if !it.chains.is_empty() {
+        out.take_storage(it);
+    }
+    out.forward_all(it);
+
+    out.word(w::mov(true, R10, RBP));
+    let call = out.words.len();
+    out.word(w::NOP);
+    out.word(w::add_number(true, SP, RBP, 0, false));
+    out.word(m::pair_after(m::LDP_X, RBP, LINK, SP, 16));
+    out.word(w::RET);
+
+    for from in std::mem::take(&mut out.overflows) {
+        out.land(from, LT);
+    }
+    out.far(Field::Jump, Symbol::Runtime(Runtime::Overflow), w::br(ADDRESS));
+    while 4 * out.words.len() % CODE_ALIGN != 0 {
+        out.word(w::udf(0));
+    }
+    out.words[call] = w::bl(4 * (out.words.len() - call) as u32);
+
+    let mut bytes = Vec::new();
+    for word in out.words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    Code::new(bytes, out.relocations)
+}

@@ -1,0 +1,188 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Keeps a value that a block makes more than once in a register that nothing uses until the last time. Such values are addresses
+//! that `a64_lower` makes in its scratch register, and loads.
+//!
+//! The first instruction then writes the free register, and each of them becomes a copy of it. `values` and `live` remove those
+//! copies. So this counts first which ones they can't remove.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Effects, FIXED, Inst};
+use crate::fuse::after_each;
+use crate::live::{Live, lives};
+use crate::loops::{cost, destination, is_copy, is_same, key_of, makes_value, move_to, with_register};
+use crate::shape::{Memory, Set, shape};
+use crate::spots::{may_meet, spot_of};
+
+/// How many instructions after the first one this looks at.
+const FAR: usize = 400;
+
+struct Lines<'a> {
+    code: &'a Code,
+    insts: &'a [Inst],
+    effects: Vec<Effects>,
+    live: Vec<Live>,
+}
+
+/// Where the value that an instruction makes is read last, and whether a copy in its register has to stay.
+struct Life {
+    end: usize,
+    stays: bool,
+}
+
+/// Whether an instruction can read a register's value from another one.
+fn can_rename(inst: Inst, effects: &Effects, r: u32) -> bool {
+    let is_changed = effects.writes >> r & 1 == 1 && effects.sets >> r & 1 == 0;
+    match inst {
+        Inst::Word { word } => !is_changed && shape(word).unwrap().more >> r & 1 == 0,
+        _ => false,
+    }
+}
+
+impl Lines<'_> {
+    fn life(&self, k: usize) -> Life {
+        let r = destination(self.insts[k]);
+        let mut end = k;
+        for j in k + 1..self.insts.len() {
+            let effects = &self.effects[j];
+            if effects.reads >> r & 1 == 1 {
+                if !can_rename(self.insts[j], effects, r) {
+                    return Life { end, stays: true };
+                }
+                end = j;
+            }
+            if effects.sets >> r & 1 == 1 {
+                return Life { end, stays: false };
+            }
+            if effects.writes >> r & 1 == 1 {
+                return Life { end, stays: true };
+            }
+        }
+        let is_read = self.live.last().unwrap().registers >> r & 1 == 1;
+        Life { end, stays: is_read }
+    }
+
+    /// The later instructions that make the same value as the one at `k`.
+    fn same(&self, k: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        let (inst, own) = (self.insts[k], &self.effects[k]);
+        let Some(key) = key_of(inst) else {
+            return found;
+        };
+        let is_vector = destination(inst) >= 32;
+        let is_load = own.memory == Memory::Load && inst.word().is_some();
+        for j in k + 1..self.insts.len().min(k + FAR) {
+            let (other, effects) = (self.insts[j], &self.effects[j]);
+            if makes_value(other, effects) && (destination(other) >= 32) == is_vector {
+                if key_of(other).is_some_and(|other| is_same(key, other)) {
+                    found.push(j);
+                }
+            }
+            if effects.writes & own.reads != 0 {
+                break;
+            }
+            let is_lost = match (effects.memory, other) {
+                (_, Inst::Run { .. }) | (Memory::Sync, _) => true,
+                (Memory::Store, Inst::Word { word }) => {
+                    is_load && may_meet(self.code.area, spot_of(word), spot_of(inst.word().unwrap()))
+                }
+                (Memory::Store, _) => true,
+                _ => false,
+            };
+            if is_load && is_lost {
+                break;
+            }
+        }
+        found
+    }
+}
+
+fn keep_in(code: &Code, insts: &[Inst], end: Live) -> Vec<Inst> {
+    let lines = Lines {
+        code,
+        insts,
+        effects: insts.iter().map(|&inst| code.effects(inst)).collect(),
+        live: after_each(code, insts, end),
+    };
+    let count = insts.len();
+    // The registers that each instruction or what follows it uses.
+    let mut busy: Vec<Set> = Vec::new();
+    for k in 0..count {
+        busy.push(lines.live[k].registers | lines.effects[k].reads | lines.effects[k].writes);
+    }
+    // Those that this gave out, and that hold their values after each instruction.
+    let mut held: Vec<Set> = vec![0; count];
+    let mut firsts: Vec<Option<u32>> = vec![None; count];
+    let mut others: Vec<Option<u32>> = vec![None; count];
+    for k in 0..count {
+        let own = &lines.effects[k];
+        if others[k].is_some() || !makes_value(insts[k], own) || is_copy(insts[k]) || own.reads & own.writes != 0 {
+            continue;
+        }
+        let same = lines.same(k);
+        if same.is_empty() {
+            continue;
+        }
+        let is_vector = destination(insts[k]) >= 32;
+        let mut gain = if lines.life(k).stays { -1 } else { 0 };
+        let mut taken = lines.live[k].registers | held[k] | FIXED;
+        let mut at = k;
+        // The register, the gain and the number of values, for as many as a register is free for.
+        let mut best = None;
+        for (nth, &j) in same.iter().enumerate() {
+            if others[j].is_some() || firsts[j].is_some() {
+                break;
+            }
+            let life = lines.life(j);
+            let end = life.end.max(j);
+            while at < end {
+                at += 1;
+                taken |= busy[at] | held[at];
+            }
+            let free = !taken & if is_vector { !0xFFFF_FFFF } else { 0xFFFF_FFFF };
+            if free == 0 {
+                break;
+            }
+            // A load that costs more would leave two copies in its place.
+            gain += cost(insts[j], 0).min(2) as i32 - if life.stays { 1 } else { 0 };
+            if gain > 0 {
+                best = Some((free.trailing_zeros(), nth + 1, end));
+            }
+        }
+        let Some((r, values, end)) = best else {
+            continue;
+        };
+        firsts[k] = Some(r);
+        for &j in &same[..values] {
+            others[j] = Some(r);
+        }
+        for it in &mut held[k..=end] {
+            *it |= 1 << r;
+        }
+    }
+    let mut out = Vec::new();
+    for k in 0..count {
+        let d = destination(insts[k]);
+        match (firsts[k], others[k]) {
+            (Some(r), _) => {
+                out.push(with_register(insts[k], r % 32));
+                out.push(move_to(d, r));
+            }
+            (_, Some(r)) => out.push(move_to(d, r)),
+            _ => out.push(insts[k]),
+        }
+    }
+    out
+}
+
+pub fn keep(code: &mut Code) {
+    let ends = lives(code).ends;
+    for b in 0..code.blocks.len() {
+        if code.blocks[b].is_used {
+            let insts = std::mem::take(&mut code.blocks[b].insts);
+            code.blocks[b].insts = keep_in(code, &insts, ends[b]);
+        }
+    }
+}
