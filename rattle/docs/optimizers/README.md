@@ -231,7 +231,7 @@ So O3 ([`BE/codegen/optimizing`], [`BE/passes/optimize`] and the smaller passes)
 
 ## 12. This fork's AArch64 port
 
-Sections [1](#1-the-levels-and-the-path-of-a-function) to [11](#11-glossary) describe upstream's design for x86-64 Linux. This fork ports the compiler to AArch64 on macOS. The port of dev and O3 keeps their front halves, which are the steps before machine code is written. It isn't in this tree yet: here only the baseline generator writes AArch64 code (`check_target` in [`CLI/src/arguments.rt`]). [ARM64-BOOTSTRAP.md](../../../ARM64-BOOTSTRAP.md) describes the port. No theorem covers the code that it writes.
+Sections [1](#1-the-levels-and-the-path-of-a-function) to [11](#11-glossary) describe upstream's design for x86-64 Linux. This fork ports the compiler to AArch64 on macOS. The port of dev and O3 keeps their front halves, which are the steps before machine code is written. Since 2026-12-24 it is in this tree, in files that only a Mac's compiler is built with (`rattle/bootstrap/darwin/overlay`). The files that the proofs read have none of that code, and a compiler built from them refuses the target `aarch64-darwin`. [ARM64-BOOTSTRAP.md](../../../ARM64-BOOTSTRAP.md) describes the port. No theorem covers the code that it writes.
 
 [`BE/abi`]: ../../compiler/backend/abi
 [`BE/bodies`]: ../../compiler/backend/bodies

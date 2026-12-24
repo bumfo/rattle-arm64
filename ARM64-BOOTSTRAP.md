@@ -18,12 +18,24 @@ A native `rattle` compiler on the M5 Max, built from source by a chain that runs
 
 The target is named `aarch64-darwin`, after the existing `x86_64-linux`. Rust calls it `aarch64-apple-darwin`.
 
+### What the port has
+
+Since 2026-12-24:
+
+- All three code generators write AArch64 code: the baseline, dev and O3. Dev and O3 leave a function that they can't compile to the baseline, as on x86-64.
+- `rattle build --unproved --target aarch64-darwin` works at each level: at dev by default, at O3 with `-O3`, and with `--baseline`. It writes an image, of which `bootstrap/darwin/link-image.sh` makes a macOS program (D3).
+- The compiler that `./bootstrap-darwin.sh` leaves is itself built at O3, as upstream's is.
+- `std` for macOS, foreign calls from Rattle to C, and the show cases of `examples/`: zlib, the ray tracer and `exprc`.
+
+[Building a program](#building-a-program) says how to use it, and [Tests](#tests) what stands behind it.
+
 ### Not included
 
 - **Theorems.** There is no formal AArch64 or macOS model, so no arm64 executable gets a theorem. `--unproved` is required, and a proved build for this target is refused.
-- **The dev and O3 code generators** (`codegen/quick`, `codegen/optimizing`). The bootstrap ported only the baseline generator, whose code is slow. Work on the other two goes on since 2026-12-24: both accept `--target aarch64-darwin` ([D1](#d1-the-minimal-stage-chain)), but decline every function for now.
 - **Vector operations, 16-byte atomics and the other operations that upstream's bootstrap backend already leaves out.** A function that uses one traps when called, as upstream does.
-- Bazel, Linux on arm64, iOS, and the `zlib` and ray-tracer demos.
+- Calls from C to Rattle code (D4), and signals and sockets in `std` (D2).
+- `rattle build --incremental`.
+- Bazel, Linux on arm64 and iOS.
 
 ## Machines
 
@@ -75,14 +87,28 @@ Code that names x86-64 or Linux (executable code is `.rt`; specs and proofs are 
 | 0 | Cargo, `aarch64-apple-darwin` | `antt` |
 | 1 | AnTT running `stage0.sh` with a new A64 bootstrap backend | `build/stage1/bootstrap` (Mach-O) |
 | 2 | stage 1, baseline A64 | `build/stage2/rattle`, linked with the AnTT image |
-| 3 | stage 2, baseline | `build/stage3/rattle` |
-| 4 | stage 3, baseline | `build/stage4/rattle`; must equal stage 3 byte for byte |
+| 3 | stage 2, dev | `build/stage3/rattle` |
+| 4 | stage 3, O3 | `build/stage4/rattle` |
+| 5 | stage 4, O3 | `build/stage5/rattle`; must equal stage 4 byte for byte |
 
-The dev and O3 stages are skipped, and stage 3 is built with `--baseline`. The script is `rattle/bootstrap-darwin.sh`. It reuses `bootstrap/steps.sh` through a host layer (D10). Like upstream, `./bootstrap-darwin.sh build/rattle` starts from an existing compiler and skips the AnTT stage.
+These are upstream's stages, and O3 reads the same profile as there (`compiler/cli/rattle/profile.txt`). Until 2026-12-24 there were only four, all at the baseline, and stages 3 and 4 had to be equal: the entries under [Progress](#progress) up to that day are about those. The script is `rattle/bootstrap-darwin.sh`. It reuses `bootstrap/steps.sh` through a host layer (D10). Like upstream, `./bootstrap-darwin.sh build/rattle` starts from an existing compiler and skips the AnTT stage.
 
-Stages 2 to 4 are the whole compiler, the crate `compiler/cli/rattle` with the prover, and the script installs stage 4 as `build/rattle`. Stage 1 is the compiler without the prover, `compiler/cli/bootstrap`, as upstream's is. For AArch64 code (`--target aarch64-darwin`) the compiler takes `interface`, `codegen-interface`, `mir`, `shims`, `bodies`, `export`, `test-list`, `object`, `build` without `--incremental`, and `link`. At dev and O3 it specializes and inlines as for x86-64, but both generators still decline every function and leave it to the baseline. The default target stays x86-64 Linux.
+Stages 2 to 5 are the whole compiler, the crate `compiler/cli/rattle` with the prover, and the script installs stage 5 as `build/rattle`. Stage 1 is the compiler without the prover, `compiler/cli/bootstrap`, as upstream's is. For AArch64 code (`--target aarch64-darwin`) the compiler takes `interface`, `codegen-interface`, `mir`, `shims`, `bodies`, `export`, `test-list`, `object`, `build` without `--incremental`, and `link`. The default target stays x86-64 Linux.
 
-`bootstrap/darwin/build-program.sh FILE OUTPUT` compiles a crate with `build/rattle` and the library's files from stage 4, and makes a macOS program of it. After stage 4 the script also writes there what programs at dev and O3 read of the library, for `bootstrap/darwin/build-target.py --level dev` or `o3`.
+At the end the script writes to `build/stage2` what programs at dev and O3 read of the library, beside the library's files at the baseline that stage 1 wrote there. `build/rattle` first has to write those again to the same bytes. So a compiler built at O3 and one built at the baseline agree on the library.
+
+After a change to the compiler, `bootstrap/darwin/rebuild.py` builds it again without the stages, and compiles only the crates that the change reaches.
+
+#### Building a program
+
+Both scripts need what `./bootstrap-darwin.sh` left, and the GNU tools first on `PATH`. Neither checks a proof (see the warning at the top).
+
+| To build | Run in `rattle/` |
+|---|---|
+| One crate that uses only the standard library | `bootstrap/darwin/build-program.sh [--level LEVEL] FILE OUTPUT` |
+| A `rattle_binary` or `program_test` of this repository, with the crates that it uses | `bootstrap/darwin/build-target.py [--level LEVEL] //FOLDER:NAME OUTPUT` |
+
+`LEVEL` is `dev`, the default as for `rattle build`, `o3` or `baseline`. Both end with `link-image.sh`. A crate that calls C gets the C files' objects as further arguments of `build-program.sh`. At `o3` it is then compiled with `rattle object -O3 --whole-program`, since `rattle build -O3` takes no foreign code, on x86-64 too.
 
 ### D2. System calls: libSystem, and a translation layer for stage 1
 
@@ -119,7 +145,7 @@ The plan was a writer of relocatable Mach-O objects for Apple's `ld`. What was b
 
 On x86-64, a program that calls foreign code is linked twice: the system's linker makes an "image" of the foreign code and libc, and `rattle link --image` adds Rattle's code to it. This target needs no such image (M4). The descriptor names the foreign functions that the program calls, as it names libSystem's, `link-image.sh` takes further files to link with, and Apple's linker finds the functions there or in libSystem. `start.c` then copies their addresses into the image.
 
-So AnTT comes in as a static library. `bootstrap/darwin/image` is a Cargo package with AnTT, upstream's facade over it and the shims that stage 1 writes (`antt.shims`). `build_image` in `host.sh` builds it once, as `libimage.a`, and stages 2 to 4 link with it. Its allocator is mimalloc, as in AnTT's own program:
+So AnTT comes in as a static library. `bootstrap/darwin/image` is a Cargo package with AnTT, upstream's facade over it and the shims that stage 1 writes (`antt.shims`). `build_image` in `host.sh` builds it once, as `libimage.a`, and stages 2 to 5 link with it. Its allocator is mimalloc, as in AnTT's own program:
 
 - Upstream's allocator for the image (`bootstrap/image/allocator.rs`) can't run on macOS as it is. It uses `std::sync::Mutex`, which on macOS allocates when it is first taken, so the allocator calls itself until the stack is full.
 - Version 3.3.2 of mimalloc crashes on macOS if a thread's first request is to reallocate a block in place. The facade's threads do that, so the image has version 2, which the same Cargo package offers. Stage 0 has version 3.3.2, as AnTT does; no crash of it has been seen.
@@ -167,7 +193,7 @@ Pages are 16 KiB. `runtime`, `heap` and `std` have 44 matches for `4096`, `0x100
 
 ### D8. The native A64 code generator
 
-As built for M3, which keeps upstream's text far more than the per-target split first planned:
+As built for M3, which keeps upstream's text far more than the per-target split first planned. The last points are about dev and O3, which came on 2026-12-24:
 
 - `compiler/backend/aarch64`: A64 encodings, and the process's choice of target (`aarch64::choose`, which `--target aarch64-darwin` calls). The choice has two versions. In the crate's own `choice.rt`, which the proofs cover, the answer is always x86-64, so a compiler built from it refuses `--target aarch64-darwin`. A build on a Mac takes the file of the same path below `bootstrap/darwin/overlay` in its place, from stage 1 on (`generate_sources_for_mac` in `host.sh`). Other crates have such files too, which write AArch64 code at dev and O3; the files that they replace have functions with `requires { ⊥ }`, for the proofs.
 - `compiler/backend/x86/assembler/src/a64.rt`: native A64 code for each instruction of the baseline's x86-64 instruction set, chosen by `Assembler` when the target is AArch64. `Enter`, `Leave`, `LoadAcquire`, `StoreRelease` and `Fence` are instructions of AArch64 code alone, in a type of their own (`Native`), so the x86-64 instruction set and its specs are upstream's.
@@ -178,8 +204,11 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/runtime/src/foreign.rt`: the list of the C functions that a program imports, and a stub for each that goes on to the address that `start.c` filled in.
 - `compiler/cli`: `--target aarch64-darwin` (D1). `src/macos.rt` links a program that calls foreign code.
 - `cfg` answers for the chosen target: `target_arch = "aarch64"`, `target_os = "macos"`, `target_vendor = "apple"`. So each step of a crate has to be given the same `--target`. No step checks that of its inputs: `link` without the option writes an x86-64 Linux executable that holds AArch64 code.
+- `compiler/backend/a64_lower`: the A64 code for each operation that dev and O3 know from x86-64, and what A64's flags mean after it. Its `encode` has a function for each A64 instruction. In `compiler/` this crate and `a64_back` are empty, and their code is in `overlay/`.
+- `compiler/backend/codegen/quick` (dev): the steps before machine code are upstream's. `emit/a64.rt` and `encode/a64.rt` in `overlay/` write the A64 code, and make a jump that doesn't reach far enough longer. If the function is so large that a jump could still miss its target, dev declines it.
+- `compiler/backend/codegen/optimizing` (O3): the passes up to the allocation of registers are upstream's, with A64's registers (`x86/target`). `a64_back` in `overlay/` then turns the result into A64 code, improves that code, and lays it out. Shared generic code goes to the baseline if it uses a generic type or a witness in a way that O3 has no shared code for.
 - No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. Each function that only AArch64 code needs has `requires { ⊥ }`, a condition that never holds, so the proofs of the x86-64 compiler show that it is never called there, and say nothing about what it does (see [the follow-up](#follow-up-the-x86-64-proofs)). Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
-- That code stops with a panic at a bad index, an overflow or a number that doesn't fit in the field of an instruction. Plain Rattle tests none of these at run time. So the copies that a Mac compiles put each module with such code in the Rust dialect (`checked_modules` in `bootstrap/darwin/host.sh`), and `compiler/backend/aarch64` has a second version of `fields.rt`, like that of `choice.rt`. The files that the proofs read don't change. A lossy cast is not caught, and neither is a wrong argument to a function of upstream's whose `requires` nothing checks. `bootstrap/darwin/tests/checked.py` checks that the tests are in.
+- That code stops with a panic at a bad index, an overflow or a number that doesn't fit in the field of an instruction. Plain Rattle tests none of these at run time. So the copies that a Mac compiles put each module with such code in the Rust dialect (`checked_modules` in `bootstrap/darwin/host.sh`), and `compiler/backend/aarch64` has a second version of `fields.rt`, like that of `choice.rt`. All modules of `overlay/` are in that dialect themselves. The encoders of `a64_lower`, dev and O3 test each number against its field with that `fields.rt`. The files that the proofs read don't change. A lossy cast is not caught, and neither is a wrong argument to a function of upstream's whose `requires` nothing checks. `bootstrap/darwin/tests/checked.py` checks that the tests are in.
 
 ### D9. A development harness outside the trust chain
 
@@ -303,6 +332,34 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - The repair changed the source of the Mac's compiler too, so all of M5 ran again. `./bootstrap-darwin.sh` took 76 minutes, with proof runs and tests beside it, from the repaired source (`3aff563b7`; the commits after it change only this document and `cli/specs/Allows.antt`, which no build on a Mac reads). Stages 3 and 4 are equal. The compiler is 110,087,752 bytes, with the SHA-256 `68519cfe9df6d6730c815bc4839627041b25b14139fdd248d88173654669d59e`.
 - With that compiler and stage 4's library, all the tests of M5 give the same results as before: 921 program tests pass, none fails and 117 are passed over; the default programs pass, but for one that is passed over; 2,000 random signatures of foreign calls and all 153 encodings are right; and `build-program.sh` builds a program that runs.
 
+**Dev and O3, 2026-12-25:**
+
+- `./bootstrap-darwin.sh` at `1d7184360` ran from start to finish on the M5 Max, with stage 1 built by AnTT, stage 3 at dev, and stages 4 and 5 at O3, which are equal. It took 117 minutes with 6 to 8 jobs, 10 of them paused, with proof runs and tests of others beside it. Started from a given compiler instead, which took 17 minutes, it makes the same one, of 91 MB. Only the path of `libimage.a` differs, which Apple's linker records in the program. So the SHA-256 of `build/rattle` depends on the folder that it is built in.
+- Of the compiler's own functions, dev declines 1 of 98,444, and O3 470 of 89,250. The compiler built at the baseline, at dev or at O3 writes the same bytes for all 212 crates, at each of the three levels.
+- Of the 1,101 program tests in 695 packages, 982 pass at the baseline and at dev and 984 at O3. None fails, and the others are passed over. Dev declined 343 of the tests' 79,779 functions, and O3 357 of 63,511.
+- The other [tests](#tests) pass at each level that they have. 6,430 random programs gave no difference: 2,400 of upstream's, 2,000 of `random-sources.py` and 2,030 of `random-programs.py`. `random-programs.py` made 10 more that aren't valid Rattle.
+- Both variants of the zlib show case, built at dev and at O3, write the same as rustc's builds of the same source (2,688 outputs, 12,096 decompressed). The ray tracer's 15 pictures and the outputs of `exprc` for 1,051 inputs are the baseline's.
+- One mistake was found on the way: a compiler built at dev crashed when it compiled at O3. Dev had put two numbers in the same scratch register, for an access at an index times 32 or more with an offset of 16 MiB or more. `tests/offsets.rt` crashed before the repair and passes now.
+- The encoders of `a64_lower`, dev and O3 now panic if a number doesn't fit in its field. That costs 0.08% more instructions at dev and 0.07% at O3 to compile the compiler. No other test here has made one panic.
+- The x86-64 code didn't change: for all 212 crates and each of the three generators, this compiler writes the same x86-64 files as the one built from `ad0ae757b`, before dev and O3 were ported.
+
+## Tests
+
+None of these checks a proof, and a pass isn't one. Run them in `rattle/` after `./bootstrap-darwin.sh`, with the GNU tools first on `PATH`. `RATTLE` names another compiler than `build/rattle`, and `LIBRARY` another folder than `build/stage2`. `T` stands for `bootstrap/darwin/tests`.
+
+| Test | What it compares |
+|---|---|
+| `RATTLE=build/rattle T/programs.py --level LEVEL [PACKAGE..]` | The status and output of upstream's test programs with what their `program_test` expects. It prints how many functions the generator compiled and declined, and which programs it passes over and why. `RATTLE` has to be set here. With no names it takes a short list, so name each package whose `BUILD.bazel` has a `program_test` to run them all |
+| `T/checked.py` | How a program ends that calls functions of the compiler with arguments that don't fit. It also checks that each module for AArch64 or macOS alone is in the Rust dialect |
+| `T/lowering-tests.sh` | The code of `a64_lower` with clang's words, with recorded results of x86-64's instructions, and with a model in C. Also that a number that doesn't fit in its field makes the encoder panic |
+| `T/aarch64-encodings.py` | The assembler of the baseline with clang's words. Its first lines say how to run it |
+| `T/foreign-calls.py --level LEVEL SEED COUNT` | Arguments and results of C functions with random signatures, as clang passes them |
+| `T/large.py --level LEVEL` | Programs with code, frames, statics or imports beyond the reach of A64's short forms |
+| `T/random-mir.py WAY FIRST COUNT` | Upstream's random programs with the interpreter's answers, at the baseline and at dev |
+| `T/random-sources.py --level LEVEL KIND FIRST COUNT`, `T/random-programs.py --level LEVEL KIND FROM TO` | Random programs at dev or O3 with the same at the baseline. They can't find a mistake that both levels make |
+
+After a change to a generator, run all of these at the levels that it reaches. A change to a crate in `compiler/` also needs [the proofs](#follow-up-the-x86-64-proofs).
+
 ## Cost estimate (Claude Opus 5.5)
 
 ### Prices
@@ -416,7 +473,7 @@ It proves the standard library first, which happens once and took 9 minutes on a
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 ```
 
-What we saw on the M5 Max on 2026-12-24, with programs built at the baseline by `build-program.sh`:
+What we saw on the M5 Max on 2026-12-24, with programs built at the baseline by `build-program.sh` (today `--level baseline`):
 
 | Program | Plain Rattle, run on macOS | `prove.py` | With `#![dialect(Rust)]`, run on macOS | `prove.py` |
 |---|---|---|---|---|
@@ -539,12 +596,10 @@ Tests are what looks for such mistakes: upstream's 4,092 (`bazel test --define c
 
 ## Later phases
 
-These are not part of this estimate, and the figures are rough.
+These are not part of this estimate, and the figures are rough. Dev and O3 were two of them, and are done since 2026-12-24 (D8).
 
 | Phase | Work | Opus 5.5 cost |
 |---|---|---|
-| Dev code generator (`codegen/quick`, 44,593 `.rt` lines) | Port to A64; makes the compiler and its output fast enough for daily use | $500–$1,300 |
-| O3 (`codegen/optimizing`, 212,065 `.rt` lines) | Port to A64 | several thousand dollars |
 | Theorems | A formal AArch64 and macOS model the size of `x86-model` (227k lines), plus reproving the backends | Research-scale work; not estimated |
 
 ## Licensing
@@ -569,17 +624,18 @@ rattle/bootstrap/darwin/host.sh            D10 (sourced by steps.sh)
 rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo)
 rattle/bootstrap/backend-a64/              D7
 rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static library, built by Cargo)
-rattle/bootstrap/darwin/rebuild.sh         D1 (builds only some crates of stage 4 again, to try a change)
-rattle/bootstrap/darwin/rebuild-changed.sh D1 (the same for whatever changed since the last time, with its users)
-rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
+rattle/bootstrap/darwin/rebuild.py         D1 (builds the compiler, or another program of it, again after a change)
+rattle/bootstrap/darwin/build-program.sh   D1 (makes a macOS program of one crate)
 rattle/bootstrap/darwin/build-target.py    D1 (makes a macOS program of a `rattle_binary` of this repository, with the crates that it uses)
 rattle/bootstrap/darwin/bench/             speed against LLVM on the same source (see ARM64-BENCHMARKS.md)
-rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs), of whether
-                                           bad proofs are refused, and upstream's tests that run no compiled program
+rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (see Tests), of whether bad proofs are refused, and upstream's
+                                           tests that run no compiled program. random/ and sources/ write the random
+                                           programs, random-mir/ runs upstream's, and lowering/ is for a64_lower
 rattle/bootstrap/darwin/prove.py           checks the x86-64 proofs on a Mac (see the follow-ups)
 rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target as the proofs have it)
 rattle/bootstrap/darwin/overlay/           D8 (what a compiler that is built on a Mac has in place of the proved files)
-rattle/compiler/backend/a64_lower/         D8 (an empty crate, whose files in overlay/ are to have the A64 code that dev and O3 share)
+rattle/compiler/backend/a64_lower/         D8 (an empty crate, whose files in overlay/ have the A64 code that dev and O3 share)
+rattle/compiler/backend/codegen/optimizing/a64_back/   D8 (an empty crate, whose files in overlay/ are O3's last steps for A64)
 rattle/compiler/backend/x86/assembler/src/a64.rt   D8 (native code for each instruction)
 rattle/compiler/backend/link/src/image.rt  D3 (the descriptor image)
 rattle/compiler/backend/runtime/src/darwin.rt      D8 (start, threads, pages, calls of libSystem)
