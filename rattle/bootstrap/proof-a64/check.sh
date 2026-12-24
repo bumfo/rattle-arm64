@@ -7,7 +7,7 @@
 #
 # The files in assembler take the place of those with the same path in compiler/backend/x86/assembler. All other
 # files are the ones that x86-64's proof uses. The words that they give for an instruction are those of
-# specs/A64/Sequences.antt. The compiler doesn't write these words yet, so this proves nothing about the code that it
+# specs/Aarch64/Sequences.antt. The compiler doesn't write these words yet, so this proves nothing about the code that it
 # writes for a Mac. The page size is still x86-64's: with `lp64 16384` in
 # compiler/backend/refinement/behavior/src/TheTarget.antt, this check passes too. It
 # says nothing about threads: the model has no order between their accesses.
@@ -28,7 +28,7 @@ while read -r file; do
   mkdir -p "${to%/*}"
   ln -sf "$PWD/bootstrap/proof-a64/assembler/$file" "$to"
 done < <(cd bootstrap/proof-a64/assembler && find . -name '*.antt' | sed 's|^\./||')
-echo 'pub mod A64' >> $specs.antt
+echo 'pub mod Aarch64' >> $specs.antt
 # The model of the processor.
 sed -i.old 's|"mounts": {|"mounts": { "A64": "../../../../a64-model/a64/antt",|' $out/assembler/antt-project.json
 rm $out/assembler/antt-project.json.old

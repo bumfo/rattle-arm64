@@ -16,7 +16,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOUNT = os.path.join(HERE, "../../build/mounts-a64/assembler/src/specs")
 ANTT = os.environ.get("ANTT", os.path.join(HERE, "../../build/cargo/release/antt"))
-CODE, OWN = "A64/Sequences.antt", "Own.antt"
+CODE, OWN = "Aarch64/Sequences.antt", "Own.antt"
 
 # What is wrong, the file, the text there, and what stands in its place.
 VARIANTS = [
@@ -48,17 +48,17 @@ VARIANTS = [
      "\nSuits _ (Locked _ _ _ _) = Unit\n", "\nSuits _ (Locked _ _ _ _) = Unit\nSuits _ (Load _ _ _) = Unit\n"),
     ("LDR where LDAR has to be", OWN,
      "memory (load_ordered ldar (lane w) (x r) (at_spot_or_sp it.base))",
-     "memory (scaled (Rattle.assembler.specs.A64.Sequences.loads w) (x r) (at_spot_or_sp it.base) 0)"),
+     "memory (scaled (Rattle.assembler.specs.Aarch64.Sequences.loads w) (x r) (at_spot_or_sp it.base) 0)"),
     ("STR where STLR has to be", OWN,
      "memory (release (lane w) (x r) (at_spot_or_sp it.base))",
-     "memory (scaled (Rattle.assembler.specs.A64.Sequences.stores w) (x r) (at_spot_or_sp it.base) 0)"),
+     "memory (scaled (Rattle.assembler.specs.Aarch64.Sequences.stores w) (x r) (at_spot_or_sp it.base) 0)"),
     ("the instructions with vectors have no words, but are in range", CODE, "InRange _ = ⊥", "InRange _ = Unit"),
 ]
 
 
 def is_refused():
     checked = subprocess.run(
-        [ANTT, "check", "-j", os.environ.get("JOBS", "6"), "Lemmas/A64/Performs.antt"],
+        [ANTT, "check", "-j", os.environ.get("JOBS", "6"), "Lemmas/Aarch64/Performs.antt"],
         cwd=MOUNT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     return checked.returncode == 1, checked.stdout
 
