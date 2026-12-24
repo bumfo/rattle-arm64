@@ -214,8 +214,7 @@ def make(folder, path, each, seed=1):
 
 # ## Comparing
 
-SILENCE = {1 << 80: "no meaning", 1 << 81: "unpredictable", 1 << 82: "misaligned", 1 << 83: "outside the window",
-           1 << 84: "not decoded"}
+SILENCE = {1 << 80: "no meaning", 1 << 81: "unpredictable", 1 << 82: "misaligned"}
 
 
 def kind(case, result):
@@ -301,7 +300,8 @@ def spoil(r, c, e):
 
 def differences_of(bits):
     names = [f"x{i}" for i in range(31)] + ["sp"] + [f"v{i}" for i in range(32)] + [
-        "pc", "flags", "fpcr", "fpsr", "memory", "how it ends"]
+        "pc", "flags", "fpcr", "fpsr", "memory", "how it ends"] + [""] * 13 + [
+        "an access outside the window", "the word, which isn't decoded"]
     return [n for i, n in enumerate(names) if bits >> i & 1]
 
 
