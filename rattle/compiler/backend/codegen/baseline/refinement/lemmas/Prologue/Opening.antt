@@ -1,5 +1,6 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-25
 
 -- The start of the prologue, which opens the frame and saves the arguments' words in it.
 --
@@ -7,9 +8,12 @@
 -- only of words, and of the code's own plan instead of the activation's.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Assembler use ForEach, Placement, When
+from Rattle.assembler.specs.Assembler use ForEach, Fragment, Placement, When
+from Rattle.assembler.specs.Own use AfterEntry
 from Rattle.assembler.specs.Lemmas.Bytes use
     Writes, load-stored, load_cong, load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Entry use entered_changes, entered_has_room
+from Rattle.assembler.specs.Lemmas.Own use run_entry
 from Rattle.assembler.specs.Lemmas.Running use
     From, Goal, Runner, World, has_faulted, pass_reserves, set_register-twice
 from Rattle.assembler.specs.Loaded use Linked
@@ -26,11 +30,11 @@ from Rattle.x64_refinement.specs.Internal.Frame use
     Plan, Repr, above, all_types, below, depth_after, home, home_size, local_repr, locals_depth,
     own_signature, plus, result_home, scalar_repr
 from Rattle.x64_refinement.specs.Internal.Prologue use
-    ExtendIfScalar, Fetch, OpenAnyFrame, OpenFrame, Receive, ReceiveAs, ReceiveFirst, SaveRegisters,
+    ExtendIfScalar, Fetch, OpenAnyFrame, OpenFrame, PushAnyFrame, PushFrame, Receive, ReceiveAs, ReceiveFirst, SaveRegisters,
     fixed_size, is_by_address, local_passing, taken_by
 from Rattle.x64_refinement.specs.Lemmas.Activation use
-    Activation, Aim, At, CanRead, CanWrite, DescribedIn, Heap, MayBuild, Reserves, at_address,
-    at_core, behind, entry_core, frame_base, frame_overflows, go, is_behind, stack_limit
+    Activation, Aim, At, CanRead, CanWrite, DescribedIn, Heap, MayBuild, Reserves, arriving_core,
+    at_address, at_core, behind, entry_core, frame_base, frame_overflows, go, go_entry, may_enter, is_behind, stack_limit
 from Rattle.x64_refinement.specs.Lemmas.Copies use effective-plus
 from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use is_hidden
 from Rattle.x64_refinement.specs.Lemmas.Invariant use
@@ -89,18 +93,18 @@ mod _ {linked : Linked} (this : Activation linked) where
   pub may_instantiate : MayBuild first_heap
   may_instantiate = refl
 
-  pub first_frame :
+  pub arriving_frame :
       InFrame
         (the_start this)
         (DescribedIn this this.start.tables)
         no_slots this.start.memory this.start.cpu.bytes
-  first_frame = frame_at_start {start = the_start this} this.is_entry.is_call.in_sync
+  arriving_frame = frame_at_start {start = the_start this} this.is_entry.is_call.in_sync
 
   pub is_free : (address : ℕ)
       → (this.host.setting.stack.start ≤ address) × (address < arguments_top this)
       → is_private this.host.setting this.start.memory address ≡ true
   is_free address is_inside =
-      is_spill first_frame this.is_valid address is_inside.1
+      is_spill arriving_frame this.is_valid address is_inside.1
         (grind_qf only (is_inside, (bounds this).3)) λ _ _ is_slot. absurd (cc only is_slot)
 
   pub read_private : (h : Heap) (address size : ℕ)
@@ -186,6 +190,27 @@ same_word _ _ same (suc (suc (suc (suc (suc _))))) = cc only same
 abbrev pub extend_if_scalar : Repr → (word : ℕ) → ℕ
 extend_if_scalar (scalar_repr kind) word = extend kind word
 extend_if_scalar _ word = word
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- The bytes that the function's first step may change.
+  pub is_pushed : (a : ℕ)
+      → ((arriving_core this).register Rsp - 8 ≤ a)
+        × (a < (arriving_core this).register Rsp - 8 + 8)
+      → is_private this.host.setting this.start.memory a ≡ true
+  is_pushed a inside = is_free this a (omega only (bounds this, inside,
+      this.is_entry.is_call.passes.is_above_limit, this.is_entry.is_call.passes.is_aligned))
+
+  pub first_frame :
+      InFrame
+        (the_start this)
+        (DescribedIn this this.start.tables)
+        no_slots this.start.memory (entry_core this).bytes
+  first_frame = frame_after_writes (arriving_frame this) (entry_core this).bytes λ a.
+      elim (entered_changes (arriving_core this) a) [
+        | inl same ↦ inl same
+        | inr inside ↦ inr (is_pushed a inside, inl (omega only (bounds this, inside,
+            this.is_entry.is_call.passes.is_aligned)))
+      ]
 
 mod _ {linked : Linked} (this : Activation linked) (plan : Plan) where
   abbrev pub HasSignature : Type 0
@@ -277,7 +302,7 @@ mod _ {linked : Linked} (this : Activation linked) (plan : Plan) where
     pub keeps_incoming : registers ≡ incoming (entry_core this)
     pub saves_rbp : load 8 (frame_base this) k.bytes ≡ (entry_core this).register Rbp
     pub writes :
-        (a : ℕ) → (k.bytes a ≡ this.start.cpu.bytes a) ⊎ ((k.rsp ≤ a) × (a < frame_base this + 8))
+        (a : ℕ) → (k.bytes a ≡ (entry_core this).bytes a) ⊎ ((k.rsp ≤ a) × (a < frame_base this + 8))
 
   -- The result's address is saved, and so are the first `count` parameters.
   pub record HasSaved (count : ℕ) (bytes : ℕ → ℕ) : Type 0 where
@@ -336,45 +361,60 @@ mod _ {linked : Linked} (this : Activation linked) (plan : Plan) where
 
 mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
     (plan : Plan) {from : ℕ} (to : ℕ) where
+  -- What the function does before it has a frame.
+  pub after_entry : (fragment : Fragment)
+      → AfterEntry fragment at from to
+      → ((middle : ℕ)
+          → fragment at middle to
+          → At aim tree (first_heap this) middle (entry_core this))
+      → At aim tree (first_heap this) from (arriving_core this)
+  after_entry fragment code =
+      go_entry fragment code
+        (may_enter this (first_heap this) (arriving_core this)
+          (write_private this (first_heap this) ((arriving_core this).register Rsp - 8) 8
+            (is_pushed this)))
+        (entered_has_room (arriving_core this)
+          (omega only (bounds this, this.is_entry.is_call.passes.is_aligned)))
+
   pub run_open_frame :
       OpenFrame plan at from to
       → ((s : Core) → IsOpen this plan (kept s) (incoming s) → At aim tree (first_heap this) to s)
-      → At aim tree (first_heap this) from (entry_core this)
+      → At aim tree (first_heap this) from (arriving_core this)
   run_open_frame given rest =
-      let code = given.code in
-      let may = may_lower this plan given.fact in
-      go code.first tt
-        (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
-          is_free this a
-            (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
-        refl
-        (go code.rest.first tt tt refl (
-          go code.rest.rest.first tt tt refl (
-            run_check_stack at to
-              {s = set_register Rsp (new_bottom this plan) (with_base this plan)} (frame_base this)
-              (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
-              (λ _. frame_overflows refl)
-              λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+      after_entry (PushFrame plan) given.code λ _ code.
+        let may = may_lower this plan given.fact in
+        go code.first tt
+          (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
+            is_free this a
+              (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
+          refl
+          (go code.rest.first tt tt refl (
+            go code.rest.rest.first tt tt refl (
+              run_check_stack at to
+                {s = set_register Rsp (new_bottom this plan) (with_base this plan)} (frame_base this)
+                (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
+                (λ _. frame_overflows refl)
+                λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
 
   pub run_open_any_frame :
       OpenAnyFrame plan at from to
       → ((s : Core) → IsOpen this plan (kept s) (incoming s) → At aim tree (first_heap this) to s)
-      → At aim tree (first_heap this) from (entry_core this)
+      → At aim tree (first_heap this) from (arriving_core this)
   run_open_any_frame given rest =
-      let code = given.code in
-      let may = may_lower this plan given.fact in
-      go code.first tt
-        (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
-          is_free this a
-            (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
-        refl
-        (go code.rest.first tt tt refl (
-          go code.rest.rest.first tt tt refl (
-            run_lower_stack at to
-              {s = set_register Rax (new_bottom this plan) (with_base this plan)} Rax
-              (frame_base this) (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
-              (λ _. frame_overflows refl)
-              λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+      after_entry (PushAnyFrame plan) given.code λ _ code.
+        let may = may_lower this plan given.fact in
+        go code.first tt
+          (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
+            is_free this a
+              (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
+          refl
+          (go code.rest.first tt tt refl (
+            go code.rest.rest.first tt tt refl (
+              run_lower_stack at to
+                {s = set_register Rax (new_bottom this plan) (with_base this plan)} Rax
+                (frame_base this) (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
+                (λ _. frame_overflows refl)
+                λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
 
   mod _ {s : Core} (is_opened : IsOpen this plan (kept s) (incoming s)) where
     pub run_save : (target : Address) (r : Register) (address : ℕ)
@@ -440,7 +480,7 @@ mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Com
         let is_place : address ≡ place = omega only limits in
         let is_word =
           ap (λ a. load 8 a s.bytes) is_place
-          ∙ load_cong 8 place place this.start.cpu.bytes s.bytes
+          ∙ load_cong 8 place place (entry_core this).bytes s.bytes
               λ i _. omega only (is_opened.writes (place + i), (bounds this).1) in
         go code tt
           (read_private this (first_heap this) address 8

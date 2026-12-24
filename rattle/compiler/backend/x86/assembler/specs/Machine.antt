@@ -1,5 +1,6 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-25
 
 -- What our instructions do, on a machine that is much smaller than the model of x86-64.
 --
@@ -19,6 +20,7 @@ from Rattle.assembler.specs.Instructions use
     SignsWide, Single, Source, SpreadWide, Store, StoreWide, Sub, Syscall, TiesEven, ToXmm,
     TowardNegative, TowardPositive, TowardZero, Tzcnt, Ucomis, Ud2, Width, Xmm, Xor, ZeroExtend
 from Rattle.assembler.specs.Loaded use IsUserAddress, displace, rotate_right, sign_extend
+from Rattle.assembler.specs.Processor use OtherRegister, carry_is_below, nan_is_below, pushes_return
 from RattleFunction.Processor use Access, reads, updates, writes
 use RattleIeee.Arithmetic
 use RattleIeee.Bits as FloatBits
@@ -100,7 +102,8 @@ pub data Flags : Type 0 where
   unknown_flags : Flags
   compared : (left right : ℕ) → Flags
   compared_floats : (left right : Ieee.Float) → Flags
-  carried : Bool → Flags
+  added : (carry : Bool) → Flags
+  carried : Bool → Flags  -- whether a subtraction borrowed
   borrowed : (carry less : Bool) → Flags  -- `less` is the same for signed numbers
   exchanged : Bool → Flags  -- after a compare-exchange, or whether an `and` or an `or` gave zero
 
@@ -108,6 +111,8 @@ pub record Core : Type 0 where
   pub register : Register → ℕ
   pub xmm : Xmm → ℕ  -- the low 64 bits
   pub wide : ℕ  -- the 32 bytes of `ymm15`
+  pub link : ℕ  -- the return address, after a call that doesn't push it
+  pub unnamed : OtherRegister → ℕ  -- a function keeps these as it keeps `rbx`
   pub flags : Flags
   pub bytes : (address : ℕ) → ℕ
 
@@ -141,6 +146,20 @@ compute r word s = set_flags unknown_flags (set_register r word s)
 abbrev pub push : (word : ℕ) → Core → Core
 push word s = set_bytes 8 (s.register Rsp - 8) word (set_register Rsp (s.register Rsp - 8) s)
 
+-- What a call does to all but the program counter.
+abbrev pub leave_return : (next : ℕ) → Core → Core
+leave_return next s = cond pushes_return (push next s) (record s { link = next })
+
+-- A function's first state, once the return address is on the stack.
+abbrev pub entered : Core → Core
+entered s = cond pushes_return s (push s.link s)
+
+-- Takes the return address off the stack again, for a jump to a function.
+abbrev pub left : Core → Core
+left s =
+    cond pushes_return s
+      (record (set_register Rsp (s.register Rsp + 8) s) { link = load 8 (s.register Rsp) s.bytes })
+
 abbrev pub effective : Address → Core → ℕ
 effective a s = wrap (s.register a.base + immediate_word a.offset)
 
@@ -157,6 +176,9 @@ is_known _ (compared_floats _ _) = true
 is_known Parity _ = false
 is_known NoParity _ = false
 is_known _ (compared _ _) = true
+is_known Below (added _) = true
+is_known AboveOrEqual (added _) = true
+is_known _ (added _) = false
 is_known Below (carried _) = true
 is_known AboveOrEqual (carried _) = true
 is_known _ (carried _) = false
@@ -182,24 +204,46 @@ test_words Greater a b = ltb (flip_sign b) (flip_sign a)
 test_words GreaterOrEqual a b = leb (flip_sign b) (flip_sign a)
 test_words _ _ _ = false
 
--- A NaN counts as both equal and below.
+-- On x86-64 a NaN counts as both equal and below, and `Less` and its kind say nothing of floats.
 abbrev pub test_floats : Condition → (left right : Ieee.Float) → Bool
 test_floats Parity x y = Ieee.is_nan x || Ieee.is_nan y
 test_floats NoParity x y = not (Ieee.is_nan x || Ieee.is_nan y)
-test_floats Equal x y = Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y
-test_floats NotEqual x y = not (Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y)
-test_floats Above x y = Compare.lt y x
-test_floats AboveOrEqual x y = Compare.le y x
-test_floats Below x y = not (Compare.le y x)
-test_floats BelowOrEqual x y = not (Compare.lt y x)
-test_floats Less _ _ = false
-test_floats GreaterOrEqual _ _ = true
-test_floats LessOrEqual x y = Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y
-test_floats Greater x y = not (Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y)
+test_floats Equal x y =
+    cond nan_is_below (Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y) (Compare.eq x y)
+test_floats NotEqual x y =
+    cond nan_is_below (not (Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y))
+      (not (Compare.eq x y))
+test_floats Above x y = cond nan_is_below (Compare.lt y x) (not (Compare.le x y))
+test_floats AboveOrEqual x y = cond nan_is_below (Compare.le y x) (not (Compare.lt x y))
+test_floats Below x y = cond nan_is_below (not (Compare.le y x)) (Compare.lt x y)
+test_floats BelowOrEqual x y = cond nan_is_below (not (Compare.lt y x)) (Compare.le x y)
+test_floats Less x y = cond nan_is_below false (not (Compare.le y x))
+test_floats GreaterOrEqual x y = cond nan_is_below true (Compare.le y x)
+test_floats LessOrEqual x y =
+    cond nan_is_below (Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y) (not (Compare.lt y x))
+test_floats Greater x y =
+    cond nan_is_below (not (Ieee.is_nan x || Ieee.is_nan y || Compare.eq x y)) (Compare.lt y x)
+
+-- The conditions for these two orders of floats, which don't hold of a NaN.
+abbrev pub float_above : Condition
+float_above = cond nan_is_below Above Greater
+
+abbrev pub float_at_least : Condition
+float_at_least = cond nan_is_below AboveOrEqual GreaterOrEqual
+
+-- This one holds of a NaN.
+abbrev pub float_not_above : Condition
+float_not_above = cond nan_is_below BelowOrEqual LessOrEqual
+
+-- What `Below` says of a carry, and what the carry is if `Below` says this.
+abbrev pub below_of : Bool → Bool
+below_of answer = cond carry_is_below answer (not answer)
 
 abbrev pub test : Condition → Flags → Bool
 test c (compared a b) = test_words c a b
 test c (compared_floats x y) = test_floats c x y
+test Below (added carry) = below_of carry
+test _ (added carry) = not (below_of carry)
 test Below (carried carry) = carry
 test _ (carried carry) = not carry
 test Below (borrowed carry _) = carry
@@ -209,6 +253,11 @@ test _ (borrowed carry _) = not carry
 test Equal (exchanged same) = same
 test _ (exchanged same) = not same
 test _ unknown_flags = false
+
+-- The carry that `Adc` adds.
+abbrev pub carry_of : Flags → Bool
+carry_of (added carry) = carry
+carry_of flags = below_of (test Below flags)
 
 abbrev pub bit : Bool → ℕ
 bit b = cond b 1 0
@@ -273,7 +322,7 @@ truncated_word x =
 abbrev pub add_with : Register → (right carry : ℕ) → Core → Core
 add_with r right carry s =
     let total = s.register r + right + carry in
-    set_flags (carried (leb (2 ^ 64) total)) (set_register r (wrap total) s)
+    set_flags (added (leb (2 ^ 64) total)) (set_register r (wrap total) s)
 
 abbrev pub subtract_with : Register → (right borrow : ℕ) → Core → Core
 subtract_with r right borrow s =
@@ -320,7 +369,7 @@ execute (Store w a r) _ _ s = set_bytes (byte_count w) (effective a s) (s.regist
 execute (ZeroExtend r w) _ _ s = set_register r (s.register r % 2 ^ bit_count w) s
 execute (SignExtend r w) _ _ s = set_register r (sign_extend (bit_count w) (s.register r)) s
 execute (Alu Add r from) _ _ s = add_with r (source_word from s) 0 s
-execute (Alu Adc r from) _ _ s = add_with r (source_word from s) (bit (test Below s.flags)) s
+execute (Alu Adc r from) _ _ s = add_with r (source_word from s) (bit (carry_of s.flags)) s
 execute (Alu Sub r from) _ _ s = subtract_with r (source_word from s) 0 s
 execute (Alu Sbb r from) _ _ s = borrow_with r (source_word from s) (bit (test Below s.flags)) s
 execute (Alu And r from) _ _ s = mask_with r (source_word from s) s
@@ -365,9 +414,9 @@ execute (EqualWide a) _ _ s = set_wide (same_quarters s.wide (load 32 (effective
 execute (SignsWide r) _ _ s = set_register r (top_bits s.wide) s
 execute (SpreadWide x) _ _ s = set_wide (four_times (s.xmm x)) s
 execute ClearHighHalves _ result s = set_wide result s
-execute (Relative Call _) next _ s = push next s
+execute (Relative Call _) next _ s = leave_return next s
 execute (Relative (LoadAddress r) offset) next _ s = set_register r (displace next offset) s
-execute (CallIndirect _) next _ s = push next s
+execute (CallIndirect _) next _ s = leave_return next s
 execute Ret _ _ s = set_register Rsp (s.register Rsp + 8) s
 execute _ _ _ s = s
 
@@ -403,6 +452,16 @@ abbrev pub source_access : Source → Core → Option Access
 source_access (Mem a) s = some (reads (range (effective a s) 8))
 source_access _ _ = none
 
+abbrev pub call_access : Core → Option Access
+call_access s = cond pushes_return (some (writes (range (s.register Rsp - 8) 8))) none
+
+-- What the callee writes before its frame.
+abbrev pub entry_access : Core → Option Access
+entry_access s = cond pushes_return none (some (writes (range (s.register Rsp - 8) 8)))
+
+abbrev pub leaving_access : Core → Option Access
+leaving_access s = cond pushes_return none (some (reads (range (s.register Rsp) 8)))
+
 abbrev pub access_of : Instruction → Core → Option Access
 access_of (Mov _ from) s = source_access from s
 access_of (Alu _ _ from) s = source_access from s
@@ -413,8 +472,8 @@ access_of (LoadWide a) s = some (reads (range (effective a s) 32))
 access_of (EqualWide a) s = some (reads (range (effective a s) 32))
 access_of (StoreWide a) s = some (writes (range (effective a s) 32))
 access_of (Locked _ w a _) s = some (updates (range (effective a s) (byte_count w)))
-access_of (Relative Call _) s = some (writes (range (s.register Rsp - 8) 8))
-access_of (CallIndirect _) s = some (writes (range (s.register Rsp - 8) 8))
+access_of (Relative Call _) s = call_access s
+access_of (CallIndirect _) s = call_access s
 access_of Ret s = some (reads (range (s.register Rsp) 8))
 access_of _ _ = none
 
@@ -440,3 +499,20 @@ CanExecute Ret _ s = IsUserAddress (load 8 (s.register Rsp) s.bytes)
 CanExecute Ud2 _ _ = ⊥
 CanExecute Syscall _ _ = ⊥
 CanExecute _ _ _ = Unit
+
+-- What a processor does with one piece of code, which makes at most one access.
+pub record Act : Type 1 where
+  pub access : Core → Option Access
+  pub CanRun : Core → Type 0
+  pub Gives : Core → (result : ℕ) → Type 0
+  pub goes_to : Core → ℕ
+  pub after : (result : ℕ) → Core → Core
+
+abbrev pub act_of : Instruction → (next : ℕ) → Act
+act_of i next = record {
+  access = access_of i;
+  CanRun = CanExecute i next;
+  Gives = MayGive i;
+  goes_to = destination i next;
+  after = execute i next;
+}

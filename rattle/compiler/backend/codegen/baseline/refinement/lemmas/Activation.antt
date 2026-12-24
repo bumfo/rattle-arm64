@@ -1,12 +1,15 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-25
 
 -- One call of a function, and the claim that it goes on to reach a goal.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Assembler use
-    Is, Label, Placement, RefersToLabel, RefersToSymbol, label_address
+    Fragment, Is, Label, Placement, RefersToLabel, RefersToSymbol, label_address
 from Rattle.assembler.specs.Follows use Allows, core_of, range_of
+from Rattle.assembler.specs.Lemmas.Entry use entered_has_bytes
+from Rattle.assembler.specs.Lemmas.Own use run_add_borrow, run_before_jump, run_entry
 from Rattle.assembler.specs.Lemmas.Running use
     AfterReserves, AreWords, From, Goal, World, already, assume_valid, assume_words,
     forget_instruction, has_aborted, has_faulted, label_is_low, may_read, pass_reserves, past_frame,
@@ -14,14 +17,18 @@ from Rattle.assembler.specs.Lemmas.Running use
     symbol_is_low, the_processor
 from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
 from Rattle.assembler.specs.Machine use
-    CanExecute, Core, MayGive, access_of, byte_count, destination, execute, is_known, push,
-    set_register, source_access, test
+    CanExecute, Core, MayGive, access_of, bit, byte_count, call_access, carried, compute,
+    destination, entered, entry_access, execute, is_known, leave_return, leaving_access, left, push,
+    set_register, source_access, test, wrap
+from Rattle.assembler.specs.Own use AddBorrow, AfterEntry, BeforeJump
+from Rattle.assembler.specs.Processor use pushes_return
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.x64_refinement.specs.Convention use Holds, Signature
 pub from Rattle.x64_refinement.specs.Host use EndsCall, Host, StartsCall, context_with, runner_of
 from Rattle.x64_refinement.specs.Instructions use
     Alu, Bits64, Bits8, Call, CallIndirect, Condition, EqualWide, Imul, Instruction, Jump, JumpIf,
-    Load, LoadWide, Locked, Mem, Mov, R15, Rax, Relative, Ret, Rsp, Source, Store, StoreWide, Width
+    Load, LoadWide, Locked, Mem, Mov, R15, Rax, Register, Relative, Ret, Rsp, Source, Store,
+    StoreWide, Width
 from Rattle.x64_refinement.specs.Internal.Forms use form_of
 from Rattle.x64_refinement.specs.Internal.Frame use Plan, ShapeId
 from Rattle.x64_refinement.specs.Internal.Instance use KnowsScopes
@@ -31,6 +38,7 @@ from Rattle.x64_refinement.specs.Internal.Uses use body_uses
 from Rattle.x64_refinement.specs.Lemmas.Tables.Terms use
     HasForm, HasParts, length-add_terms, length-somes, term_has_form, term_has_parts
 from Rattle.x64_refinement.specs.Lemmas.Values use Represents, holds_weaken, represents_weaken
+from RattleBehavior.TheTarget use the_target
 from RattleDenotation.Context use Context, has_type
 from RattleDenotation.Denotation use context_of, or_fault, reserving
 from RattleDenotation.Intrinsics use waiting
@@ -45,13 +53,12 @@ from RattleFunction.Processor use Access, reads, updates, writes
 from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
 from RattleFunction.Proofs.Frame use Grows, grows_reflexive, grows_transitive, stays_public
 from RattleFunction.Simulation use State, the_cache
-from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Options use any
 from RattleLanguage.Proofs.Layout use both_true, has_bytes
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use
     Function, FunctionId, FunctionRef, Local, Statement, Term, TermIndex, function_pointer
-from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use
     Concrete, Declarations, Environment, add_terms, instantiate, lookup, part_of
 from RattleLanguage.Value use
@@ -71,7 +78,7 @@ from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
 from RattleTrees.Tree use node, ◌>>=◌
 from native.Bool use eqb
 from native.List use get_elem?, length
-from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some, some-injective
@@ -265,8 +272,15 @@ mod _ {linked : Linked} (this : Activation linked) where
   abbrev pub the_declarations : Declarations
   the_declarations = this.host.setting.program.declarations
 
+  -- What the call left, before the function has pushed anything.
+  abbrev pub arriving_core : Core
+  arriving_core = core_of this.host.chip this.start.cpu
+
   abbrev pub entry_core : Core
-  entry_core = core_of this.host.chip this.start.cpu
+  entry_core = entered arriving_core
+
+  pub entry_bytes : (a : ℕ) → entry_core.bytes a < 256
+  entry_bytes = entered_has_bytes arriving_core this.is_valid.has_bytes
 
   abbrev pub frame_base : ℕ
   frame_base = entry_core.register Rsp - 8
@@ -461,6 +475,35 @@ source_has_bytes : (source : Source) (s : Core) → HasBytes (source_access sour
 source_has_bytes (Mem _) _ = omega
 source_has_bytes _ _ = tt
 
+has_bytes_if : (part : Range) (is_made : Bool)
+    → 0 < part.size
+    → HasBytes (cond is_made (some (writes part)) none)
+has_bytes_if _ true has_some = has_some
+has_bytes_if _ false _ = tt
+
+unless_made : (part : Range) (is_made : Bool)
+    → 0 < part.size
+    → HasBytes (cond is_made none (some (writes part)))
+unless_made _ true _ = tt
+unless_made _ false has_some = has_some
+
+call_has_bytes : (s : Core) → HasBytes (call_access s)
+call_has_bytes s =
+    has_bytes_if (range (s.register Rsp - 8) 8) pushes_return (byte_count-bounds Bits64).0
+
+entry_has_bytes : (s : Core) → HasBytes (entry_access s)
+entry_has_bytes s =
+    unless_made (range (s.register Rsp - 8) 8) pushes_return (byte_count-bounds Bits64).0
+
+loads_if : (part : Range) (is_made : Bool)
+    → 0 < part.size
+    → HasBytes (cond is_made none (some (reads part)))
+loads_if _ true _ = tt
+loads_if _ false has_some = has_some
+
+leaving_has_bytes : (s : Core) → HasBytes (leaving_access s)
+leaving_has_bytes s = loads_if (range (s.register Rsp) 8) pushes_return (byte_count-bounds Bits64).0
+
 access_has_bytes : (i : Instruction) (s : Core) → HasBytes (access_of i s)
 access_has_bytes (Mov _ source) s = source_has_bytes source s
 access_has_bytes (Alu _ _ source) s = source_has_bytes source s
@@ -471,8 +514,8 @@ access_has_bytes (Locked _ w _ _) _ = (byte_count-bounds w).0
 access_has_bytes (LoadWide _) _ = omega
 access_has_bytes (StoreWide _) _ = omega
 access_has_bytes (EqualWide _) _ = omega
-access_has_bytes (Relative Call _) _ = (byte_count-bounds Bits64).0
-access_has_bytes (CallIndirect _) _ = (byte_count-bounds Bits64).0
+access_has_bytes (Relative Call _) s = call_has_bytes s
+access_has_bytes (CallIndirect _) s = call_has_bytes s
 access_has_bytes Ret _ = (byte_count-bounds Bits64).0
 access_has_bytes _ _ = tt
 
@@ -482,6 +525,40 @@ MayAccess _ _ none = Unit
 MayAccess this h (some (reads part)) = CanRead this h part.start part.size
 MayAccess this h (some (writes part)) = CanWrite this h part.start part.size
 MayAccess _ _ (some (updates _)) = ⊥
+
+mod _ {linked : Linked} (this : Activation linked) (h : Heap) where
+  may_push_if : (is_made : Bool) (part : Range)
+      → CanWrite this h part.start part.size
+      → MayAccess this h (cond is_made none (some (writes part)))
+  may_push_if true _ _ = tt
+  may_push_if false _ can_write = can_write
+
+  pub may_enter :
+      (s : Core) → CanWrite this h (s.register Rsp - 8) 8 → MayAccess this h (entry_access s)
+  may_enter s = may_push_if pushes_return (range (s.register Rsp - 8) 8)
+
+  may_load_if : (is_made : Bool) (part : Range)
+      → CanRead this h part.start part.size
+      → MayAccess this h (cond is_made none (some (reads part)))
+  may_load_if true _ _ = tt
+  may_load_if false _ can_read = can_read
+
+  pub may_leave :
+      (s : Core) → CanRead this h (s.register Rsp) 8 → MayAccess this h (leaving_access s)
+  may_leave s = may_load_if pushes_return (range (s.register Rsp) 8)
+
+  may_push_called : (is_made : Bool) (back : ℕ) (s : Core)
+      → CanWrite this h (s.register Rsp - 8) 8
+      → let start = cond is_made (push back s) (record s { link = back }) in
+        MayAccess this h (cond is_made none (some (writes (range (start.register Rsp - 8) 8))))
+  may_push_called true _ _ _ = tt
+  may_push_called false _ _ can_write = can_write
+
+  -- A callee may write where a call would have.
+  pub may_enter_called : (back : ℕ) (s : Core)
+      → CanWrite this h (s.register Rsp - 8) 8
+      → MayAccess this h (entry_access (leave_return back s))
+  may_enter_called = may_push_called pushes_return
 
 mod _ {linked : Linked} (this : Activation linked) (h : Heap) {bytes : ℕ → ℕ}
     (well_formed : IsWellFormed this.host.setting h.shared.memory bytes) where
@@ -496,7 +573,8 @@ mod _ {linked : Linked} (this : Activation linked) (h : Heap) {bytes : ℕ → �
               h.touched is_written in
           grind_qf only (can_write a is_above is_below,
             any_at (λ (other : History.Access). in_range other.location.addresses a) h.touched index
-              it is_at (both_true x86_64 it.writes (in_range it.location.addresses a) has_it).1))
+              it is_at
+              (both_true the_target it.writes (in_range it.location.addresses a) has_it).1))
         λ is_not. grind_qf only (is_not, can_write a is_above is_below)
 
   pub readable_is_low :
@@ -509,7 +587,8 @@ mod _ {linked : Linked} (this : Activation linked) (h : Heap) {bytes : ℕ → �
             (λ is_constant.
               let (id, it, is_at, has_it) = any_found _ h.shared.memory is_constant in
               grind_qf only (
-                any_at (has_byte last) h.shared.memory id it is_at (both_true x86_64 _ _ has_it).0))
+                any_at (has_byte last) h.shared.memory id it is_at
+                  (both_true the_target _ _ has_it).0))
             λ is_not.
               grind_qf only
                 (is_not, can_read last (omega only is_some_byte) (omega only is_some_byte))))
@@ -563,7 +642,8 @@ mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Com
       → RefersToSymbol Call symbol at from to
       → 8 ≤ s.register Rsp
       → CanWrite this h (s.register Rsp - 8) 8
-      → ((junk : ℕ) → At aim tree h (at.image.address symbol) (push to (set_register Rax junk s)))
+      → ((junk : ℕ)
+          → At aim tree h (at.image.address symbol) (leave_return to (set_register Rax junk s)))
       → At aim tree h from s
   go_call {symbol} code has_room can_write rest = assuming λ well_formed _. record {
     from =
@@ -571,6 +651,41 @@ mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Com
           (allows_access this h well_formed (some (writes (range (s.register Rsp - 8) 8)))
             (byte_count-bounds Bits64).0 can_write)
           λ junk. forget_instruction (rest junk).from;
+  }
+
+  pub go_entry : (fragment : Fragment)
+      → AfterEntry fragment at from to
+      → MayAccess this h (entry_access s)
+      → (pushes_return ≡ false → 8 ≤ s.register Rsp)
+      → ((middle : ℕ) → fragment at middle to → At aim tree h middle (entered s))
+      → At aim tree h from s
+  go_entry fragment code may_push has_room rest = assuming λ well_formed _. record {
+    from =
+        run_entry {rest = fragment} {at = at} {to = to} code
+          (allows_access this h well_formed (entry_access s) (entry_has_bytes s) may_push) has_room
+          λ middle found. (rest middle found).from;
+  }
+
+  pub go_before_jump : (fragment : Fragment)
+      → BeforeJump fragment at from to
+      → MayAccess this h (leaving_access s)
+      → s.register Rsp + 8 < 2 ^ 64
+      → ((middle : ℕ) → fragment at middle to → At aim tree h middle (left s))
+      → At aim tree h from s
+  go_before_jump fragment code may_read is_low rest = assuming λ well_formed _. record {
+    from =
+        run_before_jump {rest = fragment} {at = at} {to = to} code
+          (allows_access this h well_formed (leaving_access s) (leaving_has_bytes s) may_read)
+          is_low λ middle found. (rest middle found).from;
+  }
+
+  pub go_add_borrow : {r : Register} (borrow : Bool)
+      → AddBorrow r at from to
+      → s.flags ≡ carried borrow
+      → At aim tree h to (compute r (wrap (s.register r + bit borrow)) s)
+      → At aim tree h from s
+  go_add_borrow borrow code has_flags rest = record {
+    from = run_add_borrow borrow code has_flags rest.from;
   }
 
   pub go_jump : (label : Label)

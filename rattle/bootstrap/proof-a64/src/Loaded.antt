@@ -1,0 +1,160 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code whose bytes are known, at an address that is.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Encoding use InRange, bytes_of, encode
+from Rattle.assembler.specs.Instructions use Instruction
+from Rattle.assembler.specs.Loaded use HasText, Linked
+from Rattle.assembler.specs.Own use CanWrite, IsOwn, OwnInstruction, own_words
+from Rattle.assembler.specs.Processor use code_alignment
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.types use symbol-Symbol as Symbol
+from native.Bool use leb
+from native.List use get_elem?, get_or, length, length-append
+from std.Bool use cond
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, sym, ◌≡◌
+
+abbrev pub base : ℕ
+base = 0x100000
+
+-- Where the code of other symbols would start. Nothing is there.
+abbrev pub elsewhere : ℕ
+elsewhere = base + 4096
+
+abbrev pub text_of : Bytes → ℕ → Option ℕ
+text_of code address = cond (leb base address) (get_elem? code (address - base)) none
+
+-- The function with the number 0 starts the code, and all others start at `second`.
+abbrev pub address_of : (second : ℕ) → Symbol → ℕ
+address_of _ (Symbol.Function zero) = base
+address_of second (Symbol.Function (suc _)) = base + second
+address_of _ _ = elsewhere
+
+pub has_place : (second : ℕ)
+    → second ≤ 4096
+    → (symbol : Symbol) → (base ≤ address_of second symbol) × (address_of second symbol ≤ elsewhere)
+has_place _ _ (Symbol.Function zero) = (omega only, omega only)
+has_place _ small (Symbol.Function (suc _)) = (omega only, omega only small)
+has_place _ _ _ = (omega only, omega only)
+
+abbrev pub linked_with : Bytes → (second : ℕ) → second ≤ 4096 → Linked
+linked_with code second small = record {
+  text = text_of code;
+  address = address_of second;
+  start = base;
+  end = elsewhere;
+  has_symbol = has_place second small;
+  in_user_space = omega only;
+}
+
+inside : (front part back : Bytes) (i : ℕ)
+    → i < length part
+    → get_elem? (front ++ (part ++ back)) (length front + i) ≡ some (get_or part i 0)
+inside [] [] _ _ never = absurd (omega only never)
+inside [] (_ ∷ _) _ zero _ = refl
+inside [] (_ ∷ part) back (suc i) small = grind only (inside [] part back i (omega only small))
+inside (first ∷ front) part back i small = grind only (inside front part back i small)
+
+pub has_part : (front part back : Bytes)
+    → base + length front + length part < 2 ^ 47
+    → HasText (text_of (front ++ (part ++ back))) (base + length front) part
+has_part front part back is_low = record {
+  in_user_space = is_low;
+  byte = λ i small. grind only (inside front part back i small);
+}
+
+-- ## Code in pieces
+
+unfoldable pub join : List Bytes → Bytes
+join [] = []
+join (first ∷ rest) = first ++ join rest
+
+-- Where a piece starts.
+unfoldable pub offset_of : List Bytes → (piece : ℕ) → ℕ
+offset_of _ zero = 0
+offset_of [] (suc _) = 0
+offset_of (first ∷ rest) (suc piece) = length first + offset_of rest piece
+
+abbrev pub piece_of : List Bytes → (piece : ℕ) → Bytes
+piece_of pieces piece = get_or pieces piece []
+
+after : (front : Bytes) (pieces : List Bytes) (piece : ℕ)
+    → piece < length pieces
+    → base + length front + length (join pieces) < 2 ^ 47
+    → HasText
+        (text_of (front ++ join pieces))
+        (base + length front + offset_of pieces piece)
+        (piece_of pieces piece)
+unfolding join offset_of
+after front [] _ never _ = absurd (omega only never)
+after front (first ∷ rest) zero _ is_low =
+    subst⁻¹ (λ address. HasText (text_of (front ++ (first ++ join rest))) address first)
+      (omega only)
+      (has_part front first (join rest) (omega only (is_low, length-append first (join rest))))
+after front (first ∷ rest) (suc piece) small is_low =
+    let same : front ++ (first ++ join rest) ≡ (front ++ first) ++ join rest =
+      sym (append_assoc front first (join rest)) in
+    let place : base + length front + (length first + offset_of rest piece)
+        ≡ base + length (front ++ first) + offset_of rest piece =
+      omega only (length-append front first) in
+    subst⁻¹
+      (λ code.
+        HasText (text_of code) (base + length front + (length first + offset_of rest piece))
+          (piece_of rest piece))
+      same
+      (subst⁻¹
+        (λ address. HasText (text_of ((front ++ first) ++ join rest)) address (piece_of rest piece))
+        place
+        (after (front ++ first) rest piece (omega only small)
+          (omega only (is_low, length-append front first, length-append first (join rest)))))
+
+pub has_piece : (pieces : List Bytes) (piece : ℕ)
+    → piece < length pieces
+    → base + length (join pieces) < 2 ^ 47
+    → HasText (text_of (join pieces)) (base + offset_of pieces piece) (piece_of pieces piece)
+has_piece pieces piece small is_low = after [] pieces piece small is_low
+
+-- An instruction is one of the pieces.
+pub is_piece : (pieces : List Bytes) (piece : ℕ) {at : Placement} {i : Instruction}
+    → piece < length pieces
+    → base + length (join pieces) < 2 ^ 47
+    → at.image.text ≡ text_of (join pieces)
+    → piece_of pieces piece ≡ encode i
+    → InRange i
+    → (base + offset_of pieces piece) % code_alignment ≡ 0
+    → Is i at (base + offset_of pieces piece) (base + offset_of pieces piece + length (encode i))
+is_piece pieces piece {i} small is_low is_text is_code in_range is_aligned = record {
+  has_text =
+      subst⁻¹ (λ text. HasText text (base + offset_of pieces piece) (encode i)) is_text
+        (subst (HasText (text_of (join pieces)) (base + offset_of pieces piece)) is_code
+          (has_piece pieces piece small is_low));
+  ends = refl;
+  in_range = in_range;
+  is_aligned = is_aligned;
+}
+
+pub own_is_piece : (pieces : List Bytes) (piece : ℕ) {at : Placement} {act : OwnInstruction}
+    → piece < length pieces
+    → base + length (join pieces) < 2 ^ 47
+    → at.image.text ≡ text_of (join pieces)
+    → piece_of pieces piece ≡ bytes_of (own_words act)
+    → CanWrite act
+    → (base + offset_of pieces piece) % code_alignment ≡ 0
+    → IsOwn act at
+        (base + offset_of pieces piece)
+        (base + offset_of pieces piece + length (bytes_of (own_words act)))
+own_is_piece pieces piece {act} small is_low is_text is_code can is_aligned = record {
+  has_text =
+      subst⁻¹ (λ text. HasText text (base + offset_of pieces piece) (bytes_of (own_words act)))
+        is_text
+        (subst (HasText (text_of (join pieces)) (base + offset_of pieces piece)) is_code
+          (has_piece pieces piece small is_low));
+  ends = refl;
+  can_write = can;
+  is_aligned = is_aligned;
+}

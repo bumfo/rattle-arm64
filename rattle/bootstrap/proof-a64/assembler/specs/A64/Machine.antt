@@ -1,0 +1,188 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the instructions do, on one thread.
+--
+-- The rules are those of the pseudocode in the Arm Architecture Reference Manual (DDI 0487), C6.2. Not
+-- modelled are the order in which other threads see the accesses, pointer tags and big-endian data.
+-- Nor is x18, which macOS may change between any two instructions. Here it stays as it is.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.A64.Instruction use
+    Instruction, branch, branch_if, branch_if_zero, choose, compare_floats, inverted, kept,
+    load_scaled, move_piece, return, store_scaled, sum_number, sum_register, zeroed
+from Rattle.assembler.specs.A64.Words use half, sized, whole
+from Rattle.assembler.specs.Machine use load, stored, wrap
+from RattleFunction.Processor use Access, reads, writes
+use RattleIeee.Bits as FloatBits
+use RattleIeee.Compare
+use RattleIeee.Float as Ieee
+from RattleLanguage.Bytes use range
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Flags : Type 0 where
+  pub n : Bool
+  pub z : Bool
+  pub c : Bool
+  pub v : Bool
+
+pub record Registers : Type 0 where
+  pub x : ℕ → ℕ  -- by number, from 0 to 30
+  pub sp : ℕ
+  pub pc : ℕ
+  pub flags : Flags
+  pub v : ℕ → ℕ  -- by number, 128 bits each
+
+-- Only 64 bits are read. In most places 31 is the zero register.
+abbrev pub get : (r : ℕ) → Registers → ℕ
+get r s = cond (eqb r 31) 0 (wrap (s.x r))
+
+-- In the others it is `sp`.
+abbrev pub get_or_sp : (r : ℕ) → Registers → ℕ
+get_or_sp r s = cond (eqb r 31) (wrap s.sp) (wrap (s.x r))
+
+abbrev pub set : (r word : ℕ) → Registers → Registers
+set r word s = record s {
+  x = λ other. cond (eqb other r) (cond (eqb r 31) (s.x other) word) (s.x other);
+}
+
+abbrev pub set_or_sp : (r word : ℕ) → Registers → Registers
+set_or_sp r word s = record s {
+  x = λ other. cond (eqb other r) (cond (eqb r 31) (s.x other) word) (s.x other);
+  sp = cond (eqb r 31) word s.sp;
+}
+
+abbrev pub go_by : (distance : ℕ) → Registers → Registers
+go_by distance s = record s { pc = wrap (s.pc + distance) }
+
+-- ## Sums and flags
+
+abbrev pub negative : (wide : Bool) → ℕ → Bool
+negative wide n = leb (half wide) n
+
+-- AddWithCarry of the manual. `b` is the second operand, or its complement for a difference, which has
+-- the carry 1.
+abbrev pub sum_flags : (wide : Bool) (a b carry : ℕ) → Flags
+sum_flags wide a b carry =
+    let result = sized wide (a + b + carry) in
+    record {
+      n = negative wide result;
+      z = eqb result 0;
+      c = leb (whole wide) (a + b + carry);
+      v =
+          cond (negative wide a) (negative wide b && not (negative wide result))
+            (not (negative wide b) && negative wide result);
+    }
+
+abbrev pub complement : (wide : Bool) → ℕ → ℕ
+complement wide n = whole wide - 1 - n
+
+abbrev pub sum_of : (wide less : Bool) (a b : ℕ) → ℕ
+sum_of wide less a b = cond less (sized wide (a + complement wide b + 1)) (sized wide (a + b))
+
+abbrev pub flags_of : (wide less : Bool) (a b : ℕ) → Flags
+flags_of wide less a b = cond less (sum_flags wide a (complement wide b) 1) (sum_flags wide a b 0)
+
+abbrev pub with_flags : (sets : Bool) → Flags → Registers → Registers
+with_flags sets flags s = record s { flags = cond sets flags s.flags }
+
+-- C1.2.4, table C1-1. A condition's lowest bit inverts it, but for 14 and 15, which always hold.
+unfoldable pub holds : (condition : ℕ) → Flags → Bool
+holds condition f =
+    let base : Bool = cond (eqb (condition / 2) 0) f.z (
+      cond (eqb (condition / 2) 1) f.c (
+        cond (eqb (condition / 2) 2) f.n (
+          cond (eqb (condition / 2) 3) f.v (
+            cond (eqb (condition / 2) 4) (f.c && not f.z) (
+              cond (eqb (condition / 2) 5) (same f.n f.v)
+                (cond (eqb (condition / 2) 6) (same f.n f.v && not f.z) true)))))) in
+    cond (eqb (condition % 2) 1 && not (eqb condition 15)) (not base) base
+  where
+    same : Bool → Bool → Bool
+    same true b = b
+    same false b = not b
+
+-- FPCompare of the manual. A NaN is above, and not equal.
+abbrev pub float_flags : (x y : Ieee.Float) → Flags
+float_flags x y =
+    cond (Ieee.is_nan x || Ieee.is_nan y) (record { n = false; z = false; c = true; v = true })
+      (cond (Compare.eq x y) (record { n = false; z = true; c = true; v = false })
+        (cond (Compare.lt x y) (record { n = true; z = false; c = false; v = false })
+          (record { n = false; z = false; c = true; v = false })))
+
+abbrev pub float_at : (double : Bool) (n : ℕ) → Registers → Ieee.Float
+float_at double n s =
+    cond double (FloatBits.of_bits Ieee.binary64 (s.v n % 2 ^ 64))
+      (FloatBits.of_bits Ieee.binary32 (s.v n % 2 ^ 32))
+
+-- ## Instructions
+
+-- The word with 16 of its bits replaced.
+abbrev pub with_piece : (hw bits word : ℕ) → ℕ
+with_piece hw bits word =
+    word / 2 ^ (16 * hw + 16) * 2 ^ (16 * hw + 16) + bits * 2 ^ (16 * hw) + word % 2 ^ (16 * hw)
+
+-- All but the program counter, which a branch sets afterwards. `s` is the state before.
+abbrev pub change : Instruction → (loaded : ℕ) → Registers → Registers
+change (move_piece zeroed wide d bits hw) _ s = set d (bits * 2 ^ (16 * hw)) s
+change (move_piece inverted wide d bits hw) _ s = set d (whole wide - 1 - bits * 2 ^ (16 * hw)) s
+change (move_piece kept wide d bits hw) _ s = set d (with_piece hw bits (sized wide (get d s))) s
+change (sum_number wide less sets d n number shifted) _ s =
+    let a = sized wide (get_or_sp n s) in
+    let b = cond shifted (number * 2 ^ 12) number in
+    let result = sum_of wide less a b in
+    with_flags sets (flags_of wide less a b) (cond sets (set d result s) (set_or_sp d result s))
+change (sum_register wide less sets d n m) _ s =
+    let a = sized wide (get n s) in
+    let b = sized wide (get m s) in
+    with_flags sets (flags_of wide less a b) (set d (sum_of wide less a b) s)
+change (choose wide d n m condition) _ s =
+    set d (sized wide (cond (holds condition s.flags) (get n s) (get m s))) s
+change (load_scaled log t n count) loaded s = set t loaded s
+change (store_scaled log t n count) _ s = s
+change (branch_if_zero wide is_set t distance) _ s = s
+change (branch_if condition distance) _ s = s
+change (branch links distance) _ s = cond links (set 30 (wrap (s.pc + 4)) s) s
+change (return n) _ s = s
+change (compare_floats double n m) _ s = record s {
+  flags = float_flags (float_at double n s) (float_at double m s);
+}
+
+abbrev pub next_pc : Instruction → Registers → ℕ
+next_pc (branch_if_zero wide is_set t distance) s =
+    let goes = cond is_set (not (eqb (sized wide (get t s)) 0)) (eqb (sized wide (get t s)) 0) in
+    wrap (s.pc + cond goes distance 4)
+next_pc (branch_if condition distance) s = wrap (s.pc + cond (holds condition s.flags) distance 4)
+next_pc (branch links distance) s = wrap (s.pc + distance)
+next_pc (return n) s = get n s
+next_pc _ s = wrap (s.pc + 4)
+
+abbrev pub change_registers : Instruction → (loaded : ℕ) → Registers → Registers
+change_registers i loaded s = record (change i loaded s) { pc = next_pc i s }
+
+abbrev pub address_of : (log n count : ℕ) → Registers → ℕ
+address_of log n count s = wrap (get_or_sp n s + count * 2 ^ log)
+
+abbrev pub access_of : Instruction → Registers → Option Access
+access_of (load_scaled log t n count) s = some (reads (range (address_of log n count s) (2 ^ log)))
+access_of (store_scaled log t n count) s =
+    some (writes (range (address_of log n count s) (2 ^ log)))
+access_of _ _ = none
+
+abbrev pub loaded_by : Instruction → Registers → (bytes : ℕ → ℕ) → ℕ
+loaded_by (load_scaled log t n count) s bytes = load (2 ^ log) (address_of log n count s) bytes
+loaded_by _ _ _ = 0
+
+abbrev pub written_by : Instruction → Registers → (bytes : ℕ → ℕ) → ℕ → ℕ
+written_by (store_scaled log t n count) s bytes =
+    stored (2 ^ log) (address_of log n count s) (get t s) bytes
+written_by _ _ bytes = bytes
+
+-- An access whose base is `sp` traps unless that is a multiple of 16.
+abbrev pub CanExecute : Instruction → Registers → Type 0
+CanExecute (load_scaled _ _ n _) s = n ≡ 31 → s.sp % 16 ≡ 0
+CanExecute (store_scaled _ _ n _) s = n ≡ 31 → s.sp % 16 ≡ 0
+CanExecute _ _ = Unit
