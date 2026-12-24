@@ -23,7 +23,7 @@ The target is named `aarch64-darwin`, after the existing `x86_64-linux`. Rust ca
 Since 2026-12-24:
 
 - All three code generators write AArch64 code: the baseline, dev and O3. Dev and O3 leave a function that they can't compile to the baseline, as on x86-64.
-- `rattle build --unproved --target aarch64-darwin` works at each level: at dev by default, at O3 with `-O3`, and with `--baseline`. It writes an image, of which `bootstrap/darwin/link-image.sh` makes a macOS program (D3).
+- `rattle build --unproved --target aarch64-darwin` works at each level: at dev by default, at O3 with `-O3`, and with `--baseline`. Since 2026-12-25 it writes the macOS program itself, with its signature. Only for a program that calls foreign code it writes an image, of which `bootstrap/darwin/link-image.sh` makes the program (D3).
 - The compiler that `./bootstrap-darwin.sh` leaves is itself built at O3, as upstream's is.
 - `std` for macOS, foreign calls from Rattle to C, and the show cases of `examples/`: zlib, the ray tracer and `exprc`.
 
@@ -108,7 +108,7 @@ Both scripts need what `./bootstrap-darwin.sh` left, and the GNU tools first on 
 | One crate that uses only the standard library | `bootstrap/darwin/build-program.sh [--level LEVEL] [--notes] FILE OUTPUT` |
 | A `rattle_binary` or `program_test` of this repository, with the crates that it uses | `bootstrap/darwin/build-target.py [--level LEVEL] //FOLDER:NAME OUTPUT` |
 
-`LEVEL` is `dev`, the default as for `rattle build`, `o3` or `baseline`. `build-program.sh --notes` also names each function that dev or O3 leaves to the baseline. Both end with `link-image.sh`. A crate that calls C gets the C files' objects as further arguments of `build-program.sh`. At `o3` it is then compiled with `rattle object -O3 --whole-program`, since `rattle build -O3` takes no foreign code, on x86-64 too.
+`LEVEL` is `dev`, the default as for `rattle build`, `o3` or `baseline`. `build-program.sh --notes` also names each function that dev or O3 leaves to the baseline. Both end with `link-image.sh`, which only copies a file that is a program already. So clang, `ld` and `codesign` are needed only for a crate that calls C. Such a crate gets the C files' objects as further arguments of `build-program.sh`. At `o3` it is then compiled with `rattle object -O3 --whole-program`, since `rattle build -O3` takes no foreign code, on x86-64 too.
 
 ### D2. System calls: libSystem, and a translation layer for stage 1
 
@@ -116,8 +116,8 @@ Programs call macOS through libSystem, never with `svc`, since macOS has no stab
 
 **From stage 2 on (M3s): `std` for macOS.** [`rattle/library/darwin`](rattle/library/darwin/README.md) makes it from upstream's `std` with a patch and four new files. It declares libSystem's functions with `#[system_call = "openat"]` and the like, and uses Darwin's numbers, flags, structures and error codes. The upstream sources stay as they are, with their proofs. It is a patch because `.rt` files can't choose by operating system: they allow only `cfg(test)`, and so does the reference front end.
 
-- `compiler/backend/runtime/src/system_library.rt` lists the 46 functions that can be named, and how each reports an error. For each one that a program uses, `darwin.rt` writes a routine that moves the arguments to C's registers (and `openat`'s mode and `fcntl`'s argument to the stack, where Apple's ABI has variable arguments), calls the function through a slot, and gives minus `errno` if it failed.
-- The image lists the names. `link-image.sh` writes a table of those symbols, Apple's linker finds them in libSystem, and `start.c` copies their addresses to the slots.
+- `compiler/backend/runtime/src/system_library.rt` lists the 46 functions that can be named, and how each reports an error. For each one that a program uses, `call` there writes a routine that moves the arguments to C's registers (and `openat`'s mode and `fcntl`'s argument to the stack, where Apple's ABI has variable arguments), calls the function through a slot, and gives minus `errno` if it failed.
+- The runtime lists the names in a static. Of a program without foreign code, the linker makes them the imports of the executable, and dyld puts the functions' addresses in the slots. An image has the same list. `link-image.sh` writes a table of those symbols, Apple's linker finds them in libSystem, and `start.c` copies their addresses to the slots.
 - Signals, sockets and `std::os::linux` are left out. The README lists every difference.
 
 **Stage 1: Linux system calls, translated.** AnTT builds stage 1 with upstream's `std`, for which the logic and the MIR have only Linux's calls. Stage 1 hands them to `rattle_system_call(nr, a0…a5)` in a C library, `bootstrap/darwin/sys.c`. That library calls libSystem, converts arguments and results, and returns `-ENOSYS` for anything it doesn't handle.
@@ -139,9 +139,26 @@ Translating at the edge leaves the 302 intrinsics and the `std` code unchanged, 
 
 `link-image.sh` links `sys.c` only into an image of the bootstrap backend (version 1 of the layout in D3). An image of the native code generator (version 2) has the list of names instead.
 
-### D3. Link through the descriptor image
+### D3. The executable, and the descriptor image
 
-The plan was a writer of relocatable Mach-O objects for Apple's `ld`. What was built is simpler: for AArch64 code (`--target aarch64-darwin`), Rattle's own linker lays the program out as it does an ELF executable, but on 16 KiB pages, and writes the descriptor image that stage 1 already uses (D7, `compiler/backend/link/src/image.rt`). `bootstrap/darwin/link-image.sh` puts the image and `start.c` into a Mach-O program with `clang` and `ld`, which add dyld's load commands, libSystem and the ad-hoc signature. The image's code reaches everything by distances, so macOS may move it as a whole.
+**A program without foreign code**, since 2026-12-25. The linker writes the executable itself, from one list of objects as for Linux (`compiler/backend/link/macho`). No clang, `ld` or `codesign` takes part. Tested, not proved.
+
+| Segment | Rights | Holds |
+|---|---|---|
+| `__PAGEZERO` | none | the first 4 GiB of addresses |
+| `__TEXT` | read, execute | one page with the header and the load commands |
+| `__DATA_CONST` | read, write | one page with a slot for each imported function |
+| `__CONST` | read | the list of pointers, and the constants |
+| `__CODE` | read, execute | the code |
+| `__DATA` | read, write | the variables, and all that starts as zeros |
+| `__LINKEDIT` | read | what dyld binds, and the signature |
+
+- Pages have 16 KiB, no segment is writable and executable, and macOS may load the program anywhere. dyld only fills the slots. The program itself adds the load address to the pointers in its statics, as on Linux.
+- The ad hoc signature has the SHA-256 of each page (`compiler/backend/link/sha256`), and the flag of the hardened runtime, so dyld inserts no other library. macOS kills a program that uses a page with a changed byte.
+- Nothing in the file depends on a name, a folder or a time. The same program gives the same file on each Mac. Its UUID is made from the hashes, and the signature calls each program `rattle`.
+- It has no symbols and needs macOS 14.4. The parts are those that the model of macOS defines (`File.Plain` on the branch `proof-macos`), with two differences: the first instruction isn't in the first executable segment, and a program may have up to 4 GiB with its zeros, where the definition has 2.
+
+**A program that calls foreign code, and the compiler itself**, go through an image. The plan was a writer of relocatable Mach-O objects for Apple's `ld`. What was built is simpler: for AArch64 code (`--target aarch64-darwin`), Rattle's own linker lays the program out as it does an ELF executable, but on 16 KiB pages, and writes the descriptor image that stage 1 already uses (D7, `compiler/backend/link/src/image.rt`). `bootstrap/darwin/link-image.sh` puts the image and `start.c` into a Mach-O program with `clang` and `ld`, which add dyld's load commands, libSystem and the ad-hoc signature. The image's code reaches everything by distances, so macOS may move it as a whole.
 
 On x86-64, a program that calls foreign code is linked twice: the system's linker makes an "image" of the foreign code and libc, and `rattle link --image` adds Rattle's code to it. This target needs no such image (M4). The descriptor names the foreign functions that the program calls, as it names libSystem's, `link-image.sh` takes further files to link with, and Apple's linker finds the functions there or in libSystem. `start.c` then copies their addresses into the image.
 
@@ -186,7 +203,7 @@ Pages are 16 KiB. `runtime`, `heap` and `std` have 44 matches for `4096`, `0x100
 - Jumps are 4 bytes and conditional jumps 8. The overflow branch, stubs and the image's own address use sequences that reach anywhere in the image.
 - `Runtime.antt` is new: A64 routines that call C functions in `bootstrap/darwin/start.c` (pages, threads, futex waits) and one that hands Linux system calls to `bootstrap/darwin/sys.c`. They find those functions in `Settings`, which `start.c` fills in.
 - The image's first page is a descriptor that `start.c` reads, in place of an ELF header, and pages are 16 KiB.
-- `bootstrap/darwin/link-image.sh` makes a Mach-O program of the image with Apple's linker: the image's three parts become segments at fixed distances from each other, which macOS moves together.
+- `bootstrap/darwin/link-image.sh` makes a Mach-O program of the image with Apple's linker: the image's three parts become segments at fixed distances from each other, which macOS moves together. The bootstrap backend always takes this way.
 - With `BOOTSTRAP_TARGET=a64`, `stage0.sh` and `assemble.sh` use this backend and check no theorem. The MIR's target stays `x86_64`, so layouts and the library's code paths are those of x86-64 Linux (D2).
 - The layout is computed from sizes that the survey finds with every item at offset 0, so no code may change size with where things are: an item's address takes a fixed three-instruction sequence.
 - A function that stage 0 gives no MIR is a stub that overflows when called, as one whose MIR can't be compiled is, where upstream's backend refuses the program. Stage 0 gives none to a function that it refuses, and to a system call that the reference doesn't know: it knows only `read`, `write`, `open`, `openat`, `exit_group`, `close`, `fstat`, `newfstatat`, `pwrite64`, `renameat2`, `unlinkat`, `getdents64`, `lseek`, `pread64`, `statx` and `report` (`reference/src/Encoding/Lang.antt`), which is what the compiler needs. So `thread::sleep`, clocks and pipes stop a program that stage 0 built, on either target.
@@ -199,8 +216,9 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/x86/assembler/src/a64.rt`: native A64 code for each instruction of the baseline's x86-64 instruction set, chosen by `Assembler` when the target is AArch64. `Enter`, `Leave`, `LoadAcquire`, `StoreRelease` and `Fence` are instructions of AArch64 code alone, in a type of their own (`Native`), so the x86-64 instruction set and its specs are upstream's.
 - `compiler/backend/codegen/baseline`: branches for AArch64 where x86-64's `call` and `ret` show through (function entry and exit, thunks, `main`'s thunk), where a jump table's entries are 4 bytes, and for atomics.
 - `compiler/backend/object`: the relocations of D4 (`Page`, `Call`, `Jump`, `Branch`, `Branch19`, `Adr`).
-- `compiler/backend/link`: 16 KiB pages and the descriptor image (D3).
-- `compiler/backend/runtime/src/darwin.rt`: `Start`, which `start.c` calls on the main stack it made, and routines that call `start.c`'s functions (pages, threads, futex waits, the report) and libSystem's (D2). Overflow is `brk`, a panic `udf`.
+- `compiler/backend/link`: 16 KiB pages, the executable and the descriptor image (D3).
+- `compiler/backend/runtime/src/macos.rt` and `macos/`: the runtime of a program without foreign code, since 2026-12-25. dyld calls `Start` as C's `main`. That checks that pages have 16 KiB, maps a stack of 4 GiB for the main thread, copies the arguments and variables above it, and ends the process with `_exit`. The routines call libSystem: `mmap` for pages, `pthread_create` for a thread, which then runs on a region of our own with a page below it that no one may touch, and `os_sync_wait_on_address` and its like for waits, each after a load of the word. A thread's first code keeps x19 to x28 and d8 to d15 for C. Overflow is `brk`, a panic `udf`. A panic's report is a `write` to standard error with a mark in the upper half of the descriptor's register, which macOS ignores.
+- `compiler/backend/runtime/src/darwin.rt`: the runtime of a program with foreign code. `start.c` calls its `Start` on the main stack it made, and its routines call `start.c`'s functions (pages, threads, futex waits, the report) and libSystem's (D2). Only this one has `RATTLE_CRASH_REPORT`.
 - `compiler/backend/runtime/src/foreign.rt`: the list of the C functions that a program imports, and a stub for each that goes on to the address that `start.c` filled in.
 - `compiler/cli`: `--target aarch64-darwin` (D1). `src/macos.rt` links a program that calls foreign code.
 - `cfg` answers for the chosen target: `target_arch = "aarch64"`, `target_os = "macos"`, `target_vendor = "apple"`. So each step of a crate has to be given the same `--target`. No step checks that of its inputs: `link` without the option writes an x86-64 Linux executable that holds AArch64 code.
@@ -351,6 +369,7 @@ None of these checks a proof, and a pass isn't one. Run them in `rattle/` after 
 |---|---|
 | `RATTLE=build/rattle T/programs.py --level LEVEL [PACKAGE..]` | The status and output of upstream's test programs with what their `program_test` expects. It prints how many functions the generator compiled and declined, and which programs it passes over and why. `RATTLE` has to be set here. With no names it takes a short list, so name each package whose `BUILD.bazel` has a `program_test` to run them all |
 | `T/checked.py` | How a program ends that calls functions of the compiler with arguments that don't fit. It also checks that each module for AArch64 or macOS alone is in the Rust dialect |
+| `T/files.py [CASE..]` | The executables that the linker writes with the encoding that the model of macOS defines, and two builds of the same program. Whether macOS and `codesign` refuse a changed byte. What a program does when libSystem's functions fail, and whether threads keep C's registers: a library between the program and libSystem makes chosen calls fail, so nothing of the system is used up |
 | `T/lowering-tests.sh` | The code of `a64_lower` with clang's words, with recorded results of x86-64's instructions, and with a model in C. Also that a number that doesn't fit in its field makes the encoder panic |
 | `T/aarch64-encodings.py` | The assembler of the baseline with clang's words |
 | `T/foreign-calls.py --level LEVEL SEED COUNT` | Arguments and results of C functions with random signatures, as clang passes them |
@@ -620,7 +639,7 @@ rattle/bootstrap/proof-a64/                a trial of the baseline's proof for A
 rattle/bootstrap-darwin.sh                 D1
 rattle/bootstrap/darwin/sys.c              D2 (Linux system calls on macOS, for stage 1)
 rattle/bootstrap/darwin/start.c            D7 (runs an image; pages, threads, futexes)
-rattle/bootstrap/darwin/link-image.sh      D7 (makes a Mach-O program of an image)
+rattle/bootstrap/darwin/link-image.sh      D7 (makes a Mach-O program of an image, and copies a file that is one)
 rattle/bootstrap/darwin/host.sh            D10 (sourced by steps.sh)
 rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo)
 rattle/bootstrap/backend-a64/              D7
@@ -638,8 +657,11 @@ rattle/bootstrap/darwin/overlay/           D8 (what a compiler that is built on 
 rattle/compiler/backend/a64_lower/         D8 (an empty crate, whose files in overlay/ have the A64 code that dev and O3 share)
 rattle/compiler/backend/codegen/optimizing/a64_back/   D8 (an empty crate, whose files in overlay/ are O3's last steps for A64)
 rattle/compiler/backend/x86/assembler/src/a64.rt   D8 (native code for each instruction)
+rattle/compiler/backend/link/macho/        D3 (the executable with its signature)
+rattle/compiler/backend/link/sha256/       D3 (SHA-256, for the signature)
 rattle/compiler/backend/link/src/image.rt  D3 (the descriptor image)
-rattle/compiler/backend/runtime/src/darwin.rt      D8 (start, threads, pages, calls of libSystem)
+rattle/compiler/backend/runtime/src/macos.rt, macos/   D8 (start, threads, pages, waits, without foreign code)
+rattle/compiler/backend/runtime/src/darwin.rt      D8 (the same with foreign code, through start.c)
 rattle/compiler/backend/abi/ffi/adapters/src/a64.rt   D4 (calls of C functions)
 rattle/compiler/backend/runtime/src/foreign.rt     D3 (the C functions that a program imports)
 rattle/compiler/cli/src/macos.rt           D3 (the link of a program that calls them)
