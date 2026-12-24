@@ -1,0 +1,986 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operations on general registers. Each has a destination `d` and sources `n` and `m`, which may all be the same
+//! register. `wide` is for 64 bits; without it an operation takes the low 32 bits and clears the high half of `d`.
+//!
+//! Registers aren't `sp`, but where a comment says so. `m` may be `VALUE`, for an operand from memory, and
+//! `n` may be so too if `m` isn't. An operation that sets flags takes what is read of them, and gives
+//! what they then say. The others leave the flags as they were, but where a comment says otherwise.
+
+#![dialect(Rust)]
+
+use crate::addresses::{add_constant, is_near};
+use crate::constants::{constant, is_short};
+use crate::encode::floats as f;
+use crate::encode::words::{self as w, Extend, Shift};
+use crate::encode::{bitmask, vectors as v};
+use crate::flags::{self, Flags, Reads, condition};
+use crate::registers::{ADDRESS, SP, THIRD, VALUE, VECTOR, VECTOR_2, VECTOR_3, ZR};
+use crate::sink::Sink;
+
+/// A second operand.
+#[derive(Clone, Copy)]
+pub enum Operand {
+    Reg { reg: u32 },
+    /// Any constant. A 32-bit operation takes its low 32 bits.
+    Number { value: u64 },
+    /// For additions, subtractions, comparisons and logic. `Ror` is for logic alone.
+    Shifted { reg: u32, shift: Shift, count: u32 },
+    /// For additions, subtractions and comparisons: a part of the register, extended, then shifted left by 0 to 4.
+    Extended { reg: u32, extend: Extend, count: u32 },
+}
+
+fn fitted(wide: bool, value: u64) -> u64 {
+    if wide { value } else { value & 0xFFFF_FFFF }
+}
+
+/// The number as a signed one of its width.
+fn as_signed(wide: bool, value: u64) -> i64 {
+    if wide { value as i64 } else { (value as u32) as i32 as i64 }
+}
+
+/// A scratch register that isn't `n`.
+fn beside(n: u32) -> u32 {
+    if n == VALUE { THIRD } else { VALUE }
+}
+
+/// One that is neither.
+fn beside_both(n: u32, m: u32) -> u32 {
+    if n != VALUE && m != VALUE {
+        VALUE
+    } else if n != THIRD && m != THIRD {
+        THIRD
+    } else {
+        ADDRESS
+    }
+}
+
+/// The register of an operand, or a scratch register other than `n` that takes its value.
+fn in_register<S: Sink>(out: &mut S, wide: bool, m: Operand, n: u32) -> u32 {
+    let held = beside(n);
+    match m {
+        Operand::Reg { reg } => return reg,
+        Operand::Number { value } => constant(out, wide, held, value),
+        Operand::Shifted { reg, shift, count } => out.word(w::orr_shifted(wide, held, ZR, reg, shift, count)),
+        Operand::Extended { reg, extend, count } => {
+            let (bits, signed) = match extend {
+                Extend::Uxtb => (8, false),
+                Extend::Uxth => (16, false),
+                Extend::Uxtw => (32, false),
+                Extend::Uxtx | Extend::Sxtx => (64 - count, false),
+                Extend::Sxtb => (8, true),
+                Extend::Sxth => (16, true),
+                Extend::Sxtw => (32, true),
+            };
+            let turn = (64 - count) & 63;
+            out.word(if signed { w::sbfm(true, held, reg, turn, bits - 1) } else { w::ubfm(true, held, reg, turn, bits - 1) });
+        }
+    }
+    held
+}
+
+// ---- Additions and subtractions.
+
+/// `d = n + m`. `n` may be `sp` for a register or a number, and `d` too if no flags are read.
+pub fn add<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: Operand, reads: Reads) -> Flags {
+    sum(out, wide, false, d, n, m, reads)
+}
+
+/// `d = n - m`, likewise.
+pub fn sub<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: Operand, reads: Reads) -> Flags {
+    sum(out, wide, true, d, n, m, reads)
+}
+
+fn sum<S: Sink>(out: &mut S, wide: bool, less: bool, d: u32, n: u32, m: Operand, reads: Reads) -> Flags {
+    let sets = !reads.is_none();
+    match m {
+        Operand::Number { value } => {
+            let number = as_signed(wide, value);
+            if !sets {
+                add_constant(out, wide, d, n, if less { 0i64.wrapping_sub(number) } else { number }, beside(n));
+                return Flags::NONE;
+            }
+            if is_near(number) && !(number == 0 && !less) {
+                // `n - k` and `n + -k` set the same flags on A64, but for a k of 0. So the kind is that
+                // of x86-64's operation.
+                let size = number.unsigned_abs() as u32;
+                let (count, shifted) = if size < 4096 { (size, false) } else { (size >> 12, true) };
+                out.word(if less == (number >= 0) {
+                    w::subs_number(wide, d, n, count, shifted)
+                } else {
+                    w::adds_number(wide, d, n, count, shifted)
+                });
+            } else if number == 0 {
+                out.word(w::adds_number(wide, d, n, 0, false));
+            } else {
+                let held = beside(n);
+                constant(out, wide, held, value);
+                out.word(sum_of_registers(wide, less, true, d, n, held));
+            }
+        }
+        Operand::Reg { reg } => out.word(sum_of_registers(wide, less, sets, d, n, reg)),
+        Operand::Shifted { reg, shift, count } => out.word(match (less, sets) {
+            (false, false) => w::add_shifted(wide, d, n, reg, shift, count),
+            (false, true) => w::adds_shifted(wide, d, n, reg, shift, count),
+            (true, false) => w::sub_shifted(wide, d, n, reg, shift, count),
+            (true, true) => w::subs_shifted(wide, d, n, reg, shift, count),
+        }),
+        Operand::Extended { reg, extend, count } => {
+            out.word(sum_extended(wide, less, sets, d, n, reg, extend, count))
+        }
+    }
+    if !sets {
+        Flags::NONE
+    } else if less {
+        Flags::SUB
+    } else {
+        Flags::ADD
+    }
+}
+
+fn sum_extended(wide: bool, less: bool, sets: bool, d: u32, n: u32, m: u32, extend: Extend, count: u32) -> u32 {
+    match (less, sets) {
+        (false, false) => w::add_extended(wide, d, n, m, extend, count),
+        (false, true) => w::adds_extended(wide, d, n, m, extend, count),
+        (true, false) => w::sub_extended(wide, d, n, m, extend, count),
+        (true, true) => w::subs_extended(wide, d, n, m, extend, count),
+    }
+}
+
+/// 31 is `sp` in `n`, and in `d` if no flags are set: nothing here subtracts from zero.
+fn sum_of_registers(wide: bool, less: bool, sets: bool, d: u32, n: u32, m: u32) -> u32 {
+    if n == SP || (d == SP && !sets) {
+        return sum_extended(wide, less, sets, d, n, m, Extend::Uxtx, 0);
+    }
+    match (less, sets) {
+        (false, false) => w::add(wide, d, n, m),
+        (false, true) => w::adds(wide, d, n, m),
+        (true, false) => w::sub(wide, d, n, m),
+        (true, true) => w::subs(wide, d, n, m),
+    }
+}
+
+/// The flags of `n - m`. `n` may be `sp`. One instruction, or 2 to 5 for a constant that isn't near.
+pub fn compare<S: Sink>(out: &mut S, wide: bool, n: u32, m: Operand, reads: Reads) -> Flags {
+    if let Operand::Number { value } = m {
+        let value = fitted(wide, value);
+        if value == 0 {
+            out.word(w::subs_number(wide, ZR, n, 0, false));
+            return Flags::TESTED;
+        }
+        // Whether two numbers are equal can be asked of their difference in two steps.
+        if value < 1 << 24 && reads.within(Reads::EQUAL) && !is_near(value as i64) && !is_short(wide, value) {
+            let held = beside(n);
+            out.word(w::sub_number(wide, held, n, (value >> 12) as u32, true));
+            out.word(w::subs_number(wide, ZR, held, (value & 0xFFF) as u32, false));
+            return Flags::ZERO_ONLY;
+        }
+    }
+    sub(out, wide, ZR, n, m, Reads::ALL)
+}
+
+/// The flags of a comparison of the low `bits`, 8 or 16, of two registers. What they have above doesn't matter. Two
+/// instructions.
+pub fn compare_narrow<S: Sink>(out: &mut S, bits: u32, n: u32, m: u32) -> Flags {
+    let held = beside(m);
+    out.word(w::lsl(false, held, n, 32 - bits));
+    out.word(w::subs_shifted(false, ZR, held, m, Shift::Lsl, 32 - bits));
+    Flags::SUB
+}
+
+/// The same with a number. 1 or 2 instructions, or up to 4 for one of 16 bits. For the conditions that read the
+/// sign or the overflow alone it takes one more.
+pub fn compare_narrow_number<S: Sink>(out: &mut S, bits: u32, n: u32, number: u64, reads: Reads) -> Flags {
+    let mask = (1u64 << bits) - 1;
+    let number = number & mask;
+    if number == 0 {
+        return test_narrow(out, bits, n, reads);
+    }
+    let held = beside(n);
+    if reads.meets(Reads::of(flags::S).and(Reads::of(flags::O))) {
+        let other = beside(held);
+        out.word(w::lsl(false, held, n, 32 - bits));
+        constant(out, false, other, number << (32 - bits));
+        out.word(w::subs(false, ZR, held, other));
+        return Flags::SUB;
+    }
+    // Extending the sign keeps both orders, and makes the constant small.
+    out.word(if bits == 8 { w::sxtb(false, held, n) } else { w::sxth(false, held, n) });
+    let value = if number >> (bits - 1) == 0 { number } else { number | !mask };
+    compare(out, false, held, Operand::Number { value }, reads).meet(Flags::ORDER)
+}
+
+/// The same where `n` already has the sign extended, as after `ldrsb`: 1 instruction, or up to 3 for a number. It doesn't
+/// tell the difference's sign and overflow, so where those are read this is `compare_narrow`.
+pub fn compare_extended<S: Sink>(out: &mut S, bits: u32, n: u32, m: Operand, reads: Reads) -> Flags {
+    let signs = Reads::of(flags::S).and(Reads::of(flags::O));
+    let extend = if bits == 8 { Extend::Sxtb } else { Extend::Sxth };
+    match m {
+        Operand::Reg { reg } if reads.meets(signs) => compare_narrow(out, bits, n, reg),
+        Operand::Reg { reg } => {
+            out.word(w::subs_extended(false, ZR, n, reg, extend, 0));
+            Flags::ORDER
+        }
+        Operand::Number { value } => {
+            let mask = (1u64 << bits) - 1;
+            let number = value & mask;
+            if number != 0 && reads.meets(signs) {
+                return compare_narrow_number(out, bits, n, number, reads);
+            }
+            let value = if number >> (bits - 1) == 0 { number } else { number | !mask };
+            let after = compare(out, false, n, Operand::Number { value }, reads);
+            if number == 0 { after } else { after.meet(Flags::ORDER) }
+        }
+        _ => compare(out, false, n, m, reads).meet(Flags::ORDER),
+    }
+}
+
+/// `d = -m`, with the flags of `0 - m`.
+pub fn negate<S: Sink>(out: &mut S, wide: bool, d: u32, m: u32, reads: Reads) -> Flags {
+    if reads.is_none() {
+        out.word(w::sub(wide, d, ZR, m));
+        return Flags::NONE;
+    }
+    out.word(w::subs(wide, d, ZR, m));
+    Flags::SUB
+}
+
+/// `d = n + m + CF`, if the flags before tell CF. One instruction, or 2 where C is the complement of CF, and a
+/// constant besides.
+pub fn add_with_carry<S: Sink>(
+    out: &mut S,
+    wide: bool,
+    d: u32,
+    n: u32,
+    m: Operand,
+    before: Flags,
+    reads: Reads,
+) -> Option<Flags> {
+    let value = match m {
+        Operand::Number { value } => fitted(wide, value),
+        _ => 1,
+    };
+    if value == 0 && reads.is_none() {
+        let carry = condition(flags::B, before)?;
+        out.word(w::cinc(wide, d, n, carry));
+        return Some(Flags::NONE);
+    }
+    if !before.has_carry() && !before.has_borrow() {
+        return None;
+    }
+    // Adding -1 and the carry is subtracting 0 and the borrow.
+    let minus_one = value == fitted(wide, u64::MAX);
+    let m = if value == 0 || minus_one { ZR } else { in_register(out, wide, m, n) };
+    if !before.has_carry() {
+        out.word(w::CFINV);
+    }
+    out.word(match (minus_one, reads.is_none()) {
+        (false, false) => w::adcs(wide, d, n, m),
+        (false, true) => w::adc(wide, d, n, m),
+        (true, false) => w::sbcs(wide, d, n, m),
+        (true, true) => w::sbc(wide, d, n, m),
+    });
+    Some(if reads.is_none() { Flags::NONE } else { Flags::ADD })
+}
+
+/// `d = n - m - CF`, likewise.
+pub fn sub_with_borrow<S: Sink>(
+    out: &mut S,
+    wide: bool,
+    d: u32,
+    n: u32,
+    m: Operand,
+    before: Flags,
+    reads: Reads,
+) -> Option<Flags> {
+    if !before.has_carry() && !before.has_borrow() {
+        return None;
+    }
+    let value = match m {
+        Operand::Number { value } => fitted(wide, value),
+        _ => 1,
+    };
+    let minus_one = value == fitted(wide, u64::MAX);
+    let m = if value == 0 || minus_one { ZR } else { in_register(out, wide, m, n) };
+    if !before.has_borrow() {
+        out.word(w::CFINV);
+    }
+    out.word(match (minus_one, reads.is_none()) {
+        (false, false) => w::sbcs(wide, d, n, m),
+        (false, true) => w::sbc(wide, d, n, m),
+        (true, false) => w::adcs(wide, d, n, m),
+        (true, true) => w::adc(wide, d, n, m),
+    });
+    Some(if reads.is_none() { Flags::NONE } else { Flags::SUB })
+}
+
+// ---- Logic.
+
+/// `d = n & m`.
+pub fn and<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: Operand, reads: Reads) -> Flags {
+    let sets = !reads.is_none();
+    match m {
+        Operand::Number { value } => {
+            let field = if wide { bitmask::encode(value) } else { bitmask::encode_w(value as u32) };
+            if let Some(field) = field {
+                out.word(if sets { w::ands_mask(wide, d, n, field) } else { w::and_mask(wide, d, n, field) });
+            } else if fitted(wide, value) == 0 && !sets {
+                out.word(w::movz(false, d, 0, 0));
+            } else {
+                let held = beside(n);
+                constant(out, wide, held, value);
+                out.word(if sets { w::ands(wide, d, n, held) } else { w::and(wide, d, n, held) });
+            }
+        }
+        Operand::Shifted { reg, shift, count } => {
+            out.word(if sets {
+                w::ands_shifted(wide, d, n, reg, shift, count)
+            } else {
+                w::and_shifted(wide, d, n, reg, shift, count)
+            });
+        }
+        Operand::Reg { .. } | Operand::Extended { .. } => {
+            let m = in_register(out, wide, m, n);
+            out.word(if sets { w::ands(wide, d, n, m) } else { w::and(wide, d, n, m) });
+        }
+    }
+    if sets { Flags::LOGIC } else { Flags::NONE }
+}
+
+/// `d = n & !m`. No generator reads its flags.
+pub fn and_not<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: u32) {
+    out.word(w::bic(wide, d, n, m));
+}
+
+/// `d = n | m`. A64 has no form that sets flags, so they take one instruction more.
+pub fn or<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: Operand, reads: Reads) -> Flags {
+    either_bits(out, wide, false, d, n, m);
+    after_logic(out, wide, d, reads)
+}
+
+/// `d = n ^ m`, likewise.
+pub fn xor<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: Operand, reads: Reads) -> Flags {
+    either_bits(out, wide, true, d, n, m);
+    after_logic(out, wide, d, reads)
+}
+
+fn either_bits<S: Sink>(out: &mut S, wide: bool, exclusive: bool, d: u32, n: u32, m: Operand) {
+    match m {
+        Operand::Number { value } => {
+            let field = if wide { bitmask::encode(value) } else { bitmask::encode_w(value as u32) };
+            if let Some(field) = field {
+                out.word(if exclusive { w::eor_mask(wide, d, n, field) } else { w::orr_mask(wide, d, n, field) });
+                return;
+            }
+            let value = fitted(wide, value);
+            if value == 0 {
+                out.word(w::mov(wide, d, n));
+            } else if value == fitted(wide, u64::MAX) {
+                out.word(if exclusive { w::mvn(wide, d, n) } else { w::movn(wide, d, 0, 0) });
+            } else {
+                let held = beside(n);
+                constant(out, wide, held, value);
+                out.word(if exclusive { w::eor(wide, d, n, held) } else { w::orr(wide, d, n, held) });
+            }
+        }
+        Operand::Shifted { reg, shift, count } => {
+            out.word(if exclusive {
+                w::eor_shifted(wide, d, n, reg, shift, count)
+            } else {
+                w::orr_shifted(wide, d, n, reg, shift, count)
+            });
+        }
+        Operand::Reg { .. } | Operand::Extended { .. } => {
+            let m = in_register(out, wide, m, n);
+            out.word(if exclusive { w::eor(wide, d, n, m) } else { w::orr(wide, d, n, m) });
+        }
+    }
+}
+
+fn after_logic<S: Sink>(out: &mut S, wide: bool, d: u32, reads: Reads) -> Flags {
+    if reads.is_none() {
+        return Flags::NONE;
+    }
+    out.word(w::ands(wide, ZR, d, d));
+    Flags::LOGIC
+}
+
+/// `d = !m`.
+pub fn not<S: Sink>(out: &mut S, wide: bool, d: u32, m: u32) {
+    out.word(w::mvn(wide, d, m));
+}
+
+/// The flags of `n & m`.
+pub fn test<S: Sink>(out: &mut S, wide: bool, n: u32, m: Operand) -> Flags {
+    and(out, wide, ZR, n, m, Reads::ALL)
+}
+
+/// The flags of `n & n`.
+pub fn test_self<S: Sink>(out: &mut S, wide: bool, n: u32) -> Flags {
+    out.word(w::subs_number(wide, ZR, n, 0, false));
+    Flags::TESTED
+}
+
+/// The flags of the low `bits`, 8 or 16, of `n`, as after `test n, n`. One instruction if only equality or the sign is
+/// read, and else 2.
+pub fn test_narrow<S: Sink>(out: &mut S, bits: u32, n: u32, reads: Reads) -> Flags {
+    let sign = Reads::EQUAL.and(Reads::of(flags::S));
+    if reads.within(Reads::EQUAL) {
+        out.word(w::ands_mask(false, ZR, n, bits - 1));
+        return Flags::ZERO_ONLY;
+    }
+    if reads.within(sign) {
+        out.word(if bits == 8 { w::setf8(n) } else { w::setf16(n) });
+        return Flags::ZERO_SIGN;
+    }
+    let held = beside(n);
+    out.word(w::lsl(false, held, n, 32 - bits));
+    out.word(w::subs_number(false, ZR, held, 0, false));
+    Flags::TESTED
+}
+
+/// The flags of the low `bits` of `n & m`: 2 instructions.
+pub fn test_narrow_registers<S: Sink>(out: &mut S, bits: u32, n: u32, m: u32) -> Flags {
+    let held = beside(m);
+    out.word(w::lsl(false, held, n, 32 - bits));
+    out.word(w::ands_shifted(false, ZR, held, m, Shift::Lsl, 32 - bits));
+    Flags::LOGIC
+}
+
+/// The flags of the low `bits` of `n & mask`.
+pub fn test_narrow_mask<S: Sink>(out: &mut S, bits: u32, n: u32, mask: u64, reads: Reads) -> Flags {
+    let mask = mask & ((1u64 << bits) - 1);
+    if reads.within(Reads::EQUAL) {
+        test(out, false, n, Operand::Number { value: mask });
+        return Flags::ZERO_ONLY;
+    }
+    let held = beside(n);
+    constant(out, false, held, mask << (32 - bits));
+    out.word(w::ands_shifted(false, ZR, held, n, Shift::Lsl, 32 - bits));
+    Flags::LOGIC
+}
+
+// ---- Values that conditions choose.
+
+/// `d` = 1 if the condition holds, and else 0: x86-64's `setcc` on a register that holds 0. One instruction, or 2 for
+/// `E` and `NE` after `fcmp`.
+pub fn set<S: Sink>(out: &mut S, d: u32, number: u32, before: Flags) -> Option<()> {
+    if let Some(found) = condition(number, before) {
+        out.word(w::cset(d, found));
+        return Some(());
+    }
+    if !before.is_float() {
+        return None;
+    }
+    // x86-64 has ZF for a NaN too.
+    if number == flags::E {
+        out.word(w::cset(d, aarch64::EQ));
+        out.word(w::csinc(false, d, d, ZR, aarch64::VC));
+    } else {
+        out.word(w::cset(d, aarch64::NE));
+        out.word(w::csel(false, d, d, ZR, aarch64::VC));
+    }
+    Some(())
+}
+
+/// The same for the low byte of `d` alone, which is all that `setcc` writes: one instruction more.
+pub fn set_low_byte<S: Sink>(out: &mut S, d: u32, number: u32, before: Flags) -> Option<()> {
+    set(out, VALUE, number, before)?;
+    out.word(w::bfi(true, d, VALUE, 0, 8));
+    Some(())
+}
+
+/// `d = condition ? n : m`: x86-64's `cmov` with `m` as `d`. One instruction, or 2 for `E` and `NE` after
+/// `fcmp`. `n` and `m` may be the zero register.
+pub fn choose<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: u32, number: u32, before: Flags) -> Option<()> {
+    if let Some(found) = condition(number, before) {
+        out.word(w::csel(wide, d, n, m, found));
+        return Some(());
+    }
+    if !before.is_float() {
+        return None;
+    }
+    // Equal or unordered: `n`. Neither: `m`.
+    let (n, m) = if number == flags::E { (n, m) } else { (m, n) };
+    out.word(w::csel(wide, THIRD, n, m, aarch64::EQ));
+    out.word(w::csel(wide, d, n, THIRD, aarch64::VS));
+    Some(())
+}
+
+// ---- Shifts.
+
+/// `d` = `n` shifted by a constant, which is taken modulo the size: `Lsl` for `shl`, `Lsr` for `shr` and `Asr` for `sar`. One
+/// instruction. The flags say ZF and SF alone. If the count is 0 they stay as they were, as on x86-64.
+pub fn shift<S: Sink>(
+    out: &mut S,
+    kind: Shift,
+    wide: bool,
+    d: u32,
+    n: u32,
+    count: u32,
+    before: Flags,
+    reads: Reads,
+) -> Flags {
+    let count = count & if wide { 63 } else { 31 };
+    if count == 0 || kind == Shift::Ror {
+        turn(out, wide, d, n, count);
+        return before;
+    }
+    if !reads.is_none() {
+        // An addition to zero sets the flags of the shifted number.
+        out.word(w::adds_shifted(wide, d, ZR, n, kind, count));
+        return Flags::ZERO_SIGN;
+    }
+    out.word(match kind {
+        Shift::Lsl => w::lsl(wide, d, n, count),
+        Shift::Lsr => w::lsr(wide, d, n, count),
+        _ => w::asr(wide, d, n, count),
+    });
+    Flags::NONE
+}
+
+/// `d` = `n` turned right by a constant, which is taken modulo the size. It leaves the flags. A turn to the left by k is one to
+/// the right by -k.
+pub fn turn<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, count: u32) {
+    let count = count & if wide { 63 } else { 31 };
+    if count != 0 {
+        out.word(w::ror(wide, d, n, count));
+    } else if d != n || !wide {
+        out.word(w::mov(wide, d, n));
+    }
+}
+
+/// `d` = `n` shifted or turned right by `m` modulo the size, as `shlx` and its relatives. It leaves the flags.
+pub fn shift_by<S: Sink>(out: &mut S, kind: Shift, wide: bool, d: u32, n: u32, m: u32) {
+    out.word(match kind {
+        Shift::Lsl => w::lslv(wide, d, n, m),
+        Shift::Lsr => w::lsrv(wide, d, n, m),
+        Shift::Asr => w::asrv(wide, d, n, m),
+        Shift::Ror => w::rorv(wide, d, n, m),
+    });
+}
+
+/// `d` = `n` turned left by `m` modulo the size: 2 instructions. It leaves the flags.
+pub fn turn_left_by<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: u32) {
+    let held = beside(n);
+    out.word(w::sub(false, held, ZR, m));
+    out.word(w::rorv(wide, d, n, held));
+}
+
+// ---- Products.
+
+/// The low half of `n * m`, without flags.
+pub fn multiply<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: u32) {
+    out.word(w::mul(wide, d, n, m));
+}
+
+/// The same by a constant: 1 or 2 instructions for 0, powers of 2, and sums and differences of two of them, and else the
+/// constant's and one.
+pub fn multiply_by<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, number: u64) {
+    let value = as_signed(wide, number);
+    if value == 0 {
+        out.word(w::movz(false, d, 0, 0));
+        return;
+    }
+    let held = beside(n);
+    let unsigned = fitted(wide, value as u64);
+    let low = unsigned.trailing_zeros();
+    let odd = unsigned >> low;
+    if odd == 1 {
+        out.word(if low == 0 { w::mov(wide, d, n) } else { w::lsl(wide, d, n, low) });
+    } else if is_power(odd - 1) {
+        // (2^a + 1) * 2^low
+        let own = if low == 0 { d } else { held };
+        out.word(w::add_shifted(wide, own, n, n, Shift::Lsl, (odd - 1).trailing_zeros()));
+        if low != 0 {
+            out.word(w::lsl(wide, d, held, low));
+        }
+    } else if value < 0 && is_power((0 - value) as u64) {
+        out.word(w::sub_shifted(wide, d, ZR, n, Shift::Lsl, (0 - value).trailing_zeros()));
+    } else if value < 0 && value != i64::MIN && is_power((1 - value) as u64) {
+        // 1 - 2^a
+        out.word(w::sub_shifted(wide, d, n, n, Shift::Lsl, (1 - value).trailing_zeros()));
+    } else if is_power(unsigned + 1) {
+        // 2^a - 1
+        out.word(w::lsl(wide, held, n, (unsigned + 1).trailing_zeros()));
+        out.word(w::sub(wide, d, held, n));
+    } else {
+        constant(out, wide, held, value as u64);
+        out.word(w::mul(wide, d, n, held));
+    }
+}
+
+fn is_power(value: u64) -> bool {
+    value != 0 && value & (value - 1) == 0
+}
+
+/// `multiply` with flags that tell whether the signed product fits, which are all that `imul` sets. 3 instructions.
+pub fn multiply_checked<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, m: u32) -> Flags {
+    if wide {
+        let high = beside_both(n, m);
+        out.word(w::smulh(high, n, m));
+        out.word(w::mul(true, d, n, m));
+        out.word(w::subs_shifted(true, ZR, high, d, Shift::Asr, 63));
+    } else {
+        out.word(w::smull(VALUE, n, m));
+        out.word(w::mov(false, d, VALUE));
+        out.word(w::subs_extended(true, ZR, VALUE, VALUE, Extend::Sxtw, 0));
+    }
+    Flags::PRODUCT
+}
+
+/// The same by a constant.
+pub fn multiply_by_checked<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, number: u64) -> Flags {
+    let held = beside(n);
+    constant(out, true, held, as_signed(wide, number) as u64);
+    multiply_checked(out, wide, d, n, held)
+}
+
+/// Both halves of `n * m`. If `low` and `high` are the same register, it gets the high half, as `mulx`
+/// does. 2 or 3 instructions, or one for one half.
+pub fn multiply_long<S: Sink>(out: &mut S, wide: bool, signed: bool, low: u32, high: u32, n: u32, m: u32) {
+    if !wide {
+        out.word(if signed { w::smull(VALUE, n, m) } else { w::umull(VALUE, n, m) });
+        if low != high {
+            out.word(w::mov(false, low, VALUE));
+        }
+        out.word(w::lsr(true, high, VALUE, 32));
+        return;
+    }
+    let of_high = |d: u32| if signed { w::smulh(d, n, m) } else { w::umulh(d, n, m) };
+    if low == high {
+        out.word(of_high(high));
+    } else if high != n && high != m {
+        out.word(of_high(high));
+        out.word(w::mul(true, low, n, m));
+    } else if low != n && low != m {
+        out.word(w::mul(true, low, n, m));
+        out.word(of_high(high));
+    } else {
+        let held = beside_both(n, m);
+        out.word(w::mul(true, held, n, m));
+        out.word(of_high(high));
+        out.word(w::mov(true, low, held));
+    }
+}
+
+// ---- Division. A64 has no faults: a quotient by 0 is 0, and that of the smallest number by -1 is itself. x86-64 stops
+// the program there, so the generators test for both first, or have a proof.
+
+/// `quotient = n / m` and `remainder = n % m`, toward zero. One of the two may be `NO_REGISTER`. 1 to 3 instructions.
+pub fn divide<S: Sink>(
+    out: &mut S,
+    wide: bool,
+    signed: bool,
+    quotient: u32,
+    remainder: u32,
+    n: u32,
+    m: u32,
+) {
+    let by = |d: u32| if signed { w::sdiv(wide, d, n, m) } else { w::udiv(wide, d, n, m) };
+    if remainder >= 32 {
+        out.word(by(quotient));
+        return;
+    }
+    let free = quotient < 32 && quotient != n && quotient != m;
+    let held = if free { quotient } else { beside_both(n, m) };
+    out.word(by(held));
+    out.word(w::msub(wide, remainder, held, m, n));
+    if quotient < 32 && !free {
+        out.word(w::mov(wide, quotient, held));
+    }
+}
+
+/// Divides the 64 bits that the low halves of `high` and `low` make by the low half of `m`: `div` and `idiv` of 32 bits. 6
+/// instructions. The quotient goes to `low` and the remainder to `high`. A quotient of more than 32 bits, for which x86-64
+/// stops the program, is cut. Where `high` is known to be 0, or the sign of `low`, `divide` does it in 3.
+pub fn divide_pair<S: Sink>(out: &mut S, signed: bool, low: u32, high: u32, m: u32) {
+    out.word(w::mov(false, ADDRESS, low));
+    out.word(w::bfi(true, ADDRESS, high, 32, 32));
+    if signed {
+        out.word(w::sxtw(THIRD, m));
+        out.word(w::sdiv(true, THIRD, ADDRESS, THIRD));
+    } else {
+        out.word(w::mov(false, THIRD, m));
+        out.word(w::udiv(true, THIRD, ADDRESS, THIRD));
+    }
+    out.word(w::msub(false, high, THIRD, m, low));
+    out.word(w::mov(false, low, THIRD));
+}
+
+/// Divides the 128 bits `high:low` by `m`, signed, where `high` is 64 copies of the sign of `low`, as after `cqo`. Else it
+/// stops the program. 6 instructions. After `cqo`, `divide` does it in 3.
+pub fn divide_long_signed<S: Sink>(out: &mut S, low: u32, high: u32, m: u32) {
+    out.word(w::eor_shifted(true, ADDRESS, high, low, Shift::Asr, 63));
+    out.word(w::cbz(true, ADDRESS, 8));
+    out.word(w::udf(0));
+    divide(out, true, true, low, high, low, m);
+}
+
+/// Divides the 128 bits `high:low` by `m`, unsigned, where `high` is below `m`. The quotient goes to `low` and the
+/// remainder to `high`, which `m` isn't. `m` may be `low`, but no scratch register other than `VALUE`.
+/// It changes the flags. 2 divisions and about 40 other instructions, or 5 instructions if `high` is 0.
+pub fn divide_long<S: Sink>(out: &mut S, low: u32, high: u32, m: u32) {
+    // Where `high` is 0, one division does it.
+    let mut slow: Vec<u32> = Vec::new();
+    long_division(&mut slow, low, high, m);
+    let held = beside(m);
+    out.word(w::cbnz(true, high, 20));
+    out.word(w::udiv(true, held, low, m));
+    out.word(w::msub(true, high, held, m, low));
+    out.word(w::mov(true, low, held));
+    out.word(w::b(4 * (slow.len() as u32 + 1)));
+    for word in slow.iter() {
+        out.word(*word);
+    }
+}
+
+/// Knuth's algorithm D with digits of 32 bits. The divisor is shifted until its top bit is set, so that a digit of
+/// the quotient, guessed from the divisor's high half, is at most 2 too large.
+fn long_division<S: Sink>(out: &mut S, low: u32, high: u32, m: u32) {
+    // Two more registers than there are for scratch. Any two that aren't operands serve.
+    let mut others = [0, 0];
+    let mut found = 0;
+    for r in 0..6 {
+        if r != low && r != high && r != m && found < 2 {
+            others[found] = r;
+            found += 1;
+        }
+    }
+    let (digit, guess) = (others[0], others[1]);
+    let (divisor, top, rest) = (VALUE, ADDRESS, THIRD);
+    // v29 = [digit, guess], and v30 = the shift and the low half of the number.
+    out.word(f::fmov_from_word(true, VECTOR_3, digit));
+    out.word(f::fmov_high_from_word(VECTOR_3, guess));
+
+    out.word(w::clz(true, digit, m));
+    out.word(w::lslv(true, divisor, m, digit));
+    // high:low << digit. A shift by 64 - digit is one by 1 and one by 63 - digit.
+    out.word(w::lsr(true, rest, low, 1));
+    out.word(w::mvn(false, guess, digit));
+    out.word(w::lsrv(true, rest, rest, guess));
+    out.word(w::lslv(true, high, high, digit));
+    out.word(w::orr(true, high, high, rest));
+    out.word(w::lslv(true, low, low, digit));
+    out.word(f::fmov_from_word(true, VECTOR, digit));
+    out.word(w::lsr(true, top, divisor, 32));
+
+    // The first digit takes the high half of `low`, and the second one the low half.
+    for step in 0..2 {
+        out.word(w::udiv(true, guess, high, top));
+        out.word(w::msub(true, rest, guess, top, high));
+        // While guess >= 2^32, or guess * (the divisor's low half) > rest:digit, the guess is too large.
+        // At most twice.
+        out.word(if step == 0 { w::lsr(true, digit, low, 32) } else { w::mov(false, digit, low) });
+        out.word(f::fmov_high_from_word(VECTOR, low));
+        let again = 11;
+        out.word(w::lsr(true, low, guess, 32));
+        out.word(w::cbnz(true, low, 4 * 6));
+        out.word(w::mov(false, low, divisor));
+        out.word(w::mul(true, low, low, guess));
+        out.word(w::orr_shifted(true, digit, digit, rest, Shift::Lsl, 32));
+        out.word(w::subs(true, ZR, low, digit));
+        out.word(w::b_cond(aarch64::LS, 4 * 6));
+        // Too large.
+        out.word(w::sub_number(true, guess, guess, 1, false));
+        out.word(w::add(true, rest, rest, top));
+        out.word(w::mov(false, digit, digit));
+        out.word(w::lsr(true, low, rest, 32));
+        out.word(w::cbz(true, low, 0u32.wrapping_sub(4 * again)));
+        // high = high:digit - guess * divisor
+        out.word(w::bfi(true, digit, high, 32, 32));
+        out.word(w::msub(true, high, guess, divisor, digit));
+        out.word(f::fmov_high_to_word(low, VECTOR));
+        if step == 0 {
+            out.word(f::fmov_from_word(true, VECTOR_2, guess));
+        }
+    }
+    out.word(f::fmov_to_word(true, low, VECTOR_2));
+    out.word(w::add_shifted(true, low, guess, low, Shift::Lsl, 32));
+    out.word(f::fmov_to_word(true, digit, VECTOR));
+    out.word(w::lsrv(true, high, high, digit));
+    out.word(f::fmov_to_word(true, digit, VECTOR_3));
+    out.word(f::fmov_high_to_word(guess, VECTOR_3));
+}
+
+/// `d` = 64 or 32 copies of `n`'s sign: `cqo` and `cdq`.
+pub fn sign<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32) {
+    out.word(w::asr(wide, d, n, if wide { 63 } else { 31 }));
+}
+
+// ---- Bits.
+
+/// How many bits are ones: 4 instructions, through a vector register.
+pub fn count_ones<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32) {
+    out.word(f::fmov_from_word(wide, VECTOR, n));
+    count_ones_in_vector(out, d);
+}
+
+/// The same for the low 64 bits of `VECTOR`, of which the caller has loaded all or cleared the rest.
+pub fn count_ones_in_vector<S: Sink>(out: &mut S, d: u32) {
+    out.word(v::cnt_low(VECTOR, VECTOR));
+    out.word(v::addv_low(VECTOR, VECTOR));
+    out.word(f::fmov_to_word(false, d, VECTOR));
+}
+
+/// How many zeros there are above the highest one. The size for 0.
+pub fn leading_zeros<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32) {
+    out.word(w::clz(wide, d, n));
+}
+
+/// How many zeros there are below the lowest one. The size for 0.
+pub fn trailing_zeros<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32) {
+    out.word(w::rbit(wide, d, n));
+    out.word(w::clz(wide, d, d));
+}
+
+/// `n & -n`: the lowest one alone.
+pub fn lowest_one<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32) {
+    let held = beside(n);
+    out.word(w::sub(wide, held, ZR, n));
+    out.word(w::and(wide, d, n, held));
+}
+
+/// `n & (n - 1)`: all but the lowest one. The flags say ZF and SF.
+pub fn without_lowest_one<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, reads: Reads) -> Flags {
+    let held = beside(n);
+    out.word(w::sub_number(wide, held, n, 1, false));
+    if reads.is_none() {
+        out.word(w::and(wide, d, n, held));
+        return Flags::NONE;
+    }
+    out.word(w::ands(wide, d, n, held));
+    Flags::ZERO_SIGN
+}
+
+/// Turns the order of the bytes around.
+pub fn swap_bytes<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32) {
+    out.word(w::rev(wide, d, n));
+}
+
+/// CF = the bit of `n` at `m` modulo the size: x86-64's `bt`. 2 instructions, or 3 if `adc` or `sbb` reads it. Before a jump, `tbz`
+/// and `tbnz` do more.
+pub fn test_bit<S: Sink>(out: &mut S, wide: bool, n: u32, m: u32, reads: Reads) -> Flags {
+    out.word(w::lsrv(wide, VALUE, n, m));
+    test_bit_at(out, false, VALUE, 0, reads)
+}
+
+/// The same for a constant position: 1 instruction, or 2 if `adc` or `sbb` reads it.
+pub fn test_bit_at<S: Sink>(out: &mut S, wide: bool, n: u32, at: u32, reads: Reads) -> Flags {
+    let last = if wide { 63 } else { 31 };
+    let at = at & last;
+    if !reads.meets(Reads::CARRY) {
+        out.word(w::ands_mask(wide, ZR, n, one_bit(wide, at)));
+        return Flags::BIT;
+    }
+    // Doubling the bit at the top carries it out.
+    let held = if at == last { n } else { VALUE };
+    if at != last {
+        out.word(w::lsl(wide, VALUE, n, last - at));
+    }
+    out.word(w::adds(wide, ZR, held, held));
+    Flags::CARRY_ONLY
+}
+
+/// The bitmask field of `1 << at`.
+fn one_bit(wide: bool, at: u32) -> u32 {
+    if wide { (1 << 12) | (((64 - at) & 63) << 6) } else { ((32 - at) & 31) << 6 }
+}
+
+/// Sets the bit of `n` at `m` modulo the size, or turns it around if `flips`: 3 instructions.
+pub fn change_bit<S: Sink>(out: &mut S, wide: bool, flips: bool, d: u32, n: u32, m: u32) {
+    let held = beside_both(n, m);
+    out.word(w::movz(false, held, 1, 0));
+    out.word(w::lslv(wide, held, held, m));
+    out.word(if flips { w::eor(wide, d, n, held) } else { w::orr(wide, d, n, held) });
+}
+
+/// The same for a constant position: 1 instruction.
+pub fn change_bit_at<S: Sink>(out: &mut S, wide: bool, flips: bool, d: u32, n: u32, at: u32) {
+    let field = one_bit(wide, at & if wide { 63 } else { 31 });
+    out.word(if flips { w::eor_mask(wide, d, n, field) } else { w::orr_mask(wide, d, n, field) });
+}
+
+/// `pdep` puts the low bits of `n` at the ones of `mask`, and `pext` the bits of `n` at the ones of `mask` in the low
+/// bits. A64 has neither, so this is a loop of 6 instructions for each one in the mask, and 8 around it. It keeps the
+/// flags. `mask` may be `VALUE`, and `n` not.
+pub fn deposit<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, mask: u32) {
+    gather(out, wide, false, d, n, mask);
+}
+
+pub fn extract<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, mask: u32) {
+    gather(out, wide, true, d, n, mask);
+}
+
+fn gather<S: Sink>(out: &mut S, wide: bool, extracts: bool, d: u32, n: u32, mask: u32) {
+    // Two registers beside the three scratch ones, kept in a vector register meanwhile.
+    let mut others = [0, 0];
+    let mut found = 0;
+    for r in 0..5 {
+        if r != d && r != n && r != mask && found < 2 {
+            others[found] = r;
+            found += 1;
+        }
+    }
+    let (sum, part) = (others[0], others[1]);
+    let (from, left, low) = (VALUE, THIRD, ADDRESS);
+    out.word(f::fmov_from_word(true, VECTOR, sum));
+    out.word(f::fmov_high_from_word(VECTOR, part));
+    out.word(w::mov(wide, left, mask));
+    out.word(w::mov(wide, from, n));
+    out.word(w::movz(false, sum, 0, 0));
+    if extracts {
+        // `part` has the place of the next bit.
+        out.word(w::movz(false, part, 1, 0));
+        out.word(w::cbz(wide, left, 4 * 10));
+        // The lowest one of the mask.
+        out.word(w::sub(wide, low, ZR, left));
+        out.word(w::and(wide, low, low, left));
+        out.word(w::eor(wide, left, left, low));
+        // All ones if `from` has that bit, and else 0.
+        out.word(w::and(wide, low, low, from));
+        out.word(w::sub(wide, low, ZR, low));
+        out.word(w::and_shifted(wide, low, part, low, Shift::Asr, if wide { 63 } else { 31 }));
+        out.word(w::orr(wide, sum, sum, low));
+        out.word(w::lsl(wide, part, part, 1));
+        out.word(w::cbnz(wide, left, 0u32.wrapping_sub(4 * 8)));
+    } else {
+        out.word(w::cbz(wide, left, 4 * 9));
+        out.word(w::sub(wide, low, ZR, left));
+        out.word(w::and(wide, low, low, left));
+        out.word(w::eor(wide, left, left, low));
+        // All ones if `from` is odd, and else 0.
+        out.word(w::sbfx(wide, part, from, 0, 1));
+        out.word(w::and(wide, part, part, low));
+        out.word(w::orr(wide, sum, sum, part));
+        out.word(w::lsr(wide, from, from, 1));
+        out.word(w::cbnz(wide, left, 0u32.wrapping_sub(4 * 7)));
+    }
+    out.word(w::mov(wide, d, sum));
+    out.word(f::fmov_to_word(true, sum, VECTOR));
+    out.word(f::fmov_high_to_word(part, VECTOR));
+}
+
+// ---- Moves.
+
+/// `d` = the low `8 << log` bits of `n`, with zeros or copies of their sign above. `signed` extends to 64 bits if `wide`, and
+/// else to 32 with zeros above. The flags stay.
+pub fn extend<S: Sink>(out: &mut S, wide: bool, signed: bool, log: u32, d: u32, n: u32) {
+    out.word(match (signed, log) {
+        (false, 0) => w::uxtb(d, n),
+        (false, 1) => w::uxth(d, n),
+        (false, 2) => w::mov(false, d, n),
+        (true, 0) => w::sxtb(wide, d, n),
+        (true, 1) => w::sxth(wide, d, n),
+        (true, 2) if wide => w::sxtw(d, n),
+        _ => w::mov(wide, d, n),
+    });
+}
+
+/// Exchanges two registers: 3 instructions.
+pub fn exchange<S: Sink>(out: &mut S, a: u32, b: u32) {
+    out.word(w::mov(true, VALUE, a));
+    out.word(w::mov(true, a, b));
+    out.word(w::mov(true, b, VALUE));
+}

@@ -1,0 +1,947 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A64 code for one x86-64 instruction as the O3 generator has it after allocation. This only looks up registers, loads
+//! operands from memory, and calls the function for the operation. What a generator knows beyond the one instruction is lost here:
+//! that a register holds 0, for `Set` and division, or that no index is above 15, for `Pshufb`. Then
+//! it should call the functions itself.
+
+#![dialect(Rust)]
+
+use crate::addresses::{Address, Place, access, access_at, address_of, copy, in_register, place};
+use crate::atomics;
+use crate::constants::constant;
+use crate::encode::memory::{self as m, Access, Fetch};
+use crate::encode::words::{self as w, Extend, Shift};
+use crate::encode::{floats as fe, vectors as ve};
+use crate::flags::{Flags, Reads};
+use crate::floats;
+use crate::integers::{self, Operand};
+use crate::registers::{Map, NO_REGISTER, SP, VALUE, VECTOR, VECTOR_2, ZR};
+use crate::sink::Sink;
+use crate::vectors::{self, Packing, Way};
+use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
+use x64::{
+    AluOp, BitOp, BitsOp, FloatLaneOp, FloatOp, Imm, Inst, LaneOp, Mem, Mix, Narrow, Op, PackedOp, Rm, ShiftOp, SyncOp,
+    ThreeOp, UnaryOp, Whole, WideOp, Xm,
+};
+
+/// Writes what does the same as `inst`. `before` says what the flags mean before it, and the result what they mean after it.
+/// `reads` has the conditions that are read after it, up to the next instruction that writes flags.
+///
+/// `None` refuses, and then some words may have been written already. It refuses jumps, calls, `push`, `pop` and addresses in
+/// the code, which depend on the function around them, and:
+///
+/// - `Long`, all operations on 256 bits.
+/// - Additions, logic, shifts and so on that write 8 or 16 bits of a register, which no generator emits.
+/// - A reader of flags that `before` doesn't know.
+/// - `rsp`, but in moves, `lea`, additions, subtractions, comparisons, and as the base of an address.
+/// - A register that the map doesn't have.
+/// - Forms for which x86-64 has no bytes, but for `FloatUn::Round`.
+pub fn lower<S: Sink>(out: &mut S, inst: &Inst, map: &Map, before: Flags, reads: Reads) -> Option<Flags> {
+    match *inst {
+        Inst::Op { op, .. } => lower_op(out, &op, map, before, reads),
+        Inst::Sync { op, w, mem, reg } => synchronize(out, map, before, op, w, mem, reg),
+        Inst::Ud2 => {
+            out.word(w::udf(0));
+            Some(Flags::NONE)
+        }
+        Inst::Pause => {
+            out.word(w::ISB);
+            Some(before)
+        }
+        // There are no upper halves.
+        Inst::Vzeroupper => Some(before),
+        _ => None,
+    }
+}
+
+// ---- Operands.
+
+fn log_of(w: Width) -> u32 {
+    match w {
+        Width::W8 => 0,
+        Width::W16 => 1,
+        Width::W32 => 2,
+        Width::W64 => 3,
+    }
+}
+
+fn is_wide(s: Size) -> bool {
+    s == Size::S64
+}
+
+fn width_of(s: Size) -> Width {
+    if is_wide(s) { Width::W64 } else { Width::W32 }
+}
+
+fn is_double(f: Float) -> bool {
+    f == Float::F64
+}
+
+/// The register, or `sp` for `rsp`.
+fn any(map: &Map, reg: Reg) -> Option<u32> {
+    if reg.n >= 32 {
+        return None;
+    }
+    let found = map.general[reg.n as usize];
+    if found == NO_REGISTER { None } else { Some(found) }
+}
+
+fn general(map: &Map, reg: Reg) -> Option<u32> {
+    let found = any(map, reg)?;
+    if found == SP { None } else { Some(found) }
+}
+
+fn vector(map: &Map, reg: Vreg) -> Option<u32> {
+    if reg.n >= 32 {
+        return None;
+    }
+    let found = map.vector[reg.n as usize];
+    if found == NO_REGISTER { None } else { Some(found) }
+}
+
+fn shift_of(scale: Scale) -> u32 {
+    match scale {
+        Scale::X1 => 0,
+        Scale::X2 => 1,
+        Scale::X4 => 2,
+        Scale::X8 => 3,
+    }
+}
+
+/// The address that a memory operand names.
+pub fn address(map: &Map, mem: Mem) -> Option<Address> {
+    Some(match mem {
+        Mem::Base { base, disp } => Address::at(any(map, base)?, disp as i64),
+        Mem::Indexed {
+            base,
+            index,
+            scale,
+            disp,
+        } => Address::indexed(any(map, base)?, general(map, index)?, shift_of(scale), disp as i64),
+        Mem::Scaled { index, scale, disp } => {
+            Address::indexed(NO_REGISTER, general(map, index)?, shift_of(scale), disp as i64)
+        }
+    })
+}
+
+fn load_of(log: u32) -> Access {
+    match log {
+        0 => m::LDRB,
+        1 => m::LDRH,
+        2 => m::LDR_W,
+        _ => m::LDR_X,
+    }
+}
+
+fn store_of(log: u32) -> Access {
+    match log {
+        0 => m::STRB,
+        1 => m::STRH,
+        2 => m::STR_W,
+        _ => m::STR_X,
+    }
+}
+
+/// The register of an operand, or `VALUE` with what memory has, and zeros above.
+fn read<S: Sink>(out: &mut S, map: &Map, src: Rm, log: u32) -> Option<u32> {
+    match src {
+        Rm::Reg { reg } => general(map, reg),
+        Rm::Mem { mem } => {
+            access(out, load_of(log), VALUE, address(map, mem)?);
+            Some(VALUE)
+        }
+    }
+}
+
+/// The same for vectors. It reads `1 << log` bytes, and clears what is above them.
+fn read_vector<S: Sink>(out: &mut S, map: &Map, src: Xm, log: u32) -> Option<u32> {
+    match src {
+        Xm::Xmm { xmm } => vector(map, xmm),
+        Xm::Mem { mem } => {
+            let it = match log {
+                2 => m::LDR_S,
+                3 => m::LDR_D,
+                _ => m::LDR_Q,
+            };
+            access(out, it, VECTOR, address(map, mem)?);
+            Some(VECTOR)
+        }
+    }
+}
+
+/// An operand that is read and then written: its register, or `VALUE` with the value, and the place to store it to.
+#[derive(Clone, Copy)]
+struct Target {
+    reg: u32,
+    place: Option<Place>,
+    log: u32,
+}
+
+fn open<S: Sink>(out: &mut S, map: &Map, dst: Rm, log: u32) -> Option<Target> {
+    match dst {
+        Rm::Reg { reg } => Some(Target {
+            reg: general(map, reg)?,
+            place: None,
+            log,
+        }),
+        Rm::Mem { mem } => {
+            let at = place(out, address(map, mem)?, log);
+            out.word(access_at(load_of(log), VALUE, at));
+            Some(Target {
+                reg: VALUE,
+                place: Some(at),
+                log,
+            })
+        }
+    }
+}
+
+fn close<S: Sink>(out: &mut S, target: Target) {
+    if let Some(at) = target.place {
+        out.word(access_at(store_of(target.log), target.reg, at));
+    }
+}
+
+/// Whether the operand is a register, of which an operation of 8 or 16 bits would keep the rest.
+fn keeps_rest(dst: Rm, log: u32) -> bool {
+    match dst {
+        Rm::Reg { .. } => log < 2,
+        Rm::Mem { .. } => false,
+    }
+}
+
+fn number_of(imm: Imm) -> (Width, u64) {
+    match imm {
+        Imm::I8 { bits } => (Width::W8, bits as u64),
+        Imm::I16 { bits } => (Width::W16, bits as u64),
+        Imm::I32 { bits } => (Width::W32, bits as u64),
+        Imm::I64 { value } => (Width::W64, value as i64 as u64),
+    }
+}
+
+// ---- Operations.
+
+/// `lower` for the instructions that neither read nor write the instruction pointer.
+pub fn lower_op<S: Sink>(out: &mut S, op: &Op, map: &Map, before: Flags, reads: Reads) -> Option<Flags> {
+    match *op {
+        Op::Mov { s, dst, src } => {
+            let d = any(map, dst)?;
+            match src {
+                Rm::Reg { reg } => copy(out, is_wide(s), d, any(map, reg)?),
+                Rm::Mem { mem } => {
+                    let d = general(map, dst)?;
+                    access(out, load_of(log_of(width_of(s))), d, address(map, mem)?);
+                }
+            }
+        }
+        Op::Const { dst, value } => constant(out, true, general(map, dst)?, value),
+        Op::Store { w, dst, src } => {
+            access(out, store_of(log_of(w)), general(map, src)?, address(map, dst)?);
+        }
+        Op::StoreImm { dst, imm } => {
+            let (w, value) = number_of(imm);
+            let place = place(out, address(map, dst)?, log_of(w));
+            let mut t = ZR;
+            if value != 0 {
+                constant(out, w == Width::W64, VALUE, value);
+                t = VALUE;
+            }
+            out.word(access_at(store_of(log_of(w)), t, place));
+        }
+        Op::Movzx { from, dst, src } => {
+            let d = general(map, dst)?;
+            let log = narrow_log(from);
+            match src {
+                Rm::Reg { reg } => integers::extend(out, false, false, log, d, general(map, reg)?),
+                Rm::Mem { mem } => access(out, load_of(log), d, address(map, mem)?),
+            }
+        }
+        Op::Movsx { from, to, dst, src } => {
+            let d = general(map, dst)?;
+            let log = narrow_log(from);
+            match src {
+                Rm::Reg { reg } => integers::extend(out, is_wide(to), true, log, d, general(map, reg)?),
+                Rm::Mem { mem } => {
+                    let it = match (log, is_wide(to)) {
+                        (0, false) => m::LDRSB_W,
+                        (0, true) => m::LDRSB_X,
+                        (_, false) => m::LDRSH_W,
+                        (_, true) => m::LDRSH_X,
+                    };
+                    access(out, it, d, address(map, mem)?);
+                }
+            }
+        }
+        Op::Movsxd { dst, src } => {
+            let d = general(map, dst)?;
+            match src {
+                Rm::Reg { reg } => integers::extend(out, true, true, 2, d, general(map, reg)?),
+                Rm::Mem { mem } => access(out, m::LDRSW, d, address(map, mem)?),
+            }
+        }
+        Op::Lea { s, dst, src } => {
+            let d = any(map, dst)?;
+            let it = address(map, src)?;
+            if d == SP && it.index != NO_REGISTER {
+                return None;
+            }
+            address_of(out, is_wide(s), d, it);
+        }
+
+        Op::Alu { op, w, dst, src } => return alu(out, map, before, reads, op, w, Rm::Reg { reg: dst }, src),
+        Op::AluTo { op, w, dst, src } => return alu(out, map, before, reads, op, w, dst, Rm::Reg { reg: src }),
+        Op::AluImm { op, dst, imm } => return alu_number(out, map, before, reads, op, dst, imm),
+        Op::Test { w, a, b } => return test(out, map, reads, w, a, b),
+        Op::TestImm { a, imm } => {
+            let (w, value) = number_of(imm);
+            let n = read(out, map, a, log_of(w))?;
+            return Some(match w {
+                Width::W8 => integers::test_narrow_mask(out, 8, n, value, reads),
+                Width::W16 => integers::test_narrow_mask(out, 16, n, value, reads),
+                _ => integers::test(out, w == Width::W64, n, Operand::Number { value }),
+            });
+        }
+        Op::Unary { op, w, dst } => return unary(out, map, before, reads, op, w, dst),
+        Op::Shift { op, s, dst, count } => {
+            let wide = is_wide(s);
+            let to = open(out, map, dst, log_of(width_of(s)))?;
+            let count = count as u32;
+            let kind = match op {
+                ShiftOp::Shl => Shift::Lsl,
+                ShiftOp::Shr => Shift::Lsr,
+                ShiftOp::Sar => Shift::Asr,
+                ShiftOp::Rol => {
+                    integers::turn(out, wide, to.reg, to.reg, 0u32.wrapping_sub(count));
+                    close(out, to);
+                    return Some(if count & 31 == 0 && !wide || count & 63 == 0 { before } else { Flags::NONE });
+                }
+            };
+            let after = integers::shift(out, kind, wide, to.reg, to.reg, count, before, reads);
+            close(out, to);
+            return Some(after);
+        }
+        Op::ShiftCl { op, s, dst } => {
+            let wide = is_wide(s);
+            let to = open(out, map, dst, log_of(width_of(s)))?;
+            let count = general(map, x64::RCX)?;
+            match op {
+                ShiftOp::Rol => integers::turn_left_by(out, wide, to.reg, to.reg, count),
+                ShiftOp::Shl => integers::shift_by(out, Shift::Lsl, wide, to.reg, to.reg, count),
+                ShiftOp::Shr => integers::shift_by(out, Shift::Lsr, wide, to.reg, to.reg, count),
+                ShiftOp::Sar => integers::shift_by(out, Shift::Asr, wide, to.reg, to.reg, count),
+            }
+            close(out, to);
+            return Some(Flags::NONE);
+        }
+        Op::Imul { s, dst, src } => {
+            let d = general(map, dst)?;
+            let m = read(out, map, src, log_of(width_of(s)))?;
+            if reads.is_none() {
+                integers::multiply(out, is_wide(s), d, d, m);
+                return Some(Flags::NONE);
+            }
+            return Some(integers::multiply_checked(out, is_wide(s), d, d, m));
+        }
+        Op::ImulImm { s, dst, src, imm } => {
+            let d = general(map, dst)?;
+            let n = read(out, map, src, log_of(width_of(s)))?;
+            let number = imm as i64 as u64;
+            if reads.is_none() {
+                integers::multiply_by(out, is_wide(s), d, n, number);
+                return Some(Flags::NONE);
+            }
+            return Some(integers::multiply_by_checked(out, is_wide(s), d, n, number));
+        }
+        Op::Wide { op, s, src } => {
+            wide_op(out, map, op, is_wide(s), src)?;
+            return Some(Flags::NONE);
+        }
+        Op::Cdq { s } => integers::sign(out, is_wide(s), general(map, x64::RDX)?, general(map, x64::RAX)?),
+        Op::Set { cond, dst } => match dst {
+            Rm::Reg { reg } => integers::set_low_byte(out, general(map, reg)?, cond as u32, before)?,
+            Rm::Mem { mem } => {
+                integers::set(out, VALUE, cond as u32, before)?;
+                access(out, m::STRB, VALUE, address(map, mem)?);
+            }
+        },
+        Op::Cmov { cond, s, dst, src } => {
+            let d = general(map, dst)?;
+            let n = read(out, map, src, log_of(width_of(s)))?;
+            integers::choose(out, is_wide(s), d, n, d, cond as u32, before)?;
+        }
+
+        Op::Bits { op, s, dst, src } => return bits(out, map, reads, op, is_wide(s), dst, src),
+        Op::Three { op, s, dst, src, by } => {
+            let wide = is_wide(s);
+            let d = general(map, dst)?;
+            let n = read(out, map, src, log_of(width_of(s)))?;
+            let by = general(map, by)?;
+            match op {
+                ThreeOp::Andn => {
+                    integers::and_not(out, wide, d, n, by);
+                    return Some(Flags::NONE);
+                }
+                ThreeOp::Shlx => integers::shift_by(out, Shift::Lsl, wide, d, n, by),
+                ThreeOp::Shrx => integers::shift_by(out, Shift::Lsr, wide, d, n, by),
+                ThreeOp::Sarx => integers::shift_by(out, Shift::Asr, wide, d, n, by),
+                // The mask is the operand that may be in memory.
+                ThreeOp::Pdep => integers::deposit(out, wide, d, by, n),
+                ThreeOp::Pext => integers::extract(out, wide, d, by, n),
+            }
+        }
+        Op::Rorx { s, dst, src, count } => {
+            let n = read(out, map, src, log_of(width_of(s)))?;
+            integers::turn(out, is_wide(s), general(map, dst)?, n, count as u32);
+        }
+        Op::Mulx { s, high, low, src } => {
+            let (high, low) = (general(map, high)?, general(map, low)?);
+            let m = read(out, map, src, log_of(width_of(s)))?;
+            integers::multiply_long(out, is_wide(s), false, low, high, general(map, x64::RDX)?, m);
+        }
+        Op::Bit { op, s, dst, at } => {
+            let (d, at) = (general(map, dst)?, general(map, at)?);
+            let wide = is_wide(s);
+            if op == BitOp::Test {
+                return Some(integers::test_bit(out, wide, d, at, reads));
+            }
+            integers::change_bit(out, wide, op == BitOp::Flip, d, d, at);
+            return Some(Flags::NONE);
+        }
+        Op::Prefetch { at } => access(out, m::PRFM, 0, address(map, at)?),
+
+        Op::Ucomis { f, a, b } => {
+            let m = read_vector(out, map, b, float_log(f))?;
+            return Some(floats::compare(out, is_double(f), vector(map, a)?, m, reads));
+        }
+        _ => vector_op(out, map, op)?,
+    }
+    Some(before)
+}
+
+fn narrow_log(from: Narrow) -> u32 {
+    if from == Narrow::N8 { 0 } else { 1 }
+}
+
+fn float_log(f: Float) -> u32 {
+    if is_double(f) { 3 } else { 2 }
+}
+
+fn alu<S: Sink>(
+    out: &mut S,
+    map: &Map,
+    before: Flags,
+    reads: Reads,
+    op: AluOp,
+    w: Width,
+    dst: Rm,
+    src: Rm,
+) -> Option<Flags> {
+    let log = log_of(w);
+    let wide = w == Width::W64;
+    if op == AluOp::Cmp {
+        return compare(out, map, reads, w, dst, src);
+    }
+    if keeps_rest(dst, log) {
+        return None;
+    }
+    // Only additions and subtractions take `rsp`, and only if nothing reads their flags.
+    if let Rm::Reg { reg } = dst {
+        if any(map, reg)? == SP {
+            let m = Operand::Reg {
+                reg: read(out, map, src, log)?,
+            };
+            return match op {
+                AluOp::Add if reads.is_none() => Some(integers::add(out, wide, SP, SP, m, reads)),
+                AluOp::Sub if reads.is_none() => Some(integers::sub(out, wide, SP, SP, m, reads)),
+                _ => None,
+            };
+        }
+    }
+    // At most one of the two is in memory.
+    let to = open(out, map, dst, log)?;
+    let m = Operand::Reg {
+        reg: read(out, map, src, log)?,
+    };
+    apply(out, before, reads, op, wide, to, m)
+}
+
+/// `to = to op m`.
+fn apply<S: Sink>(
+    out: &mut S,
+    before: Flags,
+    reads: Reads,
+    op: AluOp,
+    wide: bool,
+    to: Target,
+    m: Operand,
+) -> Option<Flags> {
+    let d = to.reg;
+    // Below 32 bits the sum's low part is right, but its flags aren't.
+    let reads = if to.log < 2 { Reads::NONE } else { reads };
+    let after = match op {
+        AluOp::Add => integers::add(out, wide, d, d, m, reads),
+        AluOp::Sub => integers::sub(out, wide, d, d, m, reads),
+        AluOp::And => integers::and(out, wide, d, d, m, reads),
+        AluOp::Or => integers::or(out, wide, d, d, m, reads),
+        AluOp::Xor => integers::xor(out, wide, d, d, m, reads),
+        AluOp::Adc => integers::add_with_carry(out, wide, d, d, m, before, reads)?,
+        AluOp::Sbb => integers::sub_with_borrow(out, wide, d, d, m, before, reads)?,
+        AluOp::Cmp => return None,
+    };
+    close(out, to);
+    Some(after)
+}
+
+fn alu_number<S: Sink>(
+    out: &mut S,
+    map: &Map,
+    before: Flags,
+    reads: Reads,
+    op: AluOp,
+    dst: Rm,
+    imm: Imm,
+) -> Option<Flags> {
+    let (w, value) = number_of(imm);
+    let log = log_of(w);
+    let wide = w == Width::W64;
+    let m = Operand::Number { value };
+    if op == AluOp::Cmp {
+        return compare_number(out, map, reads, w, dst, value);
+    }
+    if keeps_rest(dst, log) {
+        return None;
+    }
+    if let Rm::Reg { reg } = dst {
+        if any(map, reg)? == SP {
+            return match op {
+                AluOp::Add if reads.is_none() => Some(integers::add(out, wide, SP, SP, m, reads)),
+                AluOp::Sub if reads.is_none() => Some(integers::sub(out, wide, SP, SP, m, reads)),
+                _ => None,
+            };
+        }
+    }
+    let to = open(out, map, dst, log)?;
+    apply(out, before, reads, op, wide, to, m)
+}
+
+/// The flags of `a - b`. `a` may be `rsp`.
+fn compare<S: Sink>(out: &mut S, map: &Map, reads: Reads, w: Width, a: Rm, b: Rm) -> Option<Flags> {
+    let log = log_of(w);
+    if log < 2 {
+        let bits = 8 << log;
+        if let (Rm::Mem { mem }, Rm::Reg { reg }) = (a, b) {
+            access(out, if log == 0 { m::LDRSB_W } else { m::LDRSH_W }, VALUE, address(map, mem)?);
+            let m = Operand::Reg {
+                reg: general(map, reg)?,
+            };
+            return Some(integers::compare_extended(out, bits, VALUE, m, reads));
+        }
+        let n = read(out, map, a, log)?;
+        let m = read(out, map, b, log)?;
+        return Some(integers::compare_narrow(out, bits, n, m));
+    }
+    let n = match a {
+        Rm::Reg { reg } => any(map, reg)?,
+        _ => read(out, map, a, log)?,
+    };
+    let m = Operand::Reg {
+        reg: read(out, map, b, log)?,
+    };
+    Some(integers::compare(out, w == Width::W64, n, m, reads))
+}
+
+fn compare_number<S: Sink>(out: &mut S, map: &Map, reads: Reads, w: Width, a: Rm, value: u64) -> Option<Flags> {
+    let log = log_of(w);
+    let m = Operand::Number { value };
+    if log >= 2 {
+        let n = match a {
+            Rm::Reg { reg } => any(map, reg)?,
+            _ => read(out, map, a, log)?,
+        };
+        return Some(integers::compare(out, w == Width::W64, n, m, reads));
+    }
+    let bits = 8 << log;
+    match a {
+        Rm::Reg { reg } => Some(integers::compare_narrow_number(out, bits, general(map, reg)?, value, reads)),
+        Rm::Mem { mem } => {
+            access(out, if log == 0 { m::LDRSB_W } else { m::LDRSH_W }, VALUE, address(map, mem)?);
+            Some(integers::compare_extended(out, bits, VALUE, m, reads))
+        }
+    }
+}
+
+fn test<S: Sink>(out: &mut S, map: &Map, reads: Reads, w: Width, a: Rm, b: Reg) -> Option<Flags> {
+    let log = log_of(w);
+    let m = general(map, b)?;
+    if let Rm::Reg { reg } = a {
+        if general(map, reg)? == m {
+            return Some(if log < 2 {
+                integers::test_narrow(out, 8 << log, m, reads)
+            } else {
+                integers::test_self(out, w == Width::W64, m)
+            });
+        }
+    }
+    let n = read(out, map, a, log)?;
+    Some(if log < 2 {
+        integers::test_narrow_registers(out, 8 << log, n, m)
+    } else {
+        integers::test(out, w == Width::W64, n, Operand::Reg { reg: m })
+    })
+}
+
+fn unary<S: Sink>(
+    out: &mut S,
+    map: &Map,
+    before: Flags,
+    reads: Reads,
+    op: UnaryOp,
+    w: Width,
+    dst: Rm,
+) -> Option<Flags> {
+    let log = log_of(w);
+    let wide = w == Width::W64;
+    if keeps_rest(dst, log) {
+        return None;
+    }
+    if op == UnaryOp::Swap {
+        let Rm::Reg { reg } = dst else {
+            return None;
+        };
+        let d = general(map, reg)?;
+        integers::swap_bytes(out, wide, d, d);
+        return Some(before);
+    }
+    let to = open(out, map, dst, log)?;
+    let d = to.reg;
+    let reads = if log < 2 { Reads::NONE } else { reads };
+    let one = Operand::Number { value: 1 };
+    let after = match op {
+        UnaryOp::Not => {
+            integers::not(out, wide, d, d);
+            before
+        }
+        UnaryOp::Neg => integers::negate(out, wide, d, d, reads),
+        UnaryOp::Inc => integers::add(out, wide, d, d, one, reads).without_carry(),
+        _ => integers::sub(out, wide, d, d, one, reads).without_carry(),
+    };
+    close(out, to);
+    Some(after)
+}
+
+fn wide_op<S: Sink>(out: &mut S, map: &Map, op: WideOp, wide: bool, src: Rm) -> Option<()> {
+    let (low, high) = (general(map, x64::RAX)?, general(map, x64::RDX)?);
+    let m = read(out, map, src, if wide { 3 } else { 2 })?;
+    match op {
+        WideOp::Mul => integers::multiply_long(out, wide, false, low, high, low, m),
+        WideOp::Imul => integers::multiply_long(out, wide, true, low, high, low, m),
+        WideOp::Div if !wide => integers::divide_pair(out, false, low, high, m),
+        WideOp::Idiv if !wide => integers::divide_pair(out, true, low, high, m),
+        WideOp::Idiv => integers::divide_long_signed(out, low, high, m),
+        // The quotient by `rdx` itself never fits.
+        WideOp::Div if m == high => return None,
+        WideOp::Div => integers::divide_long(out, low, high, m),
+    }
+    Some(())
+}
+
+fn bits<S: Sink>(
+    out: &mut S,
+    map: &Map,
+    reads: Reads,
+    op: BitsOp,
+    wide: bool,
+    dst: Reg,
+    src: Rm,
+) -> Option<Flags> {
+    let d = general(map, dst)?;
+    if op == BitsOp::Popcnt {
+        if let Rm::Mem { mem } = src {
+            access(out, if wide { m::LDR_D } else { m::LDR_S }, VECTOR, address(map, mem)?);
+            integers::count_ones_in_vector(out, d);
+            return Some(Flags::NONE);
+        }
+    }
+    let n = read(out, map, src, if wide { 3 } else { 2 })?;
+    match op {
+        BitsOp::Popcnt => integers::count_ones(out, wide, d, n),
+        BitsOp::Lzcnt => integers::leading_zeros(out, wide, d, n),
+        BitsOp::Tzcnt => integers::trailing_zeros(out, wide, d, n),
+        BitsOp::Blsi => integers::lowest_one(out, wide, d, n),
+        BitsOp::Blsr => return Some(integers::without_lowest_one(out, wide, d, n, reads)),
+    }
+    Some(Flags::NONE)
+}
+
+// ---- Floats and vectors. None of these touches the flags.
+
+fn vector_op<S: Sink>(out: &mut S, map: &Map, op: &Op) -> Option<()> {
+    match *op {
+        Op::FloatLoad { f, dst, src } => {
+            access(out, if is_double(f) { m::LDR_D } else { m::LDR_S }, vector(map, dst)?, address(map, src)?);
+        }
+        Op::FloatStore { f, dst, src } => {
+            access(out, if is_double(f) { m::STR_D } else { m::STR_S }, vector(map, src)?, address(map, dst)?);
+        }
+        Op::Movaps { dst, src } => out.word(ve::mov(vector(map, dst)?, vector(map, src)?)),
+        Op::VecLoad { dst, src } => access(out, m::LDR_Q, vector(map, dst)?, address(map, src)?),
+        Op::VecStore { dst, src } => access(out, m::STR_Q, vector(map, src)?, address(map, dst)?),
+        Op::ToXmm { s, dst, src } => out.word(fe::fmov_from_word(is_wide(s), vector(map, dst)?, general(map, src)?)),
+        Op::FromXmm { s, dst, src } => out.word(fe::fmov_to_word(is_wide(s), general(map, dst)?, vector(map, src)?)),
+        Op::FloatArith { op, f, dst, first, src } => {
+            let (d, n) = (vector(map, dst)?, vector(map, first)?);
+            let m = read_vector(out, map, src, float_log(f))?;
+            let double = is_double(f);
+            out.word(match op {
+                FloatOp::Add => fe::fadd(double, d, n, m),
+                FloatOp::Sub => fe::fsub(double, d, n, m),
+                FloatOp::Mul => fe::fmul(double, d, n, m),
+                FloatOp::Div => fe::fdiv(double, d, n, m),
+                FloatOp::Of { op } => match op {
+                    FloatUn::Sqrt => fe::fsqrt(double, d, m),
+                    FloatUn::Trunc => fe::frintz(double, d, m),
+                    FloatUn::Floor => fe::frintm(double, d, m),
+                    FloatUn::Ceil => fe::frintp(double, d, m),
+                    FloatUn::Round => fe::frinta(double, d, m),
+                    FloatUn::RoundEven => fe::frintn(double, d, m),
+                },
+            });
+        }
+        Op::Fma { f, dst, first, src } => {
+            let (d, n) = (vector(map, dst)?, vector(map, first)?);
+            let m = read_vector(out, map, src, float_log(f))?;
+            out.word(fe::fmadd(is_double(f), d, n, m, d));
+        }
+        Op::IntToFloat { f, s, dst, src, .. } => {
+            let d = vector(map, dst)?;
+            if let Rm::Mem { mem } = src {
+                // An integer of the float's size needn't pass through a general register.
+                if is_double(f) == is_wide(s) {
+                    let it = if is_wide(s) { m::LDR_D } else { m::LDR_S };
+                    access(out, it, VECTOR, address(map, mem)?);
+                    out.word(fe::scvtf_in_place(is_double(f), d, VECTOR));
+                    return Some(());
+                }
+            }
+            let n = read(out, map, src, log_of(width_of(s)))?;
+            out.word(fe::scvtf(is_double(f), is_wide(s), d, n));
+        }
+        Op::FloatToInt { f, s, dst, src } => {
+            let d = general(map, dst)?;
+            let n = read_vector(out, map, src, float_log(f))?;
+            floats::to_int(out, is_double(f), is_wide(s), d, n);
+        }
+        Op::FloatToFloat { to, dst, src, .. } => {
+            let d = vector(map, dst)?;
+            let n = read_vector(out, map, src, if is_double(to) { 2 } else { 3 })?;
+            out.word(fe::fcvt(is_double(to), d, n));
+        }
+        Op::Vector { by, dst, first, src } => {
+            return whole(out, map, by, vector(map, dst)?, vector(map, first)?, src);
+        }
+        Op::ShiftLanes { op, w, dst, src, count } => {
+            let (way, size) = (way_of(op)?, log_of(w));
+            if size == 0 || (size == 3 && way == Way::RightSigned) {
+                return None;
+            }
+            vectors::shift(out, way, size, vector(map, dst)?, vector(map, src)?, count as u32);
+        }
+        Op::Pshufd { dst, src, order } => vectors::shuffle(out, vector(map, dst)?, vector(map, src)?, order as u32),
+        Op::Signs { w, dst, src } => {
+            if w == Width::W16 {
+                return None;
+            }
+            vectors::signs(out, log_of(w), general(map, dst)?, vector(map, src)?);
+        }
+        Op::MixLanes { f, dst, first, src } => {
+            let (d, n) = (vector(map, dst)?, vector(map, first)?);
+            let m = read_vector(out, map, src, 4)?;
+            match f {
+                Mix::Singles => out.word(ve::fmla(false, d, n, m)),
+                Mix::Doubles => out.word(ve::fmla(true, d, n, m)),
+                Mix::Tops => vectors::choose_by_top_bits(out, d, d, m, n),
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn way_of(op: ShiftOp) -> Option<Way> {
+    match op {
+        ShiftOp::Shl => Some(Way::Left),
+        ShiftOp::Shr => Some(Way::Right),
+        ShiftOp::Sar => Some(Way::RightSigned),
+        ShiftOp::Rol => None,
+    }
+}
+
+fn whole<S: Sink>(out: &mut S, map: &Map, by: Whole, d: u32, n: u32, src: Xm) -> Option<()> {
+    match by {
+        Whole::Lanes { op, w } => {
+            let m = read_vector(out, map, src, if op == LaneOp::Extend { 3 } else { 4 })?;
+            out.word(lanes(op, log_of(w), d, n, m)?);
+        }
+        Whole::Floats { op, f } => {
+            let m = read_vector(out, map, src, 4)?;
+            float_lanes(out, op, is_double(f), d, n, m);
+        }
+        Whole::Packed { op } => {
+            let half = op == PackedOp::Cvtps2pd || op == PackedOp::Cvtdq2pd;
+            let m = read_vector(out, map, src, if half { 3 } else { 4 })?;
+            packed(out, op, d, n, m);
+        }
+        Whole::Align { skip } => {
+            let m = read_vector(out, map, src, 4)?;
+            let skip = skip as u32;
+            if skip == 0 {
+                out.word(ve::mov(d, m));
+            } else if skip < 16 {
+                out.word(ve::ext(d, m, n, skip));
+            } else if skip == 16 {
+                out.word(ve::mov(d, n));
+            } else if skip < 32 {
+                out.word(ve::movi_mask(VECTOR_2, 0));
+                out.word(ve::ext(d, n, VECTOR_2, skip - 16));
+            } else {
+                out.word(ve::movi_mask(d, 0));
+            }
+        }
+        Whole::ShiftBy { op, w } => {
+            let (way, size) = (way_of(op)?, log_of(w));
+            if size < 2 || (size == 3 && way == Way::RightSigned) {
+                return None;
+            }
+            let m = read_vector(out, map, src, 4)?;
+            vectors::shift_each(out, way, size, d, n, m, false);
+        }
+        Whole::ShiftAll { op, w } => {
+            let (way, size) = (way_of(op)?, log_of(w));
+            if size == 0 || (size == 3 && way == Way::RightSigned) {
+                return None;
+            }
+            let m = read_vector(out, map, src, 4)?;
+            vectors::shift_all(out, way, size, d, n, m);
+        }
+        Whole::Spread { w } => match src {
+            Xm::Xmm { xmm } => out.word(ve::dup(log_of(w), d, vector(map, xmm)?, 0)),
+            Xm::Mem { mem } => {
+                let n = in_register(out, address(map, mem)?);
+                out.word(m::ld1r(log_of(w), d, n));
+            }
+        },
+    }
+    Some(())
+}
+
+fn lanes(op: LaneOp, size: u32, d: u32, n: u32, m: u32) -> Option<u32> {
+    match op {
+        LaneOp::Mul if size == 0 || size == 3 => return None,
+        LaneOp::MinSigned | LaneOp::MaxSigned | LaneOp::MinUnsigned | LaneOp::MaxUnsigned if size == 3 => return None,
+        LaneOp::Magnitude | LaneOp::Extend if size == 3 => return None,
+        LaneOp::AddClamped | LaneOp::SubClamped | LaneOp::AddClampedSigned | LaneOp::SubClampedSigned if size > 1 => {
+            return None;
+        }
+        _ => {}
+    }
+    Some(match op {
+        LaneOp::Add => ve::add(size, d, n, m),
+        LaneOp::Sub => ve::sub(size, d, n, m),
+        LaneOp::Mul => ve::mul(size, d, n, m),
+        LaneOp::Eq => ve::cmeq(size, d, n, m),
+        LaneOp::Gt => ve::cmgt(size, d, n, m),
+        LaneOp::MinSigned => ve::smin(size, d, n, m),
+        LaneOp::MaxSigned => ve::smax(size, d, n, m),
+        LaneOp::MinUnsigned => ve::umin(size, d, n, m),
+        LaneOp::MaxUnsigned => ve::umax(size, d, n, m),
+        LaneOp::UnpackLow => ve::zip1(size, d, n, m),
+        LaneOp::UnpackHigh => ve::zip2(size, d, n, m),
+        LaneOp::AddClamped => ve::uqadd(size, d, n, m),
+        LaneOp::SubClamped => ve::uqsub(size, d, n, m),
+        LaneOp::AddClampedSigned => ve::sqadd(size, d, n, m),
+        LaneOp::SubClampedSigned => ve::sqsub(size, d, n, m),
+        LaneOp::Magnitude => ve::abs(size, d, m),
+        LaneOp::Extend => ve::sxtl(false, size, d, m),
+    })
+}
+
+fn float_lanes<S: Sink>(out: &mut S, op: FloatLaneOp, double: bool, d: u32, n: u32, m: u32) {
+    out.word(match op {
+        FloatLaneOp::Add => ve::fadd(double, d, n, m),
+        FloatLaneOp::Mul => ve::fmul(double, d, n, m),
+        FloatLaneOp::Sub => ve::fsub(double, d, n, m),
+        FloatLaneOp::Div => ve::fdiv(double, d, n, m),
+        FloatLaneOp::Eq => ve::fcmeq(double, d, n, m),
+        FloatLaneOp::Lt => ve::fcmgt(double, d, m, n),
+        FloatLaneOp::Le => ve::fcmge(double, d, m, n),
+        FloatLaneOp::Ne => return vectors::differ(out, double, d, n, m),
+        FloatLaneOp::Min => return vectors::least(out, double, d, n, m),
+        FloatLaneOp::Max => return vectors::greatest(out, double, d, n, m),
+        FloatLaneOp::Of { op } => match op {
+            FloatUn::Sqrt => ve::fsqrt(double, d, m),
+            FloatUn::Trunc => ve::frintz(double, d, m),
+            FloatUn::Floor => ve::frintm(double, d, m),
+            FloatUn::Ceil => ve::frintp(double, d, m),
+            FloatUn::Round => ve::frinta(double, d, m),
+            FloatUn::RoundEven => ve::frintn(double, d, m),
+        },
+    });
+}
+
+fn packed<S: Sink>(out: &mut S, op: PackedOp, d: u32, n: u32, m: u32) {
+    match op {
+        PackedOp::Andps => out.word(ve::and(d, n, m)),
+        PackedOp::Andnps => out.word(ve::bic(d, m, n)),
+        PackedOp::Orps => out.word(ve::orr(d, n, m)),
+        PackedOp::Xorps => out.word(ve::eor(d, n, m)),
+        PackedOp::Packsswb => vectors::pack(out, Packing::Signed, 0, d, n, m),
+        PackedOp::Packssdw => vectors::pack(out, Packing::Signed, 1, d, n, m),
+        PackedOp::Packuswb => vectors::pack(out, Packing::Unsigned, 0, d, n, m),
+        PackedOp::Packusdw => vectors::pack(out, Packing::Unsigned, 1, d, n, m),
+        PackedOp::Pshufb => vectors::pick_bytes(out, d, n, m, false),
+        PackedOp::Pmulhuw => vectors::high_products(out, false, d, n, m),
+        PackedOp::Pmulhw => vectors::high_products(out, true, d, n, m),
+        PackedOp::Pmuludq => vectors::even_products(out, false, d, n, m),
+        PackedOp::Pmuldq => vectors::even_products(out, true, d, n, m),
+        PackedOp::Pmaddwd => vectors::sums_of_products(out, d, n, m),
+        PackedOp::Pmaddubsw => vectors::sums_of_byte_products(out, d, n, m),
+        PackedOp::Psadbw => vectors::sums_of_distances(out, d, n, m),
+        PackedOp::Cvtdq2ps => out.word(ve::scvtf(false, d, m)),
+        PackedOp::Cvttps2dq => vectors::singles_to_ints(out, d, m),
+        PackedOp::Cvtps2pd => out.word(ve::fcvtl(false, d, m)),
+        PackedOp::Cvtpd2ps => out.word(ve::fcvtn(false, d, m)),
+        PackedOp::Cvtdq2pd => vectors::ints_to_doubles(out, d, m),
+        PackedOp::Cvttpd2dq => vectors::doubles_to_ints(out, d, m),
+    }
+}
+
+// ---- Shared memory.
+
+fn synchronize<S: Sink>(
+    out: &mut S,
+    map: &Map,
+    before: Flags,
+    op: SyncOp,
+    w: Width,
+    mem: Mem,
+    reg: Reg,
+) -> Option<Flags> {
+    let log = log_of(w);
+    let it = address(map, mem)?;
+    let t = general(map, reg)?;
+    match op {
+        SyncOp::Load => atomics::load(out, log, t, it),
+        SyncOp::Swap => atomics::swap(out, log, t, t, it),
+        SyncOp::Add => {
+            atomics::fetch(out, Fetch::Add, log, t, t, it);
+            return Some(Flags::NONE);
+        }
+        SyncOp::CompareSwap => {
+            atomics::compare_swap(out, log, general(map, x64::RAX)?, t, it);
+            return Some(Flags::NONE);
+        }
+    }
+    Some(before)
+}
