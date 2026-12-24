@@ -47,14 +47,17 @@ default = [
     'tests/library/time:clocks', 'tests/library/time:seconds',
 ]
 
-# Reads a BUILD.bazel as Python, keeping the arguments of each program_test and rattle_library. `c_files`
-# becomes the C files that one links with.
+# Reads a BUILD.bazel as Python, keeping the arguments of each program_test, rattle_library and rattle_binary.
+# `c_files` becomes the C files that one links with. compiler/typeck/tests/defs.bzl has another program_test, which runs
+# the `program` that a rattle_binary makes: `package` is where that is.
 def rules_of(package):
-    found, crates, libraries = {}, {}, {}
+    found, crates, libraries, binaries = {}, {}, {}, {}
     def program_test(**arguments):
         found[arguments['name']] = arguments
     def rattle_library(**arguments):
         crates[arguments['name']] = arguments
+    def rattle_binary(**arguments):
+        binaries[arguments['name']] = arguments
     def files_like(patterns, **_):
         top = pathlib.Path(rattle, package)
         return sorted({str(it.relative_to(top)) for pattern in patterns for it in top.glob(pattern) if it.is_file()})
@@ -67,14 +70,20 @@ def rules_of(package):
     # Every other rule that the file calls does nothing.
     names = {name: ignored for name in re.findall(r'\b([A-Za-z_]\w*)\(', code) if not hasattr(builtins, name)}
     names.update({'__builtins__': builtins, 'program_test': program_test, 'rattle_library': rattle_library,
+                  'rattle_binary': rattle_binary, 'runfile': lambda path: os.path.join(rattle, path),
                   'cc_library': cc_library, 'glob': files_like,
                   'PANICKED': 132, 'OVERFLOWED': 133})
     exec(compile(code, package, 'exec'), names)
+    for name, test in found.items():
+        if 'program' in test:
+            at, _, binary = test['program'].removeprefix('//').partition(':')
+            made = rules_of(at)[2][binary] if test['program'].startswith('//') else binaries[binary]
+            found[name] = dict(made, name=name, arguments=test['args'], package=at or package)
     for test in [*found.values(), *crates.values()]:
         if all(library in libraries for library in test.get('cc_deps') or []):
             test['c_files'] = [os.path.join(package, file) for library in test.get('cc_deps') or []
                                for file in libraries[library] if file.endswith('.c')]
-    return found, crates
+    return found, crates, binaries
 
 def tests_of(package):
     return rules_of(package)[0]
@@ -84,6 +93,10 @@ library = ['core', 'os', 'access', 'heap', 'global', 'alloc', 'std']
 # Has a crate that this script can't build.
 class Unbuilt(Exception):
     pass
+
+# Whether code has x86-64 assembly. The compiler's own crates name it in comments and messages.
+def has_assembly(text):
+    return re.search(r'^[^"/]*\basm( fn\b|!)', text, flags=re.M)
 
 # The crates beside the library's seven that a test or crate in PACKAGE uses, each after those it uses.
 def crates_below(package, deps, found=None):
@@ -104,7 +117,7 @@ def crates_below(package, deps, found=None):
         folder = os.path.dirname(os.path.join(rattle, at, roots[0]))
         for where, _, files in os.walk(folder):
             for file in files:
-                if re.search(r'\.r[st]$', file) and re.search(r'\basm fn\b|\basm!', open(os.path.join(where, file)).read()):
+                if re.search(r'\.r[st]$', file) and has_assembly(open(os.path.join(where, file)).read()):
                     raise Unbuilt(dep + ', which has x86-64 assembly')
         crates_below(at, crate.get('deps', []), found)
         found[name] = dict(crate, root=os.path.join(rattle, at, roots[0]))
@@ -166,7 +179,7 @@ def passed_over(test, package, named):
             text = f.read()
     except OSError:
         return 'has no root file'
-    if re.search(r'\basm fn\b|\basm!', text):
+    if has_assembly(text):
         return 'has x86-64 assembly'
     if re.search(r'extern\s+"C"', text) and not os.environ.get('RATTLE'):
         return 'calls foreign code, which stage 0 leaves out'
@@ -196,13 +209,14 @@ for label in given:
             continue
         labels.append(whole)
         test = found.get(name)
-        reason = 'no program_test of that name' if test is None else passed_over(test, package, bool(only))
+        own = (test or {}).get('package', package)
+        reason = 'no program_test of that name' if test is None else passed_over(test, own, bool(only))
         if test and reason:
             outcomes[whole] = 'passed over: ' + reason
         elif reason:
             outcomes[whole] = reason
         else:
-            cases.append((whole, package, test))
+            cases.append((whole, own, test))
 
 # The crate: a module for each program, and a main that picks one.
 app = os.path.join(scratch, 'app')
