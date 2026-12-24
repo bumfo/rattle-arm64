@@ -18,15 +18,19 @@ available_kib() {
     END { print int(pages * page / 1024) }'
 }
 
-# std for macOS, and the compiler's crate `aarch64` with the version of its choice that can say yes. The one
-# in compiler/ always says no, which the proofs of x86-64's code need.
+# std for macOS, and a copy of each crate that has files in overlay/, with those put over its own. The files in compiler/
+# that they replace are for the proofs of x86-64's code, and refuse to write AArch64 code or have none.
 generate_sources_for_mac() {
-  local folder=build/compiler/backend/aarch64
+  local crate
   library/darwin/make-std.sh
-  rm -rf $folder
-  mkdir -p $folder
-  cp -R compiler/backend/aarch64/src $folder/src
-  cp bootstrap/darwin/choice.rt $folder/src/choice.rt
+  # No copy may stay of a crate whose overlay is gone. generate_sources writes the rest of the folder again.
+  rm -rf build/compiler
+  for crate in $(cd bootstrap/darwin/overlay && find * -type d -name src -prune -printf '%h\n'); do
+    mkdir -p "build/$crate"
+    # Some files are links into third_party.
+    cp -RL "$crate/src" "build/$crate"
+    cp -R "bootstrap/darwin/overlay/$crate/src" "build/$crate"
+  done
 }
 
 # enter_linux_sources FOLDER: makes a folder with links to all the sources, where the generated crates are those of the
@@ -55,6 +59,22 @@ build_antt() {
 compile_with_prover() {
   compile "$@" compiler/cli/rattle
   source_step "$@" compiler/antt shims
+}
+
+# write_library COMPILER FOLDER: what programs at dev and O3 read of the library, beside the files that `compile` wrote
+# there: each crate's bodies, those that it exports, and its O3 object, which upstream ships for dev builds too.
+write_library() {
+  local crate own below=()
+  mkdir "$2/o3"
+  for crate in $(crates library/std); do
+    own=$2/$(name "$crate")
+    source_step "$1" "$2" "$crate" bodies --export-output "$own.rtg"
+    mv --no-target-directory "$own.rtg" "$own.export"
+    step "$1" "$2/o3" "$crate" object -O3 --target "$TARGET" "$own.bodies" "${below[@]}"
+    mv --no-target-directory "$2/o3/$(name "$crate").object" "$own.specialized"
+    below+=("$own.bodies")
+  done
+  rmdir "$2/o3"
 }
 
 lay_out_image() {

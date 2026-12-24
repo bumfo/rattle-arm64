@@ -28,13 +28,13 @@ name() {
 }
 
 # The file of a crate's root module. A generated one is under build/. For macOS, std is one of those, and on a
-# Mac so is the crate that chooses the target.
+# Mac so is each crate that has files in darwin/overlay.
 root() {
   if [ "$1" = library/std ] && [ "${TARGET:-}" = aarch64-darwin ]; then
     echo build/library/darwin/std/src/lib.rt
     return
-  elif [ "$1" = compiler/backend/aarch64 ] && [ "$(uname -s)" = Darwin ]; then
-    echo build/compiler/backend/aarch64/src/lib.rt
+  elif [ -d "bootstrap/darwin/overlay/${1%:*}/src" ] && [ "$(uname -s)" = Darwin ]; then
+    echo "build/${1%:*}/src/lib.rt"
     return
   fi
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
@@ -224,6 +224,7 @@ optimize_crate() {
   for below in $(crates "$3" | sed '$d'); do
     inputs+=("$2/$(name "$below").bodies")
   done
+  [ -z "${TARGET:-}" ] || inputs+=(--target "$TARGET")
   step "$1" "$2" "$3" object "${@:4}" "$own.bodies" "${inputs[@]}" 2>&1 | sed '/no theorem covers it/d' >&2
 }
 
