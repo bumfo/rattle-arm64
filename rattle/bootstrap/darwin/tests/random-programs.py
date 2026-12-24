@@ -4,7 +4,7 @@
 
 # random-programs.py [OPTION..] KIND FROM TO: makes a random program for each seed from FROM to TO, builds it at the baseline and
 # at another level, runs both, and compares what they print, with the panics, and how they end. KIND is one that random/values.py
-# lists, or one of the other scripts in random/: pointers, loops, generic, tails, structs.
+# lists, or one of the other scripts in random/: pointers, loops, generic, tails, structs, choices.
 #
 #   --level LEVEL   o3 (the default) or dev
 #   --library DIR   the library's files, by default build/stage2
@@ -32,7 +32,7 @@ kind, first, last = words[0], int(words[1]), int(words[2])
 library, keep = os.path.realpath(options['library']), os.path.realpath(options['keep'] or tempfile.mkdtemp())
 os.makedirs(keep, exist_ok=True)
 
-SCRIPTS = ('pointers', 'loops', 'generic', 'tails', 'structs')
+SCRIPTS = ('pointers', 'loops', 'generic', 'tails', 'structs', 'choices')
 CRATES = {
     'core': '', 'os': 'core', 'access': 'core', 'heap': 'core,os,access', 'global': 'core,os,access,heap',
     'alloc': 'core,access,heap,global', 'std': 'core,os,access,heap,global,alloc',
