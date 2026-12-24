@@ -14,7 +14,7 @@ On x86-64 Linux, `rattle build` proves that a program meets the contract of its 
 
 **Not part of it:**
 
-- **O3 and dev.** A proved program for the Mac will be built by the baseline, the simplest of the three code generators. Such programs are slow, many times slower than LLVM's ([ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md)). Programs built at O3 stay tested only. The theorem is worded so that O3 can be added later without a change to it.
+- **O3 and dev.** A proved program for the Mac will be built by the baseline, the simplest of the three code generators. Such programs are slow: on the show cases, the baseline's take 23 to 206 times as long as LLVM's ([ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md)). Programs built at O3 stay tested only. The theorem is worded so that O3 can be added later without a change to it.
 - **The compiler itself.** Upstream's own compiler for x86-64 Linux has such a theorem. The Mac's won't have one yet.
 - **Foreign code,** `asm fn`, signals as events, and the report that a crashing program prints.
 
