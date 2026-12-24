@@ -5,6 +5,9 @@
 # run.py [OPTION..]: builds the benchmarks with Rattle and with rustc (LLVM -O3) from one source, checks that both give
 # the same output, runs them in turns, and prints Rattle's time over LLVM's. 1.0 or less meets the goal.
 #
+# LLVM doesn't test integers for overflow, as rustc -O3 doesn't. Rattle does in crates of the Rust dialect. A program
+# that has such crates is measured a second time with rustc's tests in the same crates (LLVM with checks).
+#
 #   --level LEVEL     baseline (the default), dev or o3, for build-target.py
 #   --rattle PATH     the compiler: by default RATTLE from the environment, or the tree's build/rattle
 #   --library DIR     the library's files, by default the tree's build/stage2
@@ -270,6 +273,8 @@ def file_digest(path):
                 return total.hexdigest()[:20]
             total.update(part)
 
+CHECKED = 'LLVM with checks'
+
 class Side:
     def __init__(self, name, level, rattle, library):
         self.name, self.level, self.rattle, self.library = name, level, os.path.realpath(rattle), os.path.realpath(library)
@@ -322,24 +327,31 @@ class Builder:
                 print('  ' + line, file=sys.stderr, flush=True)
         return True
 
-    # Both return the program's path, or None if it can't be built.
+    # The paths of the program and of the one that tests for overflow, where that is another. None if one can't be built.
     def with_rustc(self, benchmark):
         folder = self.folder(benchmark)
-        stamp, program = os.path.join(folder, 'stamp'), os.path.join(folder, 'program')
-        if os.path.exists(stamp) and os.path.exists(program):
+        stamp, program, script = (os.path.join(folder, it) for it in ('stamp', 'program', 'build.sh'))
+        def found():
+            with open(script) as file:
+                return {'LLVM': program} | ({CHECKED: program + '-checked'} if 'OVERFLOW_CHECKS:-' in file.read() else {})
+        if os.path.exists(stamp) and all(map(os.path.exists, found().values())):
             with open(stamp) as file:
                 if file.read() == digest(self.rust_digest, self.sources_digest(benchmark)):
-                    return program
+                    return found()
         words = [sys.executable, os.path.join(here, 'to-rust.py'), '--tree', self.tree, '--checks', self.checks,
                  '--heap', self.heap]
         words += [word for it in benchmark.defines for word in ('--define', it)] + [benchmark.label, folder]
-        if not self.finish(words, None, benchmark.name + ' as Rust') or not self.finish(
-                [os.path.join(folder, 'build.sh'), program], dict(os.environ, RUSTC=self.rustc), benchmark.name + ' with rustc'):
+        if not self.finish(words, None, benchmark.name + ' as Rust'):
             return None
+        for name, path in found().items():
+            environment = dict(os.environ, RUSTC=self.rustc, OVERFLOW_CHECKS='on' if name == CHECKED else 'off')
+            if not self.finish([script, path], environment, '%s with rustc%s' % (benchmark.name, ', checked' if name == CHECKED else '')):
+                return None
         with open(stamp, 'w') as file:
             file.write(digest(self.rust_digest, self.sources_digest(benchmark)))
-        return program
+        return found()
 
+    # The program's path, or None if it can't be built
     def with_rattle(self, benchmark, side):
         # Benchmarks with the same program share its build.
         key = digest(side.digest, self.link_digest, benchmark.label, *benchmark.defines, self.sources_digest(benchmark))
@@ -514,12 +526,12 @@ def main():
         name, _, rest = text.partition('=')
         words = rest.split(',')
         sides.append(Side(name, words[0], words[1] if len(words) > 1 else rattle, words[2] if len(words) > 2 else library))
-    if len({side.name for side in sides} | {'LLVM'}) != len(sides) + 1:
+    if len({side.name for side in sides} | {'LLVM', CHECKED}) != len(sides) + 2:
         sys.exit('error: each side needs a name of its own, other than LLVM')
 
     builder, programs, failures = Builder(options), {}, []
     for benchmark in chosen:
-        found = {'LLVM': builder.with_rustc(benchmark)}
+        found = builder.with_rustc(benchmark) or {'LLVM': None}
         for side in sides if found['LLVM'] else []:
             found[side.name] = builder.with_rattle(benchmark, side)
         failures += ['%s: no build with %s' % (benchmark.name, name) for name, path in found.items() if not path]
@@ -534,8 +546,8 @@ def main():
         builder.rustc_version, {'rattle': 'Rattle', 'rust': 'Rust'}[options.checks],
         {'rattle': "Rattle's heap", 'system': "macOS's malloc"}[options.heap], os.getloadavg()[0]))
     print('Milliseconds of processor time: medians, and in brackets the spread, (most - least) / median, and the runs.')
-    print('Then Rattle / LLVM, in time, cycles and instructions.\n')
-    print('%-32s%21s' % ('', 'LLVM') + ''.join('%22s%7s%7s%7s' % (side.name, 'time', 'cycles', 'instr.') for side in sides))
+    print('Then LLVM with checks / LLVM in cycles, and Rattle / LLVM in time, cycles and instructions.\n')
+    print('%-32s%21s%12s' % ('', 'LLVM', 'with checks') + ''.join('%22s%7s%7s%7s' % (side.name, 'time', 'cycles', 'instr.') for side in sides))
     rows, ratios, marks = [], {}, set()
     try:
         for benchmark in chosen:
@@ -546,7 +558,8 @@ def main():
                     continue
                 title = benchmark.name + (' ' + row.name if row.name else '')
                 try:
-                    results, different = runner.measure(benchmark, row, ['LLVM'] + compared)
+                    results, different = runner.measure(
+                        benchmark, row, [it for it in ('LLVM', CHECKED) if it in runner.programs] + compared)
                 except RuntimeError as error:
                     failures.append('%s: %s' % (title, error))
                     print('%-32s failed' % title, flush=True)
@@ -554,7 +567,8 @@ def main():
                 if different:
                     failures.append('%s: other output than LLVM: %s' % (title, ', '.join(different)))
                 base = results['LLVM']
-                line = '%-32s' % title + '%9.1f (%3.0f%%, %2d)' % (base.median, base.spread(), len(base.times))
+                line = '%-32s' % title + '%9.1f (%3.0f%%, %2d)' % (base.median, base.spread(), len(base.times)) + (
+                    '%12.2f' % (results[CHECKED].cycles / base.cycles) if CHECKED in results else '%12s' % '-')
                 for side in sides:
                     if side.name not in results:
                         line += '%22s%21s' % ('no build', '')
@@ -572,9 +586,9 @@ def main():
                 marks |= set(mark.split())
                 print(line + mark, flush=True)
                 for name, it in results.items():
-                    compiler = 'rustc ' + builder.rustc_version.split('(')[-1].split(' ')[0] if name == 'LLVM' else 'rattle ' + next(
+                    compiler = 'rustc ' + builder.rustc_version.split('(')[-1].split(' ')[0] if name in ('LLVM', CHECKED) else 'rattle ' + next(
                         side.digest for side in sides if side.name == name)[:9]
-                    version = name if name == 'LLVM' or len(sides) > 1 else options.version or name
+                    version = name if name in ('LLVM', CHECKED) or len(sides) > 1 else options.version or name
                     note = 'run.py%s%s; median cycles %d, instructions %d%s; %d%% on the fast cores, others took %d%% of those%s' % (
                         ' --quick' if options.quick else '', '' if options.heap == 'rattle' else ' --heap system', it.cycles, it.instructions,
                         '; a start of %.2f ms is subtracted' % it.start if row.start else '', 100 * it.on_fast, 100 * it.others,
