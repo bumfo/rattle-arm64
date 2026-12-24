@@ -18,6 +18,8 @@ The integer, memory and atomic part agreed with two Apple processors, an M1 Max 
 
 Compiler, model and proofs are meant to share the one `Instruction`.
 
+`order/antt/A64Order` is a study of the order between threads, for a tiny language with one size of word: its model of Arm's order, and a theorem that a program without races shows nothing on it that a machine with store buffers, as in `x86-model`, doesn't show. [`Statement.antt`](order/antt/A64Order/Statement.antt) says it with its two premises. It isn't about real instructions yet. `order/tests/run.py` compares its model with Arm's axioms.
+
 ## What the model doesn't say
 
 An instruction can end in `stuck`, which means that the model makes no claim:
