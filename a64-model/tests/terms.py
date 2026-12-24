@@ -69,7 +69,8 @@ def parse(text):
                 continue
             if at < len(tokens) and tokens[at] == ",":
                 at += 1
-                head = (",", head, expression())
+                assert not items or head == []
+                return (",", items or head, expression())
             break
         if items:
             assert head == []
