@@ -118,19 +118,30 @@ def reduce(source, pool):
     lines = source.split('\n')
     if not differs(lines):
         sys.exit('seed %d gives the same at both levels' % first)
-    size = len(lines) // 2
+    # Whole functions first, each with what `main` does with it. One that another calls is refused.
+    for name in reversed(re.findall(r'^fn (f\d+)\(', source, flags=re.M)):
+        start = next(at for at, line in enumerate(lines) if line.startswith('fn %s(' % name))
+        end, main = lines.index('}', start), lines.index('fn main() -> u8 {')
+        shorter = lines[:start - lines[start - 1].startswith('#')] + lines[end + 1:main] + [line for line in lines[main:] if '= %s(' % name not in line and '(%s(' % name not in line]
+        if differs(shorter):
+            lines = shorter
+    print('%d lines after whole functions' % len(lines), file=sys.stderr, flush=True)
+    size = 32
     while size:
-        at, is_shorter = 0, False
+        at = 0
         while at < len(lines):
             starts = range(at, len(lines), size)[:int(options['jobs'])]
-            tries = [lines[:start] + lines[start + size:] for start in starts]
-            at = starts[-1] + size
-            for start, shorter, fits in zip(starts, tries, list(pool.map(differs, tries))):
-                if fits:
-                    lines, at, is_shorter = shorter, start, True
-                    break
-        if size > 1 or not is_shorter:
-            size //= 2
+            without = lambda gone: [line for index, line in enumerate(lines) if not any(start <= index < start + size for start in gone)]
+            fitting = [start for start, fits in zip(starts, list(pool.map(differs, [without([start]) for start in starts]))) if fits]
+            # Each can go alone, and most often all can.
+            if len(fitting) > 1 and not differs(without(fitting)):
+                fitting = fitting[:1]
+                at = fitting[0]
+            else:
+                at = starts[-1] + size - size * len(fitting)
+            lines = without(fitting)
+        print('%d lines after steps of %d' % (len(lines), size), file=sys.stderr, flush=True)
+        size //= 2
     print('\n'.join(lines))
 
 for level in levels:
