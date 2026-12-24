@@ -8,6 +8,7 @@
 #![dialect(Rust)]
 
 use super::{general, vector};
+use crate::cells::is_on_half;
 use crate::emit::places::{self, home, life};
 use crate::emit::{ALWAYS, Emitter, Place, frame, gives_vector, is_silent, moves, turns};
 use crate::encode::{a64 as code, control};
@@ -178,6 +179,8 @@ fn is_own(e: &Emitter<'_>, op: Op, position: u32) -> bool {
         | Kind::Lanes
         | Kind::ToFloat
         | Kind::FromFloat => true,
+        Kind::GetLane => op.width == 8 && op.x <= 1,
+        Kind::SetLane => begins_vector(op) || is_on_half(op, Kind::SetLane, 1) || joins_words(op),
         Kind::Set => e.b.op(op.a).class != FLOAT,
         Kind::Multiply => !follows_high_half(e, position),
         Kind::FloatMulAdd => op.x == 0,
@@ -259,12 +262,64 @@ fn before(e: &Emitter<'_>, position: u32) -> u32 {
 
 /// Whether the operation at `position` has no code of its own, as the next one does its work.
 fn is_put_off(e: &Emitter<'_>, position: u32) -> bool {
-    fits(e, position) && part(e, position).is_none()
+    fits(e, position) && (e.b.op(position).kind == Kind::SetLane || part(e, position).is_none())
+}
+
+/// Whether it makes a vector of its operands, two words.
+fn joins_words(op: Op) -> bool {
+    op.kind == Kind::SetLane && op.width == WOVEN && op.x == WEAVE_LOW + FIRST_IS_WORD + SECOND_IS_WORD && op.d == 8
+}
+
+/// Whether it makes a vector of one word, and any other one after that.
+fn begins_vector(op: Op) -> bool {
+    is_on_half(op, Kind::SetLane, 0) && op.a == ANY
+}
+
+/// The two words in the vector that the operation at `position` gives, if no code between needs that.
+fn words_of(e: &Emitter<'_>, position: u32) -> Option<(Value, Value)> {
+    let op = e.b.op(position);
+    if joins_words(op) {
+        return Some((op.a, op.b));
+    } else if !is_on_half(op, Kind::SetLane, 1) || op.a == ANY || op.a != before(e, position) {
+        return None;
+    }
+    let (first, own) = (e.b.op(op.a), life(e, op.a));
+    if begins_vector(first) && own.shared == 0 && own.end == position { Some((first.b, op.b)) } else { None }
+}
+
+/// Whether the vector is only for the next operation, which stores its two words, or makes such a vector of it.
+fn fits_pair(e: &Emitter<'_>, op: Op, position: u32) -> bool {
+    let end = life(e, position).end;
+    let next = e.b.op(end);
+    if begins_vector(op) {
+        return is_on_half(next, Kind::SetLane, 1) && next.a == position && fits(e, end);
+    }
+    next.kind == Kind::Store && next.width == VECTOR_BYTES && next.c == position && words_of(e, position).is_some()
+}
+
+/// The operations that take the two words of the vector that is loaded at `position`, if nothing else reads it and no code is
+/// between them. `NONE` stands for a word that isn't taken.
+fn halves(e: &Emitter<'_>, position: u32) -> Option<[u32; 2]> {
+    let (op, own) = (e.b.op(position), life(e, position));
+    if op.kind != Kind::Load || op.width != VECTOR_BYTES || own.shared != 0 || own.end <= position || own.end > position + REACH {
+        return None;
+    }
+    let mut found = [NONE; 2];
+    for later in position + 1..own.end + 1 {
+        let op = e.b.op(later);
+        if is_quiet(e, later) {
+            continue;
+        } else if op.kind != Kind::GetLane || op.width != 8 || op.x > 1 || op.a != position || found[op.x as usize] != NONE {
+            return None;
+        }
+        found[op.x as usize] = later;
+    }
+    Some(found)
 }
 
 fn fits(e: &Emitter<'_>, position: u32) -> bool {
     let op = e.b.op(position);
-    if !matches!(op.kind, Kind::Alu | Kind::Shift | Kind::Extend | Kind::Compare | Kind::Multiply) {
+    if !matches!(op.kind, Kind::Alu | Kind::Shift | Kind::Extend | Kind::Compare | Kind::Multiply | Kind::SetLane) {
         return false;
     }
     let own = life(e, position);
@@ -273,6 +328,7 @@ fn fits(e: &Emitter<'_>, position: u32) -> bool {
     }
     let (later, next) = (own.end, e.b.op(own.end));
     match next.kind {
+        _ if op.kind == Kind::SetLane => fits_pair(e, op, position),
         Kind::Alu => fits_alu(e, op, position, next),
         // `ubfiz`, and `sbfiz`.
         Kind::Shift => {
@@ -502,16 +558,50 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
         Kind::ToFloat => {
             let home = home(e, position);
             let to = vector_target(home);
+            let word = place(e, op.a);
+            to_float(e, op.width == 8, to, word);
+            finish_vector(e, home, to);
+        }
+        // The load did it.
+        Kind::GetLane if op.a < position && halves(e, op.a).is_some() => {}
+        Kind::GetLane if op.width == 8 && op.x <= 1 => {
+            let home = home(e, position);
+            let to = target(e, home);
             match place(e, op.a) {
-                Place::Constant(bits) => constants::float_constant(e.out, op.width == 8, to, bits),
-                Place::Slot(slot) if code::holder(e.out, false, 3, slot).is_none() => {
-                    let it = if op.width == 8 { m::LDR_D } else { m::LDR_S };
-                    code::touch(e.out, it, to, Address::at(SP, slot as i64));
+                Place::Slot(slot) if code::holder(e.out, true, 4, slot).is_none() => {
+                    code::touch(e.out, m::LDR_X, to, Address::at(SP, slot as i64 + 8 * op.x as i64));
                 }
                 value => {
-                    let from = bring(e, value, &mut EMPTY);
-                    e.out.word(f::fmov_from_word(op.width == 8, to, from));
+                    let from = bring_vector(e, value, true, &mut EMPTY);
+                    e.out.word(if op.x == 0 { f::fmov_to_word(true, to, from) } else { v::umov(3, to, from, 1) });
                 }
+            }
+            finish(e, home, to);
+        }
+        Kind::SetLane if begins_vector(*op) => {
+            let home = home(e, position);
+            let to = vector_target(home);
+            let word = place(e, op.b);
+            to_float(e, true, to, word);
+            finish_vector(e, home, to);
+        }
+        Kind::SetLane if joins_words(*op) || is_on_half(*op, Kind::SetLane, 1) => {
+            let home = home(e, position);
+            let to = vector_target(home);
+            let first = place(e, op.a);
+            let from = if op.width == WOVEN {
+                to_float(e, true, to, first);
+                to
+            } else {
+                bring_vector(e, first, false, &mut EMPTY)
+            };
+            let second = place(e, op.b);
+            if from == to {
+                let word = bring_or_zero(e, second, &mut EMPTY);
+                e.out.word(v::ins_from_word(3, to, 1, word));
+            } else {
+                to_float(e, true, VECTOR_2, second);
+                e.out.word(v::zip1(3, to, from, VECTOR_2));
             }
             finish_vector(e, home, to);
         }
@@ -524,6 +614,21 @@ pub fn operation(e: &mut Emitter<'_>, op: &Op, position: u32) {
             finish(e, home, to);
         }
         _ => usual(e, op, position),
+    }
+}
+
+/// `to` = the bits of a word or its low half, with zeros above.
+fn to_float(e: &mut Emitter<'_>, double: bool, to: u32, from: Place) {
+    match from {
+        Place::Constant(bits) => constants::float_constant(e.out, double, to, bits),
+        Place::Slot(slot) if code::holder(e.out, false, 3, slot).is_none() => {
+            let it = if double { m::LDR_D } else { m::LDR_S };
+            code::touch(e.out, it, to, Address::at(SP, slot as i64));
+        }
+        _ => {
+            let from = bring(e, from, &mut EMPTY);
+            e.out.word(f::fmov_from_word(double, to, from));
+        }
     }
 }
 
@@ -908,7 +1013,9 @@ fn address(e: &mut Emitter<'_>, op: Op, position: u32, hands: &mut Hands) -> Add
     if op.b == ANY {
         return Address::at(base, offset);
     }
-    if let Some(earlier) = part(e, position) {
+    if let Some(earlier) = part(e, position)
+        && op.b == earlier
+    {
         let own = e.b.op(earlier);
         let index = place(e, own.a);
         let index = bring(e, index, hands);
@@ -926,7 +1033,33 @@ fn address(e: &mut Emitter<'_>, op: Op, position: u32, hands: &mut Hands) -> Add
     Address::indexed(base, index, op.x as u32, offset)
 }
 
+/// Loads two words that are next to each other, or one of them, for the operations that take them out of the vector.
+fn load_halves(e: &mut Emitter<'_>, takers: [u32; 2], at: Address) {
+    let at = code::with_constant(e.out, at);
+    let homes = takers.map(|it| if it == NONE { (NO_REGISTER, NONE) } else { home(e, it) });
+    let mut to = homes.map(|it| if it.0 == NO_REGISTER && it.1 == NONE { ZR } else { target(e, it) });
+    if to[0] == to[1] && to[0] != ZR {
+        to[1] = code::other_spare(e.out, to[0]);
+    }
+    // The base may be overwritten, but only by the last load.
+    let order = if to[0] == at.base { [1, 0] } else { [0, 1] };
+    for half in order {
+        if to[half] != ZR {
+            code::touch(e.out, m::LDR_X, to[half], Address::at(at.base, at.offset + 8 * half as i64));
+        }
+    }
+    for half in 0..2 {
+        if homes[half].1 != NONE {
+            code::touch(e.out, m::STR_X, to[half], Address::at(SP, homes[half].1 as i64));
+        }
+    }
+}
+
 fn load(e: &mut Emitter<'_>, op: Op, position: u32) {
+    if let Some(takers) = halves(e, position) {
+        let at = address(e, op, position, &mut EMPTY);
+        return load_halves(e, takers, at);
+    }
     let (home, at) = (home(e, position), address(e, op, position, &mut EMPTY));
     if op.class == FLOAT {
         let to = vector_target(home);
@@ -946,6 +1079,15 @@ fn load(e: &mut Emitter<'_>, op: Op, position: u32) {
 fn store(e: &mut Emitter<'_>, op: Op, position: u32) {
     let mut hands = EMPTY;
     let at = address(e, op, position, &mut hands);
+    if let Some(earlier) = part(e, position)
+        && op.c == earlier
+        && let Some((first, second)) = words_of(e, earlier)
+    {
+        let (first, second) = (place(e, first), place(e, second));
+        let first = bring_or_zero(e, first, &mut hands);
+        let second = bring_or_zero(e, second, &mut hands);
+        return code::store_words(e.out, first, second, at);
+    }
     let value = place(e, op.c);
     if e.b.op(op.c).class == FLOAT || matches!(value, Place::Register(own) if own >= XMM0) {
         let from = bring_vector(e, value, op.width == VECTOR_BYTES, &mut EMPTY);
