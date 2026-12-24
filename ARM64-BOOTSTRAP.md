@@ -2,6 +2,8 @@
 
 Design and cost estimate, December 2026. Fork: `bumfo/rattle-arm64`, branch `dev`. Upstream: `anthropics/rattle` at `3237c14`.
 
+How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md).
+
 ## Goal
 
 A native `rattle` compiler on the M5 Max, built from source by a chain that runs on that machine. The chain is done when:
@@ -539,6 +541,7 @@ rattle/bootstrap/darwin/setup-host.sh      D10 (GNU tools and Rust, without sudo
 rattle/bootstrap/backend-a64/              D7
 rattle/bootstrap/darwin/image/             D3 (AnTT and its facade as a static library, built by Cargo)
 rattle/bootstrap/darwin/build-program.sh   D1 (compiles one crate to a macOS program)
+rattle/bootstrap/darwin/build-target.py    D1 (makes a macOS program of a `rattle_binary` of this repository, with the crates that it uses)
 rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (encodings and calls against clang, programs), of whether
                                            bad proofs are refused, and upstream's tests that run no compiled program
 rattle/bootstrap/darwin/prove.py           checks the x86-64 proofs on a Mac (see the follow-ups)
