@@ -1,0 +1,154 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! One instruction for two where the first one's result is read once: a product and a sum, and a comparison and a branch.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, End, Inst, Test, effects_of};
+use crate::fold::{Value, fold, mask_of};
+use crate::live::{Live, lives};
+use crate::shape::Set;
+use crate::view::{ANDS, LSL, View, view};
+
+/// A result that nothing has read so far.
+#[derive(Clone, Copy)]
+struct Waiting {
+    at: usize,
+    word: u32,
+    needs: Set,
+    r: u32,
+}
+
+/// What is read after each instruction of a block.
+pub fn after_each(code: &Code, insts: &[Inst], end: Live) -> Vec<Live> {
+    let mut found = vec![end; insts.len()];
+    let mut live = end;
+    for k in (0..insts.len()).rev() {
+        found[k] = live;
+        live = live.before(&code.effects(insts[k]));
+    }
+    found
+}
+
+/// Folds each result that is read once into what reads it.
+pub fn results(code: &mut Code) {
+    let ends = lives(code).ends;
+    for b in 0..code.blocks.len() {
+        if !code.blocks[b].is_used {
+            continue;
+        }
+        let mut insts = std::mem::take(&mut code.blocks[b].insts);
+        let live = after_each(code, &insts, ends[b]);
+        let mut gone = vec![false; insts.len()];
+        let mut waiting: Vec<Waiting> = Vec::new();
+        for k in 0..insts.len() {
+            if let Inst::Word { word } = insts[k] {
+                let effects = effects_of(word);
+                let found = waiting.iter().position(|it| effects.reads >> it.r & 1 == 1);
+                if let Some(nth) = found {
+                    let it = waiting[nth];
+                    let ends_here = live[k].registers >> it.r & 1 == 0 || effects.sets >> it.r & 1 == 1;
+                    if ends_here {
+                        if let Some(better) = fold(word, it.r, Value::Made { word: it.word }, true) {
+                            // It may still read the register in another place.
+                            let own = effects_of(better);
+                            if own.reads >> it.r & 1 == 0 {
+                                insts[k] = Inst::Word { word: better };
+                                gone[it.at] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let effects = code.effects(insts[k]);
+            waiting.retain(|it| (effects.reads | effects.writes) >> it.r & 1 == 0 && effects.writes & it.needs == 0);
+            if let Inst::Word { word } = insts[k] {
+                let is_result = effects.is_plain
+                    && !effects.reads_flags
+                    && !effects.writes_flags
+                    && effects.memory == crate::shape::Memory::None
+                    && effects.writes == effects.sets
+                    && effects.writes.count_ones() == 1;
+                let r = effects.writes.trailing_zeros();
+                if is_result && r < 31 && effects.reads >> r & 1 == 0 {
+                    waiting.push(Waiting { at: k, word, needs: effects.reads, r });
+                }
+            }
+        }
+        let mut k = 0;
+        insts.retain(|_| {
+            k += 1;
+            !gone[k - 1]
+        });
+        code.blocks[b].insts = insts;
+    }
+}
+
+const EQ: u32 = 0;
+const NE: u32 = 1;
+const MI: u32 = 4;
+const PL: u32 = 5;
+const GE: u32 = 10;
+const LT: u32 = 11;
+
+/// The test that a comparison and a condition on it come to.
+fn test_of(word: u32, condition: u32) -> Option<Test> {
+    let of_sign = |wide: bool, n: u32| {
+        let bit = if wide { 63 } else { 31 };
+        match condition {
+            MI | LT => Some(Test::Bit { n, bit, is_set: true }),
+            PL | GE => Some(Test::Bit { n, bit, is_set: false }),
+            EQ | NE => Some(Test::Zero { wide, n, differs: condition == NE }),
+            _ => None,
+        }
+    };
+    match view(word)? {
+        View::AddNumber { wide, sets: true, d: 31, n, number: 0, .. } if n != 31 => of_sign(wide, n),
+        View::Logic { wide, op: ANDS, inverts: false, d: 31, n, m, shift: LSL, count: 0 } if n == m && n != 31 => {
+            of_sign(wide, n)
+        }
+        View::LogicNumber { wide, op: ANDS, d: 31, n, field } if n != 31 && (condition == EQ || condition == NE) => {
+            let mask = mask_of(wide, field);
+            if mask.count_ones() != 1 {
+                return None;
+            }
+            Some(Test::Bit { n, bit: mask.trailing_zeros(), is_set: condition == NE })
+        }
+        _ => None,
+    }
+}
+
+/// Puts comparisons with 0 and of single bits into the branches.
+pub fn branches(code: &mut Code) {
+    let lives = lives(code);
+    for b in 0..code.blocks.len() {
+        let block = &code.blocks[b];
+        let End::Branch { test: Test::Flags { condition }, yes, no } = block.end else {
+            continue;
+        };
+        if !block.is_used || lives.starts[yes as usize].flags || lives.starts[no as usize].flags {
+            continue;
+        }
+        let mut changed: Set = 0;
+        let mut found = None;
+        for k in (0..block.insts.len()).rev() {
+            let effects = code.effects(block.insts[k]);
+            if effects.writes_flags {
+                if let (Inst::Word { word }, 0, true) = (block.insts[k], effects.writes, changed & effects.reads == 0) {
+                    found = test_of(word, condition).map(|test| (k, test));
+                }
+                break;
+            }
+            if effects.reads_flags {
+                break;
+            }
+            changed |= effects.writes;
+        }
+        if let Some((k, test)) = found {
+            let block = &mut code.blocks[b];
+            block.insts.remove(k);
+            block.end = End::Branch { test, yes, no };
+        }
+    }
+}

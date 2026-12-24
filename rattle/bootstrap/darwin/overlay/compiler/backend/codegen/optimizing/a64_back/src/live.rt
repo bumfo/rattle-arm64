@@ -1,0 +1,128 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which registers later code reads, and the removal of what makes nothing that is read.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Effects, reads_flags};
+use crate::shape::Set;
+use crate::values::after;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Live {
+    pub registers: Set,
+    pub flags: bool,
+}
+
+pub const NOTHING: Live = Live {
+    registers: 0,
+    flags: false,
+};
+
+impl Live {
+    /// What is read from before an instruction on, where this is read after it.
+    pub fn before(self, effects: &Effects) -> Live {
+        Live {
+            registers: self.registers & !effects.sets | effects.reads,
+            flags: (self.flags && !effects.sets_flags) || effects.reads_flags,
+        }
+    }
+
+    fn and(self, other: Live) -> Live {
+        Live {
+            registers: self.registers | other.registers,
+            flags: self.flags || other.flags,
+        }
+    }
+}
+
+/// What is read from the start of each block on, and after its last instruction, by its end or later.
+pub struct Lives {
+    pub starts: Vec<Live>,
+    pub ends: Vec<Live>,
+}
+
+pub fn lives(code: &Code) -> Lives {
+    let count = code.blocks.len();
+    let mut gives = vec![NOTHING; count];
+    let mut kills = vec![Live { registers: 0, flags: false }; count];
+    for b in 0..count {
+        let block = &code.blocks[b];
+        if !block.is_used {
+            continue;
+        }
+        for &inst in block.insts.iter().rev() {
+            let effects = code.effects(inst);
+            gives[b] = gives[b].before(&effects);
+            kills[b].registers |= effects.sets;
+            kills[b].flags = kills[b].flags || effects.sets_flags;
+        }
+    }
+    let mut ends = vec![NOTHING; count];
+    let mut starts = gives.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..count).rev() {
+            let block = &code.blocks[b];
+            if !block.is_used {
+                continue;
+            }
+            let mut end = Live {
+                registers: code.end_reads(&block.end),
+                flags: reads_flags(&block.end),
+            };
+            for to in after(code, b) {
+                end = end.and(starts[to as usize]);
+            }
+            if end != ends[b] {
+                ends[b] = end;
+                let start = Live {
+                    registers: end.registers & !kills[b].registers | gives[b].registers,
+                    flags: (end.flags && !kills[b].flags) || gives[b].flags,
+                };
+                if start != starts[b] {
+                    starts[b] = start;
+                    changed = true;
+                }
+            }
+        }
+    }
+    Lives { starts, ends }
+}
+
+/// Whether nothing would miss the instruction.
+fn is_idle(effects: &Effects, live: Live) -> bool {
+    effects.is_plain && effects.writes & live.registers == 0 && !(effects.writes_flags && live.flags)
+}
+
+/// Removes the instructions whose results nothing reads.
+pub fn remove_idle(code: &mut Code) {
+    // What reads an idle instruction's operands may be all that keeps an earlier block's alive.
+    for _ in 0..3 {
+        let ends = lives(code).ends;
+        let mut removed = false;
+        for b in 0..code.blocks.len() {
+            if !code.blocks[b].is_used {
+                continue;
+            }
+            let mut live = ends[b];
+            let mut kept = Vec::new();
+            for &inst in code.blocks[b].insts.iter().rev() {
+                let effects = code.effects(inst);
+                if is_idle(&effects, live) {
+                    removed = true;
+                    continue;
+                }
+                live = live.before(&effects);
+                kept.push(inst);
+            }
+            kept.reverse();
+            code.blocks[b].insts = kept;
+        }
+        if !removed {
+            return;
+        }
+    }
+}

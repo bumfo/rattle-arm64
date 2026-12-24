@@ -1,0 +1,99 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes a value in the register that a later copy would bring it to.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Inst};
+use crate::fuse::after_each;
+use crate::live::lives;
+use crate::shape::{Class, shape};
+use crate::view::{copied, copied_vector};
+
+/// The two registers of a copy, as numbers from 0 to 63.
+fn copy_of(inst: Inst) -> Option<(u32, u32)> {
+    let word = inst.word()?;
+    if let Some((d, n, true)) = copied(word) {
+        return if d == 31 || n == 31 { None } else { Some((d, n)) };
+    }
+    copied_vector(word).map(|(d, n)| (d + 32, n + 32))
+}
+
+/// The instruction with register `to` in the place of `from`, if all its fields can name that.
+fn renamed(inst: Inst, from: u32, to: u32) -> Option<Inst> {
+    let is_vector = from >= 32;
+    let (n, t) = (from % 32, to % 32);
+    Some(match inst {
+        Inst::Word { word } => {
+            let it = shape(word)?;
+            if it.more >> from & 1 == 1 {
+                return None;
+            }
+            let mut word = word;
+            for field in it.fields() {
+                if (field.class == Class::Vector) == is_vector && field.register(word) == n {
+                    word = field.with(word, t);
+                }
+            }
+            Inst::Word { word }
+        }
+        Inst::Symbol { d, symbol } if !is_vector && d == n => Inst::Symbol { d: t, symbol },
+        Inst::Pool { d, offset } if !is_vector && d == n => Inst::Pool { d: t, offset },
+        Inst::Table { d, table } if !is_vector && d == n => Inst::Table { d: t, table },
+        Inst::Constant { it, t: d, offset } if is_vector && d == n => Inst::Constant { it, t, offset },
+        _ => return None,
+    })
+}
+
+/// Tries to remove the copy at `k`: all of `from`'s life before it moves to `to`.
+fn merged(code: &Code, insts: &mut [Inst], k: usize, to: u32, from: u32) -> bool {
+    let mut changes = Vec::new();
+    for j in (0..k).rev() {
+        let effects = code.effects(insts[j]);
+        let touches = |r: u32| (effects.reads | effects.writes) >> r & 1 == 1;
+        let makes = effects.sets >> from & 1 == 1 && effects.reads >> from & 1 == 0;
+        if effects.writes >> to & 1 == 1 || (!makes && effects.reads >> to & 1 == 1) {
+            return false;
+        }
+        if !touches(from) {
+            continue;
+        }
+        let Some(inst) = renamed(insts[j], from, to) else {
+            return false;
+        };
+        changes.push((j, inst));
+        if makes {
+            for (j, inst) in changes {
+                insts[j] = inst;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn copies(code: &mut Code) {
+    let ends = lives(code).ends;
+    for b in 0..code.blocks.len() {
+        if !code.blocks[b].is_used {
+            continue;
+        }
+        let mut insts = std::mem::take(&mut code.blocks[b].insts);
+        let mut k = 0;
+        let mut live = after_each(code, &insts, ends[b]);
+        while k < insts.len() {
+            if let Some((to, from)) = copy_of(insts[k]) {
+                if to == from
+                    || (live[k].registers >> from & 1 == 0 && merged(code, &mut insts, k, to, from))
+                {
+                    insts.remove(k);
+                    live = after_each(code, &insts, ends[b]);
+                    continue;
+                }
+            }
+            k += 1;
+        }
+        code.blocks[b].insts = insts;
+    }
+}

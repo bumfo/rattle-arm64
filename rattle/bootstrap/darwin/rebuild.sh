@@ -8,7 +8,7 @@
 # crate whose sources differ from those that build/quick was built from, and each crate that uses one whose
 # interface changed. COMPILER, by default build/stage1/bootstrap, compiles them with the baseline generator. The new compiler keeps
 # the source hash of stage 2, so it takes the library's files of an older one. It is for tests: only the stages
-# of bootstrap-darwin.sh show that a compiler builds itself.
+# of bootstrap-darwin.sh show that a compiler builds itself. OUT names another folder than build/quick.
 
 if [ -z "${RATTLE_DARWIN_SHELL:-}" ]; then
   export PATH=${GNU:-$HOME/opt/gnu}/bin:$HOME/.cargo/bin:$PATH RATTLE_DARWIN_SHELL=1
@@ -20,7 +20,7 @@ cd "$(dirname "$0")/../.."
 source bootstrap/steps.sh
 compiler=$(realpath "${1:-build/stage1/bootstrap}")
 export TARGET=aarch64-darwin
-out=build/quick
+out=${OUT:-build/quick}
 
 sum_of() {
   find "$1" -name '*.r[ts]' | sort | xargs cat | shasum | cut -d ' ' -f 1
@@ -34,9 +34,9 @@ folders_of() {
 
 all=$(crates compiler/cli/rattle)
 if [ ! -d $out ]; then
-  mkdir -p build/quick.new/sums
-  /bin/cp -c build/stage2/*.{interface,codegen-interface,object} build/quick.new
-  mv build/quick.new $out
+  mkdir -p $out.new/sums
+  /bin/cp -c build/stage2/*.{interface,codegen-interface,object} $out.new
+  mv $out.new $out
 fi
 
 declare -A changed

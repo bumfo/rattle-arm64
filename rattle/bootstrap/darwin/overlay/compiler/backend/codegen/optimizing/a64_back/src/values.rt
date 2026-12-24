@@ -1,0 +1,547 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Goes through each block and keeps what is known of each register: that it holds the same as another one, a number, or the
+//! result of an instruction whose operands are still there. Then a later instruction reads the older register, holds
+//! the number, or does two steps in one, and an instruction whose result some register has becomes a copy. The
+//! instructions that nothing needs any more go in `dead`.
+//!
+//! A block that is only reached from one other goes on with what holds at that one's end.
+
+#![dialect(Rust)]
+
+use crate::code::{Code, Effects, End, Inst, Test};
+use crate::fold::{Value, fold, is_copy, number_of, one_move, width_of};
+use crate::shape::{Class, Memory, Set, shape};
+use crate::spots::{Spot, UNKNOWN_SPOT, may_meet, spot_of};
+use crate::view::{At, MOVK, View, copied, copied_vector, copy, view};
+use a64_lower::encode::memory as m;
+use a64_lower::encode::vectors as v;
+
+/// No register.
+const UNKNOWN: u32 = 255;
+
+/// No instruction.
+const NOTHING: u32 = 0;
+
+/// What is known of one register. General registers have the numbers from 0 to 30, and vector registers those from 32 on.
+#[derive(Clone, Copy)]
+struct Known {
+    /// The register that holds the same, or this one.
+    same: u32,
+    /// Whether `number` holds.
+    is_number: bool,
+    number: u64,
+    /// The instruction that made the value, with 0 as its destination, as long as its operands stay.
+    made: u32,
+    /// The registers that `made` reads.
+    needs: Set,
+    /// A load that gives the value, with 0 as its destination, as long as its operands and the place stay.
+    held: u32,
+    held_needs: Set,
+    spot: Spot,
+}
+
+const FRESH: Known = Known {
+    same: UNKNOWN,
+    is_number: false,
+    number: 0,
+    made: NOTHING,
+    needs: 0,
+    held: NOTHING,
+    held_needs: 0,
+    spot: UNKNOWN_SPOT,
+};
+
+#[derive(Clone)]
+struct State {
+    of: Vec<Known>,
+    /// How many bits of each general register may differ from 0.
+    widths: [u32; 32],
+    /// The comparison that made the flags, as long as its operands stay.
+    flags: u32,
+    flags_need: Set,
+    /// The registers that hold an address in the code, or a constant from there: `Symbol`, `Pool` and `Constant`.
+    near: Vec<(u32, Inst)>,
+}
+
+struct Pass {
+    area: (i64, i64),
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            of: vec![FRESH; 64],
+            widths: [64; 32],
+            flags: NOTHING,
+            flags_need: 0,
+            near: Vec::new(),
+        }
+    }
+
+    /// Forgets what rests on the registers of the set, which change.
+    fn change(&mut self, set: Set) {
+        if set == 0 {
+            return;
+        }
+        for r in 0..64 {
+            let it = &mut self.of[r];
+            if set >> r & 1 == 1 {
+                *it = FRESH;
+                if r < 31 {
+                    self.widths[r] = 64;
+                }
+                continue;
+            }
+            if it.needs & set != 0 {
+                it.made = NOTHING;
+                it.needs = 0;
+            }
+            if it.held_needs & set != 0 {
+                it.held = NOTHING;
+                it.held_needs = 0;
+            }
+            if it.same != UNKNOWN && set >> it.same & 1 == 1 {
+                it.same = UNKNOWN;
+            }
+        }
+        if self.flags_need & set != 0 {
+            self.flags = NOTHING;
+        }
+        self.near.retain(|&(r, _)| set >> r & 1 == 0);
+    }
+
+    fn value(&self, r: u32) -> Option<Value> {
+        let it = &self.of[r as usize];
+        if it.is_number {
+            Some(Value::Number { value: it.number })
+        } else if it.made != NOTHING {
+            Some(Value::Made { word: it.made })
+        } else {
+            None
+        }
+    }
+}
+
+impl Pass {
+    fn store(&self, state: &mut State, spot: Spot) {
+        for it in &mut state.of {
+            if it.held != NOTHING && may_meet(self.area, it.spot, spot) {
+                it.held = NOTHING;
+                it.held_needs = 0;
+            }
+        }
+    }
+}
+
+/// The load that gives what a store wrote, if the register had nothing above that.
+fn load_after(word: u32, widths: &[u32; 32]) -> Option<u32> {
+    let View::Access { kind, log, loads: false, is_vector, t, n, at } = view(word)? else {
+        return None;
+    };
+    let is_whole = if is_vector { log == 4 } else { t == 31 || widths[t as usize] <= 8 << log };
+    if !is_whole {
+        return None;
+    }
+    let kind = kind | 1 << 22;
+    Some(View::Access { kind, log, loads: true, is_vector, t: 0, n, at }.word())
+}
+
+/// Reads registers that hold the same but are older.
+fn read_older(state: &State, word: u32) -> u32 {
+    let Some(it) = shape(word) else {
+        return word;
+    };
+    let mut word = word;
+    for &field in it.fields() {
+        if !field.reads || field.writes {
+            continue;
+        }
+        let r = field.register(word);
+        match field.class {
+            Class::Vector => {
+                let same = state.of[32 + r as usize].same;
+                if same != UNKNOWN {
+                    word = field.with(word, same - 32);
+                }
+            }
+            Class::General | Class::Address => {
+                if r == 31 {
+                    continue;
+                }
+                let known = &state.of[r as usize];
+                if known.same != UNKNOWN {
+                    word = field.with(word, known.same);
+                } else if field.class == Class::General && known.is_number && known.number == 0 {
+                    word = field.with(word, 31);
+                }
+            }
+        }
+    }
+    word
+}
+
+/// Does an instruction together with those that made its operands, as often as that goes.
+fn folded(state: &State, word: u32) -> u32 {
+    let mut word = word;
+    for _ in 0..4 {
+        let Some(it) = shape(word) else {
+            return word;
+        };
+        let mut found = None;
+        for field in it.fields() {
+            let r = field.register(word);
+            if !field.reads || field.class == Class::Vector || r == 31 {
+                continue;
+            }
+            if let Some(value) = state.value(r) {
+                found = fold(word, r, value, false);
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(better) if shape(better).is_some() => word = read_older(state, better),
+            _ => break,
+        }
+    }
+    word
+}
+
+/// The one register that an instruction sets, as a number from 0 to 63, if it does nothing else and reads nothing that
+/// it writes.
+fn destination(word: u32, effects: &Effects) -> Option<u32> {
+    if !effects.is_plain || effects.writes_flags || effects.writes != effects.sets || effects.writes.count_ones() != 1 {
+        return None;
+    }
+    let r = effects.writes.trailing_zeros();
+    if r != 31 && word & 31 == r % 32 { Some(r) } else { None }
+}
+
+impl Pass {
+    /// Writes `r = from`, or nothing if that is so.
+    fn copy_to(&self, state: &mut State, out: &mut Vec<Inst>, r: u32, from: u32) {
+        if r == from || state.of[r as usize].same == from {
+            return;
+        }
+        let known = state.of[from as usize];
+        if r < 32 && known.is_number {
+            if let Some(word) = one_move(true, r, known.number) {
+                self.number(state, out, &[Inst::Word { word }], r, known.number);
+                return;
+            }
+        }
+        let word = if r < 32 { copy(true, r, from) } else { v::mov(r - 32, from - 32) };
+        out.push(Inst::Word { word });
+        let width = if from < 32 { state.widths[from as usize] } else { 64 };
+        state.change(1 << r);
+        let it = &mut state.of[r as usize];
+        it.same = if known.same != UNKNOWN && known.same != r { known.same } else { from };
+        it.is_number = known.is_number;
+        it.number = known.number;
+        if r < 32 {
+            state.widths[r as usize] = width;
+        }
+    }
+
+    /// A constant that takes several instructions: how many, and the number.
+    fn constant(&self, code: &Code, insts: &[Inst], k: usize) -> Option<(usize, u32, u64)> {
+        let first = insts[k].word()?;
+        let _ = code;
+        let mut value = number_of(first)?;
+        let d = first & 31;
+        let mut count = 1;
+        while k + count < insts.len() {
+            let Some(View::Move { wide, op: MOVK, d: own, piece, hw }) = insts[k + count].word().and_then(view) else {
+                break;
+            };
+            if own != d {
+                break;
+            }
+            value = value & !(0xFFFF << (16 * hw)) | (piece as u64) << (16 * hw);
+            if !wide {
+                value &= 0xFFFF_FFFF;
+            }
+            count += 1;
+        }
+        Some((count, d, value))
+    }
+
+    fn block(&self, code: &Code, insts: &[Inst], state: &mut State) -> Vec<Inst> {
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k < insts.len() {
+            if let Some((count, d, value)) = self.constant(code, insts, k) {
+                if d != 31 {
+                    self.number(state, &mut out, &insts[k..k + count], d, value);
+                    k += count;
+                    continue;
+                }
+            }
+            match insts[k] {
+                Inst::Word { word } => self.word(code, state, &mut out, word),
+                other => self.other(code, state, &mut out, other),
+            }
+            k += 1;
+        }
+        out
+    }
+
+    fn number(&self, state: &mut State, out: &mut Vec<Inst>, insts: &[Inst], d: u32, value: u64) {
+        let known = state.of[d as usize];
+        if known.is_number && known.number == value {
+            return;
+        }
+        if insts.len() > 1 {
+            for r in 0..31 {
+                if state.of[r].is_number && state.of[r].number == value {
+                    self.copy_to(state, out, d, r as u32);
+                    return;
+                }
+            }
+        }
+        match one_move(true, d, value) {
+            Some(word) => out.push(Inst::Word { word }),
+            None => out.extend_from_slice(insts),
+        }
+        state.change(1 << d);
+        let it = &mut state.of[d as usize];
+        it.is_number = true;
+        it.number = value;
+        state.widths[d as usize] = 64 - value.leading_zeros();
+    }
+
+    fn other(&self, code: &Code, state: &mut State, out: &mut Vec<Inst>, inst: Inst) {
+        let effects = code.effects(inst);
+        if let Some(d) = is_near(inst) {
+            for &(r, held) in &state.near {
+                if r / 32 == d / 32 && is_same(held, inst) {
+                    self.copy_to(state, out, d, r);
+                    return;
+                }
+            }
+            out.push(inst);
+            state.change(1 << d);
+            state.near.push((d, inst));
+            return;
+        }
+        out.push(inst);
+        if effects.memory == Memory::Store || effects.memory == Memory::Sync || matches!(inst, Inst::Run { .. }) {
+            for it in &mut state.of {
+                it.held = NOTHING;
+                it.held_needs = 0;
+            }
+        }
+        state.change(effects.writes);
+        if effects.writes_flags {
+            state.flags = NOTHING;
+        }
+    }
+
+    fn word(&self, code: &Code, state: &mut State, out: &mut Vec<Inst>, word: u32) {
+        let word = folded(state, read_older(state, without_operands(word)));
+        if let Some(inst) = constant_at(state, word) {
+            self.other(code, state, out, inst);
+            return;
+        }
+        if let Some(value) = number_of(word) {
+            if word & 31 != 31 {
+                self.number(state, out, &[Inst::Word { word }], word & 31, value);
+                return;
+            }
+        }
+        let effects = crate::code::effects_of(word);
+        // A copy, even if it looks like something else.
+        let copied = match is_copy(word, &state.widths) {
+            Some((d, n)) => Some((d, n)),
+            None => match copied(word) {
+                Some((d, n, true)) if d != 31 && n != 31 => Some((d, n)),
+                _ => copied_vector(word).map(|(d, n)| (d + 32, n + 32)),
+            },
+        };
+        if let Some((d, n)) = copied {
+            self.copy_to(state, out, d, n);
+            return;
+        }
+        let loads = effects.memory == Memory::Load;
+        let only = destination(word, &effects);
+        let made = if effects.reads_flags { None } else { only };
+        let key = word & !31;
+        if let Some(d) = made {
+            let class = if d < 32 { 0 } else { 32 };
+            for r in class..class + 32 {
+                let it = &state.of[r];
+                if (loads && it.held == key) || (!loads && it.made == key) {
+                    self.copy_to(state, out, d, r as u32);
+                    return;
+                }
+            }
+        }
+        // The same comparison again.
+        let only_flags = effects.writes == 0 && effects.is_plain && effects.sets_flags;
+        if only_flags && state.flags == word {
+            return;
+        }
+        out.push(Inst::Word { word });
+        let width = if effects.writes & 0x7FFF_FFFF != 0 { width_of(word, &state.widths) } else { 64 };
+        match effects.memory {
+            Memory::None | Memory::Load => {}
+            Memory::Store => self.store(state, spot_of(word)),
+            Memory::Sync => {
+                for it in &mut state.of {
+                    it.held = NOTHING;
+                    it.held_needs = 0;
+                }
+            }
+        }
+        let stored = if effects.memory == Memory::Store { load_after(word, &state.widths) } else { None };
+        state.change(effects.writes);
+        if effects.writes_flags {
+            state.flags = NOTHING;
+        }
+        if only_flags {
+            state.flags = word;
+            state.flags_need = effects.reads;
+        }
+        if let Some(d) = made {
+            let reads_own = effects.reads >> d & 1 == 1;
+            let it = &mut state.of[d as usize];
+            if loads {
+                if !reads_own {
+                    it.held = key;
+                    it.held_needs = effects.reads;
+                    it.spot = spot_of(word);
+                }
+            } else if !reads_own {
+                it.made = key;
+                it.needs = effects.reads;
+            }
+        }
+        if effects.writes & 0x7FFF_FFFF != 0 && word & 31 != 31 && effects.writes >> (word & 31) & 1 == 1 {
+            if only.is_some() {
+                state.widths[(word & 31) as usize] = width;
+            }
+        }
+        if let Some(load) = stored {
+            let own = crate::code::effects_of(load);
+            let t = word & 31;
+            let r = if own.writes >> 32 != 0 { t + 32 } else { t };
+            if r != 31 {
+                let it = &mut state.of[r as usize];
+                it.held = load;
+                it.held_needs = own.reads;
+                it.spot = spot_of(load);
+            }
+        }
+    }
+}
+
+/// The register of an address in the code, or of a constant from there.
+fn is_near(inst: Inst) -> Option<u32> {
+    match inst {
+        Inst::Symbol { d, .. } | Inst::Pool { d, .. } => Some(d),
+        Inst::Constant { t, .. } => Some(t + 32),
+        _ => None,
+    }
+}
+
+fn is_same(one: Inst, other: Inst) -> bool {
+    match (one, other) {
+        (Inst::Symbol { symbol, .. }, Inst::Symbol { symbol: own, .. }) => symbol == own,
+        (Inst::Pool { offset, .. }, Inst::Pool { offset: own, .. }) => offset == own,
+        (Inst::Constant { it, offset, .. }, Inst::Constant { it: like, offset: own, .. }) => it == like && offset == own,
+        _ => false,
+    }
+}
+
+/// A load of one of the function's constants through their address.
+fn constant_at(state: &State, word: u32) -> Option<Inst> {
+    let View::Access { log, loads: true, is_vector: true, t, n, at: At::Offset { offset }, .. } = view(word)? else {
+        return None;
+    };
+    let it = match log {
+        2 => m::LDR_S,
+        3 => m::LDR_D,
+        4 => m::LDR_Q,
+        _ => return None,
+    };
+    for &(r, held) in &state.near {
+        if let (true, Inst::Pool { offset: start, .. }) = (r == n, held) {
+            return Some(Inst::Constant { it, t, offset: start + offset as i32 });
+        }
+    }
+    None
+}
+
+/// An instruction that gives zeros whatever its operand is, without that operand.
+fn without_operands(word: u32) -> u32 {
+    let (n, m) = ((word >> 5) & 31, (word >> 16) & 31);
+    if word & 0xFFE0_FC00 == 0x6E20_1C00 && n == m { v::movi_mask(word & 31, 0) } else { word }
+}
+
+fn older_end(state: &State, end: End) -> End {
+    let older = |n: u32| if state.of[n as usize].same != UNKNOWN && n != 31 { state.of[n as usize].same } else { n };
+    match end {
+        End::Branch { test, yes, no } => {
+            let test = match test {
+                Test::Zero { wide, n, differs } => Test::Zero { wide, n: older(n), differs },
+                Test::Bit { n, bit, is_set } => Test::Bit { n: older(n), bit, is_set },
+                Test::Flags { .. } => test,
+            };
+            End::Branch { test, yes, no }
+        }
+        _ => end,
+    }
+}
+
+/// The blocks after each block, without repetition.
+pub fn after(code: &Code, b: usize) -> Vec<u32> {
+    match code.blocks[b].end {
+        End::Jump { to } => vec![to],
+        End::Branch { yes, no, .. } => if yes == no { vec![yes] } else { vec![yes, no] },
+        End::Table { .. } => {
+            let mut found = code.tables[b].clone();
+            found.sort();
+            found.dedup();
+            found
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Goes through all blocks.
+pub fn forward(code: &mut Code) {
+    let count = code.blocks.len();
+    let mut ways = vec![0u32; count];
+    ways[code.entry as usize] = 2;
+    for b in 0..count {
+        if code.blocks[b].is_used {
+            for to in after(code, b) {
+                ways[to as usize] += 1;
+            }
+        }
+    }
+    let pass = Pass { area: code.area };
+    let mut waiting: Vec<(u32, State)> = Vec::new();
+    for b in 0..count {
+        if code.blocks[b].is_used && ways[b] != 1 {
+            waiting.push((b as u32, State::new()));
+        }
+        // From here, all blocks that are reached only through this one.
+        while let Some((b, mut state)) = waiting.pop() {
+            let b = b as usize;
+            let insts = std::mem::take(&mut code.blocks[b].insts);
+            let insts = pass.block(code, &insts, &mut state);
+            code.blocks[b].insts = insts;
+            code.blocks[b].end = older_end(&state, code.blocks[b].end);
+            for to in after(code, b) {
+                if ways[to as usize] == 1 {
+                    waiting.push((to, state.clone()));
+                }
+            }
+        }
+    }
+}
+
