@@ -49,7 +49,7 @@ def main():
     wrong = [(w, t, a) for (w, t), a in zip(texts.items(), again, strict=True) if a not in (w, "unpredictable")]
     # A mask has more than one code, and clang takes one of them.
     others = [a for _, _, a in wrong]
-    meant = {a: r[1] for a, r in zip(others, words.decode(folder, [(a, 0) for a in others]), strict=True)}
+    meant = {a: r and r[1] for a, r in zip(others, words.decode(folder, [(a, 0) for a in others]), strict=True)}
     masks = len(wrong)
     wrong = [(w, t, a) for w, t, a in wrong if meant[a] != t]
     print(f"{len(each_form)} forms, {len(used)} of the {len(leaves)} instructions in Arm's list; "

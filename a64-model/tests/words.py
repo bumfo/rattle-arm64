@@ -7,7 +7,8 @@ Usage: words.py FOLDER_FOR_FILES MACH_O...
 
 The code of a program that Rattle's linker laid out is the segment __RATTLE1; the rest is C or Rust and is left out.
 Constants, tables and padding stand between its functions. So there, the words that count are those which are reached
-from the start of a function by going on to the next word or along direct branches."""
+from the start of a function by going on to the next word, along direct branches, or through a table of jumps. The
+script says how many others there are."""
 
 import array
 import collections
@@ -53,6 +54,8 @@ def plain(text):
     text = text.split(";")[0].split("//")[0]
     text = re.sub(r"<[^>]*>", "", text).replace("\t", " ").strip()
     text = re.sub(r"(?<![\w.#-])0x([0-9a-f]+)", lambda m: "#%d" % int(m[1], 16), text)
+    text = re.sub(r"p(ld|li|st)slc(keep|strm)",
+                  lambda m: "#%d" % (6 + 8 * ("ld", "li", "st").index(m[1]) + (m[2] == "strm")), text)
     text = re.sub(r"#(-?)0x([0-9a-f]+)", lambda m: "#%d" % (int(m[1] + "1") * int(m[2], 16)), text)
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"(, lsl #\d+|, #0)\]$", "]", text)
@@ -140,10 +143,26 @@ def decode(folder, places, part=5000, jobs=5):
         return [x for result in pool.map(decode_part, parts) for x in result]
 
 
+def table_at(i, code, decoded):
+    """If the word at `i` jumps by a table: where that is. The code is ADR of the table, LDRSW of a distance from there,
+    ADD and BR. Each distance has 32 bits and counts from the start of the table, which stands behind its function."""
+    if i < 3:
+        return None
+    near, load, add, jump = (decoded[word] and decoded[word][3] for word in code[i - 3:i + 1])
+    if not (near and load and add and jump) or [x[0] for x in (near, load, add, jump)] != [
+            "address", "indexed", "add_shifted", "jump"] or jump[1] != ("br",):
+        return None
+    (_, is_page, t, offset), (_, move, o, base, _, _, is_scaled), to = near, load, jump[2]
+    if (is_page, move, base, is_scaled) != (("false",), ("ldrsw",), ("reg_sp", t[1]), ("true",)) or add != (
+            "add_shifted", ("x64",), ("add",), ("false",), to, t, o, ("lsl",), 0):
+        return None
+    return i - 3 + offset // 4
+
+
 def reached(start, code, decoded):
-    """The words of an image that are reached, how many places have them, and the addresses of constants that looked like
-    a function. `code` has the image's words, the first of them at the address `start`."""
-    seen, out, todo, constants = bytearray(len(code)), set(), [], []
+    """Finds the code of an image: a mark for each place that is reached. `code` has the image's words, the first of them
+    at the address `start`."""
+    seen = bytearray(len(code))
 
     def name(i):
         return decoded[code[i]] and decoded[code[i]][0][1]
@@ -151,52 +170,85 @@ def reached(start, code, decoded):
     def ends(i):
         """Whether the word at `i` never goes on to the next."""
         text = decoded[code[i]] and decoded[code[i]][2]
-        return name(i) == "breakpoint" or name(i) == "jump" and not text.startswith("blr") or (
+        return name(i) in ("breakpoint", "undefined") or name(i) == "jump" and not text.startswith("blr") or (
             name(i) == "branch" and text.startswith("b "))
 
-    def walk(todo):
+    tables = {i: table_at(i, code, decoded) for i in range(len(code)) if name(i) == "jump"}
+    firsts = set(tables.values())
+
+    def targets(i):
+        """Where the jump at `i` leads by its table, up to a number that is no distance back, or the next table."""
+        first = at = tables[i]
+        while at is not None and at < len(code) and (at == first or at not in firsts):
+            distance = assembly.signed(code[at], 32)
+            if distance % 4 or not -1 << 21 < distance < 0:
+                break
+            yield first + distance // 4
+            at += 1
+
+    def follow(first, is_sure):
+        """Marks what is reached from `first`. Unless this is code for sure, a word that is no instruction undoes that, and
+        so does UDF among the first three words: small constants look like it."""
+        new, todo = [], [first]
         while todo:
-            first = i = todo.pop()
+            i = todo.pop()
             while 0 <= i < len(code) and not seen[i]:
-                seen[i] = 1
-                out.add(code[i])
+                if not is_sure and (decoded[code[i]] is None or name(i) == "undefined" and len(new) < 3):
+                    for j in new:
+                        seen[j] = 0
+                    return
                 if decoded[code[i]] is None:
-                    print(f"  no instruction at {start + 4 * i:x}, reached from {start + 4 * first:x}")
+                    if code[i] != PADDING:
+                        print(f"  no instruction at {start + 4 * i:x}, reached from {start + 4 * first:x}")
+                        seen[i] = 1
+                    break
+                seen[i] = 1
+                new.append(i)
                 if name(i) in ("branch", "branch_if", "compare_branch", "test_branch"):
                     todo.append(i + assembly.signed(int(decoded[code[i]][2].split("#")[-1])) // 4)
-                if name(i) in (None, "undefined") or ends(i):
+                if name(i) == "jump":
+                    todo += targets(i)
+                if ends(i):
                     break
                 i += 1
 
     # A function starts at a multiple of 16, after padding or after the four words of its object, which begin with 1 and
-    # end with 0. Or after the end of another, but there may be constants, too, which soon have a word of no instruction.
-    places = [i for i in range(-start // 4 % 4, len(code), 4) if i and name(i) not in (None, "undefined")]
-    walk([i for i in places if code[i - 1] == PADDING or i >= 4 and code[i - 4] == 1 and code[i - 1] == 0])
-    for i in places:
-        if not seen[i] and ends(i - 1):
-            end = i
-            while end + 1 < len(code) and name(end) not in (None, "undefined") and not ends(end):
-                end += 1
-            if name(end) is None:
-                constants.append(start + 4 * i)
-            else:
-                walk([i])
-    return out, sum(seen), constants
+    # end with 0.
+    aligned = range(-start // 4 % 4, len(code), 4)
+    for i in aligned:
+        if i and (code[i - 1] == PADDING or i >= 4 and code[i - 4] == 1 and code[i - 1] == 0) and name(i) not in (
+                None, "undefined"):
+            follow(i, True)
+    # Or after constants, or what is behind code is reached in another way. But there can be constants, too.
+    for i in range(1, len(code)):
+        if not seen[i] and name(i) not in (None, "undefined") and (i in aligned or seen[i - 1]):
+            follow(i, False)
+    return seen
+
+
+def longest(code, decoded, seen):
+    """The most words in a row that aren't reached although all are instructions, and the index of the first."""
+    best = first = 0, 0
+    for i, word in enumerate(code):
+        is_left = not seen[i] and decoded[word] and decoded[word][0][1] != "undefined"
+        first = (first[0] + 1, first[1]) if is_left else (0, i + 1)
+        best = max(best, first)
+    return best
 
 
 def main():
     folder, *files = sys.argv[1:]
-    seen, programs = {}, []
+    printed, programs = {}, []
     for path in files:
         code, start = array.array("I"), None
         for address, word, text in disassemble(path):
             start = address if start is None else start
             assert address == start + 4 * len(code)
             code.append(word)
-            if word not in seen:
-                seen[word] = address, plain(text)
+            if word not in printed:
+                printed[word] = address, plain(text)
         programs.append((path, start, code))
-    places = [(word, address) for word, (address, _) in sorted(seen.items())]
+    places = [(word, address) for word, (address, _) in sorted(printed.items())]
     decoded = dict(zip((word for word, _ in places), decode(folder, places), strict=True))
     words = set()
     for path, start, code in programs:
@@ -204,19 +256,23 @@ def main():
             words |= set(code)
             print(f"{path}: {len(code)} words")
             continue
-        some, count, constants = reached(start, code, decoded)
-        # Behind some returns stands a branch into the padding, which nothing reaches. The lines above show it.
-        words |= some - {PADDING}
-        print(f"{path}: {len(code)} words, {code.count(PADDING)} of them padding, {count} reached; not taken for code: "
-              f"{len(constants)} places, at", *map(hex, constants[:8]))
+        seen = reached(start, code, decoded)
+        words |= {word for word, is_seen in zip(code, seen) if is_seen}
+        count, first = longest(code, decoded, seen)
+        print(f"{path}: {len(code)} words, {code.count(PADDING)} of them padding, {sum(seen)} reached. In the rest, at most "
+              f"{count} in a row are instructions, as at {start + 4 * first:x}")
+    # The constants that are in the model by chance have to print the same, too.
+    others = {word for word in printed if decoded[word]} - words
     unknown, different, texts, classes = [], [], {}, collections.Counter()
-    for word in sorted(words):
-        expected = seen[word][1]
+    for word in sorted(words | others):
+        expected = printed[word][1]
         if decoded[word] is None:
             unknown.append((word, expected))
             continue
-        constructor, found, texts[word] = decoded[word]
-        classes[constructor] += 1
+        constructor, found, text, _ = decoded[word]
+        if word in words:
+            classes[constructor] += 1
+            texts[word] = text
         found = plain(found)
         if found != expected:
             different.append((word, expected, found))
@@ -224,8 +280,8 @@ def main():
     changed = [(w, texts[w], a) for w, a in zip(texts, again, strict=True) if w != a]
     print(f"{len(words)} different words, {len(classes)} constructors:")
     print(" ", ", ".join(f"{name} {n}" for (_, name), n in sorted(classes.items())))
-    print(f"not in the model: {len(unknown)}; with another text than objdump's: {len(different)}; "
-          f"with another word from clang: {len(changed)}")
+    print(f"not in the model: {len(unknown)}; with another text than objdump's: {len(different)}, also among {len(others)} "
+          f"constants; with another word from clang: {len(changed)}")
     for line in unknown[:40]:
         print("  not in the model: %08x  %s" % line)
     for line in different[:40]:
