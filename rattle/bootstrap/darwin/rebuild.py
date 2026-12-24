@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # rebuild.py [OPTION..] OUTPUT: builds the macOS compiler, or another program of this repository's compiler, again
-# after a change, and compiles only the crates that the change reaches. It is for work on the compiler: only
-# bootstrap-darwin.sh shows that a compiler builds itself.
+# after a change, and compiles only the crates that the change reaches: all of them the first time. It is for work on the
+# compiler: only bootstrap-darwin.sh shows that a compiler builds itself.
 #
 #   --compiler FILE  what compiles the crates, by default build/rattle
 #   --level LEVEL    baseline (the default), dev or o3
+#   --profile FILE   guides O3, as compiler/cli/rattle/profile.txt does in bootstrap-darwin.sh. By default there is none
 #   --work DIR       keeps the files of each crate, by default build/rebuild-LEVEL
 #   --overlay DIR    lays this folder over the sources after overlay/, for a change that stays out of the tree
 #   --jobs N         how many steps run at the same time, by default 8
@@ -18,14 +19,16 @@
 #                    antt's listings change
 #   --notes          prints each function that the level's generator leaves to the baseline
 #
-# A crate is compiled again if its own files changed, or an interface that it reads. Put the GNU tools first on PATH.
+# A crate is compiled again if its own files changed, or an interface that it reads, or at dev and O3 the bodies of a crate
+# below it. Without --sources the compiler keeps the old hash of its sources, so it takes the library's files that the old one
+# wrote. Build them again to test a change of a generator, as tests/programs.py does. Put the GNU tools first on PATH.
 
-import filecmp, hashlib, os, re, shutil, subprocess, sys, threading, time
+import filecmp, hashlib, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 here = os.path.dirname(os.path.realpath(__file__))
 tree = os.path.realpath(os.path.join(here, '..', '..'))
 given = os.getcwd()
-options = {'compiler': None, 'level': 'baseline', 'work': None, 'overlay': None, 'jobs': '8', 'program': 'compiler/cli/rattle',
+options = {'compiler': None, 'level': 'baseline', 'profile': None, 'work': None, 'overlay': None, 'jobs': '8', 'program': 'compiler/cli/rattle',
            'image': 'build/cargo/aarch64-apple-darwin/release/examples/libimage.a'}
 flags, words, named = {'sources': False, 'notes': False}, sys.argv[1:], []
 while words:
@@ -37,11 +40,11 @@ while words:
     else:
         named.append(word)
 if len(named) != 1 or named[0].startswith('-') or options['level'] not in ('baseline', 'dev', 'o3'):
-    sys.exit('usage: rebuild.py [--compiler FILE] [--level baseline|dev|o3] [--work DIR] [--overlay DIR] [--jobs N] [--program CRATE] [--image FILE] [--sources] [--notes] OUTPUT')
+    sys.exit('usage: rebuild.py [--compiler FILE] [--level baseline|dev|o3] [--profile FILE] [--work DIR] [--overlay DIR] [--jobs N] [--program CRATE] [--image FILE] [--sources] [--notes] OUTPUT')
 output = os.path.join(given, named[0])
 if options['compiler']:
     options['compiler'] = os.path.join(given, options['compiler'])
-for option in ('work', 'overlay'):
+for option in ('work', 'overlay', 'profile'):
     if options[option]:
         options[option] = os.path.join(given, options[option])
 os.chdir(tree)
@@ -52,33 +55,28 @@ os.makedirs(work, exist_ok=True)
 
 LIBRARY = 'core,os,access,heap,global,alloc,std'
 TARGET = ['--target', 'aarch64-darwin']
-OVERLAYS = ['bootstrap/darwin/overlay'] + ([options['overlay']] if options['overlay'] else [])
-
 if flags['sources']:
     subprocess.run(['bash', '-c', 'set -euo pipefail; source bootstrap/steps.sh; generate_sources'], check=True)
 
-# The copy of a crate with its overlay, as generate_sources_for_mac in host.sh makes it. Only what differs is written.
-def lay(crate):
-    wanted = {}
-    for top in [crate + '/src'] + ['%s/%s/src' % (overlay, crate) for overlay in OVERLAYS]:
-        for folder, _, files in os.walk(top, followlinks=True):
-            for file in files:
-                path = os.path.join(folder, file)
-                wanted[os.path.relpath(path, top)] = path
-    copy = 'build/%s/src' % crate
-    for folder, _, files in os.walk(copy):
-        for file in files:
-            if os.path.relpath(os.path.join(folder, file), copy) not in wanted:
-                os.remove(os.path.join(folder, file))
-    for name, path in wanted.items():
-        own = os.path.join(copy, name)
-        if not os.path.exists(own) or not filecmp.cmp(path, own, shallow=False):
-            os.makedirs(os.path.dirname(own), exist_ok=True)
-            shutil.copyfile(path, own)
+# The copies of crates that lay_overlay in host.sh makes. It makes them in another folder, and only what differs is written
+# to build/, where another run of this script may be reading.
+def files_in(top):
+    return {os.path.relpath(os.path.join(folder, file), top) for folder, _, files in os.walk(top) for file in files}
 
-overlaid = {os.path.relpath(folder, overlay) for overlay in OVERLAYS for folder, folders, _ in os.walk(overlay) if 'src' in folders}
-for crate in overlaid:
-    lay(crate)
+with tempfile.TemporaryDirectory() as laid:
+    subprocess.run(['bash', '-c', 'set -euo pipefail; source bootstrap/steps.sh; lay_overlay "$@"', 'rebuild.py', laid]
+                   + ([options['overlay']] if options['overlay'] else []), check=True)
+    overlaid = {os.path.relpath(folder, laid) for folder, folders, _ in os.walk(laid) if 'src' in folders}
+    for crate in overlaid:
+        new, own = '%s/%s/src' % (laid, crate), 'build/%s/src' % crate
+        wanted = files_in(new)
+        for file in files_in(own) - wanted:
+            os.remove(os.path.join(own, file))
+        for file in wanted:
+            path = os.path.join(own, file)
+            if not os.path.exists(path) or not filecmp.cmp(os.path.join(new, file), path, shallow=False):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                shutil.copyfile(os.path.join(new, file), path)
 
 def name(crate):
     return re.split('[/:]', crate)[-1]
@@ -145,6 +143,10 @@ def keep(path, key):
         file.write(key)
 
 stamp = '%s %d %d' % (compiler, os.stat(compiler).st_size, os.stat(compiler).st_mtime_ns)
+optimizing = []
+if level == 'o3':
+    optimizing = ['-O3'] + (['--profile', options['profile']] if options['profile'] else [])
+    stamp += options['profile'] and content(options['profile']).hex() or ''
 interfaces, bodies, compiled = ({crate: threading.Event() for crate in order} for _ in range(3))
 rebuilt = []
 
@@ -153,6 +155,8 @@ def build(crate):
         own = '%s/%s' % (work, name(crate))
         for it in below[crate]:
             interfaces[it].wait()
+        if failed:
+            raise RuntimeError
         key = hashlib.sha256(stamp.encode())
         folder = os.path.dirname(root(crate))
         for top, folders, files in os.walk(folder, followlinks=True):
@@ -187,7 +191,7 @@ def build(crate):
                 raise RuntimeError
             whole = hashlib.sha256(known[crate + ' bodies'] + b''.join(known[it + ' bodies'] for it in all_below[crate])).digest()
             if not fresh or not is_known(own + '.whole', whole):
-                step(crate, 'object', *(['-O3'] if level == 'o3' else []), *(['--notes'] if flags['notes'] else []), own + '.bodies',
+                step(crate, 'object', *optimizing, *(['--notes'] if flags['notes'] else []), own + '.bodies',
                      *('%s/%s.bodies' % (work, name(it)) for it in all_below[crate]), *TARGET)
                 rebuilt.append(name(crate))
                 keep(own + '.whole', whole)
