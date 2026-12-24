@@ -1,0 +1,1935 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prints pieces of code for x86-64, and what `a64_lower` makes of each, for `host.c` to run and compare. `../lowering-tests.sh`
+//! says how.
+//!
+//! `cases SEED INSTANCES`: for each shape of instruction it makes INSTANCES pieces, with other registers, constants and addresses
+//! each time. Half of them take their registers from only three, so that destination, sources and address often
+//! coincide. A line is: the shape's name, the x86-64 code, the A64 code, which is `.` for nothing and `-` if the crate refuses, and what the host has to
+//! know, which `host.c` explains.
+
+#![dialect(Rust)]
+
+use a64_lower::addresses::Address;
+use a64_lower::encode::memory;
+use a64_lower::encode::words::{self as w, Extend, Shift};
+use a64_lower::flags::{self, Flags, Reads};
+use a64_lower::integers::{self, Operand};
+use a64_lower::lower::lower;
+use a64_lower::registers::{Map, NO_REGISTER, VALUE};
+use a64_lower::{addresses, constants, vectors};
+use machine::{Float, FloatUn, Reg, Scale, Size, Vreg, Width};
+use x64::{
+    AluOp, BitOp, BitsOp, Coding, Cond, FloatLaneOp, FloatOp, Imm, Inst, LaneOp, Mem, Mix, Narrow, Op, PackedOp, Rm,
+    ShiftOp, SyncOp, ThreeOp, UnaryOp, Whole, WideOp, Xm,
+};
+
+const WIDTHS: [Width; 4] = [Width::W8, Width::W16, Width::W32, Width::W64];
+const SIZES: [Size; 2] = [Size::S32, Size::S64];
+const FLOATS: [Float; 2] = [Float::F32, Float::F64];
+const SCALES: [Scale; 4] = [Scale::X1, Scale::X2, Scale::X4, Scale::X8];
+const CONDS: [Cond; 16] = [
+    Cond::O,
+    Cond::No,
+    Cond::B,
+    Cond::Ae,
+    Cond::E,
+    Cond::Ne,
+    Cond::Be,
+    Cond::A,
+    Cond::S,
+    Cond::Ns,
+    Cond::P,
+    Cond::Np,
+    Cond::L,
+    Cond::Ge,
+    Cond::Le,
+    Cond::G,
+];
+
+/// Which conditions x86-64 defines after an operation, by the flags that they read.
+const ALL_BUT_PARITY: u32 = 0xF3FF;
+const ZERO_AND_SIGN: u32 = 0x0330;
+const CARRY_AND_OVERFLOW: u32 = 0x000F;
+const ONLY_CARRY: u32 = 0x000C;
+const ORDERED: u32 = 0x0CFC;
+
+const DISTANCES: [i32; 28] = [
+    0,
+    0,
+    0,
+    8,
+    16,
+    -8,
+    -16,
+    3,
+    -5,
+    255,
+    256,
+    -256,
+    -257,
+    1000,
+    4095,
+    4096,
+    8184,
+    32760,
+    32768,
+    65520,
+    65535,
+    0x10_0008,
+    0xFF_F000,
+    0x123_4567,
+    -0x1000,
+    -0x12345,
+    i32::MIN,
+    i32::MAX,
+];
+
+const NUMBERS: [u64; 28] = [
+    0,
+    1,
+    u64::MAX,
+    2,
+    7,
+    0x7F,
+    0x80,
+    0xFF,
+    0x100,
+    0xFFF,
+    0x1000,
+    0x1001,
+    0x8000,
+    0xFFFF,
+    0x12345,
+    0xFF_F000,
+    0xFF_FFFF,
+    0x100_0000,
+    0x5555_5555,
+    0x7FFF_FFFF,
+    0x8000_0000,
+    0xFFFF_FF00,
+    0xFFFF_F000,
+    0xFFFF_EFFF,
+    0xFF00_FF00,
+    0xFFFF_FFFF_FFFF_FFFE,
+    0xFFFF_FFFF_FFFF_F000,
+    0xFFFF_FFFF_8000_0000,
+];
+
+#[derive(Drop)]
+struct Cases {
+    random: u64,
+    /// How many instances of each shape.
+    count: u32,
+    /// The registers that this instance chooses from, if it has few.
+    few: bool,
+    pool: [u32; 3],
+    maps: [Map; 2],
+    map: usize,
+    /// What the host has to know.
+    notes: String,
+    /// The registers of this instance's address.
+    held: [u32; 2],
+}
+
+fn name_of_size(s: Size) -> &'static str {
+    if s == Size::S64 { "64" } else { "32" }
+}
+
+fn name_of_float(f: Float) -> &'static str {
+    if f == Float::F64 { "f64" } else { "f32" }
+}
+
+fn bits_of(w: Width) -> u32 {
+    match w {
+        Width::W8 => 8,
+        Width::W16 => 16,
+        Width::W32 => 32,
+        Width::W64 => 64,
+    }
+}
+
+fn width_of(s: Size) -> Width {
+    if s == Size::S64 { Width::W64 } else { Width::W32 }
+}
+
+fn imm_of(w: Width, value: u64) -> Imm {
+    match w {
+        Width::W8 => Imm::I8 { bits: value as u8 },
+        Width::W16 => Imm::I16 { bits: value as u16 },
+        Width::W32 => Imm::I32 { bits: value as u32 },
+        Width::W64 => Imm::I64 {
+            value: (value as u32) as i32,
+        },
+    }
+}
+
+fn reads_of(cond: Cond) -> Reads {
+    Reads::of(cond as u32)
+}
+
+impl Cases {
+    fn next(&mut self) -> u64 {
+        let mut x = self.random;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.random = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11
+    }
+
+    fn below(&mut self, end: u32) -> u32 {
+        (self.next() % end as u64) as u32
+    }
+
+    /// Begins an instance.
+    fn start(&mut self, i: u32) {
+        self.few = i & 1 == 0;
+        // Two or three different ones. In every second pool the first has a role in some instructions.
+        let first = if i & 3 == 0 { self.below(3) } else { self.below(16) };
+        self.pool = [first, (first + 1 + self.below(7)) % 16, (first + 8 + self.below(8)) % 16];
+        for k in 0..3 {
+            if self.pool[k] == 4 {
+                self.pool[k] = if first == 5 { 6 } else { 5 };
+            }
+        }
+        self.map = if i % 4 == 3 { 1 } else { 0 };
+        self.notes = String::new();
+        self.held = [99, 99];
+    }
+
+    fn number(&mut self) -> u32 {
+        if self.few {
+            let k = self.below(3);
+            return self.pool[k as usize];
+        }
+        self.below(16)
+    }
+
+    /// Any register but `rsp`.
+    fn reg(&mut self) -> Reg {
+        let mut n = self.number();
+        while n == 4 {
+            n = self.number();
+        }
+        Reg { n }
+    }
+
+    /// One that the address of this instance doesn't have.
+    fn free_reg(&mut self) -> Reg {
+        let mut n = self.below(16);
+        while n == 4 || n == self.held[0] || n == self.held[1] {
+            n = self.below(16);
+        }
+        Reg { n }
+    }
+
+    fn vreg(&mut self) -> Vreg {
+        Vreg { n: self.number() }
+    }
+
+    fn distance(&mut self) -> i32 {
+        let k = self.below(28);
+        DISTANCES[k as usize]
+    }
+
+    fn scale(&mut self) -> Scale {
+        let k = self.below(4);
+        SCALES[k as usize]
+    }
+
+    fn any_mem(&mut self) -> Mem {
+        let disp = self.distance();
+        match self.below(6) {
+            0 | 1 => Mem::Base { base: self.reg(), disp },
+            2 => Mem::Base { base: x64::RSP, disp },
+            3 => Mem::Scaled {
+                index: self.reg(),
+                scale: self.scale(),
+                disp,
+            },
+            4 if self.below(3) == 0 => Mem::Indexed {
+                base: x64::RSP,
+                index: self.reg(),
+                scale: self.scale(),
+                disp: if disp > 4096 || disp < -4096 { 24 } else { disp },
+            },
+            _ => Mem::Indexed {
+                base: self.reg(),
+                index: self.reg(),
+                scale: self.scale(),
+                disp,
+            },
+        }
+    }
+
+    /// A place in the window, and a note that has the host set its registers.
+    fn mem(&mut self, align: u32) -> Mem {
+        let mut it = self.any_mem();
+        if align > 1 {
+            // One register twice reaches only some addresses.
+            loop {
+                match it {
+                    Mem::Indexed { base, index, .. } if base.n == index.n => it = self.any_mem(),
+                    Mem::Scaled { disp, .. } if disp & 15 != 0 => it = self.any_mem(),
+                    Mem::Base { base, disp } if base.n == 4 && disp & 15 != 0 => it = self.any_mem(),
+                    Mem::Indexed { base, disp, .. } if base.n == 4 && disp & 15 != 0 => it = self.any_mem(),
+                    _ => break,
+                }
+            }
+        }
+        let (base, index, scale, disp) = match it {
+            Mem::Base { base, disp } => (base.n, 99, 0, disp),
+            Mem::Indexed {
+                base,
+                index,
+                scale,
+                disp,
+            } => (base.n, index.n, scale as u32, disp),
+            Mem::Scaled { index, scale, disp } => (99, index.n, scale as u32, disp),
+        };
+        self.held = [base, index];
+        self.note(format!(" A{base},{index},{scale},{disp},{align}"));
+        it
+    }
+
+    fn note(&mut self, text: String) {
+        self.notes.push_str(text.as_str());
+    }
+
+    fn rm(&mut self, in_memory: bool) -> Rm {
+        if in_memory {
+            Rm::Mem { mem: self.mem(1) }
+        } else {
+            Rm::Reg { reg: self.reg() }
+        }
+    }
+
+    fn xm(&mut self, in_memory: bool) -> Xm {
+        if in_memory {
+            Xm::Mem { mem: self.mem(1) }
+        } else {
+            Xm::Xmm { xmm: self.vreg() }
+        }
+    }
+
+    fn constant(&mut self) -> u64 {
+        match self.below(8) {
+            0 => self.next(),
+            1 => 1u64 << self.below(64),
+            2 => self.next() & 0xFFFF,
+            _ => {
+                let k = self.below(28);
+                NUMBERS[k as usize]
+            }
+        }
+    }
+
+    // ---- Lines.
+
+    /// The bytes of an instruction, under VEX if it can be.
+    fn bytes(&mut self, inst: &Inst, x86: &mut Vec<u8>) -> bool {
+        let mut buffer = [0u8; 32];
+        let mut end = x64_encode::try_encode(inst, &mut buffer, 0);
+        if let (None, Inst::Op { op, .. }) = (end, *inst) {
+            end = x64_encode::try_encode(
+                &Inst::Op {
+                    coding: Coding::Plain,
+                    op,
+                },
+                &mut buffer,
+                0,
+            );
+        }
+        let Some(end) = end else {
+            return false;
+        };
+        x86.extend_from_slice(&buffer[..end]);
+        true
+    }
+
+    fn line(&mut self, name: &str, x86: &Vec<u8>, a64: Option<&Vec<u32>>) {
+        let mut text = String::new();
+        text.push_str(name);
+        text.push_str(" ");
+        for byte in x86.iter() {
+            text.push_str(format!("{byte:02x}").as_str());
+        }
+        text.push_str(" ");
+        match a64 {
+            None => text.push_str("-"),
+            Some(words) => {
+                if words.len() == 0 {
+                    text.push_str(".");
+                }
+                for word in words.iter() {
+                    text.push_str(format!("{word:08x}").as_str());
+                }
+            }
+        }
+        println!("{text} m{}{}", self.map, self.notes);
+    }
+
+    /// A line for some instructions in a row, each with the conditions that are read after it. If x86-64 has no bytes for one,
+    /// there is no line. `before` is what the flags say at the start.
+    fn row(&mut self, name: &str, steps: &[(Inst, Reads)], before: Flags) {
+        let mut x86 = Vec::new();
+        for step in steps.iter() {
+            if !self.bytes(&step.0, &mut x86) {
+                return;
+            }
+        }
+        let map = self.maps[self.map];
+        let mut words: Vec<u32> = Vec::new();
+        let mut now = Some(before);
+        for step in steps.iter() {
+            if let Some(known) = now {
+                now = lower(&mut words, &step.0, &map, known, step.1);
+            }
+        }
+        self.line(name, &x86, if now.is_some() { Some(&words) } else { None });
+    }
+
+    /// One instruction whose flags nobody reads.
+    fn one(&mut self, name: &str, op: Op) {
+        let inst = vex(op);
+        self.row(name, &[(inst, Reads::NONE)], Flags::SUB);
+    }
+
+    /// One that keeps the flags: the host checks that.
+    fn kept(&mut self, name: &str, op: Op) {
+        self.note(String::from(" K"));
+        self.one(name, op);
+    }
+
+    /// The same for one whose vector result has floats in it.
+    fn floats(&mut self, name: &str, op: Op, dst: Vreg, how: &str) {
+        self.note(format!(" V{},{how}", dst.n));
+        self.kept(name, op);
+    }
+}
+
+fn vex(op: Op) -> Inst {
+    Inst::Op {
+        coding: Coding::Vex,
+        op,
+    }
+}
+
+const PLACES: [bool; 2] = [false, true];
+
+fn suffix(in_memory: bool) -> &'static str {
+    if in_memory { "m" } else { "r" }
+}
+
+// ---- Moves.
+
+fn moves(c: &mut Cases) {
+    for i in 0..c.count {
+        for s in SIZES {
+            for in_memory in PLACES {
+                c.start(i);
+                let op = Op::Mov {
+                    s,
+                    dst: c.reg(),
+                    src: c.rm(in_memory),
+                };
+                c.kept(format!("mov.{}.{}", name_of_size(s), suffix(in_memory)).as_str(), op);
+            }
+            c.start(i);
+            let mem = c.any_mem();
+            let dst = c.reg();
+            c.kept(format!("lea.{}", name_of_size(s)).as_str(), Op::Lea { s, dst, src: mem });
+        }
+        c.start(i);
+        let src = Rm::Reg { reg: x64::RSP };
+        let dst = c.reg();
+        c.kept("mov.from-rsp", Op::Mov { s: Size::S64, dst, src });
+        c.start(i);
+        let src = Rm::Reg { reg: c.reg() };
+        c.kept("mov.to-rsp", Op::Mov { s: Size::S64, dst: x64::RSP, src });
+        c.start(i);
+        let disp = c.distance();
+        let src = Mem::Base { base: x64::RSP, disp };
+        c.kept("lea.to-rsp", Op::Lea { s: Size::S64, dst: x64::RSP, src });
+        for w in WIDTHS {
+            c.start(i);
+            let op = Op::Store {
+                w,
+                dst: c.mem(1),
+                src: c.reg(),
+            };
+            c.kept(format!("store.{}", bits_of(w)).as_str(), op);
+            c.start(i);
+            let value = c.constant();
+            let op = Op::StoreImm {
+                dst: c.mem(1),
+                imm: imm_of(w, value),
+            };
+            c.kept(format!("store-constant.{}", bits_of(w)).as_str(), op);
+        }
+        for from in [Narrow::N8, Narrow::N16] {
+            let bits = if from == Narrow::N8 { 8 } else { 16 };
+            for in_memory in PLACES {
+                c.start(i);
+                let op = Op::Movzx {
+                    from,
+                    dst: c.reg(),
+                    src: c.rm(in_memory),
+                };
+                c.kept(format!("movzx.{bits}.{}", suffix(in_memory)).as_str(), op);
+                for to in SIZES {
+                    c.start(i);
+                    let op = Op::Movsx {
+                        from,
+                        to,
+                        dst: c.reg(),
+                        src: c.rm(in_memory),
+                    };
+                    c.kept(format!("movsx.{bits}.{}.{}", name_of_size(to), suffix(in_memory)).as_str(), op);
+                }
+            }
+        }
+        for in_memory in PLACES {
+            c.start(i);
+            let op = Op::Movsxd {
+                dst: c.reg(),
+                src: c.rm(in_memory),
+            };
+            c.kept(format!("movsxd.{}", suffix(in_memory)).as_str(), op);
+        }
+        c.start(i);
+        let at = c.mem(1);
+        c.kept("prefetch", Op::Prefetch { at });
+    }
+    constants(c);
+}
+
+fn constants(c: &mut Cases) {
+    for k in 0..40 * c.count {
+        c.start(k);
+        let value = some_constant(c, k);
+        let dst = c.reg();
+        c.kept("const", Op::Const { dst, value });
+    }
+    // The same into vectors, for which x86-64 goes through words.
+    for k in 0..40 * c.count {
+        c.start(k);
+        let spread = c.below(4) != 0;
+        let low = some_vector_constant(c, k);
+        let high = if spread { low } else { 0 };
+        let (word, dst, other) = (c.reg(), Vreg { n: c.below(8) }, Vreg { n: 8 + c.below(8) });
+        c.note(String::from(" K"));
+        let steps = [
+            vex(Op::Const { dst: word, value: low }),
+            vex(Op::ToXmm {
+                s: Size::S64,
+                dst,
+                src: word,
+            }),
+            vex(Op::Const { dst: word, value: high }),
+            vex(Op::ToXmm {
+                s: Size::S64,
+                dst: other,
+                src: word,
+            }),
+            vex(Op::Vector {
+                by: Whole::Lanes {
+                    op: LaneOp::UnpackLow,
+                    w: Width::W64,
+                },
+                dst,
+                first: dst,
+                src: Xm::Xmm { xmm: other },
+            }),
+        ];
+        let mut x86 = Vec::new();
+        for step in steps.iter() {
+            c.bytes(step, &mut x86);
+        }
+        let map = c.maps[c.map];
+        let mut words: Vec<u32> = Vec::new();
+        let d = map.vector[dst.n as usize];
+        let mut name = "vector-constant.one-instruction";
+        if !constants::vector_constant(&mut words, d, low, high) {
+            name = if spread { "vector-constant.spread" } else { "vector-constant.float" };
+            if spread {
+                constants::spread_constant(&mut words, 3, d, low);
+            } else {
+                constants::float_constant(&mut words, true, d, low);
+            }
+        }
+        lower(&mut words, &steps[2], &map, Flags::SUB, Reads::NONE);
+        lower(&mut words, &steps[3], &map, Flags::SUB, Reads::NONE);
+        c.line(name, &x86, Some(&words));
+    }
+}
+
+fn some_constant(c: &mut Cases, k: u32) -> u64 {
+    match k % 8 {
+        0 => c.constant(),
+        1 => c.next().wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        2 => (c.next() & 0xFFFF) << (16 * c.below(4)),
+        3 => !((c.next() & 0xFFFF) << (16 * c.below(4))),
+        // A run of ones, turned, and then with some piece replaced.
+        4 => run_of_ones(c),
+        5 | 6 => {
+            let run = run_of_ones(c);
+            let at = 16 * c.below(4);
+            run & !(0xFFFFu64 << at) | ((c.next() & 0xFFFF) << at)
+        }
+        _ => {
+            let piece = c.next() & 0xFFFF;
+            let mut value = piece * 0x0001_0001_0001_0001;
+            for _ in 0..c.below(3) {
+                let at = 16 * c.below(4);
+                value = value & !(0xFFFFu64 << at) | ((c.next() & 0xFFFF) << at);
+            }
+            value
+        }
+    }
+}
+
+fn run_of_ones(c: &mut Cases) -> u64 {
+    let run = (1u64 << (1 + c.below(63))) - 1;
+    let run = match c.below(4) {
+        0 => (run & 0xFFFF_FFFF) * 0x1_0000_0001,
+        1 => (run & 0xFFFF) * 0x0001_0001_0001_0001,
+        _ => run,
+    };
+    run.rotate_right(c.below(64))
+}
+
+fn some_vector_constant(c: &mut Cases, k: u32) -> u64 {
+    let byte = c.next() & 0xFF;
+    match k % 8 {
+        0 => byte * 0x0101_0101_0101_0101,
+        1 => (byte << (8 * c.below(2))) * 0x0001_0001_0001_0001,
+        2 => (!(byte << (8 * c.below(2))) & 0xFFFF) * 0x0001_0001_0001_0001,
+        3 => {
+            let word = byte << (8 * c.below(4));
+            let word = if c.below(2) == 0 { word } else { !word & 0xFFFF_FFFF };
+            word * 0x1_0000_0001
+        }
+        4 => {
+            let step = 8 * (1 + c.below(2));
+            let word = (byte << step) | ((1u64 << step) - 1);
+            let word = if c.below(2) == 0 { word } else { !word & 0xFFFF_FFFF };
+            word * 0x1_0000_0001
+        }
+        5 => {
+            let mut value = 0;
+            for i in 0..8 {
+                if (byte >> i) & 1 != 0 {
+                    value |= 0xFFu64 << (8 * i);
+                }
+            }
+            value
+        }
+        // Small floats: a sign, 3 bits of an exponent near 0, and 4 of the fraction.
+        6 => {
+            let exponent = 1020 + (c.next() & 7);
+            let double = ((byte >> 7) << 63) | (exponent << 52) | ((byte & 15) << 48);
+            let single = ((byte >> 7) << 31) | ((exponent - 896) << 23) | ((byte & 15) << 19);
+            match c.below(3) {
+                0 => double,
+                1 => single,
+                _ => single * 0x1_0000_0001,
+            }
+        }
+        _ => some_constant(c, k / 8),
+    }
+}
+
+// ---- Integers.
+
+const ALU: [(AluOp, &str); 8] = [
+    (AluOp::Add, "add"),
+    (AluOp::Or, "or"),
+    (AluOp::And, "and"),
+    (AluOp::Sub, "sub"),
+    (AluOp::Xor, "xor"),
+    (AluOp::Cmp, "cmp"),
+    (AluOp::Adc, "adc"),
+    (AluOp::Sbb, "sbb"),
+];
+
+const FORMS: [&str; 5] = ["rr", "rm", "mr", "ri", "mi"];
+
+/// One of the five forms.
+fn alu(c: &mut Cases, op: AluOp, w: Width, form: usize) -> Op {
+    match form {
+        0 => Op::Alu {
+            op,
+            w,
+            dst: c.reg(),
+            src: c.rm(false),
+        },
+        1 => Op::Alu {
+            op,
+            w,
+            dst: c.reg(),
+            src: c.rm(true),
+        },
+        2 => Op::AluTo {
+            op,
+            w,
+            dst: c.rm(true),
+            src: c.reg(),
+        },
+        _ => {
+            let value = c.constant();
+            Op::AluImm {
+                op,
+                dst: c.rm(form == 4),
+                imm: imm_of(w, value),
+            }
+        }
+    }
+}
+
+const SHIFTS: [(ShiftOp, &str); 4] = [
+    (ShiftOp::Rol, "rol"),
+    (ShiftOp::Shl, "shl"),
+    (ShiftOp::Shr, "shr"),
+    (ShiftOp::Sar, "sar"),
+];
+
+const UNARY: [(UnaryOp, &str); 5] = [
+    (UnaryOp::Not, "not"),
+    (UnaryOp::Neg, "neg"),
+    (UnaryOp::Swap, "bswap"),
+    (UnaryOp::Inc, "inc"),
+    (UnaryOp::Dec, "dec"),
+];
+
+const BITS: [(BitsOp, &str); 5] = [
+    (BitsOp::Popcnt, "popcnt"),
+    (BitsOp::Lzcnt, "lzcnt"),
+    (BitsOp::Tzcnt, "tzcnt"),
+    (BitsOp::Blsi, "blsi"),
+    (BitsOp::Blsr, "blsr"),
+];
+
+const THREE: [(ThreeOp, &str); 6] = [
+    (ThreeOp::Andn, "andn"),
+    (ThreeOp::Pdep, "pdep"),
+    (ThreeOp::Pext, "pext"),
+    (ThreeOp::Shlx, "shlx"),
+    (ThreeOp::Shrx, "shrx"),
+    (ThreeOp::Sarx, "sarx"),
+];
+
+const WIDE: [(WideOp, &str); 4] = [
+    (WideOp::Mul, "mul"),
+    (WideOp::Imul, "imul-long"),
+    (WideOp::Div, "div"),
+    (WideOp::Idiv, "idiv"),
+];
+
+fn factor(c: &mut Cases) -> i32 {
+    match c.below(4) {
+        0 => (c.constant() as u32) as i32,
+        1 => (1i32 << c.below(31)).wrapping_add(1i32 << c.below(31)),
+        2 => (1i32 << c.below(31)).wrapping_sub(1i32 << c.below(31)),
+        _ => 0i32.wrapping_sub(1i32 << c.below(31)),
+    }
+}
+
+fn some_count(c: &mut Cases) -> u8 {
+    match c.below(8) {
+        0 => 0,
+        1 => 32,
+        2 => 64,
+        3 => c.next() as u8,
+        _ => 1 + c.below(63) as u8,
+    }
+}
+
+fn integers(c: &mut Cases) {
+    for i in 0..c.count {
+        for (op, name) in ALU {
+            if op == AluOp::Cmp || op == AluOp::Adc || op == AluOp::Sbb {
+                continue;
+            }
+            for w in WIDTHS {
+                for form in 0..5 {
+                    // These write a part of a register, which the crate refuses.
+                    if i > 0 && bits_of(w) < 32 && (form < 2 || form == 3) {
+                        continue;
+                    }
+                    c.start(i);
+                    let it = alu(c, op, w, form);
+                    c.one(format!("{name}.{}.{}", bits_of(w), FORMS[form]).as_str(), it);
+                }
+            }
+        }
+        for op in [AluOp::Add, AluOp::Sub] {
+            c.start(i);
+            let value = c.constant();
+            let dst = Rm::Reg { reg: x64::RSP };
+            c.one("add-sub.rsp.ri", Op::AluImm { op, dst, imm: imm_of(Width::W64, value) });
+            c.start(i);
+            let src = Rm::Reg { reg: c.reg() };
+            c.one("add-sub.rsp.rr", Op::Alu { op, w: Width::W64, dst: x64::RSP, src });
+        }
+        for (op, name) in UNARY {
+            for w in WIDTHS {
+                for in_memory in PLACES {
+                    if i > 0 && bits_of(w) < 32 && !in_memory {
+                        continue;
+                    }
+                    c.start(i);
+                    let it = Op::Unary { op, w, dst: c.rm(in_memory) };
+                    let name = format!("{name}.{}.{}", bits_of(w), suffix(in_memory));
+                    if op == UnaryOp::Not || op == UnaryOp::Swap {
+                        c.kept(name.as_str(), it);
+                    } else {
+                        c.one(name.as_str(), it);
+                    }
+                }
+            }
+        }
+        for s in SIZES {
+            let size = name_of_size(s);
+            for in_memory in PLACES {
+                let place = suffix(in_memory);
+                for (op, name) in SHIFTS {
+                    c.start(i);
+                    let count = some_count(c);
+                    let it = Op::Shift { op, s, dst: c.rm(in_memory), count };
+                    if count & 31 == 0 && s == Size::S32 || count & 63 == 0 {
+                        c.kept(format!("{name}.{size}.{place}.zero").as_str(), it);
+                    } else {
+                        c.one(format!("{name}.{size}.{place}").as_str(), it);
+                    }
+                    c.start(i);
+                    c.note(String::from(" Fc"));
+                    let it = Op::ShiftCl { op, s, dst: c.rm(in_memory) };
+                    c.one(format!("{name}-cl.{size}.{place}").as_str(), it);
+                }
+                c.start(i);
+                let it = Op::Imul { s, dst: c.reg(), src: c.rm(in_memory) };
+                c.one(format!("imul.{size}.{place}").as_str(), it);
+                for _ in 0..4 {
+                    c.start(i);
+                    let imm = factor(c);
+                    let it = Op::ImulImm { s, dst: c.reg(), src: c.rm(in_memory), imm };
+                    c.one(format!("imul-constant.{size}.{place}").as_str(), it);
+                }
+                for (op, name) in WIDE {
+                    c.start(i);
+                    let mut src = c.rm(in_memory);
+                    // A high half that is an address is too large.
+                    while c.held[0] == 2 || c.held[1] == 2 {
+                        c.start(i);
+                        src = c.rm(in_memory);
+                    }
+                    let kind = match op {
+                        WideOp::Div => "u",
+                        WideOp::Idiv => "s",
+                        _ => "",
+                    };
+                    let from = match src {
+                        Rm::Reg { reg } => reg.n,
+                        _ => 99,
+                    };
+                    if kind != "" {
+                        // The quotient by `rdx` doesn't fit, but for few numbers.
+                        if from == 2 {
+                            continue;
+                        }
+                        c.note(format!(" Q{kind}{size},{from}"));
+                    }
+                    c.one(format!("{name}.{size}.{place}").as_str(), Op::Wide { op, s, src });
+                }
+                for (op, name) in BITS {
+                    c.start(i);
+                    let it = Op::Bits { op, s, dst: c.reg(), src: c.rm(in_memory) };
+                    c.one(format!("{name}.{size}.{place}").as_str(), it);
+                }
+                for (op, name) in THREE {
+                    c.start(i);
+                    c.note(String::from(" Fc"));
+                    let it = Op::Three { op, s, dst: c.reg(), src: c.rm(in_memory), by: c.reg() };
+                    let name = format!("{name}.{size}.{place}");
+                    if op == ThreeOp::Andn {
+                        c.one(name.as_str(), it);
+                    } else {
+                        c.kept(name.as_str(), it);
+                    }
+                }
+                c.start(i);
+                let count = some_count(c);
+                let it = Op::Rorx { s, dst: c.reg(), src: c.rm(in_memory), count };
+                c.kept(format!("rorx.{size}.{place}").as_str(), it);
+                c.start(i);
+                let high = c.reg();
+                let low = if i % 4 < 2 { high } else { c.reg() };
+                let it = Op::Mulx { s, high, low, src: c.rm(in_memory) };
+                c.kept(format!("mulx.{size}.{place}").as_str(), it);
+            }
+            c.start(i);
+            c.kept(format!("cdq.{size}").as_str(), Op::Cdq { s });
+            for (op, name) in [(BitOp::Set, "bts"), (BitOp::Flip, "btc")] {
+                c.start(i);
+                c.note(String::from(" Fc"));
+                let it = Op::Bit { op, s, dst: c.reg(), at: c.reg() };
+                c.one(format!("{name}.{size}").as_str(), it);
+            }
+        }
+    }
+}
+
+// ---- Flags.
+
+/// How a row reads the flags that its first instruction sets.
+fn read_flags(c: &mut Cases, name: &str, setter: Op, cond: Cond, i: u32) {
+    // In half of them the setter knows exactly what is read.
+    let reads = if i % 6 < 3 { reads_of(cond) } else { Reads::ALL };
+    let reader = match i % 3 {
+        0 | 1 => Op::Set {
+            cond,
+            dst: Rm::Reg { reg: c.reg() },
+        },
+        _ => Op::Cmov {
+            cond,
+            s: if i % 2 == 0 { Size::S64 } else { Size::S32 },
+            dst: c.reg(),
+            src: c.rm(false),
+        },
+    };
+    if let (Op::Ucomis { f, a, b: Xm::Xmm { xmm } }, Op::Set { dst: Rm::Reg { reg }, .. }) = (setter, reader) {
+        c.note(format!(" Xu{},{},{},{},{}", name_of_float(f), a.n, xmm.n, cond as u32, reg.n));
+    }
+    let name = format!("flags.{name}.{}", COND_NAMES[cond as usize]);
+    c.row(name.as_str(), &[(vex(setter), reads), (vex(reader), Reads::NONE)], Flags::NONE);
+}
+
+const COND_NAMES: [&str; 16] = [
+    "o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g",
+];
+
+fn flags_of(c: &mut Cases) {
+    for i in 0..c.count {
+        for cond in CONDS {
+            let has = |defined: u32| (defined >> (cond as u32)) & 1 != 0;
+            for w in WIDTHS {
+                let bits = bits_of(w);
+                for form in 0..5 {
+                    for (op, name) in ALU {
+                        if !has(ALL_BUT_PARITY) || op == AluOp::Adc || op == AluOp::Sbb {
+                            continue;
+                        }
+                        // The crate gives no flags of these.
+                        if bits < 32 && op != AluOp::Cmp && (i > 0 || cond != Cond::E) {
+                            continue;
+                        }
+                        c.start(i);
+                        c.note(String::from(" Fc"));
+                        let it = alu(c, op, w, form);
+                        read_flags(c, format!("{name}.{bits}.{}", FORMS[form]).as_str(), it, cond, i);
+                    }
+                }
+                for in_memory in PLACES {
+                    let place = suffix(in_memory);
+                    if has(ALL_BUT_PARITY) {
+                        c.start(i);
+                        let b = c.reg();
+                        let a = if in_memory { c.rm(true) } else { Rm::Reg { reg: b } };
+                        read_flags(c, format!("test-self.{bits}.{place}").as_str(), Op::Test { w, a, b }, cond, i);
+                        c.start(i);
+                        let it = Op::Test { w, a: c.rm(in_memory), b: c.reg() };
+                        read_flags(c, format!("test.{bits}.{place}").as_str(), it, cond, i);
+                        c.start(i);
+                        let value = c.constant();
+                        let it = Op::TestImm { a: c.rm(in_memory), imm: imm_of(w, value) };
+                        read_flags(c, format!("test-constant.{bits}.{place}").as_str(), it, cond, i);
+                        if bits < 32 && (i > 0 || cond != Cond::E) {
+                            continue;
+                        }
+                        c.start(i);
+                        let it = Op::Unary { op: UnaryOp::Neg, w, dst: c.rm(in_memory) };
+                        read_flags(c, format!("neg.{bits}.{place}").as_str(), it, cond, i);
+                    }
+                    // Without the carry, which they keep.
+                    let carry = (0x00CC >> (cond as u32)) & 1 != 0;
+                    if has(ALL_BUT_PARITY) && !carry && (bits >= 32 || (i == 0 && cond == Cond::E)) {
+                        for (op, name) in [(UnaryOp::Inc, "inc"), (UnaryOp::Dec, "dec")] {
+                            c.start(i);
+                            let it = Op::Unary { op, w, dst: c.rm(in_memory) };
+                            read_flags(c, format!("{name}.{bits}.{place}").as_str(), it, cond, i);
+                        }
+                    }
+                }
+            }
+            for s in SIZES {
+                let size = name_of_size(s);
+                for in_memory in PLACES {
+                    let place = suffix(in_memory);
+                    for (op, name) in [(ShiftOp::Shl, "shl"), (ShiftOp::Shr, "shr"), (ShiftOp::Sar, "sar")] {
+                        if has(ZERO_AND_SIGN) {
+                            c.start(i);
+                            let count = 1 + c.below(31) as u8;
+                            let it = Op::Shift { op, s, dst: c.rm(in_memory), count };
+                            read_flags(c, format!("{name}.{size}.{place}").as_str(), it, cond, i);
+                        }
+                    }
+                    if has(CARRY_AND_OVERFLOW) {
+                        c.start(i);
+                        let it = Op::Imul { s, dst: c.reg(), src: c.rm(in_memory) };
+                        read_flags(c, format!("imul.{size}.{place}").as_str(), it, cond, i);
+                        c.start(i);
+                        let imm = factor(c);
+                        let it = Op::ImulImm { s, dst: c.reg(), src: c.rm(in_memory), imm };
+                        read_flags(c, format!("imul-constant.{size}.{place}").as_str(), it, cond, i);
+                    }
+                    if has(ALL_BUT_PARITY) {
+                        for (op, name) in [(BitsOp::Blsr, "blsr"), (BitsOp::Blsi, "blsi")] {
+                            if op == BitsOp::Blsi && (i > 0 || cond != Cond::E) {
+                                continue;
+                            }
+                            c.start(i);
+                            let it = Op::Bits { op, s, dst: c.reg(), src: c.rm(in_memory) };
+                            read_flags(c, format!("{name}.{size}.{place}").as_str(), it, cond, i);
+                        }
+                    }
+                }
+                if has(ONLY_CARRY) {
+                    c.start(i);
+                    c.note(String::from(" Fc"));
+                    let it = Op::Bit { op: BitOp::Test, s, dst: c.reg(), at: c.reg() };
+                    read_flags(c, format!("bt.{size}").as_str(), it, cond, i);
+                }
+            }
+            if has(ORDERED) {
+                for f in FLOATS {
+                    for in_memory in PLACES {
+                        c.start(i);
+                        c.note(String::from(if f == Float::F64 { " Fd" } else { " Fs" }));
+                        let it = Op::Ucomis { f, a: c.vreg(), b: c.xm(in_memory) };
+                        read_flags(c, format!("ucomis.{}.{}", name_of_float(f), suffix(in_memory)).as_str(), it, cond, i);
+                    }
+                }
+            }
+        }
+        kept_flags(c, i);
+        carries(c, i);
+        unordered(c, i);
+    }
+}
+
+/// Reads flags into memory, and moves a value from memory by them. A shift by 0 keeps what a comparison set.
+fn kept_flags(c: &mut Cases, i: u32) {
+    for cond in CONDS {
+        if (ALL_BUT_PARITY >> (cond as u32)) & 1 == 0 {
+            continue;
+        }
+        let name = COND_NAMES[cond as usize];
+        c.start(i);
+        let setter = alu(c, AluOp::Cmp, Width::W64, 0);
+        let reader = Op::Set { cond, dst: c.rm(true) };
+        let steps = [(vex(setter), reads_of(cond)), (vex(reader), Reads::NONE)];
+        c.row(format!("set-memory.{name}").as_str(), &steps, Flags::NONE);
+        for s in SIZES {
+            c.start(i);
+            let setter = alu(c, AluOp::Cmp, Width::W32, 0);
+            let reader = Op::Cmov { cond, s, dst: c.reg(), src: c.rm(true) };
+            let steps = [(vex(setter), reads_of(cond)), (vex(reader), Reads::NONE)];
+            c.row(format!("cmov-memory.{}.{name}", name_of_size(s)).as_str(), &steps, Flags::NONE);
+            c.start(i);
+            let setter = alu(c, AluOp::Cmp, Width::W32, 0);
+            let shift = Op::Shift { op: ShiftOp::Shl, s, dst: c.rm(false), count: 64 };
+            let reader = Op::Set { cond, dst: c.rm(false) };
+            let steps = [(vex(setter), reads_of(cond)), (vex(shift), reads_of(cond)), (vex(reader), Reads::NONE)];
+            c.row(format!("shift-by-0.{}.{name}", name_of_size(s)).as_str(), &steps, Flags::NONE);
+        }
+    }
+}
+
+/// `adc` and `sbb` after each kind of flags, alone and in chains.
+fn carries(c: &mut Cases, i: u32) {
+    for (op, name) in [(AluOp::Adc, "adc"), (AluOp::Sbb, "sbb")] {
+        for s in SIZES {
+            let w = width_of(s);
+            for form in 0..5 {
+                for (kind, from) in ["cmp", "add", "bt", "test", "neg", "shr"].iter().enumerate() {
+                    c.start(i);
+                    let it = alu(c, op, w, form);
+                    let dst = c.free_reg();
+                    let setter = match kind {
+                        0 => Op::Alu { op: AluOp::Cmp, w, dst: c.reg(), src: c.rm(false) },
+                        1 => Op::Alu { op: AluOp::Add, w, dst, src: c.rm(false) },
+                        2 => Op::Bit { op: BitOp::Test, s, dst: c.reg(), at: c.reg() },
+                        3 => {
+                            let b = c.reg();
+                            Op::Test { w, a: Rm::Reg { reg: b }, b }
+                        }
+                        4 => Op::Unary { op: UnaryOp::Neg, w, dst: Rm::Reg { reg: dst } },
+                        // Its carry is lost, so this is refused.
+                        _ => Op::Shift { op: ShiftOp::Shr, s, dst: Rm::Reg { reg: dst }, count: 1 },
+                    };
+                    let name = format!("{name}.{}.{}.after-{from}", bits_of(w), FORMS[form]);
+                    match i % 4 {
+                        0 => {
+                            let steps = [(vex(setter), Reads::CARRY), (vex(it), Reads::NONE)];
+                            c.row(name.as_str(), &steps, Flags::NONE);
+                        }
+                        1 | 2 => {
+                            let mut cond = CONDS[c.below(16) as usize];
+                            if cond == Cond::P || cond == Cond::Np {
+                                cond = Cond::B;
+                            }
+                            let reader = Op::Set { cond, dst: c.rm(false) };
+                            let steps = [
+                                (vex(setter), Reads::CARRY),
+                                (vex(it), reads_of(cond)),
+                                (vex(reader), Reads::NONE),
+                            ];
+                            let name = format!("{name}.{}", COND_NAMES[cond as usize]);
+                            c.row(name.as_str(), &steps, Flags::NONE);
+                        }
+                        _ => {
+                            let next = if c.below(2) == 0 { AluOp::Adc } else { AluOp::Sbb };
+                            let next_form = 3 * c.below(2) as usize;
+                            let next = alu(c, next, w, next_form);
+                            let reader = Op::Set { cond: Cond::B, dst: c.rm(false) };
+                            let steps = [
+                                (vex(setter), Reads::CARRY),
+                                (vex(it), Reads::CARRY),
+                                (vex(next), Reads::of(flags::B)),
+                                (vex(reader), Reads::NONE),
+                            ];
+                            c.row(format!("{name}.chain").as_str(), &steps, Flags::NONE);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `setp r; setne q; or q, r`, for which `either` finds one condition, and the opposite.
+fn unordered(c: &mut Cases, i: u32) {
+    for f in FLOATS {
+        for equal in PLACES {
+            c.start(i);
+            c.note(String::from(if f == Float::F64 { " Fd" } else { " Fs" }));
+            let (a, b) = (c.vreg(), c.vreg());
+            let (r, q) = (Reg { n: 6 + c.below(4) }, Reg { n: 10 + c.below(6) });
+            let compare = Op::Ucomis { f, a, b: Xm::Xmm { xmm: b } };
+            let (parity, zero, join) = if equal {
+                (Cond::Np, Cond::E, AluOp::And)
+            } else {
+                (Cond::P, Cond::Ne, AluOp::Or)
+            };
+            let steps = [
+                vex(compare),
+                vex(Op::Set { cond: parity, dst: Rm::Reg { reg: r } }),
+                vex(Op::Set { cond: zero, dst: Rm::Reg { reg: q } }),
+                vex(Op::Alu { op: join, w: Width::W8, dst: q, src: Rm::Reg { reg: r } }),
+            ];
+            let mut x86 = Vec::new();
+            for step in steps.iter() {
+                c.bytes(step, &mut x86);
+            }
+            let map = c.maps[c.map];
+            let mut words: Vec<u32> = Vec::new();
+            let reads = Reads::EQUAL.and(Reads::of(flags::P));
+            let after = lower(&mut words, &steps[0], &map, Flags::NONE, reads).unwrap();
+            lower(&mut words, &steps[1], &map, after, reads);
+            let differs = flags::either(flags::NE, flags::P, after).unwrap();
+            words.push(w::cset(VALUE, if equal { differs ^ 1 } else { differs }));
+            words.push(w::bfi(true, map.general[q.n as usize], VALUE, 0, 8));
+            c.line(if equal { "float-equal" } else { "float-not-equal" }, &x86, Some(&words));
+        }
+    }
+}
+
+// ---- Floats.
+
+const ROOTS: [(FloatUn, &str); 5] = [
+    (FloatUn::Sqrt, "sqrt"),
+    (FloatUn::Trunc, "trunc"),
+    (FloatUn::Floor, "floor"),
+    (FloatUn::Ceil, "ceil"),
+    (FloatUn::RoundEven, "round-even"),
+];
+
+fn low_lane(f: Float) -> &'static str {
+    if f == Float::F64 { "d" } else { "s" }
+}
+
+fn all_lanes(f: Float) -> &'static str {
+    if f == Float::F64 { "D" } else { "S" }
+}
+
+fn values_of(f: Float) -> String {
+    String::from(if f == Float::F64 { " Fd" } else { " Fs" })
+}
+
+fn scalars(c: &mut Cases) {
+    for i in 0..c.count {
+        c.start(i);
+        let it = Op::Movaps { dst: c.vreg(), src: c.vreg() };
+        c.kept("movaps", it);
+        c.start(i);
+        let it = Op::VecLoad { dst: c.vreg(), src: c.mem(1) };
+        c.kept("load.128", it);
+        c.start(i);
+        let it = Op::VecStore { dst: c.mem(1), src: c.vreg() };
+        c.kept("store.128", it);
+        for s in SIZES {
+            c.start(i);
+            let it = Op::ToXmm { s, dst: c.vreg(), src: c.reg() };
+            c.kept(format!("to-xmm.{}", name_of_size(s)).as_str(), it);
+            c.start(i);
+            let it = Op::FromXmm { s, dst: c.reg(), src: c.vreg() };
+            c.kept(format!("from-xmm.{}", name_of_size(s)).as_str(), it);
+        }
+        for f in FLOATS {
+            let float = name_of_float(f);
+            let low = low_lane(f);
+            c.start(i);
+            let it = Op::FloatLoad { f, dst: c.vreg(), src: c.mem(1) };
+            c.kept(format!("load.{float}").as_str(), it);
+            c.start(i);
+            let it = Op::FloatStore { f, dst: c.mem(1), src: c.vreg() };
+            c.kept(format!("store.{float}").as_str(), it);
+            for in_memory in PLACES {
+                let place = suffix(in_memory);
+                for (op, name) in [
+                    (FloatOp::Add, "add"),
+                    (FloatOp::Sub, "sub"),
+                    (FloatOp::Mul, "mul"),
+                    (FloatOp::Div, "div"),
+                ] {
+                    c.start(i);
+                    c.note(values_of(f));
+                    let dst = c.vreg();
+                    let it = Op::FloatArith { op, f, dst, first: c.vreg(), src: c.xm(in_memory) };
+                    c.floats(format!("{name}.{float}.{place}").as_str(), it, dst, low);
+                }
+                for (op, name) in ROOTS {
+                    c.start(i);
+                    c.note(values_of(f));
+                    let dst = c.vreg();
+                    let it = Op::FloatArith {
+                        op: FloatOp::Of { op },
+                        f,
+                        dst,
+                        first: c.vreg(),
+                        src: c.xm(in_memory),
+                    };
+                    c.floats(format!("{name}.{float}.{place}").as_str(), it, dst, low);
+                }
+                c.start(i);
+                c.note(values_of(f));
+                let dst = c.vreg();
+                let it = Op::Fma { f, dst, first: c.vreg(), src: c.xm(in_memory) };
+                c.floats(format!("fma.{float}.{place}").as_str(), it, dst, low);
+                for s in SIZES {
+                    let size = name_of_size(s);
+                    c.start(i);
+                    let dst = c.vreg();
+                    let it = Op::IntToFloat { f, s, dst, first: c.vreg(), src: c.rm(in_memory) };
+                    c.floats(format!("int-to-float.{size}.{float}.{place}").as_str(), it, dst, low);
+                    for _ in 0..3 {
+                        c.start(i);
+                        c.note(values_of(f));
+                        let (dst, src) = (c.reg(), c.xm(in_memory));
+                        if let Xm::Xmm { xmm } = src {
+                            c.note(format!(" Xi{size}{float},{},{}", dst.n, xmm.n));
+                        }
+                        let it = Op::FloatToInt { f, s, dst, src };
+                        c.kept(format!("float-to-int.{float}.{size}.{place}").as_str(), it);
+                    }
+                }
+                c.start(i);
+                c.note(values_of(if f == Float::F64 { Float::F32 } else { Float::F64 }));
+                let dst = c.vreg();
+                let it = Op::FloatToFloat { to: f, dst, first: c.vreg(), src: c.xm(in_memory) };
+                c.floats(format!("float-to-{float}.{place}").as_str(), it, dst, low);
+            }
+        }
+    }
+}
+
+// ---- Vectors.
+
+const LANES: [(LaneOp, &str); 17] = [
+    (LaneOp::Add, "add"),
+    (LaneOp::Sub, "sub"),
+    (LaneOp::Mul, "mul"),
+    (LaneOp::Eq, "eq"),
+    (LaneOp::Gt, "gt"),
+    (LaneOp::MinSigned, "min-signed"),
+    (LaneOp::MaxSigned, "max-signed"),
+    (LaneOp::MinUnsigned, "min"),
+    (LaneOp::MaxUnsigned, "max"),
+    (LaneOp::UnpackLow, "unpack-low"),
+    (LaneOp::UnpackHigh, "unpack-high"),
+    (LaneOp::AddClamped, "add-clamped"),
+    (LaneOp::SubClamped, "sub-clamped"),
+    (LaneOp::AddClampedSigned, "add-clamped-signed"),
+    (LaneOp::SubClampedSigned, "sub-clamped-signed"),
+    (LaneOp::Magnitude, "magnitude"),
+    (LaneOp::Extend, "extend"),
+];
+
+const FLOAT_LANES: [(FloatLaneOp, &str, &str); 15] = [
+    (FloatLaneOp::Add, "add", ""),
+    (FloatLaneOp::Mul, "mul", ""),
+    (FloatLaneOp::Sub, "sub", ""),
+    (FloatLaneOp::Div, "div", ""),
+    (FloatLaneOp::Eq, "eq", "e"),
+    (FloatLaneOp::Lt, "lt", "l"),
+    (FloatLaneOp::Le, "le", "q"),
+    (FloatLaneOp::Ne, "ne", "n"),
+    (FloatLaneOp::Min, "min", "m"),
+    (FloatLaneOp::Max, "max", "x"),
+    (FloatLaneOp::Of { op: FloatUn::Sqrt }, "sqrt", ""),
+    (FloatLaneOp::Of { op: FloatUn::Trunc }, "trunc", ""),
+    (FloatLaneOp::Of { op: FloatUn::Floor }, "floor", ""),
+    (FloatLaneOp::Of { op: FloatUn::Ceil }, "ceil", ""),
+    (FloatLaneOp::Of { op: FloatUn::RoundEven }, "round-even", ""),
+];
+
+/// With the values that each works on, and the floats of the result.
+const PACKED: [(PackedOp, &str, &str, &str); 22] = [
+    (PackedOp::Andps, "andps", "", ""),
+    (PackedOp::Andnps, "andnps", "", ""),
+    (PackedOp::Orps, "orps", "", ""),
+    (PackedOp::Xorps, "xorps", "", ""),
+    (PackedOp::Packsswb, "packsswb", "", ""),
+    (PackedOp::Packssdw, "packssdw", "", ""),
+    (PackedOp::Packuswb, "packuswb", "", ""),
+    (PackedOp::Packusdw, "packusdw", "", ""),
+    (PackedOp::Pshufb, "pshufb", "", ""),
+    (PackedOp::Pmulhuw, "pmulhuw", "", ""),
+    (PackedOp::Pmulhw, "pmulhw", "", ""),
+    (PackedOp::Pmuludq, "pmuludq", "", ""),
+    (PackedOp::Pmuldq, "pmuldq", "", ""),
+    (PackedOp::Pmaddwd, "pmaddwd", "", ""),
+    (PackedOp::Pmaddubsw, "pmaddubsw", "", ""),
+    (PackedOp::Psadbw, "psadbw", "", ""),
+    (PackedOp::Cvtdq2ps, "cvtdq2ps", "", ""),
+    (PackedOp::Cvttps2dq, "cvttps2dq", " Fs", ""),
+    (PackedOp::Cvtps2pd, "cvtps2pd", " Fs", "D"),
+    (PackedOp::Cvtpd2ps, "cvtpd2ps", " Fd", "S"),
+    (PackedOp::Cvtdq2pd, "cvtdq2pd", "", ""),
+    (PackedOp::Cvttpd2dq, "cvttpd2dq", " Fd", ""),
+];
+
+fn vector(c: &mut Cases, by: Whole, in_memory: bool) -> Op {
+    Op::Vector {
+        by,
+        dst: c.vreg(),
+        first: c.vreg(),
+        src: c.xm(in_memory),
+    }
+}
+
+fn dst_of(op: Op) -> Vreg {
+    match op {
+        Op::Vector { dst, .. } => dst,
+        _ => Vreg { n: 99 },
+    }
+}
+
+/// The registers, for the host to work out the result by the manual's rule.
+fn rule(c: &mut Cases, rule: &str, op: Op) {
+    if let Op::Vector { dst, first, src: Xm::Xmm { xmm }, .. } = op {
+        c.note(format!(" X{rule},{},{},{}", dst.n, first.n, xmm.n));
+    }
+}
+
+fn vectors(c: &mut Cases) {
+    for i in 0..c.count {
+        for in_memory in PLACES {
+            let place = suffix(in_memory);
+            for w in WIDTHS {
+                let bits = bits_of(w);
+                for (op, name) in LANES {
+                    c.start(i);
+                    let it = vector(c, Whole::Lanes { op, w }, in_memory);
+                    c.kept(format!("lanes.{name}.{bits}.{place}").as_str(), it);
+                }
+                for (op, name) in SHIFTS {
+                    c.start(i);
+                    c.note(String::from(" Fc"));
+                    let it = vector(c, Whole::ShiftBy { op, w }, in_memory);
+                    rule(c, format!("h{name}{bits}").as_str(), it);
+                    c.kept(format!("lanes.{name}-each.{bits}.{place}").as_str(), it);
+                    c.start(i);
+                    c.note(String::from(" Fc"));
+                    let it = vector(c, Whole::ShiftAll { op, w }, in_memory);
+                    c.kept(format!("lanes.{name}-all.{bits}.{place}").as_str(), it);
+                    if !in_memory {
+                        for _ in 0..3 {
+                            c.start(i);
+                            let count = some_count(c);
+                            let it = Op::ShiftLanes { op, w, dst: c.vreg(), src: c.vreg(), count };
+                            c.kept(format!("lanes.{name}.{bits}").as_str(), it);
+                        }
+                    }
+                }
+                c.start(i);
+                let it = vector(c, Whole::Spread { w }, in_memory);
+                c.kept(format!("lanes.spread.{bits}.{place}").as_str(), it);
+                if !in_memory {
+                    c.start(i);
+                    let it = Op::Signs { w, dst: c.reg(), src: c.vreg() };
+                    c.kept(format!("lanes.signs.{bits}").as_str(), it);
+                }
+            }
+            for f in FLOATS {
+                let float = name_of_float(f);
+                for (op, name, by_rule) in FLOAT_LANES {
+                    c.start(i);
+                    c.note(values_of(f));
+                    let it = vector(c, Whole::Floats { op, f }, in_memory);
+                    if by_rule != "" {
+                        rule(c, format!("{by_rule}{float}").as_str(), it);
+                    }
+                    c.floats(format!("lanes.{name}.{float}.{place}").as_str(), it, dst_of(it), all_lanes(f));
+                }
+                c.start(i);
+                c.note(values_of(f));
+                let dst = c.vreg();
+                let mix = if f == Float::F64 { Mix::Doubles } else { Mix::Singles };
+                let it = Op::MixLanes { f: mix, dst, first: c.vreg(), src: c.xm(in_memory) };
+                c.floats(format!("lanes.fma.{float}.{place}").as_str(), it, dst, all_lanes(f));
+            }
+            c.start(i);
+            let it = Op::MixLanes { f: Mix::Tops, dst: c.vreg(), first: c.vreg(), src: c.xm(in_memory) };
+            c.kept(format!("vpblendvb.{place}").as_str(), it);
+            for (op, name, values, floats) in PACKED {
+                c.start(i);
+                c.note(String::from(values));
+                let it = vector(c, Whole::Packed { op }, in_memory);
+                match op {
+                    PackedOp::Cvttps2dq => rule(c, "t", it),
+                    PackedOp::Cvttpd2dq => rule(c, "T", it),
+                    _ => {}
+                }
+                if floats == "" {
+                    c.kept(format!("{name}.{place}").as_str(), it);
+                } else {
+                    c.floats(format!("{name}.{place}").as_str(), it, dst_of(it), floats);
+                }
+            }
+            for _ in 0..3 {
+                c.start(i);
+                let skip = c.below(40) as u8;
+                let it = vector(c, Whole::Align { skip }, in_memory);
+                c.kept(format!("palignr.{place}").as_str(), it);
+            }
+        }
+    }
+    for order in 0..256 {
+        for i in 0..4 {
+            c.start(i);
+            let it = Op::Pshufd { dst: c.vreg(), src: c.vreg(), order: order as u8 };
+            c.kept("pshufd", it);
+        }
+        // Where only two or three lanes are read.
+        c.start(order);
+        let read = [3, 5, 7, 12, 14, 9][c.below(6) as usize];
+        let (dst, src) = (c.vreg(), c.vreg());
+        let mut x86 = Vec::new();
+        c.bytes(&vex(Op::Pshufd { dst, src, order: order as u8 }), &mut x86);
+        let map = c.maps[c.map];
+        let mut words: Vec<u32> = Vec::new();
+        let (d, m) = (map.vector[dst.n as usize], map.vector[src.n as usize]);
+        vectors::shuffle_partly(&mut words, d, m, order, read);
+        c.note(format!(" K V{},{read}", dst.n));
+        c.line("pshufd.partly", &x86, Some(&words));
+    }
+}
+
+// ---- Shared memory.
+
+fn shared(c: &mut Cases) {
+    for i in 0..2 * c.count {
+        for w in WIDTHS {
+            let bits = bits_of(w);
+            for (op, name) in [
+                (SyncOp::Load, "load"),
+                (SyncOp::Swap, "swap"),
+                (SyncOp::Add, "fetch-add"),
+                (SyncOp::CompareSwap, "compare-swap"),
+            ] {
+                c.start(i);
+                let (mem, mut reg) = (c.mem(bits / 8), c.reg());
+                // Of a register that has a new and an old value the generators read only one.
+                while op == SyncOp::CompareSwap && reg.n == 0 {
+                    reg = c.reg();
+                }
+                let holds = if op == SyncOp::CompareSwap { 0 } else { reg.n };
+                if bits < 32 && op != SyncOp::Load || bits == 32 && op == SyncOp::CompareSwap {
+                    c.note(format!(" G{holds},{bits}"));
+                }
+                if op == SyncOp::Load || op == SyncOp::Swap {
+                    c.note(String::from(" K"));
+                }
+                if op == SyncOp::CompareSwap {
+                    c.note(format!(" C{bits}"));
+                }
+                let inst = Inst::Sync { op, w, mem, reg };
+                c.row(format!("shared.{name}.{bits}").as_str(), &[(inst, Reads::NONE)], Flags::SUB);
+            }
+        }
+    }
+}
+
+// ---- The functions that `lower` doesn't reach, against several x86-64 instructions.
+
+fn beyond(c: &mut Cases) {
+    for i in 0..4 * c.count {
+        let mut words: Vec<u32> = Vec::new();
+        // d = n op m, and d = n op (m shifted), where d is neither.
+        for s in SIZES {
+            let (wide, w, size) = (s == Size::S64, width_of(s), name_of_size(s));
+            for (op, name) in ALU {
+                if op == AluOp::Cmp || op == AluOp::Adc || op == AluOp::Sbb {
+                    continue;
+                }
+                for form in 0..4 {
+                    c.start(i);
+                    let (n, m) = (c.reg(), c.reg());
+                    let mut d = c.reg();
+                    let mut tries = 0;
+                    while d.n == n.n || d.n == m.n {
+                        d = if tries < 8 { c.reg() } else { Reg { n: 6 + c.below(10) } };
+                        tries += 1;
+                    }
+                    let (dd, nn, mm) = (general(c, d), general(c, n), general(c, m));
+                    let count = 1 + c.below(31);
+                    let mut steps: Vec<Op> = Vec::new();
+                    let move_to = |src: Reg| Op::Mov { s, dst: d, src: Rm::Reg { reg: src } };
+                    let value = c.constant();
+                    words.clear();
+                    let operand = match form {
+                        0 => {
+                            steps.push(move_to(n));
+                            steps.push(Op::Alu { op, w, dst: d, src: Rm::Reg { reg: m } });
+                            Operand::Reg { reg: mm }
+                        }
+                        1 => {
+                            steps.push(move_to(n));
+                            steps.push(Op::AluImm { op, dst: Rm::Reg { reg: d }, imm: imm_of(w, value) });
+                            Operand::Number { value: value as i32 as u64 }
+                        }
+                        3 => {
+                            let value = if i % 4 == 0 { i64::MIN as u64 } else { some_constant(c, i) };
+                            steps.push(Op::Const { dst: d, value });
+                            if op == AluOp::Sub {
+                                steps.push(Op::Unary { op: UnaryOp::Neg, w, dst: Rm::Reg { reg: d } });
+                            }
+                            let join = if op == AluOp::Sub { AluOp::Add } else { op };
+                            steps.push(Op::Alu { op: join, w, dst: d, src: Rm::Reg { reg: n } });
+                            Operand::Number { value }
+                        }
+                        _ => {
+                            steps.push(move_to(m));
+                            steps.push(Op::Shift { op: ShiftOp::Shl, s, dst: Rm::Reg { reg: d }, count: count as u8 });
+                            if op == AluOp::Sub {
+                                steps.push(Op::Unary { op: UnaryOp::Neg, w, dst: Rm::Reg { reg: d } });
+                            }
+                            let join = if op == AluOp::Sub { AluOp::Add } else { op };
+                            steps.push(Op::Alu { op: join, w, dst: d, src: Rm::Reg { reg: n } });
+                            Operand::Shifted { reg: mm, shift: Shift::Lsl, count }
+                        }
+                    };
+                    // The last instruction's flags, but for the shifted difference, which x86-64 adds.
+                    let reads = if form < 2 && i % 2 == 1 { Reads::ALL } else { Reads::NONE };
+                    let map = c.maps[c.map];
+                    let after = match op {
+                        AluOp::Add => integers::add(&mut words, wide, dd, nn, operand, reads),
+                        AluOp::Sub => integers::sub(&mut words, wide, dd, nn, operand, reads),
+                        AluOp::And => integers::and(&mut words, wide, dd, nn, operand, reads),
+                        AluOp::Or => integers::or(&mut words, wide, dd, nn, operand, reads),
+                        _ => integers::xor(&mut words, wide, dd, nn, operand, reads),
+                    };
+                    let mut done = Some(after);
+                    if !reads.is_none() {
+                        let mut cond = CONDS[c.below(16) as usize];
+                        if cond == Cond::P || cond == Cond::Np {
+                            cond = Cond::E;
+                        }
+                        let set = Op::Set { cond, dst: Rm::Reg { reg: n } };
+                        steps.push(set);
+                        done = lower(&mut words, &vex(set), &map, after, Reads::NONE);
+                    }
+                    let name = format!("three.{name}.{size}.{}", ["r", "constant", "shifted", "far-constant"][form as usize]);
+                    if done.is_none() {
+                        // As in `row`: it has no such condition.
+                        continue;
+                    }
+                    direct(c, name.as_str(), &steps, &words);
+                }
+            }
+            bits_beyond(c, i, s);
+        }
+        division(c, i);
+        extended(c, i);
+        vector_choices(c, i);
+        pairs(c, i);
+        stack(c, i);
+    }
+}
+
+/// `lea rax, [rsp - size]; cmp rax, r15; setl`, and `and rsp, -64`.
+fn stack(c: &mut Cases, i: u32) {
+    c.start(i);
+    let map = c.maps[c.map];
+    let size = match i % 4 {
+        0 => 0,
+        1 => 16 * c.below(255),
+        2 => 4096 * c.below(300),
+        _ => 16 * c.below(1 << 24),
+    };
+    let set = Op::Set { cond: Cond::L, dst: Rm::Reg { reg: c.reg() } };
+    let steps = vec![
+        // The limit is near, as the values in registers aren't.
+        Op::Lea { s: Size::S64, dst: Reg { n: 15 }, src: Mem::Base { base: x64::RSP, disp: 128 - c.below(2) as i32 * size as i32 } },
+        Op::Lea { s: Size::S64, dst: x64::RAX, src: Mem::Base { base: x64::RSP, disp: 0 - size as i32 } },
+        Op::Alu { op: AluOp::Cmp, w: Width::W64, dst: x64::RAX, src: Rm::Reg { reg: Reg { n: 15 } } },
+        set,
+    ];
+    let mut words: Vec<u32> = Vec::new();
+    for k in 0..2 {
+        lower(&mut words, &vex(steps[k]), &map, Flags::NONE, Reads::NONE);
+    }
+    let after = addresses::check_stack(&mut words, size as u64);
+    lower(&mut words, &vex(set), &map, after, Reads::NONE);
+    direct(c, "stack.check", &steps, &words);
+
+    let log = 4 + c.below(5);
+    words.clear();
+    addresses::align_stack(&mut words, log);
+    let mask = Imm::I64 { value: 0 - (1 << log) };
+    let and = Op::AluImm { op: AluOp::And, dst: Rm::Reg { reg: x64::RSP }, imm: mask };
+    direct(c, "stack.align", &vec![and], &words);
+}
+
+/// The register in the instance's map.
+fn general(c: &Cases, reg: Reg) -> u32 {
+    c.maps[c.map].general[reg.n as usize]
+}
+
+fn direct(c: &mut Cases, name: &str, steps: &Vec<Op>, words: &Vec<u32>) {
+    let mut x86 = Vec::new();
+    for step in steps.iter() {
+        if !c.bytes(&vex(*step), &mut x86) {
+            println!("error: no x86-64 bytes for {name}");
+            return;
+        }
+    }
+    c.line(name, &x86, Some(words));
+}
+
+/// Single bits at constant places, and turns to the left.
+fn bits_beyond(c: &mut Cases, i: u32, s: Size) {
+    let (wide, size) = (s == Size::S64, name_of_size(s));
+    let mut words: Vec<u32> = Vec::new();
+    c.start(i);
+    let (n, d) = (c.reg(), c.reg());
+    let at = c.below(if wide { 64 } else { 32 });
+    let count = Reg { n: if n.n == 1 { 2 } else { 1 } };
+    let (nn, cc) = (general(c, n), general(c, count));
+    let carry = i % 2 == 0;
+    let steps = vec![
+        Op::Const { dst: count, value: at as u64 },
+        Op::Bit { op: BitOp::Test, s, dst: n, at: count },
+        if carry {
+            Op::AluImm { op: AluOp::Adc, dst: Rm::Reg { reg: d }, imm: Imm::I64 { value: 5 } }
+        } else {
+            Op::Set { cond: Cond::B, dst: Rm::Reg { reg: d } }
+        },
+    ];
+    constants::constant(&mut words, true, cc, at as u64);
+    let reads = if carry { Reads::CARRY } else { Reads::of(flags::B) };
+    let after = integers::test_bit_at(&mut words, wide, nn, at, reads);
+    let map = c.maps[c.map];
+    lower(&mut words, &vex(steps[2]), &map, after, Reads::NONE);
+    direct(c, format!("bit-at.test.{size}").as_str(), &steps, &words);
+    for flips in PLACES {
+        words.clear();
+        let op = if flips { BitOp::Flip } else { BitOp::Set };
+        let steps = vec![Op::Const { dst: count, value: at as u64 }, Op::Bit { op, s, dst: n, at: count }];
+        constants::constant(&mut words, true, cc, at as u64);
+        integers::change_bit_at(&mut words, wide, flips, nn, nn, at);
+        direct(c, format!("bit-at.change.{size}").as_str(), &steps, &words);
+    }
+}
+
+/// Division where the high half is known, after `xor edx, edx` or `cqo`.
+fn division(c: &mut Cases, i: u32) {
+    for s in SIZES {
+        for signed in PLACES {
+            c.start(i);
+            let mut m = c.reg();
+            while m.n == 2 {
+                m = c.reg();
+            }
+            let size = name_of_size(s);
+            c.note(format!(" Q{}{size},{}", if signed { "s" } else { "u" }, m.n));
+            let first = if signed { Op::Cdq { s } } else { Op::Const { dst: x64::RDX, value: 0 } };
+            let op = if signed { WideOp::Idiv } else { WideOp::Div };
+            let steps = vec![first, Op::Wide { op, s, src: Rm::Reg { reg: m } }];
+            let mut words: Vec<u32> = Vec::new();
+            let map = c.maps[c.map];
+            let (low, high) = (map.general[0], map.general[2]);
+            integers::divide(&mut words, s == Size::S64, signed, low, high, low, map.general[m.n as usize]);
+            direct(c, format!("divide.{size}.{}", if signed { "signed" } else { "unsigned" }).as_str(), &steps, &words);
+        }
+    }
+}
+
+/// `d = n + (m extended << count)`, as for an index, and an address with an extended index.
+fn extended(c: &mut Cases, i: u32) {
+    c.start(i);
+    let (n, m) = (c.reg(), c.reg());
+    let mut d = Reg { n: 6 + c.below(10) };
+    while d.n == n.n || d.n == m.n {
+        d = Reg { n: 6 + c.below(10) };
+    }
+    let src = Rm::Reg { reg: m };
+    let k = i % 5;
+    let (first, extend) = match k {
+        0 => (Op::Movzx { from: Narrow::N8, dst: d, src }, Extend::Uxtb),
+        1 => (Op::Movzx { from: Narrow::N16, dst: d, src }, Extend::Uxth),
+        2 => (Op::Mov { s: Size::S32, dst: d, src }, Extend::Uxtw),
+        3 => (Op::Movsx { from: Narrow::N8, to: Size::S64, dst: d, src }, Extend::Sxtb),
+        _ => (Op::Movsxd { dst: d, src }, Extend::Sxtw),
+    };
+    let count = c.below(5);
+    let shift = Op::Shift { op: ShiftOp::Shl, s: Size::S64, dst: Rm::Reg { reg: d }, count: count as u8 };
+    let add = Op::Alu { op: AluOp::Add, w: Width::W64, dst: d, src: Rm::Reg { reg: n } };
+    let (dd, nn, mm) = (general(c, d), general(c, n), general(c, m));
+    let mut words: Vec<u32> = Vec::new();
+    let operand = Operand::Extended { reg: mm, extend, count };
+    integers::add(&mut words, true, dd, nn, operand, Reads::NONE);
+    direct(c, "extended.add", &vec![first, shift, add], &words);
+    // Logic has no such form, so it takes one more instruction.
+    words.clear();
+    integers::xor(&mut words, true, dd, nn, operand, Reads::NONE);
+    let xor = Op::Alu { op: AluOp::Xor, w: Width::W64, dst: d, src: Rm::Reg { reg: n } };
+    direct(c, "extended.xor", &vec![first, shift, xor], &words);
+    // `movzx d, n; cmp d, m; setcc n`, where the comparison knows that `d` is extended.
+    let signed = c.below(2) == 0;
+    let narrow = c.below(2) == 0;
+    let (from, w, bits) = if narrow { (Narrow::N8, Width::W8, 8) } else { (Narrow::N16, Width::W16, 16) };
+    let mut cond = CONDS[c.below(16) as usize];
+    if cond == Cond::P || cond == Cond::Np {
+        cond = Cond::A;
+    }
+    let own = Rm::Reg { reg: d };
+    let source = Rm::Reg { reg: n };
+    let widen = if signed {
+        Op::Movsx { from, to: Size::S32, dst: d, src: source }
+    } else {
+        Op::Movzx { from, dst: d, src: source }
+    };
+    let value = c.constant();
+    let compare = if i % 2 == 0 {
+        Op::Alu { op: AluOp::Cmp, w, dst: d, src }
+    } else {
+        Op::AluImm { op: AluOp::Cmp, dst: own, imm: imm_of(w, value) }
+    };
+    let set = Op::Set { cond, dst: source };
+    words.clear();
+    let map = c.maps[c.map];
+    lower(&mut words, &vex(widen), &map, Flags::NONE, Reads::NONE);
+    let operand = if i % 2 == 0 { Operand::Reg { reg: mm } } else { Operand::Number { value } };
+    let after = integers::compare_extended(&mut words, bits, signed, dd, operand, reads_of(cond));
+    lower(&mut words, &vex(set), &map, after, Reads::NONE);
+    direct(c, "extended.compare", &vec![widen, compare, set], &words);
+    if k == 2 || k == 4 {
+        let disp = c.distance();
+        let base = if c.below(4) == 0 { NO_REGISTER } else { nn };
+        let it = Address {
+            base,
+            index: mm,
+            extend,
+            scale: count,
+            offset: disp as i64,
+        };
+        words.clear();
+        addresses::address_of(&mut words, true, dd, it);
+        let mut steps = vec![first, shift];
+        if base != NO_REGISTER {
+            steps.push(add);
+        }
+        steps.push(Op::Lea { s: Size::S64, dst: d, src: Mem::Base { base: d, disp } });
+        direct(c, "extended.address", &steps, &words);
+    }
+}
+
+/// Choices by whole masks, and tables with exact numbers.
+fn vector_choices(c: &mut Cases, i: u32) {
+    c.start(i);
+    let map = c.maps[c.map];
+    // mask = a == b, by bytes, and then a choice by it.
+    let (a, b, n, m, d) = (c.vreg(), c.vreg(), c.vreg(), c.vreg(), c.vreg());
+    let mask = d;
+    let steps = vec![
+        Op::Vector { by: Whole::Lanes { op: LaneOp::Eq, w: Width::W8 }, dst: mask, first: a, src: Xm::Xmm { xmm: b } },
+        Op::MixLanes { f: Mix::Tops, dst: d, first: m, src: Xm::Xmm { xmm: n } },
+    ];
+    let mut words: Vec<u32> = Vec::new();
+    lower(&mut words, &vex(steps[0]), &map, Flags::NONE, Reads::NONE);
+    let v = |r: Vreg| map.vector[r.n as usize];
+    vectors::choose(&mut words, v(d), v(mask), v(n), v(m));
+    direct(c, "choose-by-whole-mask", &steps, &words);
+
+    // The numbers of a table, cut to 4 bits.
+    let few = Vreg { n: (n.n + 1) % 16 };
+    let word = c.reg();
+    let steps = vec![
+        Op::Const { dst: word, value: 0x0F0F_0F0F_0F0F_0F0F },
+        Op::ToXmm { s: Size::S64, dst: few, src: word },
+        Op::Pshufd { dst: few, src: few, order: 0x44 },
+        Op::Vector { by: Whole::Packed { op: PackedOp::Andps }, dst: few, first: few, src: Xm::Xmm { xmm: m } },
+        Op::Vector { by: Whole::Packed { op: PackedOp::Pshufb }, dst: d, first: n, src: Xm::Xmm { xmm: few } },
+    ];
+    words.clear();
+    for k in 0..4 {
+        lower(&mut words, &vex(steps[k]), &map, Flags::NONE, Reads::NONE);
+    }
+    vectors::pick_bytes(&mut words, v(d), v(n), v(few), true);
+    direct(c, "table-of-16", &steps, &words);
+
+    // A mask of whole lanes, asked whether any or all lanes are set, and for its first one.
+    let (r, q) = (Reg { n: 6 + c.below(4) }, Reg { n: 10 + c.below(6) });
+    let eq = Op::Vector { by: Whole::Lanes { op: LaneOp::Eq, w: Width::W8 }, dst: d, first: a, src: Xm::Xmm { xmm: b } };
+    let signs = Op::Signs { w: Width::W8, dst: r, src: d };
+    let clear = Op::Const { dst: r, value: 0 };
+    let (rr, qq) = (map.general[r.n as usize], map.general[q.n as usize]);
+
+    words.clear();
+    lower(&mut words, &vex(eq), &map, Flags::NONE, Reads::NONE);
+    vectors::any(&mut words, rr, v(d));
+    let after = integers::test_self(&mut words, true, rr);
+    integers::set(&mut words, rr, flags::NE, after);
+    let compare = Op::AluImm { op: AluOp::Cmp, dst: Rm::Reg { reg: r }, imm: Imm::I32 { bits: 0 } };
+    let set = Op::Set { cond: Cond::Ne, dst: Rm::Reg { reg: r } };
+    direct(c, "mask.any", &vec![eq, signs, compare, clear, set], &words);
+
+    words.clear();
+    lower(&mut words, &vex(eq), &map, Flags::NONE, Reads::NONE);
+    vectors::all(&mut words, rr, v(d));
+    let after = integers::compare(&mut words, true, rr, Operand::Number { value: u64::MAX }, Reads::EQUAL);
+    integers::set(&mut words, rr, flags::E, after);
+    let compare = Op::AluImm { op: AluOp::Cmp, dst: Rm::Reg { reg: r }, imm: Imm::I32 { bits: 0xFFFF } };
+    let set = Op::Set { cond: Cond::E, dst: Rm::Reg { reg: r } };
+    direct(c, "mask.all", &vec![eq, signs, compare, clear, set], &words);
+
+    // 16 if there is none.
+    words.clear();
+    lower(&mut words, &vex(eq), &map, Flags::NONE, Reads::NONE);
+    vectors::nibbles(&mut words, rr, v(d));
+    integers::trailing_zeros(&mut words, true, qq, rr);
+    words.push(w::lsr(true, qq, qq, 2));
+    constants::constant(&mut words, true, rr, 0);
+    let steps = vec![
+        eq,
+        signs,
+        Op::Const { dst: q, value: 16 },
+        Op::Bit { op: BitOp::Set, s: Size::S32, dst: r, at: q },
+        Op::Bits { op: BitsOp::Tzcnt, s: Size::S32, dst: q, src: Rm::Reg { reg: r } },
+        clear,
+    ];
+    direct(c, "mask.first", &steps, &words);
+}
+
+/// Two loads or two stores next to each other.
+fn pairs(c: &mut Cases, i: u32) {
+    c.start(i);
+    let map = c.maps[c.map];
+    let base = c.reg();
+    let disp = if c.below(2) == 0 { 8 * c.below(80) as i32 - 320 } else { c.distance() & 0xFF_FFFF };
+    c.held = [base.n, 99];
+    let (a, b) = (c.free_reg(), c.free_reg());
+    let (v1, v2) = (c.vreg(), c.vreg());
+    c.note(format!(" K A{},99,0,{disp},1", base.n));
+    let near = |more: i32| Mem::Base { base, disp: disp + more };
+    let (bb, aa, a2) = (map.general[base.n as usize], map.general[a.n as usize], map.general[b.n as usize]);
+    let (n1, n2) = (map.vector[v1.n as usize], map.vector[v2.n as usize]);
+    let mut words: Vec<u32> = Vec::new();
+    addresses::access_pair(&mut words, memory::STP_X, aa, a2, bb, disp as i64);
+    let steps = vec![
+        Op::Store { w: Width::W64, dst: near(0), src: a },
+        Op::Store { w: Width::W64, dst: near(8), src: b },
+    ];
+    direct(c, "pair.store", &steps, &words);
+    words.clear();
+    addresses::access_pair(&mut words, memory::STP_Q, n1, n2, bb, disp as i64);
+    let steps = vec![Op::VecStore { dst: near(0), src: v1 }, Op::VecStore { dst: near(16), src: v2 }];
+    direct(c, "pair.store-vectors", &steps, &words);
+    if a.n != b.n {
+        words.clear();
+        addresses::access_pair(&mut words, memory::LDP_X, aa, a2, bb, disp as i64);
+        let load = |dst: Reg, more: i32| Op::Mov { s: Size::S64, dst, src: Rm::Mem { mem: near(more) } };
+        direct(c, "pair.load", &vec![load(a, 0), load(b, 8)], &words);
+    }
+    if v1.n != v2.n {
+        words.clear();
+        addresses::access_pair(&mut words, memory::LDP_Q, n1, n2, bb, disp as i64);
+        let steps = vec![Op::VecLoad { dst: v1, src: near(0) }, Op::VecLoad { dst: v2, src: near(16) }];
+        direct(c, "pair.load-vectors", &steps, &words);
+    }
+}
+
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    arguments.next();
+    let mut number = |usual: u64| match arguments.next() {
+        Some(text) => text.parse::<u64>().unwrap_or(usual),
+        None => usual,
+    };
+    let (seed, count) = (number(1), number(16) as u32);
+    // The second map has O3's further registers, some of which calls keep.
+    let usual = Map::usual();
+    let mut other = usual;
+    for (k, r) in [6u32, 7, 8, 9, 10, 11].iter().enumerate() {
+        other.general[*r as usize] = usual.general[16 + k];
+    }
+    for (k, r) in [3u32, 12, 13].iter().enumerate() {
+        other.general[*r as usize] = usual.general[22 + k];
+    }
+    for k in 0..13 {
+        other.vector[k] = usual.vector[16 + k];
+    }
+    for (k, map) in [usual, other].iter().enumerate() {
+        let mut text = String::new();
+        for r in 0..16 {
+            text.push_str(format!(" {}", map.general[r]).as_str());
+        }
+        for r in 0..16 {
+            text.push_str(format!(" {}", map.vector[r]).as_str());
+        }
+        println!("M {k}{text}");
+    }
+    let mut c = Cases {
+        random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+        count,
+        few: false,
+        pool: [0, 1, 2],
+        maps: [usual, other],
+        map: 0,
+        notes: String::new(),
+        held: [99, 99],
+    };
+    moves(&mut c);
+    integers(&mut c);
+    flags_of(&mut c);
+    scalars(&mut c);
+    vectors(&mut c);
+    shared(&mut c);
+    beyond(&mut c);
+    0
+}

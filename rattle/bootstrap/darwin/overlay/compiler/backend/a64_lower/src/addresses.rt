@@ -1,0 +1,374 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Addresses, loads and stores. None of this touches the flags. `ADDRESS` is the only scratch register here, and
+//! additions of large numbers may use `VALUE`, as their comments say.
+
+#![dialect(Rust)]
+
+use crate::constants::{constant, is_short};
+use crate::encode::memory::{self as m, Access, Pair};
+use crate::encode::words::{self as w, Extend};
+use crate::flags::Flags;
+use crate::registers::{ADDRESS, LIMIT, NO_REGISTER, SP, VALUE, ZR};
+use crate::sink::Sink;
+
+/// `base + (index << scale) + offset`. The base may be `sp` (31), and the index isn't. Either may be
+/// `NO_REGISTER`. `extend` is `Uxtx` for a whole index, and `Uxtw` or `Sxtw` for the low 32 bits of one. `scale` is at most 4.
+#[derive(Clone, Copy)]
+pub struct Address {
+    pub base: u32,
+    pub index: u32,
+    pub extend: Extend,
+    pub scale: u32,
+    pub offset: i64,
+}
+
+impl Address {
+    pub fn at(base: u32, offset: i64) -> Address {
+        Address {
+            base,
+            index: NO_REGISTER,
+            extend: Extend::Uxtx,
+            scale: 0,
+            offset,
+        }
+    }
+
+    pub fn indexed(base: u32, index: u32, scale: u32, offset: i64) -> Address {
+        Address {
+            base,
+            index,
+            extend: Extend::Uxtx,
+            scale,
+            offset,
+        }
+    }
+}
+
+/// An address in a form that an access holds.
+#[derive(Clone, Copy)]
+pub enum Place {
+    /// `[base, #offset]`
+    Offset { base: u32, offset: i64 },
+    /// `[base, index, extend #log]`, where the index counts accesses if `times_width`.
+    Index {
+        base: u32,
+        index: u32,
+        extend: Extend,
+        times_width: bool,
+    },
+}
+
+/// Whether an access of `1 << log` bytes holds this offset from a register.
+pub fn holds_offset(log: u32, offset: i64) -> bool {
+    let unit = 1i64 << log;
+    (offset >= -256 && offset < 256) || (offset >= 0 && offset < 4096 * unit && offset & (unit - 1) == 0)
+}
+
+/// Brings an address to a form for accesses of `1 << log` bytes, with 0 to 4 instructions through `ADDRESS`. More than one
+/// takes an index together with an offset, or an offset out of reach.
+pub fn place<S: Sink>(out: &mut S, address: Address, log: u32) -> Place {
+    let Address {
+        base,
+        index,
+        extend,
+        scale,
+        offset,
+    } = address;
+    if index == NO_REGISTER {
+        if base == NO_REGISTER {
+            constant(out, true, ADDRESS, offset as u64);
+            return Place::Offset {
+                base: ADDRESS,
+                offset: 0,
+            };
+        }
+        return from_base(out, base, offset, log);
+    }
+    if base == NO_REGISTER {
+        if holds_offset(log, offset) {
+            out.word(shifted_index(ADDRESS, index, extend, scale));
+            return Place::Offset {
+                base: ADDRESS,
+                offset,
+            };
+        }
+        constant(out, true, ADDRESS, offset as u64);
+        if scale == 0 || scale == log {
+            return Place::Index {
+                base: ADDRESS,
+                index,
+                extend,
+                times_width: scale != 0,
+            };
+        }
+        out.word(add_index(true, ADDRESS, ADDRESS, index, extend, scale));
+        return Place::Offset {
+            base: ADDRESS,
+            offset: 0,
+        };
+    }
+    if offset == 0 && (scale == 0 || scale == log) {
+        return Place::Index {
+            base,
+            index,
+            extend,
+            times_width: scale != 0,
+        };
+    }
+    if holds_offset(log, offset) {
+        out.word(add_index(true, ADDRESS, base, index, extend, scale));
+        return Place::Offset {
+            base: ADDRESS,
+            offset,
+        };
+    }
+    if let Some((up, count, rest)) = in_two(offset, log) {
+        out.word(add_index(true, ADDRESS, base, index, extend, scale));
+        out.word(add_or_sub(true, up, ADDRESS, ADDRESS, count, true));
+        return Place::Offset {
+            base: ADDRESS,
+            offset: rest,
+        };
+    }
+    // The offset first, so that one scratch register is enough.
+    constant(out, true, ADDRESS, offset as u64);
+    out.word(add_index(true, ADDRESS, ADDRESS, index, extend, scale));
+    Place::Index {
+        base,
+        index: ADDRESS,
+        extend: Extend::Uxtx,
+        times_width: false,
+    }
+}
+
+fn from_base<S: Sink>(out: &mut S, base: u32, offset: i64, log: u32) -> Place {
+    if holds_offset(log, offset) {
+        return Place::Offset { base, offset };
+    }
+    if let Some((up, count, rest)) = in_two(offset, log) {
+        out.word(add_or_sub(true, up, ADDRESS, base, count, true));
+        return Place::Offset {
+            base: ADDRESS,
+            offset: rest,
+        };
+    }
+    constant(out, true, ADDRESS, offset as u64);
+    Place::Index {
+        base,
+        index: ADDRESS,
+        extend: Extend::Uxtx,
+        times_width: false,
+    }
+}
+
+/// An offset as a multiple of 4096 that one addition or subtraction holds, and a rest that an access holds, if there are such and
+/// one instruction doesn't make the offset itself: whether to add, how many times 4096, and the rest.
+fn in_two(offset: i64, log: u32) -> Option<(bool, u32, i64)> {
+    // The nearest multiple below, so that what is left isn't negative.
+    let rest = offset & 0xFFF;
+    let whole = offset - rest;
+    let count = whole.unsigned_abs() >> 12;
+    if count >= 4096 || !holds_offset(log, rest) || is_short(true, offset as u64) {
+        return None;
+    }
+    Some((whole >= 0, count as u32, rest))
+}
+
+/// `d = index << scale`, with the index extended first.
+fn shifted_index(d: u32, index: u32, extend: Extend, scale: u32) -> u32 {
+    match extend {
+        Extend::Uxtw => w::ubfiz(true, d, index, scale, 32),
+        Extend::Sxtw => w::sbfm(true, d, index, (64 - scale) & 63, 31),
+        _ => w::lsl(true, d, index, scale),
+    }
+}
+
+/// `d = base + (index << scale)`. `base` may be `sp`, but only in the extended form, which takes a `scale` up to 4.
+fn add_index(wide: bool, d: u32, base: u32, index: u32, extend: Extend, scale: u32) -> u32 {
+    if base != SP && d != SP && extend == Extend::Uxtx {
+        w::add_shifted(wide, d, base, index, w::Shift::Lsl, scale)
+    } else {
+        w::add_extended(wide, d, base, index, extend, scale)
+    }
+}
+
+fn add_or_sub(wide: bool, up: bool, d: u32, n: u32, number: u32, shifted: bool) -> u32 {
+    if up {
+        w::add_number(wide, d, n, number, shifted)
+    } else {
+        w::sub_number(wide, d, n, number, shifted)
+    }
+}
+
+/// The word of one access at a place that `place` gave for its width.
+pub fn access_at(it: Access, t: u32, place: Place) -> u32 {
+    match place {
+        Place::Offset { base, offset } => {
+            let count = (offset as u64) >> it.log;
+            if offset >= 0 && (count << it.log) as i64 == offset && count < 4096 {
+                m::scaled(it, t, base, count as u32)
+            } else {
+                m::unscaled(it, t, base, offset as u32)
+            }
+        }
+        Place::Index {
+            base,
+            index,
+            extend,
+            times_width,
+        } => m::indexed(it, t, base, index, extend, times_width),
+    }
+}
+
+/// A load or a store of `t` at any address: `m::LDR_X`, `m::STRB` and so on. `t` isn't `ADDRESS` in a store.
+pub fn access<S: Sink>(out: &mut S, it: Access, t: u32, address: Address) {
+    let place = place(out, address, it.log);
+    out.word(access_at(it, t, place));
+}
+
+/// A pair of loads or stores at `[base + offset]`. Neither register is `ADDRESS` in a store, and the two of a load
+/// differ.
+pub fn access_pair<S: Sink>(out: &mut S, it: Pair, t: u32, t2: u32, base: u32, offset: i64) {
+    let unit = 1i64 << it.log;
+    if offset & (unit - 1) == 0 && offset >= -64 * unit && offset < 64 * unit {
+        out.word(m::pair_at(it, t, t2, base, offset as u32));
+    } else {
+        add_constant(out, true, ADDRESS, base, offset, ADDRESS);
+        out.word(m::pair_at(it, t, t2, ADDRESS, 0));
+    }
+}
+
+/// A register that holds the address: the base itself, or `ADDRESS` after 1 to 4 instructions. Atomic operations and
+/// loads of single lanes take only that.
+pub fn in_register<S: Sink>(out: &mut S, address: Address) -> u32 {
+    if address.index == NO_REGISTER && address.base != NO_REGISTER && address.offset == 0 {
+        return address.base;
+    }
+    address_of(out, true, ADDRESS, address);
+    ADDRESS
+}
+
+/// `d` = the address, or its low 32 bits with zeros above without `wide`. `d` may be `sp` if there is no index,
+/// and may be the base or the index. One instruction for two of base, index and offset, and two for all three, if
+/// the offset is below 4096. An offset of 2^24 and more uses `VALUE` where `d` is one of the others.
+pub fn address_of<S: Sink>(out: &mut S, wide: bool, d: u32, address: Address) {
+    let Address {
+        base,
+        index,
+        extend,
+        scale,
+        offset,
+    } = address;
+    if index == NO_REGISTER {
+        if base == NO_REGISTER {
+            constant(out, wide, d, offset as u64);
+        } else {
+            add_constant(out, wide, d, base, offset, VALUE);
+        }
+        return;
+    }
+    if d != base && d != index && !is_near(offset) {
+        constant(out, wide, d, offset as u64);
+        out.word(add_index(wide, d, d, index, extend, scale));
+        if base != NO_REGISTER {
+            out.word(add_whole(wide, d, base, d));
+        }
+        return;
+    }
+    if base != NO_REGISTER {
+        out.word(add_index(wide, d, base, index, extend, scale));
+    } else if wide {
+        out.word(shifted_index(d, index, extend, scale));
+    } else {
+        out.word(w::lsl(false, d, index, scale));
+    }
+    if offset != 0 {
+        add_constant(out, wide, d, d, offset, VALUE);
+    }
+}
+
+/// Whether one addition or subtraction holds the number.
+pub fn is_near(number: i64) -> bool {
+    let size = number.unsigned_abs();
+    size < 4096 || (size & 0xFFF == 0 && size < 1 << 24)
+}
+
+/// `d = n + number`, where both may be `sp`. Nothing at all if that changes nothing, one instruction for a number below 4096 or
+/// a multiple of 4096 below 2^24, 2 for any below 2^24 and most others, and at most 5. `scratch` is for
+/// numbers of 2^24 and more, where `d` can't serve; it isn't `n`.
+pub fn add_constant<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32, number: i64, scratch: u32) {
+    let number = if wide { number } else { signed_32(number as u64) };
+    let up = number >= 0;
+    let size = number.unsigned_abs();
+    if size == 0 {
+        if d != n || !wide {
+            copy(out, wide, d, n);
+        }
+    } else if size < 4096 {
+        out.word(add_or_sub(wide, up, d, n, size as u32, false));
+    } else if size & 0xFFF == 0 && size < 1 << 24 {
+        out.word(add_or_sub(wide, up, d, n, (size >> 12) as u32, true));
+    } else if is_short(wide, number as u64) && (d != n && d != SP || scratch != n) {
+        // A constant and an addition can start at once, unlike two additions.
+        let held = if d != n && d != SP { d } else { scratch };
+        constant(out, wide, held, number as u64);
+        out.word(add_whole(wide, d, n, held));
+    } else if size < 1 << 24 {
+        out.word(add_or_sub(wide, up, d, n, (size >> 12) as u32, true));
+        out.word(add_or_sub(wide, up, d, d, (size & 0xFFF) as u32, false));
+    } else {
+        let held = if d != n && d != SP { d } else { scratch };
+        constant(out, wide, held, number as u64);
+        out.word(add_whole(wide, d, n, held));
+    }
+}
+
+/// `d = n + held`, where `d` and `n` may be `sp`.
+fn add_whole(wide: bool, d: u32, n: u32, held: u32) -> u32 {
+    if d == SP || n == SP {
+        w::add_extended(wide, d, n, held, Extend::Uxtx, 0)
+    } else {
+        w::add(wide, d, n, held)
+    }
+}
+
+fn signed_32(value: u64) -> i64 {
+    ((value & 0xFFFF_FFFF) as u32) as i32 as i64
+}
+
+/// `d = n`, where both may be `sp`. Without `wide`, it clears the high half.
+pub fn copy<S: Sink>(out: &mut S, wide: bool, d: u32, n: u32) {
+    if d == SP || n == SP {
+        out.word(w::add_number(wide, d, n, 0, false));
+    } else {
+        out.word(w::mov(wide, d, n));
+    }
+}
+
+// ---- The stack.
+
+/// Compares `sp - size` with the lowest address that the stack may use. The caller jumps away if `flags::L` holds of the result,
+/// as both generators do on x86-64. 1 instruction for a size of 0, 2 for one below 4096 or a multiple of it, and else 3 or 4.
+pub fn check_stack<S: Sink>(out: &mut S, size: u64) -> Flags {
+    let mut top = SP;
+    if size != 0 {
+        add_constant(out, true, ADDRESS, SP, 0i64.wrapping_sub(size as i64), ADDRESS);
+        top = ADDRESS;
+    }
+    out.word(if top == SP {
+        w::subs_extended(true, ZR, SP, LIMIT, Extend::Uxtx, 0)
+    } else {
+        w::subs(true, ZR, top, LIMIT)
+    });
+    Flags::SUB
+}
+
+/// Rounds `sp` down to a multiple of `1 << log`: 2 instructions. It leaves the flags.
+pub fn align_stack<S: Sink>(out: &mut S, log: u32) {
+    out.word(w::add_number(true, ADDRESS, SP, 0, false));
+    // The field of a mask of 64 - log ones, turned so that zeros are at the bottom.
+    let field = (1 << 12) | (((64 - log) & 63) << 6) | (63 - log);
+    out.word(w::and_mask(true, SP, ADDRESS, field));
+}

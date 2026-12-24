@@ -1,0 +1,96 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A64 code for the operations that the dev and O3 generators know from x86-64. No theorem says that it is right.
+//! `bootstrap/darwin/tests/lowering-tests.sh` compares its encodings with an assembler's, and what its code does with what
+//! x86-64's instructions do and with a model in C.
+//!
+//! - `encode` has a function for each instruction, from registers and constants to a word.
+//! - `constants` and `addresses` find the shortest way to a constant, a sum with a constant, and a place in memory.
+//! - `integers`, `floats`, `vectors` and `atomics` have a function for each operation that takes more than one instruction, or
+//!   that has to do with flags. Their operands are A64 registers, and the destination needn't be a source.
+//! - `flags` says what A64's flags mean after each of them, and which condition a reader has to ask for.
+//! - `lower` does all this for one `x64::Inst`.
+//!
+//! Words go to any `Sink`, such as a `Vec<u32>`. The code changes no register but its destination and the scratch registers of
+//! `registers`: x16, x17, x9 and v29 to v31. It changes the flags only where x86-64's instruction does. It needs what every Apple
+//! M1 has beyond ARMv8.0: the atomic operations of 8.1 (LSE), `cfinv`, `setf8` and `rmif` (FlagM), `axflag` (FlagM2)
+//! and `frint32z` (FRINTTS).
+//!
+//! # What `lower` handles
+//!
+//! `x64::Op`, with registers or memory for each operand that may be either:
+//!
+//! | Operations | Widths | A64 instructions, without those for addresses and memory |
+//! |---|---|---|
+//! | `Mov Const Store StoreImm Movzx Movsx Movsxd` | all | 1; a constant 1 to 4 |
+//! | `Lea` | all | 1, or 2 to 5 for three parts or a far offset |
+//! | `Alu*` `Add Sub And Or Xor` | 32, 64; in memory all | 1; `Or` and `Xor` 2 if flags are read |
+//! | `Alu*` `Adc Sbb` | the same | 1, or 2 where C is the wrong way round |
+//! | `Alu*` `Cmp`, `Test`, `TestImm` | all | 1; of 8 and 16 bits 1 to 3 |
+//! | `Unary` | 32, 64; in memory all, but for `Swap` | 1 |
+//! | `Shift` | 32, 64 | 1 |
+//! | `ShiftCl`, `Three` `Shlx Shrx Sarx`, `Rorx` | 32, 64 | 1; `Rol` 2 |
+//! | `Imul ImulImm` | 32, 64 | 1; 3 if flags are read |
+//! | `Wide` `Mul Imul`, `Mulx` | 32, 64 | 2 or 3 |
+//! | `Wide` `Div Idiv` | 32, 64 | 6; `Div` of 64 bits 5, or about 45 if `rdx` isn't 0 |
+//! | `Set` | | 2, as it keeps 56 bits; `integers::set` takes 1 |
+//! | `Cmov` | 32, 64 | 1; 2 for `E` and `Ne` of floats |
+//! | `Bits` | 32, 64 | `Lzcnt` 1, `Tzcnt Blsi Blsr` 2, `Popcnt` 4 |
+//! | `Three` `Andn` | 32, 64 | 1 |
+//! | `Three` `Pdep Pext` | 32, 64 | a loop: 8 or 9 for each one in the mask, and 9 or 10 |
+//! | `Bit` | 32, 64 | 2 or 3 |
+//! | `FloatArith Fma IntToFloat FloatToFloat`, moves | all | 1 |
+//! | `FloatToInt` | all | 2 |
+//! | `Ucomis` | all | 1, or 2 |
+//! | `Vector` | those that x86-64 has | 1, but for the comments in `vectors` |
+//! | `ShiftLanes`, `Pshufd`, `Signs`, `MixLanes` | those that x86-64 has | 1; 1 to 3; 4 to 6; 1 or 2 |
+//! | `Prefetch` | | 1 |
+//!
+//! Of the other `x64::Inst` it handles `Sync`, `Ud2`, `Pause` and `Vzeroupper`.
+//!
+//! # What it refuses
+//!
+//! | | Why |
+//! |---|---|
+//! | `Long` | A64 has no registers of 256 bits. The generators have to do without. |
+//! | `Alu*` but for `Cmp`, and `Unary`, of 8 or 16 bits of a register | They would have to keep the other bits. No generator has them. |
+//! | A condition that the flags before don't tell | `Be` and `A` after additions, for which A64 has none; all but `E Ne S Ns` after shifts and `Blsr`; all but `O No B Ae` after products; `E` to `G` after `Bit`; carries after shifts and `inc`; any after an operation of 8 or 16 bits in memory, after `Blsi Andn Popcnt Lzcnt Tzcnt` and after divisions. `flags_read` of O3 asks for none of these. |
+//! | `P` and `Np` of integers | A64 has no parity. No generator has them. |
+//! | `rsp`, but in `Mov`, `Lea`, `Add`, `Sub`, `Cmp` and addresses | A64's other instructions take the zero register there. |
+//! | `Wide` `Div` of 64 bits by `rdx` | The quotient never fits. |
+//! | `Jmp Jcc JmpTo Call CallTo Ret LeaRip Push Pop` | They depend on the function around them. |
+//! | A register without a place in the `Map` | |
+//!
+//! # Where the result differs from x86-64's
+//!
+//! No code of the generators reads these:
+//!
+//! - The bits above a scalar float are 0. x86-64 keeps those of `first`.
+//! - A NaN may have another sign and payload. The language leaves them open.
+//! - `Sync` of 8 and 16 bits clears the bits above the old value, and so does `CompareSwap` of 32 bits. x86-64 keeps them, of
+//!   32 bits only if it stores.
+//! - Division by 0, and a quotient that doesn't fit, stop an x86-64 program. A64 gives 0 or the low bits. But `Idiv` of 64 bits
+//!   stops where `rdx` isn't the sign of `rax`, even if the quotient fits.
+
+#![targets("x86_64-linux")]
+
+pub mod addresses;
+pub mod atomics;
+pub mod constants;
+pub mod encode;
+pub mod flags;
+pub mod floats;
+pub mod integers;
+pub mod lower;
+pub mod registers;
+mod shuffles;
+pub mod sink;
+pub mod vectors;
+
+pub use addresses::Address;
+pub use flags::{Flags, Reads};
+pub use integers::Operand;
+pub use lower::lower;
+pub use registers::Map;
+pub use sink::Sink;

@@ -1,0 +1,322 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Constants in registers. None of this touches the flags.
+
+#![dialect(Rust)]
+
+use crate::encode::{bitmask, floats, vectors as v, words as w};
+use crate::registers::{VALUE, ZR};
+use crate::sink::Sink;
+
+fn piece(value: u64, hw: u32) -> u32 {
+    ((value >> (16 * hw)) & 0xFFFF) as u32
+}
+
+fn with_piece(value: u64, hw: u32, bits: u32) -> u64 {
+    value & !(0xFFFFu64 << (16 * hw)) | ((bits as u64) << (16 * hw))
+}
+
+/// Puts a constant in `d`, which isn't `sp`, in 1 to 4 instructions: `movz` or `movn`, or `orr` with
+/// a bitmask constant, and then `movk`, `and` with another one, or `orr` with the register itself. Without `wide` it is the low 32 bits, and the rest is cleared.
+pub fn constant<S: Sink>(out: &mut S, wide: bool, d: u32, value: u64) {
+    let value = if wide { value } else { value & 0xFFFF_FFFF };
+    if value <= 0xFFFF_FFFF {
+        constant_32(out, d, value as u32);
+        return;
+    }
+    let (mut zeros, mut ones) = (0, 0);
+    for hw in 0..4 {
+        let it = piece(value, hw);
+        if it == 0 {
+            zeros += 1;
+        } else if it == 0xFFFF {
+            ones += 1;
+        }
+    }
+    let most = if ones > zeros { ones } else { zeros };
+    if most < 3 {
+        if let Some(field) = bitmask::encode(value) {
+            out.word(w::orr_mask(true, d, ZR, field));
+            return;
+        }
+    }
+    if most < 2 {
+        if let Some((first, second)) = two_masks(value) {
+            out.word(w::orr_mask(true, d, ZR, first));
+            out.word(w::and_mask(true, d, d, second));
+            return;
+        }
+    }
+    if most == 0 && value >> 32 == value & 0xFFFF_FFFF {
+        // The same half twice: 2 or 3 instructions.
+        constant_32(out, d, value as u32);
+        out.word(w::orr_shifted(true, d, d, d, w::Shift::Lsl, 32));
+        return;
+    }
+    if most < 2 && with_mask(out, d, value, 4 - most) {
+        return;
+    }
+    let (skipped, inverted) = if ones > zeros { (0xFFFF, true) } else { (0, false) };
+    let mut started = false;
+    for hw in 0..4 {
+        let it = piece(value, hw);
+        if it == skipped {
+            continue;
+        }
+        if started {
+            out.word(w::movk(true, d, it, hw));
+        } else if inverted {
+            out.word(w::movn(true, d, it ^ 0xFFFF, hw));
+        } else {
+            out.word(w::movz(true, d, it, hw));
+        }
+        started = true;
+    }
+    if !started {
+        // All ones.
+        out.word(w::movn(true, d, 0, 0));
+    }
+}
+
+fn constant_32<S: Sink>(out: &mut S, d: u32, value: u32) {
+    let (low, high) = (value & 0xFFFF, value >> 16);
+    if high == 0 {
+        out.word(w::movz(false, d, low, 0));
+    } else if low == 0 {
+        out.word(w::movz(false, d, high, 1));
+    } else if high == 0xFFFF {
+        out.word(w::movn(false, d, low ^ 0xFFFF, 0));
+    } else if low == 0xFFFF {
+        out.word(w::movn(false, d, high ^ 0xFFFF, 1));
+    } else if let Some(field) = bitmask::encode_w(value) {
+        out.word(w::orr_mask(false, d, ZR, field));
+    } else {
+        out.word(w::movz(false, d, low, 0));
+        out.word(w::movk(false, d, high, 1));
+    }
+}
+
+/// One `orr` and one or two `movk`, if that takes fewer than `limit` instructions. What `movk` replaces can be
+/// anything, so it is taken to be what makes the rest a run or a repetition.
+fn with_mask<S: Sink>(out: &mut S, d: u32, value: u64, limit: u32) -> bool {
+    if limit < 3 {
+        return false;
+    }
+    for hw in 0..4 {
+        if let Some(field) = mask_beside(value, hw) {
+            out.word(w::orr_mask(true, d, ZR, field));
+            out.word(w::movk(true, d, piece(value, hw), hw));
+            return true;
+        }
+    }
+    if limit < 4 {
+        return false;
+    }
+    for first in 0..3 {
+        for second in first + 1..4 {
+            for choice in 0..6 {
+                let guess = with_piece(value, second, guess_of(value, choice));
+                if let Some(field) = mask_beside(guess, first) {
+                    out.word(w::orr_mask(true, d, ZR, field));
+                    out.word(w::movk(true, d, piece(value, first), first));
+                    out.word(w::movk(true, d, piece(value, second), second));
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The fields of two bitmask constants whose `and` is the value: it has two runs of ones, in an element that it repeats.
+/// Each of the two has one of the runs of zeros.
+fn two_masks(value: u64) -> Option<(u32, u32)> {
+    let mut size = 64;
+    while size > 8 && value == value.rotate_right(size / 2) {
+        size /= 2;
+    }
+    // Where a run of ones starts at bit 0.
+    let start = (value & !value.rotate_left(1)).trailing_zeros();
+    let turned = value.rotate_right(start);
+    let ones = turned.trailing_ones();
+    let end = ones + (turned >> ones).trailing_zeros();
+    let mut zeros = 0u64;
+    let mut at = 0;
+    while at < 64 {
+        zeros |= ((1u64 << end) - (1u64 << ones)) << at;
+        at += size;
+    }
+    let first = bitmask::encode((!zeros).rotate_left(start))?;
+    let second = bitmask::encode((turned | zeros).rotate_left(start))?;
+    Some((first, second))
+}
+
+/// All zeros, all ones, or one of the four pieces.
+fn guess_of(value: u64, choice: u32) -> u32 {
+    match choice {
+        0 => 0,
+        1 => 0xFFFF,
+        _ => piece(value, choice - 2),
+    }
+}
+
+/// The field of a bitmask constant that is the value, but for the piece `hw`.
+fn mask_beside(value: u64, hw: u32) -> Option<u32> {
+    for choice in 0..6 {
+        if let Some(field) = bitmask::encode(with_piece(value, hw, guess_of(value, choice))) {
+            return Some(field);
+        }
+    }
+    None
+}
+
+/// Whether one instruction makes the constant.
+pub fn is_short(wide: bool, value: u64) -> bool {
+    let value = if wide { value } else { value & 0xFFFF_FFFF };
+    let (mut zeros, mut ones) = (0, 0);
+    for hw in 0..4 {
+        let it = piece(value, hw);
+        if it == 0 {
+            zeros += 1;
+        } else if it == 0xFFFF {
+            ones += 1;
+        }
+    }
+    if zeros >= 3 || ones >= 3 {
+        return true;
+    }
+    if value > 0xFFFF_FFFF {
+        return bitmask::encode(value).is_some();
+    }
+    // `movn` on a w register, whose high half becomes 0.
+    ones > 0 || bitmask::encode_w(value as u32).is_some()
+}
+
+/// Puts a constant of 128 bits in a vector register with one instruction, or returns false. Then the caller can load
+/// it from memory, or use `spread_constant`.
+pub fn vector_constant<S: Sink>(out: &mut S, d: u32, low: u64, high: u64) -> bool {
+    if low == high {
+        let Some(word) = repeated(d, low) else {
+            return false;
+        };
+        out.word(word);
+        return true;
+    }
+    if high == 0 {
+        // A scalar instruction clears the high half.
+        if let Some(bits) = byte_mask(low) {
+            out.word(v::movi_mask_low(d, bits));
+            return true;
+        }
+        if let Some(name) = v::small_float(true, low) {
+            out.word(floats::fmov_number(true, d, name));
+            return true;
+        }
+        if low >> 32 == 0 {
+            if let Some(name) = v::small_float(false, low) {
+                out.word(floats::fmov_number(false, d, name));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A bit for each byte that is all ones, if the others are zero.
+fn byte_mask(value: u64) -> Option<u32> {
+    let mut bits = 0;
+    for i in 0..8 {
+        match (value >> (8 * i)) & 0xFF {
+            0 => {}
+            0xFF => bits |= 1 << i,
+            _ => return None,
+        }
+    }
+    Some(bits)
+}
+
+/// The instruction that puts `lane` in both halves of `d`.
+fn repeated(d: u32, lane: u64) -> Option<u32> {
+    if let Some(bits) = byte_mask(lane) {
+        return Some(v::movi_mask(d, bits));
+    }
+    if let Some(name) = v::small_float(true, lane) {
+        return Some(v::fmov_number(true, d, name));
+    }
+    let word = (lane & 0xFFFF_FFFF) as u32;
+    if lane >> 32 != word as u64 {
+        return None;
+    }
+    let half = word & 0xFFFF;
+    if word >> 16 == half {
+        let byte = half & 0xFF;
+        if half >> 8 == byte {
+            return Some(v::movi_bytes(d, byte));
+        }
+        for step in 0..2 {
+            let others = 0xFF00 >> (8 * step);
+            let byte = (half >> (8 * step)) & 0xFF;
+            if half & others == 0 {
+                return Some(v::movi_halves(d, byte, step));
+            }
+            if half & others == others {
+                return Some(v::mvni_halves(d, byte ^ 0xFF, step));
+            }
+        }
+    }
+    for step in 0..4 {
+        let others = !(0xFFu32 << (8 * step));
+        let byte = (word >> (8 * step)) & 0xFF;
+        if word & others == 0 {
+            return Some(v::movi_words(d, byte, step));
+        }
+        if word & others == others {
+            return Some(v::mvni_words(d, byte ^ 0xFF, step));
+        }
+    }
+    for step in 1..3 {
+        let below = (1u32 << (8 * step)) - 1;
+        let byte = (word >> (8 * step)) & 0xFF;
+        if word == (byte << (8 * step)) | below {
+            return Some(v::movi_words_ones(d, byte, step));
+        }
+        if !word == ((byte ^ 0xFF) << (8 * step)) | below {
+            return Some(v::mvni_words_ones(d, byte ^ 0xFF, step));
+        }
+    }
+    v::small_float(false, word as u64).map(|name| v::fmov_number(false, d, name))
+}
+
+/// Puts the low bits of a constant in every lane, with one instruction if that is possible, and else through
+/// `VALUE`: 2 to 5 instructions.
+pub fn spread_constant<S: Sink>(out: &mut S, size: u32, d: u32, value: u64) {
+    let lane = match size {
+        0 => (value & 0xFF) * 0x0101_0101_0101_0101,
+        1 => (value & 0xFFFF) * 0x0001_0001_0001_0001,
+        2 => (value & 0xFFFF_FFFF) * 0x0000_0001_0000_0001,
+        _ => value,
+    };
+    if vector_constant(out, d, lane, lane) {
+        return;
+    }
+    // The widest lane may need more instructions for its constant than the narrowest that repeats.
+    let size = if lane >> 32 != lane & 0xFFFF_FFFF {
+        3
+    } else if (lane >> 16) & 0xFFFF != lane & 0xFFFF {
+        2
+    } else {
+        1
+    };
+    constant(out, size == 3, VALUE, if size == 1 { lane & 0xFFFF } else { lane });
+    out.word(v::dup_from_word(size, d, VALUE));
+}
+
+/// Puts a float in the low bits of `d`, and clears the rest: one instruction, or 2 to 5 through `VALUE`.
+pub fn float_constant<S: Sink>(out: &mut S, double: bool, d: u32, bits: u64) {
+    let bits = if double { bits } else { bits & 0xFFFF_FFFF };
+    if !vector_constant(out, d, bits, 0) {
+        constant(out, double, VALUE, bits);
+        out.word(floats::fmov_from_word(double, d, VALUE));
+    }
+}
