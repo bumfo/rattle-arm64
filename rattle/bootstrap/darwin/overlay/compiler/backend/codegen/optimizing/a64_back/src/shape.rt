@@ -1,0 +1,482 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What an A64 instruction reads and writes, from its word. This knows the instructions of `a64_lower::encode`, by the groups
+//! of Arm's encoding tables. A word that it doesn't know has no shape, and then the function is declined.
+
+#![dialect(Rust)]
+
+use a64_lower::encode::words as w;
+
+/// Which registers a field names, and what 31 means there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// 31 is the zero register.
+    General,
+    /// 31 is `sp`.
+    Address,
+    Vector,
+}
+
+/// A field of five bits that names a register.
+#[derive(Clone, Copy)]
+pub struct Field {
+    /// Its lowest bit.
+    pub at: u32,
+    pub class: Class,
+    pub reads: bool,
+    pub writes: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    None,
+    Load,
+    Store,
+    /// It has an order among the accesses of other threads, so no access may pass it.
+    Sync,
+}
+
+/// A set of registers: general register `n` is bit `n`, `sp` is bit 31, and vector register `n` is bit `32 + n`.
+pub type Set = u64;
+
+pub const SP_BIT: Set = 1 << 31;
+
+#[derive(Clone, Copy)]
+pub struct Shape {
+    fields: [Field; 4],
+    len: usize,
+    /// Registers that it reads and no field names.
+    pub more: Set,
+    pub reads_flags: bool,
+    pub writes_flags: bool,
+    pub memory: Memory,
+    /// It changes only what it writes, so it may go if nothing reads that.
+    pub is_plain: bool,
+    /// It jumps, so it stands only in a run.
+    pub jumps: bool,
+}
+
+const D: u32 = 0;
+const N: u32 = 5;
+const A: u32 = 10;
+const M: u32 = 16;
+
+const NONE: Field = Field {
+    at: 0,
+    class: Class::General,
+    reads: false,
+    writes: false,
+};
+
+/// The set of one register.
+pub fn bit(class: Class, n: u32) -> Set {
+    match class {
+        Class::General => if n == 31 { 0 } else { 1 << n },
+        Class::Address => 1 << n,
+        Class::Vector => 1 << (32 + n),
+    }
+}
+
+impl Field {
+    pub fn register(self, word: u32) -> u32 {
+        (word >> self.at) & 31
+    }
+
+    pub fn bit(self, word: u32) -> Set {
+        bit(self.class, self.register(word))
+    }
+
+    /// The word with another register in the field.
+    pub fn with(self, word: u32, register: u32) -> u32 {
+        word & !(31 << self.at) | (register << self.at)
+    }
+}
+
+impl Shape {
+    fn new() -> Shape {
+        Shape {
+            fields: [NONE; 4],
+            len: 0,
+            more: 0,
+            reads_flags: false,
+            writes_flags: false,
+            memory: Memory::None,
+            is_plain: true,
+            jumps: false,
+        }
+    }
+
+    fn field(mut self, at: u32, class: Class, reads: bool, writes: bool) -> Shape {
+        self.fields[self.len] = Field {
+            at,
+            class,
+            reads,
+            writes,
+        };
+        self.len += 1;
+        self
+    }
+
+    fn reads(self, at: u32, class: Class) -> Shape {
+        self.field(at, class, true, false)
+    }
+
+    fn writes(self, at: u32, class: Class) -> Shape {
+        self.field(at, class, false, true)
+    }
+
+    fn changes(self, at: u32, class: Class) -> Shape {
+        self.field(at, class, true, true)
+    }
+
+    fn sets_flags_if(mut self, sets: bool) -> Shape {
+        self.writes_flags = self.writes_flags || sets;
+        self
+    }
+
+    fn with_flags(mut self) -> Shape {
+        self.reads_flags = true;
+        self
+    }
+
+    fn accesses(mut self, memory: Memory) -> Shape {
+        self.memory = memory;
+        self.is_plain = memory == Memory::Load;
+        self
+    }
+
+    fn acts(mut self) -> Shape {
+        self.is_plain = false;
+        self
+    }
+
+    fn jump(mut self) -> Shape {
+        self.is_plain = false;
+        self.jumps = true;
+        self
+    }
+
+    pub fn fields(&self) -> &[Field] {
+        &self.fields[..self.len]
+    }
+
+    /// The registers that it reads.
+    pub fn read(&self, word: u32) -> Set {
+        let mut set = self.more;
+        for field in self.fields() {
+            if field.reads {
+                set |= field.bit(word);
+            }
+        }
+        set
+    }
+
+    /// The registers that it writes.
+    pub fn written(&self, word: u32) -> Set {
+        let mut set = 0;
+        for field in self.fields() {
+            if field.writes {
+                set |= field.bit(word);
+            }
+        }
+        set
+    }
+}
+
+fn is(word: u32, mask: u32, value: u32) -> bool {
+    word & mask == value
+}
+
+fn bits(word: u32, from: u32, count: u32) -> u32 {
+    (word >> from) & ((1 << count) - 1)
+}
+
+pub fn shape(word: u32) -> Option<Shape> {
+    match bits(word, 25, 4) {
+        // udf.
+        0 if word < 1 << 16 => Some(Shape::new().jump()),
+        8 | 9 => with_number(word),
+        10 | 11 => of_system(word),
+        4 | 6 | 12 | 14 => of_memory(word),
+        5 | 13 => on_registers(word),
+        7 | 15 => on_vectors(word),
+        _ => None,
+    }
+}
+
+fn general(sets: bool) -> Class {
+    if sets { Class::General } else { Class::Address }
+}
+
+fn with_number(word: u32) -> Option<Shape> {
+    let it = Shape::new();
+    let opcode = bits(word, 29, 2);
+    Some(match bits(word, 23, 3) {
+        2 => {
+            let sets = opcode & 1 == 1;
+            it.writes(D, general(sets)).reads(N, Class::Address).sets_flags_if(sets)
+        }
+        4 => {
+            let sets = opcode == 3;
+            it.writes(D, general(sets)).reads(N, Class::General).sets_flags_if(sets)
+        }
+        5 if opcode == 3 => it.changes(D, Class::General),
+        5 if opcode != 1 => it.writes(D, Class::General),
+        6 if opcode == 1 => it.changes(D, Class::General).reads(N, Class::General),
+        6 if opcode != 3 => it.writes(D, Class::General).reads(N, Class::General),
+        7 => it.writes(D, Class::General).reads(N, Class::General).reads(M, Class::General),
+        _ => return None,
+    })
+}
+
+fn of_system(word: u32) -> Option<Shape> {
+    let it = Shape::new();
+    Some(if word == w::CFINV || word == w::AXFLAG {
+        it.with_flags().sets_flags_if(true)
+    } else if word == w::NOP {
+        it
+    } else if word == w::DMB_ISH || word == w::ISB {
+        it.accesses(Memory::Sync)
+    } else if is(word, 0xFC00_0000, 0x1400_0000) {
+        it.jump()
+    } else if is(word, 0xFF00_0010, 0x5400_0000) {
+        it.with_flags().jump()
+    } else if is(word, 0x7C00_0000, 0x3400_0000) {
+        // cbz, cbnz, tbz and tbnz.
+        it.reads(D, Class::General).jump()
+    } else {
+        return None;
+    })
+}
+
+fn of_memory(word: u32) -> Option<Shape> {
+    let it = Shape::new();
+    let is_vector = bits(word, 26, 1) == 1;
+    let class = if is_vector { Class::Vector } else { Class::General };
+    let loads = bits(word, 22, 1) == 1;
+    if is(word, 0x3F80_0000, 0x0880_0000) {
+        // casal, ldar and stlr.
+        let it = it.accesses(Memory::Sync).reads(N, Class::Address);
+        if bits(word, 21, 1) == 1 {
+            return Some(it.changes(M, Class::General).reads(D, Class::General));
+        }
+        return Some(if loads { it.writes(D, Class::General) } else { it.reads(D, Class::General) });
+    }
+    if is(word, 0x3A00_0000, 0x2800_0000) {
+        // Pairs. 1 and 3 write the base.
+        let base = bits(word, 23, 2) & 1 == 1;
+        if bits(word, 23, 2) == 0 {
+            return None;
+        }
+        let it = it.accesses(if loads { Memory::Load } else { Memory::Store }).field(N, Class::Address, true, base);
+        return Some(it.field(D, class, !loads, loads).field(A, class, !loads, loads));
+    }
+    if is(word, 0xBF80_0000, 0x0D00_0000) {
+        // Single lanes. ld1r writes all of the register.
+        let it = it.accesses(if loads { Memory::Load } else { Memory::Store }).reads(N, Class::Address);
+        let whole = bits(word, 13, 3) == 6;
+        return Some(it.field(D, Class::Vector, !(loads && whole), loads));
+    }
+    if !is(word, 0x3A00_0000, 0x3800_0000) {
+        return None;
+    }
+    let opcode = bits(word, 22, 2);
+    let is_scaled = bits(word, 24, 1) == 1;
+    let form = bits(word, 10, 2);
+    let is_register = bits(word, 21, 1) == 1;
+    if !is_scaled && is_register && form == 0 && !is_vector {
+        // ldapr, and the operations of `fetch` and swpal.
+        let it = it.accesses(Memory::Sync).reads(N, Class::Address).writes(D, Class::General);
+        return Some(if is(word, 0x3FFF_FC00, 0x38BF_C000) { it } else { it.reads(M, Class::General) });
+    }
+    if !is_scaled && (if is_register { form != 2 } else { form == 2 }) {
+        return None;
+    }
+    let writes_base = !is_scaled && !is_register && form != 0;
+    let it = it.field(N, Class::Address, true, writes_base);
+    let it = if !is_scaled && is_register { it.reads(M, Class::General) } else { it };
+    if !is_vector && opcode == 2 && bits(word, 30, 2) == 3 {
+        // prfm: its register is a hint.
+        return if writes_base { None } else { Some(it.acts()) };
+    }
+    let loads = if is_vector { opcode & 1 == 1 } else { opcode != 0 };
+    let it = it.accesses(if loads { Memory::Load } else { Memory::Store });
+    Some(it.field(D, class, !loads, loads))
+}
+
+fn on_registers(word: u32) -> Option<Shape> {
+    let it = Shape::new();
+    let sets = bits(word, 29, 1) == 1;
+    let g = Class::General;
+    Some(match bits(word, 24, 5) {
+        0b01010 => it.writes(D, g).reads(N, g).reads(M, g).sets_flags_if(bits(word, 29, 2) == 3),
+        0b01011 if bits(word, 21, 1) == 0 => it.writes(D, g).reads(N, g).reads(M, g).sets_flags_if(sets),
+        0b01011 => it.writes(D, general(sets)).reads(N, Class::Address).reads(M, g).sets_flags_if(sets),
+        0b11011 => it.writes(D, g).reads(N, g).reads(M, g).reads(A, g),
+        0b11010 => match bits(word, 21, 3) {
+            0 if bits(word, 10, 6) == 0 => {
+                it.writes(D, g).reads(N, g).reads(M, g).with_flags().sets_flags_if(sets)
+            }
+            // setf8 and setf16 keep C.
+            0 if is(word, 0xFFFF_BC1F, 0x3A00_080D) => it.reads(N, g).with_flags().sets_flags_if(true),
+            2 if bits(word, 11, 1) == 1 => it.reads(N, g).with_flags().sets_flags_if(true),
+            2 => it.reads(N, g).reads(M, g).with_flags().sets_flags_if(true),
+            4 => it.writes(D, g).reads(N, g).reads(M, g).with_flags(),
+            6 if bits(word, 30, 1) == 1 => it.writes(D, g).reads(N, g),
+            6 => it.writes(D, g).reads(N, g).reads(M, g),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+fn on_vectors(word: u32) -> Option<Shape> {
+    if is(word, 0x5F00_0000, 0x1E00_0000) || is(word, 0x5F00_0000, 0x1F00_0000) {
+        return on_floats(word);
+    }
+    let it = Shape::new();
+    let v = Class::Vector;
+    let two = it.writes(D, v).reads(N, v);
+    let two_more = it.changes(D, v).reads(N, v);
+    let three = two.reads(M, v);
+    let three_more = two_more.reads(M, v);
+    let unsigned = bits(word, 29, 1) == 1;
+    let is_high = bits(word, 30, 1) == 1;
+    // eor3 and bcax.
+    if is(word, 0xFF80_8000, 0xCE00_0000) {
+        return Some(three.reads(A, v));
+    }
+    if bits(word, 31, 1) == 1 {
+        return None;
+    }
+    let is_scalar = bits(word, 28, 1) == 1;
+    if is_scalar && !is_high {
+        return None;
+    }
+    // From here on bit 28 only says that there is one lane.
+    let it_has = |mask: u32, value: u32| is(word, mask, value);
+    if it_has(0x0F20_0400, 0x0E20_0400) {
+        // Three registers of one shape.
+        let opcode = bits(word, 11, 5);
+        let picks = opcode == 0b00011 && unsigned && bits(word, 22, 2) != 0;
+        let adds = opcode == 0b10010 || opcode == 0b01111 || opcode == 0b11001 || opcode == 0b11101;
+        return Some(if picks || adds { three_more } else { three });
+    }
+    if it_has(0x0FE0_8400, 0x0E00_0400) {
+        if is_scalar {
+            return Some(two);
+        }
+        if unsigned {
+            return Some(two_more);
+        }
+        return Some(match bits(word, 11, 4) {
+            0 => two,
+            1 => it.writes(D, v).reads(N, Class::General),
+            3 => it.changes(D, v).reads(N, Class::General),
+            5 | 7 => it.writes(D, Class::General).reads(N, v),
+            _ => return None,
+        });
+    }
+    if it_has(0x1F20_8400, 0x0E00_8400) {
+        // sdot and udot.
+        return Some(three_more);
+    }
+    if it_has(0x1F20_0C00, 0x0E20_0000) {
+        // The result, or the first operand too, has lanes of twice the width.
+        return Some(match bits(word, 12, 4) {
+            0 | 1 | 2 | 3 | 7 | 12 => three,
+            _ => three_more,
+        });
+    }
+    if it_has(0x0F3E_0C00, 0x0E20_0800) {
+        let opcode = bits(word, 12, 5);
+        let narrows = !is_scalar && is_high && matches!(opcode, 0b10010 | 0b10100 | 0b10110);
+        return Some(if opcode == 0b00110 || opcode == 0b00011 || narrows { two_more } else { two });
+    }
+    if it_has(0x0F3E_0C00, 0x0E30_0800) {
+        return Some(two);
+    }
+    if is_scalar && !it_has(0x0F80_0400, 0x0F00_0400) {
+        return None;
+    }
+    if it_has(0x2F20_8C00, 0x0E00_0800) {
+        // zip, uzp and trn.
+        return Some(three);
+    }
+    if it_has(0x2FE0_8400, 0x2E00_0000) {
+        // ext.
+        return Some(three);
+    }
+    if it_has(0x2FE0_8C00, 0x0E00_0000) {
+        // tbl and tbx.
+        let mut it = if bits(word, 12, 1) == 1 { three_more } else { three };
+        for k in 0..bits(word, 13, 2) {
+            it.more |= bit(v, (bits(word, N, 5) + k + 1) & 31);
+        }
+        return Some(it);
+    }
+    if !is_scalar && it_has(0x0FF8_0400, 0x0F00_0400) {
+        // Constants. orr and bic keep the other bits.
+        let mode = bits(word, 12, 4);
+        let keeps = mode & 1 == 1 && mode < 12;
+        return Some(if keeps { it.changes(D, v) } else { it.writes(D, v) });
+    }
+    if it_has(0x0F80_0400, 0x0F00_0400) {
+        // Shifts by a constant.
+        let opcode = bits(word, 11, 5);
+        let adds = opcode == 0b00010 || opcode == 0b00110 || (unsigned && matches!(opcode, 0b01000 | 0b01010));
+        let narrows = is_high && opcode >= 0b10000 && opcode <= 0b10011;
+        return Some(if adds || narrows { two_more } else { two });
+    }
+    if it_has(0x0F00_0400, 0x0F00_0000) {
+        // By one lane of the third register: fmul, mul and the long products write all of the result. For lanes of 16
+        // bits the register's field is shorter.
+        if bits(word, 22, 2) == 1 {
+            return None;
+        }
+        return Some(match bits(word, 12, 4) {
+            8 | 9 | 10 => three,
+            _ => three_more,
+        });
+    }
+    None
+}
+
+fn on_floats(word: u32) -> Option<Shape> {
+    let it = Shape::new();
+    let v = Class::Vector;
+    let g = Class::General;
+    if bits(word, 24, 1) == 1 {
+        return Some(it.writes(D, v).reads(N, v).reads(M, v).reads(A, v));
+    }
+    if bits(word, 21, 1) == 0 {
+        return None;
+    }
+    if bits(word, 10, 6) == 0 {
+        let is_high = bits(word, 22, 2) == 2;
+        return Some(match bits(word, 16, 3) {
+            0 | 1 | 4 | 5 | 6 => it.writes(D, g).reads(N, v),
+            7 if is_high => it.changes(D, v).reads(N, g),
+            _ => it.writes(D, v).reads(N, g),
+        });
+    }
+    if bits(word, 31, 1) == 1 {
+        return None;
+    }
+    if bits(word, 10, 5) == 0b10000 {
+        return Some(it.writes(D, v).reads(N, v));
+    }
+    if bits(word, 10, 4) == 0b1000 {
+        let it = it.reads(N, v).sets_flags_if(true);
+        return Some(if bits(word, 3, 1) == 1 { it } else { it.reads(M, v) });
+    }
+    if bits(word, 10, 3) == 0b100 {
+        return Some(it.writes(D, v));
+    }
+    Some(match bits(word, 10, 2) {
+        1 => it.reads(N, v).reads(M, v).with_flags().sets_flags_if(true),
+        2 => it.writes(D, v).reads(N, v).reads(M, v),
+        _ => it.writes(D, v).reads(N, v).reads(M, v).with_flags(),
+    })
+}

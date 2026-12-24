@@ -1,0 +1,283 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function as A64 instructions in blocks, before it has places for them.
+//!
+//! An instruction is its word, wherever the word doesn't depend on a place in the code. `a64_lower` alone says which words do
+//! what an operation means. `shape` says what a word reads and writes, and `view` takes the common ones apart.
+
+#![dialect(Rust)]
+
+use crate::shape::{Class, Memory, SP_BIT, Set, bit, shape};
+use a64_lower::encode::memory::Access;
+use a64_lower::registers::{ADDRESS, THIRD, VALUE};
+use object::Symbol;
+
+#[derive(Clone, Copy)]
+pub enum Inst {
+    Word { word: u32 },
+    /// `d` = the address of a symbol.
+    Symbol { d: u32, symbol: Symbol },
+    /// `d` = the address `offset` bytes after the start of the function's constants.
+    Pool { d: u32, offset: i32 },
+    /// A load of one of the function's constants.
+    Constant { it: Access, t: u32, offset: i32 },
+    /// `d` = the address of the table of the block `table`.
+    Table { d: u32, table: u32 },
+    /// `Code::calls[call]`
+    Call { call: u32 },
+    /// Instructions that jump among themselves: `Code::runs[run]`.
+    Run { run: u32 },
+    /// Ends the program if the last comparison, of the stack's end with its limit, says that it is below.
+    Check,
+}
+
+#[derive(Clone, Copy)]
+pub enum Callee {
+    Symbol { symbol: Symbol },
+    /// The code at the address in the register.
+    Register { n: u32 },
+}
+
+/// A call that comes back, or that ends the program.
+#[derive(Clone, Copy)]
+pub struct Call {
+    pub callee: Callee,
+    /// The registers that have arguments.
+    pub reads: Set,
+}
+
+pub struct Run {
+    pub words: Vec<u32>,
+    pub reads: Set,
+    pub writes: Set,
+    pub reads_flags: bool,
+    pub writes_flags: bool,
+}
+
+/// What a branch asks. It goes to `yes` if that holds.
+#[derive(Clone, Copy)]
+pub enum Test {
+    /// A condition on the flags.
+    Flags { condition: u32 },
+    /// Whether a register is 0, or isn't if `differs`.
+    Zero { wide: bool, n: u32, differs: bool },
+    /// Whether a bit of a register is 0, or 1 if `is_set`.
+    Bit { n: u32, bit: u32, is_set: bool },
+}
+
+impl Test {
+    pub fn opposite(self) -> Test {
+        match self {
+            Test::Flags { condition } => Test::Flags {
+                condition: condition ^ 1,
+            },
+            Test::Zero { wide, n, differs } => Test::Zero {
+                wide,
+                n,
+                differs: !differs,
+            },
+            Test::Bit { n, bit, is_set } => Test::Bit {
+                n,
+                bit,
+                is_set: !is_set,
+            },
+        }
+    }
+}
+
+/// How a block ends. Blocks are named by their numbers.
+#[derive(Clone, Copy)]
+pub enum End {
+    Jump { to: u32 },
+    Branch { test: Test, yes: u32, no: u32 },
+    /// Jumps to the address in the register, which a table of this block's gave.
+    Table { target: u32 },
+    Return,
+    /// Leaves the frame, and jumps to another function.
+    Tail { call: Call },
+    /// Nothing comes here.
+    Stop,
+}
+
+#[derive(Clone, Copy)]
+pub struct Effects {
+    pub reads: Set,
+    /// What it may change.
+    pub writes: Set,
+    /// What it sets without regard to the value before.
+    pub sets: Set,
+    pub reads_flags: bool,
+    pub writes_flags: bool,
+    /// Whether nothing of the flags before is left.
+    pub sets_flags: bool,
+    pub memory: Memory,
+    pub is_plain: bool,
+}
+
+/// Every register that a call may change: all but x18 to x29 and `sp`.
+pub const LOST: Set = !0xFFFF_FFFF | (1 << 30) | 0x3_FFFF;
+
+/// The register that a call leaves its return address in.
+pub const LINK: u32 = 30;
+
+/// The registers that a function gives back as it found them, beside `sp`.
+pub const KEPT: Set = 0x3FFC_0000;
+
+/// The registers that no operand of Low names.
+pub const SCRATCH: Set = (1 << ADDRESS) | (1 << VALUE) | (1 << THIRD) | (7 << (32 + 29));
+
+const fn plain(reads: Set, writes: Set) -> Effects {
+    Effects {
+        reads,
+        writes,
+        sets: writes,
+        reads_flags: false,
+        writes_flags: false,
+        sets_flags: false,
+        memory: Memory::None,
+        is_plain: true,
+    }
+}
+
+pub struct Block {
+    pub insts: Vec<Inst>,
+    pub end: End,
+    /// Whether the code may come here.
+    pub is_used: bool,
+    /// Low's: twice the number of loops around the block, and one more unless it is rare.
+    pub depth: u8,
+}
+
+
+/// A function's code. The blocks have the numbers that they have in Low, and it starts at block `entry`: 0, or one more that
+/// makes the frame, if a jump leads to 0.
+pub struct Code {
+    pub blocks: Vec<Block>,
+    pub entry: u32,
+    /// Where the table at each block's end leads, or nothing.
+    pub tables: Vec<Vec<u32>>,
+    pub calls: Vec<Call>,
+    pub runs: Vec<Run>,
+    /// The registers that a return leaves results in.
+    pub results: Set,
+}
+
+impl Inst {
+    pub fn word(self) -> Option<u32> {
+        match self {
+            Inst::Word { word } => Some(word),
+            _ => None,
+        }
+    }
+}
+
+impl Code {
+    /// What an instruction does. Its word has a shape, since `lines` lets no other through.
+    pub fn effects(&self, inst: Inst) -> Effects {
+        match inst {
+            Inst::Word { word } => effects_of(word),
+            Inst::Symbol { d, .. } | Inst::Pool { d, .. } | Inst::Table { d, .. } => plain(0, bit(Class::General, d)),
+            Inst::Constant { t, .. } => Effects {
+                memory: Memory::Load,
+                ..plain(0, bit(Class::Vector, t))
+            },
+            Inst::Call { call } => {
+                let it = &self.calls[call as usize];
+                let own = match it.callee {
+                    Callee::Register { n } => bit(Class::General, n),
+                    Callee::Symbol { .. } => 0,
+                };
+                Effects {
+                    reads: it.reads | own | SP_BIT,
+                    writes: LOST,
+                    sets: LOST,
+                    reads_flags: false,
+                    writes_flags: true,
+                    sets_flags: true,
+                    memory: Memory::Sync,
+                    is_plain: false,
+                }
+            }
+            Inst::Check => Effects {
+                reads_flags: true,
+                is_plain: false,
+                ..plain(SP_BIT, 0)
+            },
+            Inst::Run { run } => {
+                let it = &self.runs[run as usize];
+                Effects {
+                    reads: it.reads,
+                    writes: it.writes,
+                    sets: 0,
+                    reads_flags: it.reads_flags,
+                    writes_flags: it.writes_flags,
+                    sets_flags: false,
+                    memory: Memory::None,
+                    is_plain: false,
+                }
+            }
+        }
+    }
+
+    /// The registers that a block's end reads.
+    pub fn end_reads(&self, end: &End) -> Set {
+        match *end {
+            End::Jump { .. } | End::Stop => 0,
+            End::Branch { test, .. } => match test {
+                Test::Flags { .. } => 0,
+                Test::Zero { n, .. } | Test::Bit { n, .. } => bit(Class::General, n),
+            },
+            End::Table { target } => bit(Class::General, target),
+            End::Return => self.results | KEPT | SP_BIT | (1 << LINK),
+            End::Tail { call } => {
+                let own = match call.callee {
+                    Callee::Register { n } => bit(Class::General, n),
+                    Callee::Symbol { .. } => 0,
+                };
+                call.reads | own | KEPT | SP_BIT | (1 << LINK)
+            }
+        }
+    }
+}
+
+/// What a word that `shape` knows does.
+pub fn effects_of(word: u32) -> Effects {
+    let it = shape(word).unwrap();
+    let mut sets = 0;
+    let mut writes = 0;
+    let mut reads = it.more;
+    for field in it.fields() {
+        let own = field.bit(word);
+        if field.reads {
+            reads |= own;
+        }
+        if field.writes {
+            writes |= own;
+            if !field.reads {
+                sets |= own;
+            }
+        }
+    }
+    Effects {
+        reads,
+        writes,
+        sets,
+        reads_flags: it.reads_flags,
+        writes_flags: it.writes_flags,
+        sets_flags: it.writes_flags && !it.reads_flags,
+        memory: it.memory,
+        is_plain: it.is_plain,
+    }
+}
+
+/// Whether a branch reads the flags.
+pub fn reads_flags(end: &End) -> bool {
+    matches!(
+        end,
+        End::Branch {
+            test: Test::Flags { .. },
+            ..
+        }
+    )
+}
