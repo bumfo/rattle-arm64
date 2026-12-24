@@ -367,7 +367,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 The port broke some of Rattle's proofs, and they are repaired: since 2026-12-23 the fork's x86-64 Linux compiler passes upstream's own check again (see [the next section](#upstreams-run-on-x86-64-linux)). Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py --verdicts --caches` and the recheck too, as in [the recheck on a Mac](#the-recheck-on-a-mac).
 
-What may be called verified is `compiler/cli/verified`, the compiler without its prover, for x86-64 Linux, at `4a1d62aeb` and at later commits that change none of its crates. The Mac's compiler is not verified, nor is any program that it writes for macOS, and no check here changes that. `rattle` itself is not verified on x86-64 Linux either, as upstream says of its own (see [what a pass covers](#what-a-pass-covers)). Upstream's repository is not affected.
+What may be called verified is `compiler/cli/verified`, the compiler without its prover, for x86-64 Linux, at `4a1d62aeb` and at later commits that change none of its crates. **The last such commit on `dev` is `8029c1450`.** Those after it change some of them, for dev and O3 on a Mac, and [not every check has been repeated](#upstreams-run-on-x86-64-linux). The Mac's compiler is not verified, nor is any program that it writes for macOS, and no check here changes that. `rattle` itself is not verified on x86-64 Linux either, as upstream says of its own (see [what a pass covers](#what-a-pass-covers)). Upstream's repository is not affected.
 
 Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
 
@@ -441,7 +441,7 @@ So such a run is good for finding what the port broke, but it doesn't show that 
 
 ### Upstream's run on x86-64 Linux
 
-Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB of memory and Ubuntu 26.04. From 2026-12-24 on, `dev` has changes to crates of the compiler that this run didn't see: early exits for AArch64 code in the dev and O3 generators. For them, `prove.py --verdicts --caches //compiler/cli/verified` passes on the M5 Max (768 steps), and the x86-64 code that the compiler writes is the same as before (2,310 checksums). The recheck below and upstream's own run haven't been repeated for them.
+Of `4a1d62aeb`, on 2026-12-23, on a machine with 16 cores of an EPYC 9R45, 61 GB of memory and Ubuntu 26.04. The commits on `dev` after `8029c1450` change crates of the compiler, which this run didn't see: early exits for AArch64 code in the dev and O3 generators, and run-time checks in AArch64 code. For `08b5fcbfd`, `prove.py --verdicts --caches //compiler/cli/verified` passes on the M5 Max (768 steps). Each of these changes was also tested on x86-64 code: a compiler with it writes the same as one without it, for every crate of the compiler, with each of the three generators. Not repeated yet are the recheck, which can run on a Mac, and upstream's own run, which needs x86-64 Linux. More such changes are coming, so both have to be repeated after the last one. Until they pass, nothing after `8029c1450` may be called verified.
 
 | Step | Result |
 |---|---|

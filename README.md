@@ -7,6 +7,8 @@ Research preview. Not maintained and not accepting contributions.
 
 > [!WARNING]
 > This is a fork that also builds programs for macOS on Apple silicon ([ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md)). No theorem covers those programs, and building one checks none of its proofs. Plain Rattle code then has nothing that stops a wrong index or an overflow. [Check its proofs first](ARM64-BOOTSTRAP.md#checking-a-programs-proofs-on-a-mac).
+>
+> The latest `dev` also has changes to the x86-64 Linux compiler that aren't fully checked: its proofs pass on a Mac, but the independent recheck and upstream's full tests haven't been repeated. So don't call it verified. The last commit whose compiler has been through all of these is `8029c1450` ([what that covers](ARM64-BOOTSTRAP.md#follow-up-the-x86-64-proofs)).
 
 Rattle is a Rust-like, dependently-typed language with the following goals:
 
