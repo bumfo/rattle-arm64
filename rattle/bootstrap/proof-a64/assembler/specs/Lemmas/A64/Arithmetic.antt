@@ -1,0 +1,289 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Alu`, with its flags, and `Imul`.
+
+from A64.Encoding.Instruction use IsValid
+from A64.Machine.Program use ret
+from A64.Machine.State use Flags as Status, State, get, get_sp, next, set, set_flags as set_status
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use add_or_sub, add_or_sub_carry, holds, integer_step, logic,
+    logic_flags, shifted, sum
+from A64.Syntax.Instruction use Instruction as Word, integer
+from A64.Syntax.Integer use adds_number, ands, logic_shifted
+from A64.Syntax.Operand use lsl, sub, x64, zr
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.A64.Chip use Agrees
+from Rattle.assembler.specs.A64.Registers use Spot, at_spot, at_spot_or_sp, named, spare, spot_number
+from Rattle.assembler.specs.A64.Sequences use alu_words, sum as sum_words
+from Rattle.assembler.specs.Instructions use
+    Adc, Add, Alu, AluOp, And, Below, Cmp, Or, Register, Sbb, Source, Sub, Xor
+from Rattle.assembler.specs.Lemmas.A64.Flags use
+    goes_only_flags, goes_with_flags, tells_borrow, tells_carry, tells_less, tells_words, tells_zero
+from Rattle.assembler.specs.Lemmas.A64.Goes use Goes, fits_or_sp, fits_plain, goes_on, goes_to_same
+from Rattle.assembler.specs.Lemmas.A64.Results use goes_forget, on_two
+from Rattle.assembler.specs.Lemmas.A64.World use
+    Exists, get_sp_is_read, IsPlain, Shown, World, get_is_read, put, put_flags, put_own, read, read_put
+from Rattle.assembler.specs.Machine use
+    Core, Flags, added, bit, borrowed, carried, carry_of, compared, compared_floats, exchanged, execute, flip_sign, is_known, negate, set_flags, set_register, source_word, test,
+    unknown_flags, wrap
+from native.Bits use bit_and-le_left, bit_and_self, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from native.Nat use lt_of_le_of_lt, mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Results
+
+-- Of `a` and `b`, after these flags.
+unfoldable pub result_of : AluOp → (a b : ℕ) → Flags → ℕ
+result_of Add a b _ = wrap (a + b + 0)
+result_of Adc a b flags = wrap (a + b + bit (carry_of flags))
+result_of Sub a b _ = wrap (a + negate (b + 0))
+result_of Sbb a b flags = wrap (a + negate (b + bit (test Below flags)))
+result_of And a b _ = bit_and a b
+result_of Or a b _ = bit_or a b
+result_of Xor a b _ = bit_xor a b
+result_of Cmp a _ _ = a
+
+unfoldable pub flags_after : AluOp → (a b : ℕ) → Flags → Flags
+flags_after Add a b _ = added (leb (2 ^ 64) (a + b + 0))
+flags_after Adc a b flags = added (leb (2 ^ 64) (a + b + bit (carry_of flags)))
+flags_after Sub a b _ = carried (ltb a (b + 0))
+flags_after Sbb a b flags =
+    let borrow = bit (test Below flags) in
+    borrowed (ltb a (b + borrow)) (ltb (flip_sign a) (flip_sign b + borrow))
+flags_after And a b _ = exchanged (eqb (bit_and a b) 0)
+flags_after Or a b _ = exchanged (eqb (bit_or a b) 0)
+flags_after Xor _ _ _ = unknown_flags
+flags_after Cmp a b _ = compared a b
+
+abbrev pub IsReady : AluOp → Flags → Type 0
+IsReady Adc flags = is_known Below flags ≡ true
+IsReady Sbb flags = is_known Below flags ≡ true
+IsReady _ _ = Unit
+
+abbrev pub alu_after : AluOp → (d m : Spot) → World → World
+alu_after op d m w =
+    let a = read w d in
+    let b = read w m in
+    put_flags (flags_after op a b w.core.flags) (put d (result_of op a b w.core.flags) w)
+
+pub unshifted : (b : ℕ) → b < 2 ^ 64 → shifted lsl 64 b 0 ≡ b
+unshifted b b_word = omega only b_word
+
+carry_is : (flags : Flags) (c : Bool) → not c ≡ test Below flags → c ≡ carry_of flags
+carry_is (added carry) true same = grind_qf only same
+carry_is (added carry) false same = grind_qf only same
+carry_is unknown_flags c same = grind_qf only same
+carry_is (compared _ _) c same = grind_qf only same
+carry_is (compared_floats _ _) c same = grind_qf only same
+carry_is (carried _) c same = grind_qf only same
+carry_is (borrowed _ _) c same = grind_qf only same
+carry_is (exchanged _) c same = grind_qf only same
+
+carry_is_not : (flags : Flags) → carry_of flags ≡ not (test Below flags)
+carry_is_not (added true) = refl
+carry_is_not (added false) = refl
+carry_is_not unknown_flags = refl
+carry_is_not (compared _ _) = refl
+carry_is_not (compared_floats _ _) = refl
+carry_is_not (carried _) = refl
+carry_is_not (borrowed _ _) = refl
+carry_is_not (exchanged _) = refl
+
+borrowed_value : (a b : ℕ) (borrow : Bool)
+    → b < 2 ^ 64
+    → (sum 64 a (2 ^ 64 - 1 - b) (cond (not borrow) 1 0)).value % 2 ^ 64
+      ≡ wrap (a + negate (b + bit borrow))
+borrowed_value a b true b_word = omega only b_word
+borrowed_value a b false b_word = omega only b_word
+
+-- Sets the flags that tell whether the register is 0.
+pub zero_test_goes : (d : Spot) (w : World) (value : ℕ)
+    → IsPlain d
+    → read w d ≡ value
+    → value < 2 ^ 64
+    → Goes [ integer (logic_shifted x64 ands zr (at_spot d) (at_spot d) lsl 0) ] w
+        (put_flags (exchanged (eqb value 0)) w)
+unfolding step integer_step logic
+zero_test_goes d w value d_plain is_value value_word =
+    goes_only_flags (refl, (tt, (fits_plain d d_plain, (omega only, (fits_plain d d_plain, (omega only, tt))))), tt) _
+      (λ t. logic_flags 64 (bit_and (get t x64 (at_spot d)) (shifted lsl 64 (get t x64 (at_spot d)) 0)))
+      (λ _. refl) λ t pc shown.
+        rw (get_is_read shown d d_plain, is_value, unshifted value value_word, bit_and_self value)
+          (tells_zero value)
+
+pub compare_goes : (n m : Spot) (w : World)
+    → IsPlain n
+    → IsPlain m
+    → read w n < 2 ^ 64
+    → read w m < 2 ^ 64
+    → Goes [ sum_words sub true zr (at_spot n) (at_spot m) ] w (put_flags (compared (read w n) (read w m)) w)
+unfolding step integer_step add_or_sub
+compare_goes n m w n_plain m_plain a_word b_word =
+    goes_only_flags (refl, (tt, (omega only, (fits_plain m m_plain, (omega only, (fits_plain n n_plain, (tt, tt)))))), tt) _
+      (λ t. (sum 64 (get t x64 (at_spot n)) (2 ^ 64 - 1 - shifted lsl 64 (get t x64 (at_spot m)) 0) 1).flags)
+      (λ _. refl) λ t pc shown.
+        rw (get_is_read shown n n_plain, get_is_read shown m m_plain, unshifted (read w m) b_word)
+          (tells_words (read w n) (read w m) a_word b_word)
+
+pub result_fits : (op : AluOp) (a b : ℕ) (flags : Flags) → a < 2 ^ 64 → b < 2 ^ 64 → result_of op a b flags < 2 ^ 64
+unfolding result_of
+result_fits Add a b _ _ _ = omega only
+result_fits Adc a b _ _ _ = omega only
+result_fits Sub a b _ _ _ = omega only
+result_fits Sbb a b _ _ _ = omega only
+result_fits And a b _ a_word _ = lt_of_le_of_lt (bit_and-le_left a b) a_word
+result_fits Or a b _ a_word b_word = bit_or-lt-two-pow 64 a b a_word b_word
+result_fits Xor a b _ a_word b_word = bit_xor-lt-two-pow 64 a b a_word b_word
+result_fits Cmp a b _ a_word _ = a_word
+
+pub execute_alu : (op : AluOp) (r : Register) (from : Source) (next : ℕ) (now : Core)
+    → set_flags (flags_after op (now.register r) (source_word from now) now.flags)
+        (set_register r (result_of op (now.register r) (source_word from now) now.flags) now)
+      ≡ execute (Alu op r from) next 0 now
+unfolding result_of flags_after
+execute_alu Add r from _ now = refl
+execute_alu Adc r from _ now = refl
+execute_alu Sub r from _ now = refl
+execute_alu Sbb r from _ now = refl
+execute_alu And r from _ now = refl
+execute_alu Or r from _ now = refl
+execute_alu Xor r from _ now = refl
+execute_alu Cmp r from _ now =
+    ap (λ (it : World). set_flags (compared (now.register r) (source_word from now)) it.core)
+      (put_own (named r) (record { core = now; spare = λ _. 0 }))
+
+pub subtract_goes : (d n m : Spot) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → read w n < 2 ^ 64
+    → read w m < 2 ^ 64
+    → Goes [ sum_words sub true (at_spot d) (at_spot n) (at_spot m) ] w
+        (put_flags (carried (ltb (read w n) (read w m + 0)))
+          (put d (wrap (read w n + negate (read w m + 0))) w))
+unfolding step integer_step add_or_sub
+subtract_goes d n m w d_plain n_plain m_plain a_word b_word =
+    let of = λ (t : State).
+      sum 64 (get t x64 (at_spot n)) (2 ^ 64 - 1 - shifted lsl 64 (get t x64 (at_spot m)) 0) 1 in
+    goes_with_flags
+      (refl, (tt, (omega only, (fits_plain m m_plain, (omega only, (fits_plain n n_plain, (fits_plain d d_plain, tt)))))), tt)
+      _ (λ t. (of t).flags) d _ (λ t. (of t).value) d_plain (λ _. refl) λ t pc shown.
+        rw (get_is_read shown n n_plain, get_is_read shown m m_plain, unshifted (read w m) b_word)
+          (omega only b_word, tells_borrow (read w n) (read w m) a_word b_word)
+
+-- A comparison of `n` with a small number, and a subtraction of 1.
+pub is_zero_goes : (n : Spot) (w : World)
+    → Exists n
+    → read w n < 2 ^ 64
+    → Goes [ integer (adds_number x64 sub zr (at_spot_or_sp n) 0 false) ] w
+        (put_flags (compared (read w n) 0) w)
+unfolding step integer_step add_or_sub
+is_zero_goes n w n_exists a_word =
+    goes_only_flags (refl, (tt, (omega only, (fits_or_sp n n_exists, (tt, tt)))), tt) _
+      (λ t. (sum 64 (get_sp t x64 (at_spot_or_sp n)) (2 ^ 64 - 1) 1).flags) (λ _. refl)
+      λ t pc shown.
+        rw (get_sp_is_read shown n n_exists) (tells_words (read w n) 0 a_word (omega only))
+
+pub count_down_goes : (n : Spot) (left : ℕ) (w : World)
+    → IsPlain n
+    → Exists n
+    → read w n ≡ suc left
+    → suc left < 2 ^ 64
+    → Goes [ integer (adds_number x64 sub (at_spot n) (at_spot_or_sp n) 1 false) ] w
+        (put_flags (compared (suc left) 1) (put n left w))
+unfolding step integer_step add_or_sub
+count_down_goes n left w n_plain n_exists is_left a_word =
+    let of = λ (t : State). sum 64 (get_sp t x64 (at_spot_or_sp n)) (2 ^ 64 - 1 - 1 * 1) 1 in
+    goes_with_flags (refl, (tt, (omega only, (fits_or_sp n n_exists, (fits_plain n n_plain, tt)))), tt) _
+      (λ t. (of t).flags) n left (λ t. (of t).value) n_plain (λ _. refl) λ t pc shown.
+        rw (get_sp_is_read shown n n_exists, is_left)
+          (omega only a_word, tells_words (suc left) 1 a_word (omega only))
+
+mod _ (d m : Spot) (w : World) (d_plain : IsPlain d) (m_plain : IsPlain m)
+    (a_word : read w d < 2 ^ 64) (b_word : read w m < 2 ^ 64) where
+  -- The word computes from both registers, and leaves the result in the first.
+  computes : {i : Word} {value : ℕ} {flags : Flags} (valid : IsValid i) (f : (a b : ℕ) → ℕ)
+      (status : (a b : ℕ) → Status)
+      → ((t : State)
+          → let a = get t x64 (at_spot d) in
+            let b = shifted lsl 64 (get t x64 (at_spot m)) 0 in
+            step i t ≡ ret (next (set_status (status a b) (set x64 (at_spot d) (f a b) t))))
+      → f (read w d) (read w m) % 2 ^ 64 ≡ value
+      → Agrees (status (read w d) (read w m)) flags
+      → Goes [ i ] w (put_flags flags (put d value w))
+  computes {i} {value} {flags} valid f status steps_to is_value agrees =
+      goes_with_flags valid flags
+        (λ t. status (get t x64 (at_spot d)) (shifted lsl 64 (get t x64 (at_spot m)) 0)) d value
+        (λ t. f (get t x64 (at_spot d)) (shifted lsl 64 (get t x64 (at_spot m)) 0)) d_plain steps_to
+        λ t pc shown.
+          rw (get_is_read shown d d_plain, get_is_read shown m m_plain,
+              unshifted (read w m) b_word)
+            (is_value, agrees)
+
+  -- The word adds the carry too.
+  with_carry : {i : Word} {value : ℕ} {flags : Flags} (valid : IsValid i) (f : (a b : ℕ) → Bool → ℕ)
+      (status : (a b : ℕ) → Bool → Status)
+      → ((t : State)
+          → let a = get t x64 (at_spot d) in
+            let b = get t x64 (at_spot m) in
+            step i t
+            ≡ ret (next (set_status (status a b t.flags.c) (set x64 (at_spot d) (f a b t.flags.c) t))))
+      → is_known Below w.core.flags ≡ true
+      → let c = carry_of w.core.flags in
+        f (read w d) (read w m) c % 2 ^ 64 ≡ value
+        → Agrees (status (read w d) (read w m) c) flags
+        → Goes [ i ] w (put_flags flags (put d value w))
+  unfolding holds
+  with_carry {i} {value} {flags} valid f status steps_to known is_value agrees =
+      goes_with_flags valid flags
+        (λ t. status (get t x64 (at_spot d)) (get t x64 (at_spot m)) t.flags.c) d value
+        (λ t. f (get t x64 (at_spot d)) (get t x64 (at_spot m)) t.flags.c) d_plain steps_to
+        λ t pc shown.
+          rw (get_is_read shown d d_plain, get_is_read shown m m_plain,
+              carry_is w.core.flags t.flags.c (shown.flags Below known))
+            (is_value, agrees)
+
+  pub alu_goes : (op : AluOp) → IsReady op w.core.flags → Goes (alu_words op d m) w (alu_after op d m w)
+  unfolding step integer_step add_or_sub add_or_sub_carry logic result_of flags_after
+  alu_goes Add _ =
+      computes (refl, (tt, (omega only, (fits_plain m m_plain, (omega only, (fits_plain d d_plain, (fits_plain d d_plain, tt)))))), tt) (λ a b. (sum 64 a b 0).value) (λ a b. (sum 64 a b 0).flags)
+        (λ _. refl) (omega only) (tells_carry (read w d) (read w m) a_word b_word false)
+  alu_goes Adc known =
+      with_carry (refl, (tt, (fits_plain m m_plain, (fits_plain d d_plain, (fits_plain d d_plain, tt)))), tt) (λ a b c. (sum 64 a b (cond c 1 0)).value)
+        (λ a b c. (sum 64 a b (cond c 1 0)).flags) (λ _. refl) known (omega only)
+        (tells_carry (read w d) (read w m) a_word b_word (carry_of w.core.flags))
+  alu_goes Sub _ =
+      computes (refl, (tt, (omega only, (fits_plain m m_plain, (omega only, (fits_plain d d_plain, (fits_plain d d_plain, tt)))))), tt) (λ a b. (sum 64 a (2 ^ 64 - 1 - b) 1).value)
+        (λ a b. (sum 64 a (2 ^ 64 - 1 - b) 1).flags) (λ _. refl) (omega only b_word)
+        (tells_borrow (read w d) (read w m) a_word b_word)
+  alu_goes Sbb known =
+      let borrow = test Below w.core.flags in
+      with_carry (refl, (tt, (fits_plain m m_plain, (fits_plain d d_plain, (fits_plain d d_plain, tt)))), tt) (λ a b c. (sum 64 a (2 ^ 64 - 1 - b) (cond c 1 0)).value)
+        (λ a b c. (sum 64 a (2 ^ 64 - 1 - b) (cond c 1 0)).flags) (λ _. refl) known
+        (rw (carry_is_not w.core.flags) (borrowed_value (read w d) (read w m) borrow b_word))
+        (rw (carry_is_not w.core.flags) (tells_less (read w d) (read w m) a_word b_word borrow))
+  alu_goes And _ =
+      computes (refl, (tt, (fits_plain m m_plain, (omega only, (fits_plain d d_plain, (fits_plain d d_plain, tt))))), tt) (λ a b. bit_and a b) (λ a b. logic_flags 64 (bit_and a b)) (λ _. refl)
+        (mod-eq_of_lt (lt_of_le_of_lt (bit_and-le_left (read w d) (read w m)) a_word)) (tells_zero (bit_and (read w d) (read w m)))
+  alu_goes Or _ =
+      let value = bit_or (read w d) (read w m) in
+      let value_word : value < 2 ^ 64 = bit_or-lt-two-pow 64 (read w d) (read w m) a_word b_word in
+      goes_on
+        (on_two (refl, (tt, (fits_plain m m_plain, (omega only, (fits_plain d d_plain, (fits_plain d d_plain, tt))))), tt) d d value d_plain d_plain m (λ a b. bit_or a (shifted lsl 64 b 0)) m_plain
+          (λ _. refl)
+          (ap (λ b. bit_or (read w d) b % 2 ^ 64) (unshifted (read w m) b_word)
+            ∙ mod-eq_of_lt value_word))
+        (zero_test_goes d (put d value w) value d_plain (read_put d value w) value_word)
+  alu_goes Xor _ = goes_forget (
+      on_two (refl, (tt, (fits_plain m m_plain, (omega only, (fits_plain d d_plain, (fits_plain d d_plain, tt))))), tt) d d _ d_plain d_plain m (λ a b. bit_xor a (shifted lsl 64 b 0)) m_plain
+        (λ _. refl) 
+        (ap (λ b. bit_xor (read w d) b % 2 ^ 64) (unshifted (read w m) b_word)
+          ∙ mod-eq_of_lt (bit_xor-lt-two-pow 64 (read w d) (read w m) a_word b_word)))
+  alu_goes Cmp _ =
+      goes_to_same
+        (compare_goes d m w d_plain m_plain a_word b_word)
+        (ap (put_flags (compared (read w d) (read w m))) (sym (put_own d w)))

@@ -28,6 +28,9 @@ while read -r file; do
   ln -sf "$PWD/bootstrap/proof-a64/assembler/$file" "$to"
 done < <(cd bootstrap/proof-a64/assembler && find . -name '*.antt' | sed 's|^\./||')
 echo 'pub mod A64' >> $specs.antt
+# The model of the processor.
+sed -i.old 's|"mounts": {|"mounts": { "A64": "../../../../a64-model/a64/antt",|' $out/assembler/antt-project.json
+rm $out/assembler/antt-project.json.old
 # These are about x86-64's bytes, or need one step for an instruction, where A64 may take several.
 rm -f $specs/OneStep.antt
 sed -i.old '/^pub mod OneStep$/d' $specs.antt

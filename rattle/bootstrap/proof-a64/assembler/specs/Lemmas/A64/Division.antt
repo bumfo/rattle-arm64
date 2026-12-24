@@ -1,0 +1,682 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Div`, whose words jump.
+
+from A64.Encoding.Field use IsSigned
+from A64.Encoding.Instruction use IsValid
+from A64.Machine.Program use ret
+from A64.Machine.State use Flags as Status, State, get, get_sp, go_to, next, set, set_flags as set_status
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use
+    add_or_sub, holds, integer_step, move_result, select_other, sum, two_sources_result
+from A64.Syntax.Instruction use Instruction as Word, integer
+from A64.Syntax.Integer use branch, branch_if, move_piece, udiv, zeroed
+from A64.Syntax.Operand use Cond, Reg as XReg, eq, ne, reg, reg_sp, x64
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.A64.Registers use IsNotRsp, Spot, at_spot, named, spare
+from Rattle.assembler.specs.A64.Sequences use
+    choose, choose_next, copy, divide, division_turn, condition, is_zero, jump_if, short_division, take_product, x
+from Rattle.assembler.specs.Instructions use
+    AboveOrEqual, Adc, Add, Below, Condition, Div, Equal, NotEqual, Rax, Rdx, Register
+from Rattle.assembler.specs.Lemmas.A64.Goes use Goes, goes_on, goes_set, goes_to_same
+from Rattle.assembler.specs.Lemmas.A64.Moves use Does, copy_goes, leads_there
+from Rattle.assembler.specs.Lemmas.A64.Acting use with_spares
+from Rattle.assembler.specs.Lemmas.A64.Arithmetic use
+    alu_after, alu_goes, flags_after, result_of, count_down_goes, is_zero_goes, subtract_goes
+from Rattle.assembler.specs.Lemmas.A64.Results use
+    choose_goes, choose_next_goes, choose_one_goes, flag_goes, goes_forget, left_over_goes, two_go
+from Rattle.assembler.specs.Lemmas.A64.Reaching use either
+from Rattle.assembler.specs.Lemmas.A64.Running use
+    Runs, goes, item, item_back, item_front, runs_back, runs_front, runs_then, stops
+from Rattle.assembler.specs.Lemmas.A64.World use IsPlain, Shown, shown_at, World, put, put_flags, put_own, read
+from Rattle.assembler.specs.Machine use Core, Flags, bit, carried, compared, is_known, negate, set_flags, set_register, test, unknown_flags, wrap
+from RattleLists.Cases use below_or_beyond
+from native.Bool use eqb, leb, ltb
+from native.List use length, length-append
+from native.Bits use two-pow-pos
+from native.Nat use div-add-mod', div-le_self, lt_of_le_of_lt, add-mul-mod_self_left, div-eq_of_lt-le, mod-eq_of_lt, pow-add, pow-suc, mul-le-mul_right
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Words that jump
+
+-- From word `i` of the code to word `j`, which may be the end.
+pub record Path (code : List Word) (i j : ℕ) (w after : World) : Type 0 where
+  pub run : (t : State) (pc : ℕ)
+      → Shown t (pc + 4 * i) w
+      → pc + 4 * length code < 2 ^ 64
+      → (last : State) × Runs code pc t last × Shown last (pc + 4 * j) after
+
+pub path_on : {code : List Word} {i j k : ℕ} {w middle after : World}
+    → Path code i j w middle
+    → Path code j k middle after
+    → Path code i k w after
+path_on first second = record {
+  run = λ t pc shown is_low.
+      let (between, runs, now) = first.run t pc shown is_low in
+      let (last, then, at_end) = second.run between pc now is_low in
+      (last, runs_then runs then, at_end);
+}
+
+-- The words between `front` and `back`.
+pub path_along : (front : List Word) {part : List Word} (back : List Word) {w after : World}
+    → Goes part w after
+    → Path (front ++ (part ++ back)) (length front) (length front + length part) w after
+path_along front {part} back {after = after} goes_there = record {
+  run = λ t pc shown is_low.
+      let size = length-append front (part ++ back) in
+      let more = length-append part back in
+      let (last, runs, now) =
+        goes_there.run t (pc + 4 * length front) shown (omega only (is_low, size, more)) in
+      (last, runs_back front (runs_front back runs),
+        subst (λ at. Shown last at after) {x = pc + 4 * length front + 4 * length part}
+          {y = pc + 4 * (length front + length part)} (omega only) now);
+}
+
+pub path_whole : {code : List Word} {w after : World}
+    → Path code 0 (length code) w after
+    → Goes code w after
+path_whole {w = w} path = record {
+  run = λ t pc shown is_low.
+      path.run t pc (subst (λ at. Shown t at w) {x = pc} {y = pc + 4 * 0} (omega only) shown) is_low;
+}
+
+pub path_jump : {code : List Word} {w : World} (i j : ℕ) {word : Word} (by : ℕ)
+    → item code i ≡ some word
+    → IsValid word
+    → i < length code
+    → j ≤ length code
+    → ((t : State) (pc : ℕ) → Shown t pc w → step word t ≡ ret (go_to (t.pc + by) t))
+    → ((pc : ℕ) → pc + 4 * length code < 2 ^ 64 → (pc + 4 * i + by) % 2 ^ 64 ≡ pc + 4 * j)
+    → Path code i j w w
+path_jump {w = w} i j {word} by found valid _ _ steps_to lands = record {
+  run = λ t pc shown is_low.
+      let there : (t.pc + by) % 2 ^ 64 ≡ pc + 4 * j =
+        ap (λ at. (at + by) % 2 ^ 64) shown.is_at ∙ lands pc is_low in
+      (go_to (t.pc + by) t,
+        goes i word found valid shown.is_at (steps_to t (pc + 4 * i) shown) stops,
+        subst (λ at. Shown (record t { pc = at }) (pc + 4 * j) w) (sym there)
+          (shown_at shown (pc + 4 * j)));
+}
+
+pub IsDistance : (width by : ℕ) → Type 0
+IsDistance width by = (by % 4 ≡ 0) × IsSigned width by
+
+pub path_branch : {code : List Word} {w : World} (i j by : ℕ)
+    → item code i ≡ some (integer (branch false by))
+    → IsDistance 28 by
+    → i < length code
+    → j ≤ length code
+    → ((pc : ℕ) → pc + 4 * length code < 2 ^ 64 → (pc + 4 * i + by) % 2 ^ 64 ≡ pc + 4 * j)
+    → Path code i j w w
+unfolding step integer_step IsDistance
+path_branch i j by found fits inside within lands =
+    path_jump i j by found (refl, (fits, tt), tt) inside within (λ _ _ _. refl) lands
+
+pub path_branch_if : {code : List Word} {w : World} (i j by : ℕ) (c : Condition)
+    → item code i ≡ some (jump_if (condition c) by)
+    → IsDistance 21 by
+    → i < length code
+    → j ≤ length code
+    → is_known c w.core.flags ≡ true
+    → test c w.core.flags ≡ true
+    → ((pc : ℕ) → pc + 4 * length code < 2 ^ 64 → (pc + 4 * i + by) % 2 ^ 64 ≡ pc + 4 * j)
+    → Path code i j w w
+unfolding step integer_step IsDistance
+path_branch_if i j by c found fits inside within known is_so lands =
+    path_jump i j by found (refl, (fits, (tt, tt)), tt) inside within
+      (λ t pc shown. rw (shown.flags c known, is_so)) lands
+
+-- It goes on if the condition fails.
+pub path_no_branch : {code : List Word} {w : World} (i by : ℕ) (c : Condition)
+    → item code i ≡ some (jump_if (condition c) by)
+    → IsDistance 21 by
+    → i < length code
+    → is_known c w.core.flags ≡ true
+    → test c w.core.flags ≡ false
+    → Path code i (i + 1) w w
+unfolding step integer_step IsDistance
+path_no_branch i by c found fits inside known is_not =
+    path_jump i (i + 1) 4 found (refl, (fits, (tt, tt)), tt) inside (omega only inside)
+      (λ t pc shown. rw (shown.flags c known, is_not)) λ pc is_low. omega only (is_low, inside)
+
+-- ## The numbers in the loop
+
+-- `turned` bits of the quotient are known: they are the low bits of rax. Above them are the bits of the dividend that
+-- didn't get their turn yet. rdx has what is left.
+record Halfway (whole divisor turned left rest low : ℕ) : Type 0 where
+  known : ℕ  -- the part of the quotient
+  ahead : ℕ
+  low_is : low ≡ ahead * 2 ^ turned + known
+  known_fits : known < 2 ^ turned
+  ahead_fits : ahead < 2 ^ left
+  whole_is : whole ≡ (known * divisor + rest) * 2 ^ left + ahead
+  rest_fits : rest < divisor
+  turns : turned + left ≡ 64
+
+-- One turn takes `over` from the bits ahead, and the divisor from what is left if it fits.
+next_rest : (divisor rest low : ℕ) → ℕ
+next_rest divisor rest low =
+    let doubled = rest + rest + bit (leb (2 ^ 64) (low + low + 0)) in
+    cond (leb divisor doubled) (doubled - divisor) doubled
+
+next_low : (divisor rest low : ℕ) → ℕ
+next_low divisor rest low =
+    let doubled = rest + rest + bit (leb (2 ^ 64) (low + low + 0)) in
+    (low + low + 0) % 2 ^ 64 + bit (leb divisor doubled)
+
+-- `m` is half of 2 ^ left, and `p` is 2 ^ turned.
+mod _ (m p low ahead known d : ℕ) (product : m * p ≡ 2 ^ 63) (some_p : 0 < p)
+    (low_is : low ≡ ahead * p + known) (known_fits : known < p) (d_fits : d < m) where
+  bit_ahead : (over : Bool)
+      → ahead ≡ bit over * m + d
+      → (leb (2 ^ 64) (low + low + 0) ≡ over)
+        × ((low + low + 0) % 2 ^ 64 ≡ d * (p * 2) + known * 2)
+  bit_ahead over ahead_is =
+      let below : (d + 1) * p ≤ m * p = mul-le-mul_right p (omega only d_fits) in
+      let small : d * p + known < 2 ^ 63 = grind only (below, product, known_fits) in
+      let twice : d * (p * 2) ≡ d * p * 2 = grind only in
+      by_bit over ahead_is small twice
+    where
+      by_bit : (over : Bool)
+          → ahead ≡ bit over * m + d
+          → d * p + known < 2 ^ 63
+          → d * (p * 2) ≡ d * p * 2
+          → (leb (2 ^ 64) (low + low + 0) ≡ over)
+            × ((low + low + 0) % 2 ^ 64 ≡ d * (p * 2) + known * 2)
+      by_bit true ahead_is small twice =
+          let low_so : low ≡ 2 ^ 63 + (d * p + known) =
+            grind only (low_is, ap (◌* p) ahead_is, product) in
+          (grind only (low_so, small), omega only (low_so, small, twice))
+      by_bit false ahead_is small twice =
+          let low_so : low ≡ d * p + known = grind only (low_is, ap (◌* p) ahead_is) in
+          (grind only (low_so, small), omega only (low_so, small, twice))
+
+split_ahead : (m ahead : ℕ)
+    → ahead < m * 2
+    → (over : Bool) × (d : ℕ) × (ahead ≡ bit over * m + d) × (d < m)
+split_ahead m ahead fits = elim (below_or_beyond ahead m) [
+  | inl below ↦ (false, ahead, omega only, below)
+  | inr beyond ↦ (true, ahead - m, omega only beyond, omega only (beyond, fits))
+]
+
+one_more_divisor : (known divisor doubled taken : ℕ)
+    → doubled ≡ divisor + taken
+    → known * 2 * divisor + doubled ≡ (known * 2 + 1) * divisor + taken
+one_more_divisor known divisor doubled taken parts = grind only parts
+
+-- With what is left doubled, and the divisor taken from it if it fits.
+taken_once : (whole divisor known rest m d : ℕ) (over : Bool)
+    → whole ≡ (known * divisor + rest) * (m * 2) + (bit over * m + d)
+    → rest < divisor
+    → let doubled = rest + rest + bit over in
+      let fits = leb divisor doubled in
+      let taken = cond fits (doubled - divisor) doubled in
+      (whole ≡ ((known * 2 + bit fits) * divisor + taken) * m + d) × (taken < divisor)
+taken_once whole divisor known rest m d over whole_is rest_fits =
+    let doubled = rest + rest + bit over in
+    let bit_small : bit over ≤ 1 = grind only in
+    let doubled_is : whole ≡ (known * 2 * divisor + doubled) * m + d = grind only whole_is in
+    elim (below_or_beyond doubled divisor) [
+      | inl below ↦
+          let not_fits : leb divisor doubled ≡ false = grind only below in
+          rw (not_fits) (doubled_is ∙ ap (λ it. (it * divisor + doubled) * m + d) {x = known * 2} {y = known * 2 + 0} (omega only), below)
+      | inr beyond ↦
+          let fits : leb divisor doubled ≡ true = grind only beyond in
+          rw (fits) (
+            doubled_is
+            ∙ ap (λ it. it * m + d) (
+              one_more_divisor known divisor doubled (doubled - divisor) (omega only beyond)), omega only (beyond, rest_fits, bit_small))
+    ]
+
+doubled_fits : (known p : ℕ) (b : Bool) → known < p → known * 2 + bit b < p * 2
+doubled_fits known p true small = omega only small
+doubled_fits known p false small = omega only small
+
+halfway_turns : (whole divisor turned left rest low : ℕ)
+    → Halfway whole divisor turned (suc left) rest low
+    → Halfway whole divisor (suc turned) left (next_rest divisor rest low)
+        (next_low divisor rest low)
+unfolding next_rest next_low
+halfway_turns whole divisor turned left rest low half =
+    let known = half.known in
+    let m = 2 ^ left in
+    let p = 2 ^ turned in
+    let turns = half.turns in
+    let product : m * p ≡ 2 ^ 63 =
+      sym (pow-add 2 left turned) ∙ ap (2 ^◌) {x = left + turned} {y = 63} (omega only turns) in
+    let (over, d, ahead_is, d_fits) = split_ahead m half.ahead (subst (half.ahead <◌) (pow-suc 2 left) half.ahead_fits) in
+    let (over_is, low_is) =
+      bit_ahead m p low half.ahead known d product (two-pow-pos turned) half.low_is half.known_fits d_fits over ahead_is in
+    let doubled = rest + rest + bit over in
+    let fits = leb divisor doubled in
+    let (whole_is, rest_fits) =
+      taken_once whole divisor known rest m d over
+        (half.whole_is
+          ∙ ap (λ it. (known * divisor + rest) * it + half.ahead) (pow-suc 2 left)
+          ∙ ap ((known * divisor + rest) * (m * 2) +◌) ahead_is)
+        half.rest_fits in
+    record {
+      known = known * 2 + bit fits;
+      ahead = d;
+      low_is = rw (over_is, low_is) (
+          ap (λ it. d * it + known * 2 + bit fits) (sym (pow-suc 2 turned)) ∙ omega only);
+      known_fits =
+          subst (known * 2 + bit fits <◌) (sym (pow-suc 2 turned))
+            (doubled_fits known p fits half.known_fits);
+      ahead_fits = d_fits;
+      whole_is = rw (over_is) whole_is;
+      rest_fits = rw (over_is) rest_fits;
+      turns = omega only turns;
+    }
+
+halfway_starts : (high low divisor : ℕ)
+    → low < 2 ^ 64
+    → high < divisor
+    → Halfway (high * 2 ^ 64 + low) divisor 0 64 high low
+halfway_starts high low divisor low_word fits = record {
+  known = 0;
+  ahead = low;
+  low_is = omega only;
+  known_fits = omega only;
+  ahead_fits = low_word;
+  whole_is = omega only;
+  rest_fits = fits;
+  turns = refl;
+}
+
+halfway_ends : (whole divisor rest low : ℕ)
+    → Halfway whole divisor 64 0 rest low
+    → (low ≡ whole / divisor) × (rest ≡ whole % divisor)
+halfway_ends whole divisor rest low half =
+    let known = half.known in
+    let none_ahead : half.ahead ≡ 0 = omega only half.ahead_fits in
+    let low_so : low ≡ known = omega only (half.low_is, none_ahead) in
+    let whole_first : whole ≡ known * divisor + rest = omega only (half.whole_is, none_ahead) in
+    let whole_so : whole ≡ rest + divisor * known = grind only whole_first in
+    let below : known * divisor ≤ whole = grind only whole_so in
+    let above : whole < (known + 1) * divisor = grind only (whole_so, half.rest_fits) in
+    (low_so ∙ sym (div-eq_of_lt-le divisor below above),
+      sym (
+        ap (◌% divisor) whole_so ∙ add-mul-mod_self_left rest divisor known
+        ∙ mod-eq_of_lt half.rest_fits))
+
+-- ## One turn
+
+-- What the loop changes, from the state `s` at its start.
+record Turning (s : Core) (divisor left rest low : ℕ) (w : World) : Type 0 where
+  flags : Flags
+  same_core : w.core ≡ set_flags flags (set_register Rax low (set_register Rdx rest s))
+  has_divisor : w.spare 9 ≡ divisor
+  has_left : w.spare 10 ≡ left
+
+twice_set : (a b a' b' low rest : ℕ) (s : Core)
+    → set_register Rax a
+        (set_register Rdx b
+          (set_register Rdx b' (set_register Rax a' (set_register Rax low (set_register Rdx rest s)))))
+      ≡ set_register Rax a (set_register Rdx b s)
+twice_set a b a' b' low rest s =
+    ap (λ register. record s { register = register }) (fun_ext λ other. grind_qf)
+
+-- Whether the divisor fits, as x12 says it.
+fits_as_word : (divisor doubled : ℕ) → ℕ
+fits_as_word divisor doubled =
+    cond (ltb (doubled % 2 ^ 64) (divisor + 0)) (bit (not (not (leb (2 ^ 64) doubled)))) 1
+
+doubled_small : (rest divisor : ℕ) (b : Bool) → rest < divisor → rest + rest + bit b < divisor * 2
+doubled_small rest divisor true fits = omega only fits
+doubled_small rest divisor false fits = omega only fits
+
+bit_word : (b : Bool) → bit b < 2 ^ 64
+bit_word true = omega only
+bit_word false = omega only
+
+turn_values : (divisor doubled word : ℕ)
+    → divisor < 2 ^ 64
+    → doubled < divisor * 2
+    → (cond (not (eqb (fits_as_word divisor doubled) 0))
+          (wrap (doubled % 2 ^ 64 + negate (divisor + 0))) (doubled % 2 ^ 64)
+        ≡ cond (leb divisor doubled) (doubled - divisor) doubled)
+      × (cond (eqb (fits_as_word divisor doubled) 0) word (word + 1)
+        ≡ word + bit (leb divisor doubled))
+unfolding fits_as_word
+turn_values divisor doubled word divisor_word small =
+    (grind only (divisor_word, small), grind only (divisor_word, small))
+
+-- What a turn makes of the registers, in the words of its instructions.
+abbrev turned_core : (left nine : ℕ) → Core → Core
+turned_core left nine core =
+    let word = wrap (core.register Rax + core.register Rax + 0) in
+    let doubled =
+      core.register Rdx + core.register Rdx
+      + bit (leb (2 ^ 64) (core.register Rax + core.register Rax + 0)) in
+    let twelve = fits_as_word nine doubled in
+    set_flags (compared (suc left) 1)
+      (set_register Rax (cond (eqb twelve 0) word (word + 1))
+        (set_register Rdx
+          (cond (not (eqb twelve 0)) (wrap (doubled % 2 ^ 64 + negate (nine + 0)))
+            (doubled % 2 ^ 64))
+          (set_register Rdx (doubled % 2 ^ 64) (set_register Rax word core))))
+
+turn_goes : (s : Core) (divisor left rest low : ℕ) (w : World)
+    → Turning s divisor (suc left) rest low w
+    → divisor < 2 ^ 64
+    → rest < divisor
+    → low < 2 ^ 64
+    → suc left < 2 ^ 64
+    → (after : World) × Goes division_turn w after
+      × Turning s divisor left (next_rest divisor rest low) (next_low divisor rest low) after
+      × (after.core.flags ≡ compared (suc left) 1)
+unfolding flags_after result_of next_rest next_low fits_as_word
+turn_goes s divisor left rest low w turning divisor_word rest_fits low_word left_word =
+    let rax_is : w.core.register Rax ≡ low = ap (λ (it : Core). it.register Rax) turning.same_core in
+    let rdx_is : w.core.register Rdx ≡ rest = ap (λ (it : Core). it.register Rdx) turning.same_core in
+    let rax_word : w.core.register Rax < 2 ^ 64 = omega only (rax_is, low_word) in
+    let rdx_word : w.core.register Rdx < 2 ^ 64 = omega only (rdx_is, rest_fits, divisor_word) in
+    let nine_word : w.spare 9 < 2 ^ 64 = omega only (turning.has_divisor, divisor_word) in
+    let w1 = alu_after Add (named Rax) (named Rax) w in
+    let w2 = alu_after Adc (named Rdx) (named Rdx) w1 in
+    let carry = test AboveOrEqual w2.core.flags in
+    let w3 = put (spare 12) (bit carry) w2 in
+    let doubled = w3.core.register Rdx in
+    let w4 =
+      put_flags (carried (ltb doubled (w.spare 9 + 0)))
+        (put (spare 11) (wrap (doubled + negate (w.spare 9 + 0))) w3) in
+    let w5 = put (spare 12) (cond (ltb doubled (w.spare 9 + 0)) (bit carry) 1) w4 in
+    let w6 = put_flags (compared (w5.spare 12) 0) w5 in
+    let w7 = put (named Rdx) (cond (test NotEqual w6.core.flags) (w6.spare 11) (w6.core.register Rdx)) w6 in
+    let w8 = put (named Rax) (cond (test Equal w7.core.flags) (w7.core.register Rax) (w7.core.register Rax + 1)) w7 in
+    let w9 = put_flags (compared (suc left) 1) (put (spare 10) left w8) in
+    let doubled_word : doubled < 2 ^ 64 = omega only in
+    let values = turn_values divisor (rest + rest + bit (leb (2 ^ 64) (low + low + 0))) ((low + low + 0) % 2 ^ 64) divisor_word (doubled_small rest divisor _ rest_fits) in
+    (w9,
+      goes_on (alu_goes (named Rax) (named Rax) w (omega only) (omega only) rax_word rax_word Add tt)
+        (goes_on (alu_goes (named Rdx) (named Rdx) w1 (omega only) (omega only) rdx_word rdx_word Adc refl)
+          (goes_on (flag_goes (spare 12) AboveOrEqual w2 refl refl)
+            (goes_on (subtract_goes (spare 11) (named Rdx) (spare 9) w3 refl (omega only) refl doubled_word nine_word)
+              (goes_on (choose_one_goes (spare 12) (spare 12) Below w4 refl refl (bit_word carry) refl)
+                (goes_on (is_zero_goes (spare 12) w5 refl (either (◌< 2 ^ 64) (ltb doubled (w.spare 9 + 0)) (λ _. bit_word carry) λ _. omega only))
+                  (goes_on (choose_goes (named Rdx) (spare 11) (named Rdx) NotEqual w6 (omega only) refl (omega only) (omega only) doubled_word refl)
+                    (goes_on (choose_next_goes (named Rax) (named Rax) (named Rax) Equal w7 (omega only) (omega only) (omega only) (omega only) (omega only) refl)
+                      (count_down_goes (spare 10) left w8 refl refl turning.has_left left_word)))))))),
+      record {
+        flags = compared (suc left) 1;
+        same_core = 
+            ap₂ (turned_core left) turning.has_divisor turning.same_core
+            ∙ ap₂
+              (λ a b.
+                set_flags (compared (suc left) 1)
+                  (set_register Rax a
+                    (set_register Rdx b
+                      (set_register Rdx ((rest + rest + bit (leb (2 ^ 64) (low + low + 0))) % 2 ^ 64)
+                        (set_register Rax (wrap (low + low + 0))
+                          (set_register Rax low (set_register Rdx rest s)))))))
+              values.1 values.0
+            ∙ ap (set_flags (compared (suc left) 1)) (twice_set _ _ _ _ low rest s);
+        has_divisor = turning.has_divisor;
+        has_left = refl;
+      },
+      refl)
+
+-- ## The loop and the whole
+
+next_low_fits : (divisor rest low : ℕ) → next_low divisor rest low < 2 ^ 64
+unfolding next_low
+next_low_fits divisor rest low =
+    small (leb divisor (rest + rest + bit (leb (2 ^ 64) (low + low + 0))))
+  where
+    small : (b : Bool) → (low + low + 0) % 2 ^ 64 + bit b < 2 ^ 64
+    small true = omega only
+    small false = omega only
+
+-- The registers hold the quotient and what is left.
+pub record Divided (s : Core) (whole divisor : ℕ) (after : World) : Type 0 where
+  pub flags : Flags
+  pub same_core :
+      after.core ≡ set_flags flags (set_register Rax (whole / divisor) (set_register Rdx (whole % divisor) s))
+
+abbrev divide_after_test : XReg → List Word
+divide_after_test r =
+    jump_if ne 20
+    ∷ (short_division
+      ++ (integer (branch false 48)
+        ∷ integer (move_piece x64 zeroed (reg 10) 64 0)
+        ∷ (division_turn ++ [ jump_if ne (2 ^ 64 - 36) ])))
+
+own_registers : (s : Core) (low rest : ℕ)
+    → s.register Rax ≡ low
+    → s.register Rdx ≡ rest
+    → s ≡ set_register Rax low (set_register Rdx rest s)
+own_registers s low rest low_is rest_is =
+    let as_world : Core → World = λ core. record { core = core; spare = λ _. 0 } in
+    sym (
+      ap (λ rest. set_register Rax low (set_register Rdx rest s)) (sym rest_is)
+      ∙ ap (λ (it : World). set_register Rax low it.core) (put_own (named Rdx) (as_world s))
+      ∙ ap (λ low. set_register Rax low s) (sym low_is)
+      ∙ ap (λ (it : World). it.core) (put_own (named Rax) (as_world s)))
+
+sixty_four_goes : (w : World)
+    → Goes [ integer (move_piece x64 zeroed (reg 10) 64 0) ] w (put (spare 10) 64 w)
+unfolding step integer_step move_result
+sixty_four_goes w =
+    goes_set (refl, (omega only, (omega only, (omega only, tt))), tt) (spare 10) 64 (λ _. 64) refl (λ _. refl) λ _ _ _. refl
+
+remainder_is : (a b : ℕ) → a < 2 ^ 64 → (a + 2 ^ 64 - a / b * b % 2 ^ 64) % 2 ^ 64 ≡ a % b
+remainder_is a b a_word =
+    let parts = div-add-mod' a b in
+    omega only (a_word, parts)
+
+mod _ (s : Core) (r : Register) (whole divisor : ℕ) (divisor_word : divisor < 2 ^ 64) where
+  before_loop : List Word
+  before_loop =
+      copy (reg 9) (x r) ∷ is_zero 2 ∷ jump_if ne 20
+      ∷ (short_division ++ [ integer (branch false 48), integer (move_piece x64 zeroed (reg 10) 64 0) ])
+
+  one_turn : (left turned rest low : ℕ) (w : World)
+      → Turning s divisor (suc left) rest low w
+      → Halfway whole divisor turned (suc left) rest low
+      → low < 2 ^ 64
+      → suc left < 2 ^ 64
+      → (after : World) × Path (divide (x r)) 8 17 w after
+        × Turning s divisor left (next_rest divisor rest low) (next_low divisor rest low) after
+        × (after.core.flags ≡ compared (suc left) 1)
+  unfolding before_loop
+  one_turn left turned rest low w turning half low_word left_word =
+      let (after, turn, turning', flags_are) =
+        turn_goes s divisor left rest low w turning divisor_word half.rest_fits low_word left_word in
+      (after, path_along before_loop [ jump_if ne (2 ^ 64 - 36) ] turn, turning', flags_are)
+
+  loop_goes : (left turned rest low : ℕ) (w : World)
+      → Turning s divisor (suc left) rest low w
+      → Halfway whole divisor turned (suc left) rest low
+      → low < 2 ^ 64
+      → suc left < 2 ^ 64
+      → (after : World) × Path (divide (x r)) 8 18 w after × Divided s whole divisor after
+  unfolding item IsDistance
+  loop_goes zero turned rest low w turning half low_word left_word =
+      let (after, turns, turning', flags_are) = one_turn zero turned rest low w turning half low_word left_word in
+      let half' = halfway_turns whole divisor turned zero rest low half in
+      let all_turned : suc turned ≡ 64 = omega only half'.turns in
+      let (low_is, rest_is) =
+        halfway_ends whole divisor (next_rest divisor rest low) (next_low divisor rest low)
+          (subst (λ it. Halfway whole divisor it 0 (next_rest divisor rest low) (next_low divisor rest low)) all_turned half') in
+      (after,
+        path_on turns
+          (path_no_branch 17 (2 ^ 64 - 36) NotEqual refl (refl, inr (omega only, omega only)) (omega only) (ap (is_known NotEqual) flags_are)
+            (ap (test NotEqual) flags_are)),
+        record {
+          flags = turning'.flags;
+          same_core =
+              turning'.same_core
+              ∙ ap₂ (λ a b. set_flags turning'.flags (set_register Rax a (set_register Rdx b s))) low_is rest_is;
+        })
+  loop_goes (suc left) turned rest low w turning half low_word left_word =
+      let (between, turns, turning', flags_are) =
+        one_turn (suc left) turned rest low w turning half low_word left_word in
+      let half' = halfway_turns whole divisor turned (suc left) rest low half in
+      let (after, others, divided) =
+        loop_goes left (suc turned) (next_rest divisor rest low) (next_low divisor rest low) between
+          turning' half' (next_low_fits divisor rest low) (omega only left_word) in
+      (after,
+        path_on turns
+          (path_on
+            (path_branch_if 17 8 (2 ^ 64 - 36) NotEqual refl (refl, inr (omega only, omega only)) (omega only) (omega only)
+              (ap (is_known NotEqual) flags_are) (ap (test NotEqual) flags_are ∙ grind only)
+              λ pc is_low. omega only is_low)
+            others),
+        divided)
+
+  -- The first words, up to the jump, and what the jump asks.
+  first_goes : (w : World)
+      → IsNotRsp r
+      → w.core.register r ≡ divisor
+      → w.core.register Rdx < 2 ^ 64
+      → Path (divide (x r)) 0 2 w
+          (put_flags (compared (w.core.register Rdx) 0) (put (spare 9) divisor w))
+  first_goes w r_plain divisor_is rdx_word =
+      path_along [] (divide_after_test (x r)) (
+        goes_on
+          (goes_to_same
+            (copy_goes (spare 9) (named r) w refl r_plain (subst (◌< 2 ^ 64) (sym divisor_is) divisor_word))
+            (ap (λ it. put (spare 9) it w) divisor_is))
+          (is_zero_goes (named Rdx) (put (spare 9) divisor w) tt rdx_word))
+
+  -- What there is to do after the test, from `w` with the divisor in x9.
+  Finishes : (w : World) → Type 0
+  Finishes w = (after : World) × Path (divide (x r)) 2 18 w after × Divided s whole divisor after
+
+  short_goes : (w : World) (low : ℕ)
+      → w.core ≡ set_flags (compared 0 0) s
+      → w.spare 9 ≡ divisor
+      → s.register Rax ≡ low
+      → low < 2 ^ 64
+      → 0 < divisor
+      → whole ≡ low
+      → Finishes w
+  unfolding Finishes item IsDistance two_sources_result
+  short_goes w low same nine_is low_is low_word some_divisor whole_is =
+      let q = low / divisor in
+      let rem = low % divisor in
+      let rax_is : w.core.register Rax ≡ low = ap (λ (it : Core). it.register Rax) same ∙ low_is in
+      let rax_word : w.core.register Rax < 2 ^ 64 = subst (◌< 2 ^ 64) (sym rax_is) low_word in
+      let q_word : q < 2 ^ 64 = lt_of_le_of_lt (div-le_self low divisor) low_word in
+      let u1 = put (spare 16) q w in
+      let u2 = put (named Rdx) rem u1 in
+      let some : eqb divisor 0 ≡ false = grind only some_divisor in
+      let after = put (named Rax) q u2 in
+      let words : Goes short_division w after =
+        goes_on
+          (two_go udiv (spare 16) (named Rax) (spare 9) q w refl (omega only) refl
+            (rw (rax_is, nine_is, some) (mod-eq_of_lt q_word)))
+          (goes_on
+            (left_over_goes (named Rdx) (spare 16) (spare 9) rem u1 (omega only) refl refl rax_word
+              (rw (rax_is, nine_is) (remainder_is low divisor low_word)))
+            (copy_goes (named Rax) (spare 16) u2 (omega only) refl q_word)) in
+      (after,
+        path_on
+          (path_no_branch 2 20 NotEqual refl (refl, inl (omega only)) (omega only)
+            (ap (λ (it : Core). is_known NotEqual it.flags) same)
+            (ap (λ (it : Core). test NotEqual it.flags) same))
+          (path_on
+            (path_along [ copy (reg 9) (x r), is_zero 2, jump_if ne 20 ]
+              (integer (branch false 48) ∷ integer (move_piece x64 zeroed (reg 10) 64 0)
+                ∷ (division_turn ++ [ jump_if ne (2 ^ 64 - 36) ]))
+              words)
+            (path_branch 6 18 48 refl (refl, inl (omega only)) (omega only) (omega only)
+              λ pc is_low. omega only is_low)),
+        record {
+          flags = compared 0 0;
+          same_core =
+              ap (λ core. set_register Rax q (set_register Rdx rem core)) same
+              ∙ ap (λ it. set_flags (compared 0 0) (set_register Rax (it / divisor) (set_register Rdx (it % divisor) s)))
+                (sym whole_is);
+        })
+
+  long_goes : (w : World) (rest low : ℕ)
+      → w.core ≡ set_flags (compared (suc rest) 0) s
+      → w.spare 9 ≡ divisor
+      → s.register Rdx ≡ suc rest
+      → s.register Rax ≡ low
+      → low < 2 ^ 64
+      → suc rest < divisor
+      → whole ≡ suc rest * 2 ^ 64 + low
+      → Finishes w
+  unfolding Finishes item IsDistance
+  long_goes w rest low same nine_is rest_is low_is low_word rest_fits whole_is =
+      let count = put (spare 10) 64 w in
+      let turning : Turning s divisor 64 (suc rest) low count = record {
+          flags = compared (suc rest) 0;
+          same_core = same ∙ ap (set_flags (compared (suc rest) 0)) (own_registers s low (suc rest) low_is rest_is);
+          has_divisor = nine_is;
+          has_left = refl;
+        } in
+      let half : Halfway whole divisor 0 64 (suc rest) low =
+        subst (λ it. Halfway it divisor 0 64 (suc rest) low) (sym whole_is)
+          (halfway_starts (suc rest) low divisor low_word rest_fits) in
+      let (after, turns, divided) = loop_goes 63 0 (suc rest) low count turning half low_word (omega only) in
+      (after,
+        path_on
+          (path_branch_if 2 7 20 NotEqual refl (refl, inl (omega only)) (omega only) (omega only)
+            (ap (λ (it : Core). is_known NotEqual it.flags) same)
+            (ap (λ (it : Core). test NotEqual it.flags) same ∙ grind only) λ pc is_low. omega only is_low)
+          (path_on
+            (path_along
+              (copy (reg 9) (x r) ∷ is_zero 2 ∷ jump_if ne 20 ∷ (short_division ++ [ integer (branch false 48) ]))
+              (division_turn ++ [ jump_if ne (2 ^ 64 - 36) ]) (sixty_four_goes w))
+            turns),
+        divided)
+
+  after_test : (rdx : ℕ)
+      → s.register Rdx ≡ rdx
+      → (w : World)
+      → w.core ≡ set_flags (compared rdx 0) s
+      → w.spare 9 ≡ divisor
+      → s.register Rax < 2 ^ 64
+      → rdx < divisor
+      → whole ≡ rdx * 2 ^ 64 + s.register Rax
+      → Finishes w
+  after_test zero _ w same nine_is rax_word some_divisor whole_is =
+      short_goes w (s.register Rax) same nine_is refl rax_word some_divisor (omega only whole_is)
+  after_test (suc rest) rdx_is w same nine_is rax_word fits whole_is =
+      long_goes w rest (s.register Rax) same nine_is rdx_is refl rax_word fits whole_is
+
+  pub divide_goes : (w : World)
+      → w.core ≡ s
+      → IsNotRsp r
+      → s.register r ≡ divisor
+      → s.register Rax < 2 ^ 64
+      → s.register Rdx < divisor
+      → whole ≡ s.register Rdx * 2 ^ 64 + s.register Rax
+      → (after : World) × Goes (divide (x r)) w after × Divided s whole divisor after
+  unfolding Finishes
+  divide_goes w same r_plain divisor_is rax_word rdx_fits whole_is =
+      let low = s.register Rax in
+      let w2 = put_flags (compared (w.core.register Rdx) 0) (put (spare 9) divisor w) in
+      let rdx_is : w.core.register Rdx ≡ s.register Rdx = ap (λ (it : Core). it.register Rdx) same in
+      let begins =
+        first_goes w r_plain (ap (λ (it : Core). it.register r) same ∙ divisor_is)
+          (omega only (rdx_is, rdx_fits, divisor_word)) in
+      let core_is : w2.core ≡ set_flags (compared (s.register Rdx) 0) s =
+        ap₂ (λ rdx core. set_flags (compared rdx 0) core) rdx_is same in
+      let (after, ends, divided) =
+        after_test (s.register Rdx) refl w2 core_is refl rax_word rdx_fits whole_is in
+      (after, path_whole (path_on begins ends), divided)
+
+pub div_acts : (readable writable : (address : ℕ) → Bool) (s : Core) (to : ℕ) (r : Register)
+    → Does readable writable s to (Div r)
+div_acts readable writable s to r r_plain =
+    leads_there readable writable s to (Div r) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+      (omega only) λ extra words bytes rdx_fits.
+        let now = record s { bytes = bytes } in
+        let (after, goes_there, divided) =
+          divide_goes now r (s.register Rdx * 2 ^ 64 + s.register Rax) (s.register r) (words r)
+            (with_spares now extra) refl r_plain refl (words Rax) rdx_fits refl in
+        record {
+          after = put_flags unknown_flags after;
+          goes = goes_forget goes_there;
+          same_core = ap (set_flags unknown_flags) divided.same_core;
+        }

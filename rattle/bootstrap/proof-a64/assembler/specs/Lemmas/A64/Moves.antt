@@ -1,0 +1,355 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moves, loads and stores.
+
+from A64.Machine.State use State, get, get_sp
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use integer_step, logic, shifted
+from A64.Syntax.Instruction use Instruction as Word, integer
+from A64.Syntax.Integer use logic_shifted, orr
+from A64.Syntax.Operand use lsl, x64, zr
+from A64.Word use shift_left
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.A64.Registers use Spot, at_spot, is_sp, named, spare
+from Rattle.assembler.specs.A64.Sequences use
+    InRange, IsI32, byte_log, copy, loading, loads, from_sp, materialize, move_by, add_offset, blank, piece, reading, signed_32, size_of,
+    start_filling, starts_with_ones, to_sp, word_of, words_of, writing
+from Rattle.assembler.specs.Instructions use 
+    Address, Bits16, Bits32, Bits64, Bits8, Imm, Instruction, Lea, LeaWide, Load, Mem, Mov, MovAbs, Rax, Reg, Register, Rsp, Store,
+    Width
+from Rattle.assembler.specs.Lemmas.A64.Acting use AreWords, acts_goes, acts_load, acts_store, finishes_goes, with_spares
+from Rattle.assembler.specs.Lemmas.A64.Addresses use
+    Differs, IsNear, add_offset_goes, offset_from, word_of_is_immediate, word_of_is_word
+from Rattle.assembler.specs.Lemmas.A64.Goes use
+    Goes, fits_plain, goes_move_by, goes_nowhere, goes_on, goes_set, goes_to_same
+from Rattle.assembler.specs.Lemmas.A64.Numbers use materialize_goes
+from Rattle.assembler.specs.Lemmas.A64.Performing use Acts, Finishes
+from Rattle.assembler.specs.Lemmas.A64.Reaching use either, not_rsp
+from Rattle.assembler.specs.Lemmas.A64.World use
+    Exists, IsPlain, Shown, World, get_is_read, put, read, read_is_word
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use
+    Act, CanExecute, Core, MayGive, access_of, act_of, byte_count, destination, effective,
+    execute, load, set_register
+from Rattle.assembler.specs.Loaded use displace, sign_extend
+from RattleFunction.Processor use Rights, plain, reads
+from RattleLanguage.Bytes use range
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bits use zero-bit_or
+from native.Bool use eqb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_near : (n : ℤ) → IsI32 n → IsNear n
+is_near (pos n) fits = omega only fits.fits
+is_near (negsuc n) fits = omega only fits.fits
+
+pub is_rsp : (r : Register) → is_sp r ≡ true → r ≡ Rsp
+is_rsp Rsp _ = refl
+is_rsp Rax never = absurd (cc only never)
+is_rsp _ never = absurd (cc only never)
+
+pub neither : (a b : Bool) → a || b ≡ false → (a ≡ false) × (b ≡ false)
+neither true _ never = absurd (cc only never)
+neither false _ is_false = (refl, is_false)
+
+-- ## Copies
+
+pub copy_goes : (d n : Spot) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → read w n < 2 ^ 64
+    → Goes [ copy (at_spot d) (at_spot n) ] w (put d (read w n) w)
+unfolding step integer_step logic
+copy_goes d n w d_plain n_plain is_word =
+    goes_set 
+      (refl,
+        (tt, (fits_plain n n_plain, (omega only, (tt, (fits_plain d d_plain, tt))))), tt) d (read w n)
+      (λ t. bit_or 0 (shifted lsl 64 (get t x64 (at_spot n)) 0)) d_plain (λ _. refl)
+      λ t pc shown. 
+        ap (λ word. bit_or 0 (word * 2 ^ 0 % 2 ^ 64) % 2 ^ 64) (get_is_read shown n n_plain)
+        ∙ ap (◌% 2 ^ 64) (zero-bit_or (read w n * 2 ^ 0 % 2 ^ 64))
+        ∙ omega only is_word
+
+-- The same, where either can be `rsp`.
+pub copy_any_goes : (d n : Spot) (w : World)
+    → Exists d
+    → Exists n
+    → read w n < 2 ^ 64
+    → Goes [ move_by false d n 0 false ] w (put d (read w n) w)
+copy_any_goes d n w d_exists n_exists is_word =
+    goes_to_same (goes_move_by d n d_exists n_exists 0 false (omega only))
+      (ap (λ it. put d it w) (omega only is_word))
+
+-- ## A result that may be for `rsp`
+
+-- The words lead to a world with this core.
+pub record Leads (code : List Word) (w : World) (core : Core) : Type 0 where
+  pub after : World
+  pub goes : Goes code w after
+  pub same_core : after.core ≡ core
+
+pub writing_leads : (r : Register) (write : Spot → List Word) (value : ℕ) (w : World) (s : Core)
+    → value < 2 ^ 64
+    → ((d : Spot)
+        → IsPlain d
+        → (other : World) × Goes (write d) w (put d value other) × (other.core ≡ s))
+    → Leads (writing r write) w (set_register r value s)
+writing_leads r write value w s is_word writes =
+    either (λ code. Leads code w (set_register r value s)) (is_sp r)
+      (λ yes.
+        let (other, goes_there, same_core) = writes (spare 16) refl in
+        record {
+          after = put (named Rsp) value (put (spare 16) value other);
+          goes =
+              goes_on goes_there
+                (copy_any_goes (named Rsp) (spare 16) (put (spare 16) value other) tt refl is_word);
+          same_core =
+              ap (set_register Rsp value) same_core
+              ∙ ap (λ it. set_register it value s) (sym (is_rsp r yes));
+        })
+      λ no.
+        let (other, goes_there, same_core) = writes (named r) (not_rsp r no) in
+        record {
+          after = put (named r) value other;
+          goes = goes_there;
+          same_core = ap (set_register r value) same_core;
+        }
+
+-- ## Moves
+
+pub some_append : (xs ys : List Word) → 0 < length xs → 0 < length (xs ++ ys)
+some_append xs ys some_words = omega only (some_words, length-append xs ys)
+
+fill_some : (d : Spot) (ones : Bool) (value left : ℕ) (index : ℕ)
+    → 0 < length (start_filling d ones value index left)
+unfolding start_filling
+fill_some d ones value zero index = omega only
+fill_some d ones value (suc left) index =
+    either (λ (code : List Word). 0 < length code) (eqb (piece value index) (blank ones))
+      (λ _. fill_some d ones value left (index + 1))
+      λ _. omega only
+
+pub materialize_some : (d : Spot) (value : ℕ) → 0 < length (materialize d value)
+unfolding materialize
+materialize_some d value = fill_some d (starts_with_ones value) value 4 0
+
+add_offset_some : (d n : Spot) (by : ℤ) → 0 < length (add_offset d n by)
+unfolding add_offset
+add_offset_some d n by =
+    let IsSome = λ (code : List Word). 0 < length code in
+    either IsSome (ltb (size_of by) 4096) (λ _. omega only)
+      λ _.
+        either IsSome (ltb (size_of by) (2 ^ 24)) (λ _. omega only)
+          λ _. some_append (materialize (spare 17) (word_of by)) _ (materialize_some (spare 17) _)
+
+pub writing_some : (r : Register) (write : Spot → List Word)
+    → ((d : Spot) → 0 < length (write d))
+    → 0 < length (writing r write)
+writing_some r write some_words =
+    either (λ (code : List Word). 0 < length code) (is_sp r)
+      (λ _. some_append (write (spare 16)) _ (some_words (spare 16)))
+      λ _. some_words (named r)
+
+signed_is_near : (n : ℕ) → n < 2 ^ 32 → IsNear (signed_32 n)
+signed_is_near n fits =
+    either IsNear (ltb n (2 ^ 31)) (λ low. grind only low) λ high. grind only (high, fits)
+
+signed_displaces : (n word : ℕ) → n < 2 ^ 32 → offset_from word (signed_32 n) ≡ displace word n
+unfolding sign_extend
+signed_displaces n word fits =
+    either (λ by. offset_from word by ≡ displace word n) (ltb n (2 ^ 31))
+      (λ low. grind only (low, fits)) λ high. grind only (high, fits)
+
+pub loaded_is_word : (v : Width) (address : ℕ) (bytes : ℕ → ℕ)
+    → load (byte_count v) address bytes < 2 ^ 64
+loaded_is_word Bits8 address bytes = omega only (load-lt 1 address bytes)
+loaded_is_word Bits16 address bytes = omega only (load-lt 2 address bytes)
+loaded_is_word Bits32 address bytes = omega only (load-lt 4 address bytes)
+loaded_is_word Bits64 address bytes = omega only (load-lt 8 address bytes)
+
+mod _ (readable writable : (address : ℕ) → Bool) (s : Core) (to : ℕ) where
+  -- An instruction that makes no access.
+  pub gives_there : (i : Instruction) (result : ℕ) (code : List Word)
+      → ((bytes : ℕ → ℕ) → MayGive i (record s { bytes = bytes }) result)
+      → ((now : Core) → access_of i now ≡ none)
+      → ((bytes : ℕ → ℕ) → (execute i to result (record s { bytes = bytes })).bytes ≡ bytes)
+      → ((now : Core) → destination i to now ≡ to)
+      → 0 < length code
+      → ((extra : ℕ → ℕ)
+          → AreWords s
+          → (bytes : ℕ → ℕ)
+          → let now = record s { bytes = bytes } in
+            CanExecute i to now → Leads code (with_spares now extra) (execute i to result now))
+      → Acts (plain readable writable) (act_of i to) s to code
+  gives_there i result code gives is_none keeps goes_next some_words does =
+      acts_goes (act_of i to) s to result (plain readable writable) code gives is_none keeps
+        goes_next some_words λ extra words bytes can_run.
+          let leads = does extra words bytes can_run in
+          (leads.after, leads.goes, leads.same_core)
+
+  -- The same, where only one result is possible, which `execute` doesn't ask for.
+  pub leads_there : (i : Instruction) (code : List Word)
+      → ((now : Core) → access_of i now ≡ none)
+      → ((bytes : ℕ → ℕ) → (execute i to 0 (record s { bytes = bytes })).bytes ≡ bytes)
+      → ((now : Core) → destination i to now ≡ to)
+      → ((now : Core) → MayGive i now 0)
+      → 0 < length code
+      → ((extra : ℕ → ℕ)
+          → AreWords s
+          → (bytes : ℕ → ℕ)
+          → let now = record s { bytes = bytes } in
+            CanExecute i to now → Leads code (with_spares now extra) (execute i to 0 now))
+      → Acts (plain readable writable) (act_of i to) s to code
+  leads_there i code is_none keeps goes_next gives some_words does =
+      gives_there i 0 code (λ bytes. gives _) is_none keeps goes_next some_words does
+
+  abbrev pub Does : Instruction → Type 0
+  Does i = InRange i → Acts (plain readable writable) (act_of i to) s to (words_of i)
+
+  pub mov_register : (r from : Register) → Does (Mov r (Reg from))
+  mov_register r from _ =
+      either (Acts (plain readable writable) (act_of (Mov r (Reg from)) to) s to)
+        (is_sp r || is_sp from)
+        (λ _.
+          leads_there (Mov r (Reg from)) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt) (omega only)
+            λ extra words bytes _. record {
+              after = put (named r) (s.register from) (with_spares (record s { bytes = bytes }) extra);
+              goes = copy_any_goes (named r) (named from) _ tt tt (words from);
+              same_core = refl;
+            })
+        λ no.
+          leads_there (Mov r (Reg from)) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt) (omega only)
+            λ extra words bytes _. record {
+              after = put (named r) (s.register from) (with_spares (record s { bytes = bytes }) extra);
+              goes =
+                  copy_goes (named r) (named from) _ (not_rsp r (neither _ _ no).0)
+                    (not_rsp from (neither _ _ no).1) (words from);
+              same_core = refl;
+            }
+
+  number_goes : (r : Register) (value : ℕ) (now : Core) (extra : ℕ → ℕ)
+      → value < 2 ^ 64
+      → Leads (writing r λ d. materialize d value) (with_spares now extra) (set_register r value now)
+  number_goes r value now extra is_word =
+      writing_leads r (λ d. materialize d value) value (with_spares now extra) now is_word
+        λ d d_plain. (with_spares now extra, materialize_goes d d_plain value _ is_word, refl)
+
+  number_some : (r : Register) (value : ℕ) → 0 < length (writing r λ d. materialize d value)
+  number_some r value = writing_some r _ λ d. materialize_some d value
+
+  pub mov_immediate : (r : Register) (n : ℤ) → Does (Mov r (Imm n))
+  mov_immediate r n fits =
+      leads_there (Mov r (Imm n)) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+        (number_some r (word_of n))
+        λ extra words bytes _.
+          let now = record s { bytes = bytes } in
+          subst
+            (λ value.
+              Leads (writing r λ d. materialize d (word_of n)) (with_spares now extra)
+                (set_register r value now))
+            (word_of_is_immediate n)
+            (number_goes r (word_of n) _ extra (word_of_is_word n (is_near n fits)))
+
+  pub mov_absolute : (r : Register) (n : ℕ) → Does (MovAbs r n)
+  mov_absolute r n is_word =
+      leads_there (MovAbs r n) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt) (number_some r n)
+        λ extra words bytes _. number_goes r n _ extra is_word
+
+  pub address : (r : Register) (a : Address) → Does (Lea r a)
+  address r a fits =
+      leads_there (Lea r a) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+        (add_offset_some (named r) (named a.base) a.offset)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let (x17, goes_there) =
+            add_offset_goes (named r) (named a.base) a.offset now tt tt tt (is_near a.offset fits)
+              (words a.base) in
+          record { after = put (named r) _ (put (spare 17) x17 now); goes = goes_there; same_core = refl }
+
+  pub wide_address : (r : Register) (n : ℕ) → Does (LeaWide r n)
+  wide_address r n fits =
+      leads_there (LeaWide r n) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+        (add_offset_some (named r) (named r) (signed_32 n))
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let (x17, goes_there) =
+            add_offset_goes (named r) (named r) (signed_32 n) now tt tt tt (signed_is_near n fits) (words r) in
+          record {
+            after = put (named r) _ (put (spare 17) x17 now);
+            goes = goes_there;
+            same_core = ap (λ it. set_register r it (record s { bytes = bytes })) (signed_displaces n (s.register r) fits);
+          }
+
+  -- ## Loads and stores
+
+  loads_there : (i : Instruction) (r : Register) (v : Width) (a : Address)
+      → IsNear a.offset
+      → ((now : Core) → MayGive i now 0)
+      → ((now : Core) → destination i to now ≡ to)
+      → ((bytes : ℕ → ℕ)
+          → access_of i (record s { bytes = bytes })
+            ≡ some (reads (range (effective a s) (byte_count v))))
+      → ((bytes : ℕ → ℕ)
+          → let now = record s { bytes = bytes } in
+            execute i to 0 now ≡ set_register r (load (byte_count v) (effective a s) bytes) now)
+      → Acts (plain readable writable) (act_of i to) s to (loading r (byte_log v) (loads v) a)
+  loads_there i r v a near gives goes_next is_access executes =
+      either (Acts (plain readable writable) (act_of i to) s to) (is_sp r)
+        (λ yes.
+          acts_load (act_of i to) s to gives readable writable [] [ to_sp 16 ] v (spare 16) a near refl
+            (λ extra. extra) (λ _ _. goes_nowhere)
+            (λ bytes. ap (λ (it : Core). it.bytes) (executes bytes)) is_access
+            λ extra words x17 t pc bytes shown ends is_low _ _.
+              let now = record s { bytes = bytes } in
+              let value = load (byte_count v) (effective a s) bytes in
+              let ready = put (spare 16) value (put (spare 17) x17 (with_spares now extra)) in
+              finishes_goes (act_of i to) s to gives _ [ to_sp 16 ] pc now (goes_next now) shown ends
+                is_low
+                (put (named Rsp) value ready,
+                  copy_any_goes (named Rsp) (spare 16) ready tt refl (loaded_is_word v _ bytes),
+                  sym (executes bytes ∙ ap (λ it. set_register it value now) (is_rsp r yes))))
+        λ not_sp.
+          acts_load (act_of i to) s to gives readable writable [] [] v (named r) a near
+            (not_rsp r not_sp) (λ extra. extra) (λ _ _. goes_nowhere)
+            (λ bytes. ap (λ (it : Core). it.bytes) (executes bytes)) is_access
+            λ extra words x17 t pc bytes shown ends is_low _ _.
+              let now = record s { bytes = bytes } in
+              finishes_goes (act_of i to) s to gives _ [] pc now (goes_next now) shown ends is_low
+                (_, goes_nowhere, sym (executes bytes))
+
+  pub mov_loaded : (r : Register) (a : Address) → Does (Mov r (Mem a))
+  mov_loaded r a fits =
+      loads_there (Mov r (Mem a)) r Bits64 a (is_near a.offset fits) (λ _. tt) (λ _. refl) (λ _. refl)
+        λ _. refl
+
+  pub load_does : (r : Register) (v : Width) (a : Address) → Does (Load r v a)
+  load_does r v a fits =
+      loads_there (Load r v a) r v a (is_near a.offset fits) (λ _. tt) (λ _. refl) (λ _. refl)
+        λ _. refl
+
+  pub store_does : (v : Width) (a : Address) (r : Register) → Does (Store v a r)
+  store_does v a r fits =
+      let i = Store v a r in
+      either (Acts (plain readable writable) (act_of i to) s to) (is_sp r)
+        (λ yes.
+          acts_store (act_of i to) s to (λ _. tt) readable writable [ from_sp 16 ] [] v (spare 16) a
+            (is_near a.offset fits) refl (λ extra m. cond (eqb m 16) (s.register Rsp) (extra m))
+            (λ extra words.
+              copy_any_goes (spare 16) (named Rsp) (with_spares s extra) refl tt (words Rsp))
+            (s.register r) (λ _. refl) (λ _. refl)
+            (λ extra. (refl, ap s.register (sym (is_rsp r yes))))
+            λ extra words x17 t pc bytes shown ends is_low _.
+              finishes_goes (act_of i to) s to (λ _. tt) _ [] pc (record s { bytes = bytes }) refl
+                shown ends is_low (_, goes_nowhere, refl))
+        λ not_sp.
+          acts_store (act_of i to) s to (λ _. tt) readable writable [] [] v (named r) a
+            (is_near a.offset fits) (not_rsp r not_sp) (λ extra. extra) (λ _ _. goes_nowhere)
+            (s.register r) (λ _. refl) (λ _. refl) (λ extra. (tt, refl))
+            λ extra words x17 t pc bytes shown ends is_low _.
+              finishes_goes (act_of i to) s to (λ _. tt) _ [] pc (record s { bytes = bytes }) refl
+                shown ends is_low (_, goes_nowhere, refl)

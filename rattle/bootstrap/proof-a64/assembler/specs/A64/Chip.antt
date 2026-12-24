@@ -1,25 +1,95 @@
 -- Copyright 2026 The rattle-arm64 authors
 -- SPDX-License-Identifier: Apache-2.0
 
--- A64 as a `Chip`.
+-- The model of the processor in `a64-model/a64`, as a `Chip`.
+--
+-- One step is one A64 instruction: the model gives its tree of requests, and here the requests are answered from memory.
+-- No other thread runs between two requests of one instruction. With plain rights nobody else may write what it reads,
+-- and with atomic rights it makes one request only.
 
+from A64.Encoding.Instruction use decode
+from A64.Machine.Program use
+    Answer, Program, Request, acquires, acquires_pc, ask, barrier, exit, load as load_request,
+    releases, ret, store as store_request, update as update_request
+from A64.Machine.State use Flags as Status, State
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use holds
+from A64.Syntax.Instruction use Instruction
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
-from Rattle.assembler.specs.A64.Instruction use Instruction, decode
-from Rattle.assembler.specs.A64.Machine use
-    CanExecute, Flags, Registers, access_of, change_registers, get_or_sp, holds, loaded_by,
-    written_by
-from Rattle.assembler.specs.Encoding use condition_code, x_number, xmm_number
-from Rattle.assembler.specs.Follows use Allows, Chip
-from Rattle.assembler.specs.Instructions use Condition
-from Rattle.assembler.specs.Machine use Flags as Answers, is_known, test, wrap
+from Rattle.assembler.specs.A64.Registers use is_sp, x_number
+from Rattle.assembler.specs.A64.Sequences use condition
+from Rattle.assembler.specs.Encoding use xmm_number
+from Rattle.assembler.specs.Follows use AllPass, Chip
+from Rattle.assembler.specs.Instructions use Condition, Register
+from Rattle.assembler.specs.Machine use Flags, is_known, load, stored, test
 from Rattle.assembler.specs.Processor use
     OtherRegister, V10, V11, V12, V13, V14, V15, V8, V9, X24, X25, X26, X27, X28
-from RattleFunction.Processor use Cpu, Image, Rights
-from RattleLanguage.Bytes use in_range
-from native.Bool use leb
-from std.Bool use Bool, true, ◌&&◌
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use in_range, range
+from std.Bool use cond, true
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
+
+-- The processor rounds to the nearest float and gives any NaN, as the system starts a thread. No code of ours writes
+-- FPCR.
+pub record Registers : Type 0 where
+  pub state : State
+  pub is_usual : state.fpcr ≡ 0
+
+-- ## Requests
+
+-- A plain load or store never has atomic rights: Arm may put it in another order than x86-64 does. LDAPR may come before
+-- an earlier STLR to another address, as a load of x86-64 may come before an earlier store.
+abbrev pub Grants : Rights → Request → Type 0
+Grants (plain readable _) (load_request _ address bytes) = AllPass readable (range address bytes)
+Grants (plain _ writable) (store_request _ address bytes _) = AllPass writable (range address bytes)
+Grants (plain _ _) (barrier _) = Unit
+Grants (atomic only) (load_request acquires address bytes) = only ≡ reads (range address bytes)
+Grants (atomic only) (load_request acquires_pc address bytes) = only ≡ reads (range address bytes)
+Grants (atomic only) (store_request releases address bytes _) = only ≡ writes (range address bytes)
+Grants (atomic only) (update_request address bytes _) = only ≡ updates (range address bytes)
+Grants _ _ = ⊥
+
+abbrev pub answer : (q : Request) (memory : ℕ → ℕ) → Answer q
+answer (load_request _ address bytes) memory = load bytes address memory
+answer (store_request _ _ _ _) _ = tt
+answer (update_request address bytes _) memory = load bytes address memory
+answer (barrier _) _ = tt
+
+abbrev pub written : (address bytes : ℕ) → Option ℕ → (memory : ℕ → ℕ) → ℕ → ℕ
+written address bytes (some new) memory = stored bytes address new memory
+written _ _ none memory = memory
+
+abbrev pub changed : Request → (memory : ℕ → ℕ) → ℕ → ℕ
+changed (store_request _ address bytes value) memory = stored bytes address value memory
+changed (update_request address bytes f) memory =
+    written address bytes (f (load bytes address memory)) memory
+changed _ memory = memory
+
+abbrev pub HasEnded : Program State → Type 0
+HasEnded (ret _) = Unit
+HasEnded _ = ⊥
+
+-- The instruction asks for nothing beyond these rights, and doesn't trap.
+unfoldable pub Permits : Rights → (memory : ℕ → ℕ) → Program State → Type 0
+Permits (plain _ _) _ (ret _) = Unit
+Permits (plain readable writable) memory (ask q rest) =
+    Grants (plain readable writable) q
+    × Permits (plain readable writable) (changed q memory) (rest (answer q memory))
+Permits (atomic only) memory (ask q rest) =
+    Grants (atomic only) q × HasEnded (rest (answer q memory))
+Permits _ _ _ = ⊥
+
+pub record Outcome : Type 0 where
+  pub state : State
+  pub memory : ℕ → ℕ
+
+unfoldable pub outcome : Program State → (memory : ℕ → ℕ) → Option Outcome
+outcome (ret s) memory = some (record { state = s; memory = memory })
+outcome (exit _) _ = none
+outcome (ask q rest) memory = outcome (rest (answer q memory)) (changed q memory)
+
+-- ## Steps
 
 abbrev pub byte_or_zero : Option ℕ → ℕ
 byte_or_zero (some n) = n
@@ -32,59 +102,58 @@ word_at image address =
     + 2 ^ 16 * byte_or_zero (image.bytes (address + 2))
     + 2 ^ 24 * byte_or_zero (image.bytes (address + 3))
 
--- The next instruction is in the image, and neither traps nor makes another access than this.
 pub record MayRun (image : Image) (rights : Rights) (cpu : Cpu Registers) : Type 0 where
   pub instruction : Instruction
-  pub is_aligned : cpu.registers.pc % 4 ≡ 0
-  pub is_code : (i : ℕ) → i < 4 → in_range image.code (cpu.registers.pc + i) ≡ true
-  pub decodes : decode (word_at image cpu.registers.pc) ≡ some instruction
-  pub is_allowed : Allows rights (access_of instruction cpu.registers)
-  pub can_execute : CanExecute instruction cpu.registers
-
-abbrev pub execute : Instruction → Cpu Registers → Cpu Registers
-execute i cpu = record {
-  registers = change_registers i (loaded_by i cpu.registers cpu.bytes) cpu.registers;
-  bytes = written_by i cpu.registers cpu.bytes;
-}
+  pub is_aligned : cpu.registers.state.pc % 4 ≡ 0
+  pub is_code : (i : ℕ) → i < 4 → in_range image.code (cpu.registers.state.pc + i) ≡ true
+  pub decodes : decode (word_at image cpu.registers.state.pc) ≡ some instruction
+  pub is_permitted : Permits rights cpu.bytes (step instruction cpu.registers.state)
 
 pub record Step (image : Image) (rights : Rights) (before after : Cpu Registers) : Type 0 where
   pub instruction : Instruction
-  pub decodes : decode (word_at image before.registers.pc) ≡ some instruction
-  pub executes : after ≡ execute instruction before
+  pub decodes : decode (word_at image before.registers.state.pc) ≡ some instruction
+  pub ends :
+      outcome (step instruction before.registers.state) before.bytes
+      ≡ some (record { state = after.registers.state; memory = after.bytes })
+
+-- ## The registers
+
+abbrev pub register_of : State → Register → ℕ
+register_of s r = cond (is_sp r) (s.sp % 2 ^ 64) (s.x (x_number r) % 2 ^ 64)
+
+abbrev pub wide_of : State → ℕ
+wide_of s = s.v 30 % 2 ^ 128 + 2 ^ 128 * (s.v 31 % 2 ^ 128)
+
+abbrev pub unnamed_of : State → OtherRegister → ℕ
+unnamed_of s X24 = s.x 24 % 2 ^ 64
+unnamed_of s X25 = s.x 25 % 2 ^ 64
+unnamed_of s X26 = s.x 26 % 2 ^ 64
+unnamed_of s X27 = s.x 27 % 2 ^ 64
+unnamed_of s X28 = s.x 28 % 2 ^ 64
+unnamed_of s V8 = s.v 8 % 2 ^ 64
+unnamed_of s V9 = s.v 9 % 2 ^ 64
+unnamed_of s V10 = s.v 10 % 2 ^ 64
+unnamed_of s V11 = s.v 11 % 2 ^ 64
+unnamed_of s V12 = s.v 12 % 2 ^ 64
+unnamed_of s V13 = s.v 13 % 2 ^ 64
+unnamed_of s V14 = s.v 14 % 2 ^ 64
+unnamed_of s V15 = s.v 15 % 2 ^ 64
 
 -- A64's flags answer each condition as the shared ones do.
-abbrev pub Agrees : Flags → Answers → Type 0
+abbrev pub Agrees : Status → Flags → Type 0
 Agrees status flags =
-    (c : Condition) → is_known c flags ≡ true → holds (condition_code c) status ≡ test c flags
-
-abbrev pub is_unnamed : (n : ℕ) → Bool
-is_unnamed n = leb 24 n && leb n 28
-
-abbrev pub unnamed : Registers → OtherRegister → ℕ
-unnamed registers X24 = wrap (registers.x 24)
-unnamed registers X25 = wrap (registers.x 25)
-unnamed registers X26 = wrap (registers.x 26)
-unnamed registers X27 = wrap (registers.x 27)
-unnamed registers X28 = wrap (registers.x 28)
-unnamed registers V8 = registers.v 8 % 2 ^ 64
-unnamed registers V9 = registers.v 9 % 2 ^ 64
-unnamed registers V10 = registers.v 10 % 2 ^ 64
-unnamed registers V11 = registers.v 11 % 2 ^ 64
-unnamed registers V12 = registers.v 12 % 2 ^ 64
-unnamed registers V13 = registers.v 13 % 2 ^ 64
-unnamed registers V14 = registers.v 14 % 2 ^ 64
-unnamed registers V15 = registers.v 15 % 2 ^ 64
+    (c : Condition) → is_known c flags ≡ true → holds (condition c) status ≡ test c flags
 
 abbrev pub a64_chip : Chip
 a64_chip = record {
   Registers = Registers;
-  program_counter = λ registers. registers.pc;
+  program_counter = λ registers. registers.state.pc;
   MayRun = MayRun;
   Step = Step;
-  register = λ registers r. get_or_sp (x_number r) registers;
-  xmm = λ registers x. registers.v (xmm_number x) % 2 ^ 64;
-  wide = λ registers. registers.v 30 % 2 ^ 128 + 2 ^ 128 * (registers.v 31 % 2 ^ 128);
-  link = λ registers. wrap (registers.x 30);
-  unnamed = unnamed;
-  HasFlags = λ registers. Agrees registers.flags;
+  register = λ registers. register_of registers.state;
+  xmm = λ registers x. registers.state.v (xmm_number x) % 2 ^ 64;
+  wide = λ registers. wide_of registers.state;
+  link = λ registers. registers.state.x 30 % 2 ^ 64;
+  unnamed = λ registers. unnamed_of registers.state;
+  HasFlags = λ registers. Agrees registers.state.flags;
 }
