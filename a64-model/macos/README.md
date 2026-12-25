@@ -2,7 +2,7 @@
 
 What this fork assumes of macOS, written down in AnTT: how a process starts, what 58 functions of libSystem do, and which files the system loads. It has no kernel. A program of the model never makes a system call itself, so what a function of libSystem does inside is not said.
 
-What we assume of macOS is written down and tested on the build 26B131 (macOS 27.2.1), on an M1 Max and an M5 Max. The tests ran on no other build. No program for the Mac is proved.
+What we assume of macOS is written down and tested on the builds 26B131 (macOS 27.2.1) and 26C91 (macOS 27.3.1), on an M1 Max and an M5 Max. The tests ran on no other build. No program for the Mac is proved.
 
 ## Contents
 
@@ -70,12 +70,12 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 
 `ANTT` names the `antt` program. `FOLDER` is any folder for temporary files, and has to be outside of a sandbox: some calls need a terminal or a local socket. The records have paths and numbers of the user, so don't pass them on.
 
-| In `tests` | Does | Result on build 26B131 |
+| In `tests` | Does | Result, the same on both builds |
 |---|---|---|
 | `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
-| `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello`, `Maps` or `Threaded` without AnTT, for `NAME` in small letters | The bytes are those of the proofs. When run they end with 42, with 4 after `hi!`, with 42, and with 42, on both chips. `Threaded` did so in 506 runs on the M1 Max and 300 on the M5 Max. `hello` ends with 255 if descriptor 1 is closed |
+| `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello`, `Maps` or `Threaded` without AnTT, for `NAME` in small letters | The bytes are those of the proofs. When run they end with 42, with 4 after `hi!`, with 42, and with 42, on both chips. `Threaded` did so in 556 runs on the M1 Max and 300 on the M5 Max. `hello` ends with 255 if descriptor 1 is closed |
 | `late.c` | closes a terminal whose output nobody reads, so that `close` hangs, and calls `dup` in another thread meanwhile | It gets the number that is being closed, on both chips |
-| `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42. 3 with one changed byte are killed. All on both chips |
+| `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42, and 45 with 40 random ones on 26C91. 3 with one changed byte are killed. All on both chips |
 | `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 100 mistakes are found, 54 of them by a proof that fails |
 
 What the tests don't show: a wait that ended early without a reason, which the contract allows; a `munmap`, `mprotect` or `pthread_create` that fails for lack of memory, because no test uses up a limit; a signal that arrives in a call; and any other build.
