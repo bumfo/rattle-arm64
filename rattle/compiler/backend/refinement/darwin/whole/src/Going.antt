@@ -1,8 +1,8 @@
 -- Copyright 2026 The rattle-arm64 authors
 -- SPDX-License-Identifier: Apache-2.0
 
--- One thread goes on and changes only its own registers and its own buffer, on both sides. The relation still holds
--- if it holds of that thread. Most steps of most pieces are of this kind.
+-- One thread goes on and changes only its own registers and its own buffer, on both sides, and what shows outside. The
+-- relation still holds if it holds of that thread. Most steps of most pieces are of this kind.
 
 use ByteOrder.Buffers as Small
 from MacOS.Machine.Interface use Event, ThreadId
@@ -15,9 +15,10 @@ from MacOS.Numbers use attribute_bytes
 from MacOSOrder.Buffers use Buffer, buffers
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Running use Abi, processor_of
-from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Behavior use HangingCalls, Ledger
 from RattleBehavior.Budget use Resource, Usage, mapped_bytes, unmappings
-from RattleDarwin.Observe use ledger_of
+from RattleDarwin.Observe use ledger_of, trace_of
+use RattleDenotation.Platform as Beside
 from RattleFunction.Processor use Processor
 from RattleLanguage.Bytes use in_range, range
 from RattleThreads.Buffers use Store, assigned
@@ -81,16 +82,41 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
   abbrev attribute_at : ℕ
   attribute_at = loading.fixed.attribute_at
 
-  -- The process, but for what the threads have of their own.
-  abbrev pub with_threads : (ThreadId → Thread) → (ThreadId → Buffer) → Process buffers
-  with_threads threads views = record now { threads = threads; views = views }
+  -- What a call changes that the outside answers: the trace on both sides, and which descriptors are open.
+  pub record Outside : Type 0 where
+    pub is_open : (number : ℕ) → Bool
+    pub trace : List Event
+    pub there : List Beside.Event
+    pub same_trace : there ≡ trace_of trace
+    -- It has nothing to do with memory or threads.
+    pub same_ledger : ledger_of trace ≡ ledger_of now.trace
+
+  -- Nothing of it changes.
+  abbrev pub inside : Outside
+  inside = record {
+    is_open = now.environment.is_open;
+    trace = now.trace;
+    there = beside.trace;
+    same_trace = old.same_trace;
+    same_ledger = refl;
+  }
+
+  -- The process, but for what the threads have of their own, and what shows outside.
+  abbrev pub with_threads : Outside → (ThreadId → Thread) → (ThreadId → Buffer) → Process buffers
+  with_threads shown threads views = record now {
+    threads = threads;
+    views = views;
+    environment = record now.environment { is_open = shown.is_open };
+    trace = shown.trace;
+  }
 
   abbrev pub with_tasks :
-      (ThreadId → Task P) → (ThreadId → List Store) → (ThreadId → ℕ → Bool) → Middle.Process P
-  with_tasks tasks stores stable = record beside {
+      Outside → (ThreadId → Task P) → (ThreadId → List Store) → (ThreadId → ℕ → Bool) → Middle.Process P
+  with_tasks shown tasks stores stable = record beside {
     tasks = tasks;
     memory = record beside.memory { buffers = stores };
     stable = stable;
+    trace = shown.there;
   }
 
   -- What a thread's position uses, with this buffer.
@@ -113,7 +139,7 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
     pub buffer : stores other ≡ beside.memory.buffers other
 
   mod _ {threads : ThreadId → Thread} {views : ThreadId → Buffer} {tasks : ThreadId → Task P}
-      {stores : ThreadId → List Store} (stable : ThreadId → ℕ → Bool) {left : ℕ}
+      {stores : ThreadId → List Store} (shown : Outside) (stable : ThreadId → ℕ → Bool) {left : ℕ}
       (others : (other : ThreadId) → ¬ (other ≡ id) → OthersStay threads views tasks stores other)
       (was_there : is_live (now.threads id) ≡ true) (is_there : is_live (threads id) ≡ true) where
     lives : (other : ThreadId) → is_live (threads other) ≡ is_live (now.threads other)
@@ -124,7 +150,7 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
     ]
 
     still_owns : (other : ThreadId)
-        → is_own attribute_at now other ≡ is_own attribute_at (with_threads threads views) other
+        → is_own attribute_at now other ≡ is_own attribute_at (with_threads shown threads views) other
     still_owns other = ap (λ (live : Bool) address.
           live
           && (is_errno now.environment other address
@@ -198,15 +224,24 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
               (others other differs).buffer (old.memory.stores other))
 
       mirrors_of : (other : ThreadId)
-          → Mirrors (is_own attribute_at (with_threads threads views) other) false (views other)
+          → Mirrors (is_own attribute_at (with_threads shown threads views) other) false (views other)
               (stores other)
       mirrors_of other =
           subst (λ own. Mirrors own false (views other) (stores other)) (still_owns other)
             (among other (ℕ_discrete other id))
 
+      by_thread : Dec (0 ≡ id)
+          → has_asked_as (threads 0) (tasks 0) ≡ false
+          → (ledger_of now.trace).asked mapped_bytes ≡ 0
+      by_thread (yes is) early =
+          it.starts (sym is) (subst (λ who. has_asked_as (threads who) (tasks who) ≡ false) is early)
+      by_thread (no differs) early = old.ledger.starts
+          (subst (λ thread. has_asked_as thread (beside.tasks 0) ≡ false) (others 0 differs).thread
+            (subst (λ task. has_asked_as (threads 0) task ≡ false) (others 0 differs).task early))
+
       pub goes_on :
-          Stage loading abi start_takes is_chosen place (with_threads threads views)
-            (with_tasks tasks stores stable)
+          Stage loading abi start_takes is_chosen place (with_threads shown threads views)
+            (with_tasks shown tasks stores stable)
       goes_on = record {
         left = assigned old.left id left;
         positions = position_of;
@@ -232,29 +267,30 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
           | no differs ↦ (others other differs).thread ∙ old.none_beyond other late
         ];
         runs = old.runs;
-        same_trace = old.same_trace;
+        same_trace = shown.same_trace;
         ledger = record {
           asked =
               subst⁻¹
-                (λ (owing : ThreadId → Bool).
+                (λ (with_it : Ledger × (ThreadId → Bool)).
+                  let (it, owing) = with_it in
                   (resource : Resource)
-                  → (ledger_of now.trace).asked resource
+                  → it.asked resource
                       + elim resource [
                         | unmappings ↦ count_below now.thread_count owing
                         | _ ↦ 0
                       ]
                     ≤ beside.ledger.asked resource + start_takes resource)
-                (fun_ext owe_same)
+                (λ i. (shown.same_ledger i, fun_ext owe_same i))
                 old.ledger.asked;
-          starts = elim (ℕ_discrete 0 id) [
-            | yes is ↦ λ early. it.starts (sym is)
-                (subst (λ who. has_asked_as (threads who) (tasks who) ≡ false) is early)
-            | no differs ↦ λ early. old.ledger.starts
-                (subst (λ thread. has_asked_as thread (beside.tasks 0) ≡ false) (others 0 differs).thread
-                  (subst (λ task. has_asked_as (threads 0) task ≡ false) (others 0 differs).task early))
-          ];
-          refused_maps = old.ledger.refused_maps;
-          refused_threads = old.ledger.refused_threads;
+          starts = λ early.
+              ap (λ (it : Ledger). it.asked mapped_bytes) shown.same_ledger
+              ∙ by_thread (ℕ_discrete 0 id) early;
+          refused_maps = λ has_size.
+              subst⁻¹ (λ (it : Ledger). beside.ledger.refused_maps has_size ≤ it.refused_maps has_size)
+                shown.same_ledger (old.ledger.refused_maps has_size);
+          refused_threads =
+              subst⁻¹ (λ (it : Ledger). beside.ledger.refused_threads ≤ it.refused_threads) shown.same_ledger
+                old.ledger.refused_threads;
         };
         is_early = old.is_early;
         pages = record {
@@ -272,7 +308,12 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
           first_errno = old.pages.first_errno;
           first_errno_is_aligned = old.pages.first_errno_is_aligned;
           stacks = λ other is_live_ isnt_first.
-              old.pages.stacks other (sym (lives other) ∙ is_live_) isnt_first;
+              let there = old.pages.stacks other (sym (lives other) ∙ is_live_) isnt_first in
+              record {
+                pages = there.pages;
+                is_enough = there.is_enough;
+                errno_is_above = there.errno_is_above;
+              };
           returns_outside = λ other is_live_. old.pages.returns_outside other (sym (lives other) ∙ is_live_);
         };
       }
@@ -313,7 +354,7 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
             (bounded fewer other (ℕ_discrete other id))
 
       never_shrinks : ((more : Buffer) × (views id ≡ now.views id ++ more))
-          → (who : ThreadId) → Arrives loading abi who now (with_threads threads views) → ⊥
+          → (who : ThreadId) → Arrives loading abi who now (with_threads shown threads views) → ⊥
       never_shrinks (more, longer) who (oldest, newer, before, gone) =
           let (rest, same) = elim (ℕ_discrete who id) as (λ _. (rest : Buffer) × (views who ≡ now.views who ++ rest)) [
             | yes is ↦ (more, subst⁻¹ (λ who. views who ≡ now.views who ++ more) is longer)
@@ -328,17 +369,17 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
       pub is_next :
           (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P) (may_hang : HangingCalls)
           {label : Label} {labels : List Middle.Label}
-          → ProcessSteps (mac_host loading abi place) beside labels (with_tasks tasks stores stable)
+          → ProcessSteps (mac_host loading abi place) beside labels (with_tasks shown tasks stores stable)
           → ((who : ThreadId) → IsStepOf {M = buffers} who (some label) → who ≡ id)
           → (has_gone may_hang beside labels id ≡ true) ⊎ (left < old.left id)
           → hidden_first loading abi it.mirrors ≤ hidden_first loading abi (old.memory.stores id)
           → ((more : Buffer) × (views id ≡ now.views id ++ more))
           → Next (mac_relation loading abi start_takes some_place first) may_hang old label
-              (with_threads threads views) none
+              (with_threads shown threads views) none
       unfolding goes_on
       is_next _ _ may_hang {label} {labels} steps whose_step gets_nearer fewer longer = record {
         labels = labels;
-        last = with_tasks tasks stores stable;
+        last = with_tasks shown tasks stores stable;
         steps = steps;
         stage = goes_on;
         quiet = λ who. elim (ℕ_discrete who id) [
@@ -401,7 +442,7 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
         (λ view. Mirrors (is_own attribute_at now id) false view (assigned beside.memory.buffers id stores id))
         own_view
         (subst⁻¹ (λ buffer. Mirrors (is_own attribute_at now id) false view buffer) own_buffer mirrors) in
-      is_next stable
+      is_next inside stable
         (λ other differs. record {
           thread = elsewhere now.threads id thread differs;
           view = elsewhere now.views id view differs;
@@ -439,8 +480,8 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
           fewer)
         (more, own_view ∙ longer)
 
-  -- The same if nothing changes in the buffers.
-  pub turns :
+  -- The same if nothing changes in the buffers, but perhaps something shows outside.
+  pub turns_outside : (shown : Outside)
       {thread : Thread} {task : Task P} (stable : ThreadId → ℕ → Bool) {left : ℕ}
       (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P) (may_hang : HangingCalls)
       {label : Label} {labels : List Middle.Label}
@@ -450,15 +491,19 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
       → (id ≡ 0 → has_asked_as thread task ≡ false → (ledger_of now.trace).asked mapped_bytes ≡ 0)
       → Position loading.fixed abi place.start id (world_of attribute_at is_chosen now id) left thread task
       → ProcessSteps (mac_host loading abi place) beside labels
-          (record beside { tasks = assigned beside.tasks id task; stable = stable })
+          (record beside { tasks = assigned beside.tasks id task; stable = stable; trace = shown.there })
       → ((who : ThreadId) → IsStepOf {M = buffers} who (some label) → who ≡ id)
       → (has_gone may_hang beside labels id ≡ true) ⊎ (left < old.left id)
       → Next (mac_relation loading abi start_takes some_place first) may_hang old label
-          (set_all now id thread now.memory (now.views id)) none
-  turns {thread} {task} stable {left} some_place first may_hang was_there is_there owes_same starts position
+          (record (set_all now id thread now.memory (now.views id)) {
+            environment = record now.environment { is_open = shown.is_open };
+            trace = shown.trace;
+          })
+          none
+  turns_outside shown {thread} {task} stable {left} some_place first may_hang was_there is_there owes_same starts position
         steps whose_step nearer =
       let same_view = at_own now.views id (now.views id) in
-      is_next stable
+      is_next shown stable
         (λ other differs. record {
           thread = elsewhere now.threads id thread differs;
           view = elsewhere now.views id (now.views id) differs;
@@ -498,6 +543,24 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
         ([], same_view ∙ sym (append-nil (now.views id)))
 
   -- ## Nothing happens beside
+
+  -- The same if nothing changes in the buffers.
+  pub turns :
+      {thread : Thread} {task : Task P} (stable : ThreadId → ℕ → Bool) {left : ℕ}
+      (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P) (may_hang : HangingCalls)
+      {label : Label} {labels : List Middle.Label}
+      → is_live (now.threads id) ≡ true
+      → is_live thread ≡ true
+      → owes thread ≡ owes (now.threads id)
+      → (id ≡ 0 → has_asked_as thread task ≡ false → (ledger_of now.trace).asked mapped_bytes ≡ 0)
+      → Position loading.fixed abi place.start id (world_of attribute_at is_chosen now id) left thread task
+      → ProcessSteps (mac_host loading abi place) beside labels
+          (record beside { tasks = assigned beside.tasks id task; stable = stable })
+      → ((who : ThreadId) → IsStepOf {M = buffers} who (some label) → who ≡ id)
+      → (has_gone may_hang beside labels id ≡ true) ⊎ (left < old.left id)
+      → Next (mac_relation loading abi start_takes some_place first) may_hang old label
+          (set_all now id thread now.memory (now.views id)) none
+  turns stable some_place first = turns_outside inside stable some_place first
 
   same_table : {A : Type 0} (table : ThreadId → A) {entry : A} → table id ≡ entry → assigned table id entry ≡ table
   same_table table is = fun_ext λ other. ap (λ entry. assigned table id entry other) (sym is) ∙ unchanged table id other
