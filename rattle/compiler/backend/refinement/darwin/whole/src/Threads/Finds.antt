@@ -1,0 +1,235 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread that is where its first function returns to. That isn't code of the program, so the thread has done
+-- everything that `restore_c` does.
+
+from A64.Encoding.Instruction use decode
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use allows_first, refuses_some
+from MacOS.Machine.Interface use ThreadId
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use
+    Next as Fetched, Process, Thread, call, finish, instruction, next_at, no_code as no_code_there,
+    ready, running, unknown
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, Registers, code_only
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+from RattleFunction.Processor use Image, Processor
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use is_some
+from RattleRacesA64.Steps use code_at, has_word
+from RattleThreads.Kernel use Service
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, executing
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Alike use comes_to, is_done
+from RattleWhole.Calling.Where use runs_in_code
+from RattleWhole.Host use Loading, PlaceOf, mac_host, service_at
+from RattleWhole.Libsystem use Ghost, is_at_code, mac_chip, quiet_at
+from RattleWhole.Memory use is_live
+from RattleWhole.Positions use Ending, InCode, Position
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.Tables use at_own
+from RattleWhole.World use World, world_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_finish : Fetched → Bool
+is_finish finish = true
+is_finish _ = false
+
+-- Nothing else that an address may have is the end of a thread.
+no_other_finish : (function : Option Function) (may refuses : Bool) (next : Option Instruction)
+    → is_finish (elim function [
+      | some function ↦ call function
+      | none ↦
+          cond may
+            (elim next [ some it ↦ instruction it | none ↦ unknown ])
+            (cond refuses no_code_there unknown)
+    ])
+      ≡ false
+no_other_finish (some _) _ _ _ = refl
+no_other_finish none true _ (some _) = refl
+no_other_finish none true _ none = refl
+no_other_finish none false true _ = refl
+no_other_finish none false false _ = refl
+
+no_word_at : (image : Image) (address : ℕ)
+    → is_some ((code_only image).bytes address) ≡ false
+    → code_at image address ≡ none
+no_word_at image address no_byte =
+    let same : address + 0 ≡ address = omega in
+    let first : is_some ((code_only image).bytes (address + 0)) ≡ false =
+      ap (λ at. is_some ((code_only image).bytes at)) same ∙ no_byte in
+    let word : has_word image address ≡ false = grind only first in rw word refl
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside)
+    (keeps : Keeps (mac_host loading abi place) beside) (id : ThreadId) {s : State}
+    (is_ready : now.threads id ≡ ready s) (fetched : next_at now.environment id s.pc ≡ finish) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  -- The thread's first function returns there.
+  is_at_return : s.pc ≡ w.first_registers.x 30
+  is_at_return = by_test (eqb s.pc (w.first_registers.x 30)) refl
+    where
+      by_test :
+          (test : Bool) → eqb s.pc (w.first_registers.x 30) ≡ test → s.pc ≡ w.first_registers.x 30
+      by_test true is = grind only is
+      by_test false isnt = absurd (false≢true (
+            sym (
+              no_other_finish (now.environment.entries s.pc)
+                (allows_first now.environment (λ it. it.executable) s.pc 4 && eqb (s.pc % 4) 0)
+                (refuses_some now.environment (λ it. it.executable) s.pc 4)
+                (decode (number_of (bytes_at now.environment.code s.pc 4))))
+            ∙ ap is_finish (sym (either isnt) ∙ fetched)))
+        where
+          either : {A : Type 0} {one other : A} {test : Bool}
+              → test ≡ false
+              → cond test one other ≡ other
+          either is = rw is refl
+
+  lives : is_live (now.threads id) ≡ true
+  lives = ap is_live is_ready
+
+  no_byte : (code_only loading.fixed.image).bytes s.pc ≡ none
+  no_byte =
+      ap (code_only loading.fixed.image).bytes is_at_return ∙ (old.pages.returns_outside id lives).0
+
+  no_function : loading.fixed.entries s.pc ≡ none
+  no_function = ap loading.fixed.entries is_at_return ∙ (old.pages.returns_outside id lives).1
+
+  -- ## Beside
+
+  -- Only a thread at its end is here.
+  abbrev AtEnd : (left : ℕ) → Thread → Task P → Type 0
+  AtEnd left thread task =
+      (registers : Registers) × (ghost : Ghost) × (task ≡ Middle.ready (registers, ghost))
+      × Ending loading.fixed place.start id w left thread registers ghost
+
+  no_step : {part : Range} {count : ℕ} {last : Outcome} {sees : ℕ → ℕ} {A : Type 0}
+      → comes_to part loading.fixed.image count (ready s) sees ≡ some last
+      → is_done count (ready s) ≡ false
+      → A
+  no_step {part} {count} ends isnt =
+      absurd (runs_in_code part loading.fixed.image count s ends isnt no_byte)
+
+  -- The thread library's threads run only code of the program.
+  isnt_between : {registers : Registers} {ghost : Ghost} {A : Type 0}
+      → beside.tasks id ≡ Middle.ready (registers, ghost)
+      → InCode loading.fixed place.start id w (old.left id) s registers ghost
+      → A
+  isnt_between {registers} {ghost} is_beside there =
+      let same : registers.state.pc ≡ s.pc = sym (ap (λ (it : State). it.pc) there.alike.1) in
+      let no_code : is_at_code loading.fixed.image registers ≡ false =
+        ap is_some (ap (code_only loading.fixed.image).bytes same ∙ no_byte) in
+      let nothing : loading.fixed.entries registers.state.pc ≡ none =
+        ap loading.fixed.entries same ∙ no_function in
+      let begins : ProcessSteps (mac_host loading abi place) beside [ Middle.other_step ] _ =
+        then_steps id old.runs
+          (Middle.by_user is_beside (Middle.begins (no_service registers ghost no_code nothing)))
+          stays in
+      let (_, _, alone, _, _, _, _) =
+        (keeps.stays_sound [ Middle.other_step ] _ begins old.runs id).instruction
+          (registers, ghost) [] (at_own beside.tasks id (executing (registers, ghost) [])) in
+      elim alone.may_run [
+        | inl (is, _) ↦ absurd (false≢true (sym no_code ∙ is))
+        | inr (_, (_, is, _, _)) ↦
+            absurd (none-ne-some _ (sym (no_quiet registers ghost nothing) ∙ is))
+      ]
+    where
+      no_quiet : (registers : Registers) (ghost : Ghost)
+          → loading.fixed.entries registers.state.pc ≡ none
+          → quiet_at loading.fixed registers.state ghost ≡ none
+      no_quiet _ _ nothing = rw nothing refl
+
+      no_service : (registers : Registers) (ghost : Ghost)
+          → is_at_code loading.fixed.image registers ≡ false
+          → loading.fixed.entries registers.state.pc ≡ none
+          → service_at loading.fixed place.start registers.state ghost ≡ none
+      no_service registers ghost no_code nothing =
+          rw (nothing, no_word_at loading.fixed.image registers.state.pc no_code)
+            (either (eqb (registers.state.pc % 4) 0))
+        where
+          either : (test : Bool) → ◌≡◌ {A = Option Service} (cond test none none) none
+          either true = refl
+          either false = refl
+
+  -- ## Its position
+
+  abbrev MayEnd : (left : ℕ) → Thread → Task P → Type 0
+  MayEnd left (ready there) task =
+      there ≡ s → left ≡ old.left id → beside.tasks id ≡ task → AtEnd left (ready there) task
+  MayEnd _ _ _ = Unit
+
+  is_past :
+      {part : Range} {count left : ℕ} {last : Outcome} {sees : ℕ → ℕ} (thread : Thread)
+      {task : Task P}
+      → comes_to part loading.fixed.image count thread sees ≡ some last
+      → is_done count thread ≡ false
+      → MayEnd left thread task
+  is_past {part} {count} {last} {sees} (ready there) ends isnt = λ same _ _.
+      no_step {part = part} {count = count} {last = last} {sees = sees}
+        (subst (λ there. comes_to part loading.fixed.image count (ready there) sees ≡ some last)
+          same ends)
+        (is_done_too count isnt)
+    where
+      is_done_too :
+          (count : ℕ) → is_done count (ready there) ≡ false → is_done count (ready s) ≡ false
+      is_done_too zero is = is
+      is_done_too (suc _) is = is
+  is_past Mac.absent _ _ = tt
+  is_past Mac.ended _ _ = tt
+  is_past (running _ _) _ _ = tt
+  is_past (Mac.calling _ _ _ _) _ _ = tt
+
+  is_here : (thread : Thread) {left : ℕ} {registers : Registers} {ghost : Ghost}
+      → Ending loading.fixed place.start id w left thread registers ghost
+      → MayEnd left thread (Middle.ready (registers, ghost))
+  is_here (ready _) at = λ _ _ _. (_, _, refl, at)
+  is_here Mac.absent _ = tt
+  is_here Mac.ended _ = tt
+  is_here (running _ _) _ = tt
+  is_here (Mac.calling _ _ _ _) _ = tt
+
+  may_end : {left : ℕ} {thread : Thread} {task : Task P}
+      → Position loading.fixed abi place.start id w left thread task
+      → MayEnd left thread task
+  may_end (Position.isnt_there _) = tt
+  may_end (Position.has_ended _) = tt
+  may_end (Position.in_code {registers} {ghost} at) = λ same same_left is_beside.
+      isnt_between {registers = registers} {ghost = ghost} is_beside (
+        subst (λ left. InCode loading.fixed place.start id w left s registers ghost) same_left
+          (subst (λ there. InCode loading.fixed place.start id w _ there registers ghost) same at))
+  may_end (Position.in_instruction _) = tt
+  may_end (Position.after_instruction _) = tt
+  may_end (Position.at_trap _) = tt
+  may_end (Position.in_call _) = tt
+  may_end (Position.in_quiet_call _) = tt
+  may_end (Position.coming_back _) = tt
+  may_end (Position.exiting _) = tt
+  may_end (Position.loading_errno {thread} at) = is_past thread at.ends_in at.isnt_done
+  may_end (Position.beginning {thread} at) = is_past thread at.ends_in at.isnt_done
+  may_end (Position.ending {thread} at) = is_here thread at
+
+  pub is_at_end : AtEnd (old.left id) (ready s) (beside.tasks id)
+  is_at_end =
+      subst (λ thread. MayEnd (old.left id) thread (beside.tasks id)) is_ready
+        (may_end (old.positions id)) refl refl refl
