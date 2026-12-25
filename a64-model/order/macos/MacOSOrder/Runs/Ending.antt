@@ -1,0 +1,393 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread of the script ends a piece. If that is an instruction, a call or a return, the process does it
+-- too.
+
+from A64.Machine.Program use Program, ask, bind, exit, no_meaning, ret, stuck
+from A64.Machine.State use State, change
+from A64Order.Buffers use Buffered, with_phase
+from A64Order.Code use Phase, inside
+from A64Order.Proofs.Packing use first, first_paired, pair, second, second_paired
+from MacOS.Contracts.Contract use contract
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process, Thread, arguments, call, calling, next_at, ready, running
+from MacOS.Machine.Run use Reachable
+from MacOS.Machine.Step use Label, RawStep, commit, enter, lose_x18, set_all
+from MacOS.Numbers use room
+from MacOSOrder.Buffers use buffers
+from MacOSOrder.Pieces use back, goes_to, has_arguments, same_x, with_x
+from MacOSOrder.Runs.Asking use calls_still, near_there
+from MacOSOrder.Runs.Beside use
+    At, Beside, Stage, begun, in_instruction, is_straight, is_there, is_within, rests
+from MacOSOrder.Runs.Calm use IsRaceFree, seen_by
+from MacOSOrder.Runs.Changing use is_set, stays_so
+from MacOSOrder.Runs.Placed use at_pc, relabelled
+from MacOSOrder.Runs.Script use Piece, Tables, does, place_of
+from MacOSOrder.Runs.Slipping use Found, Steady, catch_up
+from MacOSOrder.Runs.Stepping use Advanced, Ends, both, here_at, known_head, only_script
+from MacOSOrder.Runs.Way use
+    Does, Fits, Held, Here, Place, Way, aimed, aims_again, aims_at_end, aims_within, begins_call,
+    begins_life, born, byte_at, compares_it, decided, finishes, finishing, found_it, goes_on, gone,
+    instructs, is_born, locked, locks, looked, looks_next, loses, maps_pages, never, newborn,
+    outside, owing, reading, returning, returns, shares_it, slept, starts_thread, stores_next,
+    unlocks, within
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The arguments that a piece has checked.
+same_x_so : (count : ℕ) (s those : State)
+    → same_x count s those ≡ true
+    → (n : ℕ) → n < count
+    → s.x n ≡ those.x n
+unfolding same_x
+same_x_so zero _ _ _ _ past = absurd (omega past)
+same_x_so (suc count) s those same n less =
+    go (eqb (s.x count) (those.x count)) refl same λ rest. same_x_so count s those rest n
+  where
+    go : (first : Bool)
+        → eqb (s.x count) (those.x count) ≡ first
+        → (first && same_x count s those) ≡ true
+        → (same_x count s those ≡ true → n < count → s.x n ≡ those.x n)
+        → s.x n ≡ those.x n
+    go false _ nope _ = absurd grind_qf
+    go true here rest before = by_place (eqb n count) refl
+      where
+        by_place : (is_last : Bool) → eqb n count ≡ is_last → s.x n ≡ those.x n
+        by_place true last =
+            subst (λ n. s.x n ≡ those.x n) (sym ((eqb-eq-true_iff _ _).0 last))
+              ((eqb-eq-true_iff _ _).0 here)
+        by_place false other = before rest (grind (other, less))
+
+pub same_arguments_so :
+    (s those : State) → has_arguments s those ≡ true → arguments s ≡ arguments those
+same_arguments_so s those same = λ i. record {
+  x = λ n. general n i;
+  sp = stack i;
+  pc = 0;
+  flags = record { n = false; z = false; c = false; v = false };
+  v = λ _. 0;
+  fpcr = 0;
+  fpsr = 0;
+}
+  where
+    stack : s.sp ≡ those.sp
+    stack = (eqb-eq-true_iff _ _).0 (go (same_x 8 s those) same)
+      where
+        go : (first : Bool) → (first && eqb s.sp those.sp) ≡ true → eqb s.sp those.sp ≡ true
+        go true it = it
+        go false nope = absurd grind_qf
+
+    all_x : same_x 8 s those ≡ true
+    all_x = go (same_x 8 s those) same
+      where
+        go : (first : Bool) → (first && eqb s.sp those.sp) ≡ true → first ≡ true
+        go true _ = refl
+        go false nope = absurd grind_qf
+
+    general : (n : ℕ) → cond (ltb n 8) (s.x n) 0 ≡ cond (ltb n 8) (those.x n) 0
+    general n = go (ltb n 8) refl
+      where
+        go : (is_one : Bool) → ltb n 8 ≡ is_one → cond is_one (s.x n) 0 ≡ cond is_one (those.x n) 0
+        go true low = same_x_so 8 s those all_x n ((ltb-eq-true_iff _ _).0 low)
+        go false _ = refl
+
+-- A place in a function doesn't depend on x16, x17 and `pc`.
+within_still : {here : Here} {t : State} (register value next : ℕ) (place : Place) {thread : Thread}
+    → (eqb register 16 || eqb register 17) ≡ true
+    → is_within place ≡ true
+    → Fits here t place thread
+    → Fits here (with_x t register value next) place thread
+within_still register value next (within _ _ _ _) free _ it =
+    calls_still register value next free it
+within_still _ _ _ never _ other _ = absurd grind_qf
+within_still _ _ _ outside _ other _ = absurd grind_qf
+within_still _ _ _ gone _ other _ = absurd grind_qf
+within_still _ _ _ (finishing _) _ other _ = absurd grind_qf
+within_still _ _ _ (aimed _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (reading _ _ _ _ _ _ _ _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (looked _ _ _ _ _ _ _ _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (owing _ _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (returning _) _ other _ = absurd grind_qf
+within_still _ _ _ (locked _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (decided _ _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (slept _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (newborn _ _ _ _) _ other _ = absurd grind_qf
+within_still _ _ _ (born _) _ other _ = absurd grind_qf
+
+within_there : {here : Here} {t : State} (next : ℕ) (place : Place) {thread : Thread}
+    → is_within place ≡ true
+    → Fits here t place thread
+    → Fits here (goes_to t next) place thread
+within_there next (within _ _ _ _) _ it = record {
+  caller = it.caller;
+  is_there = it.is_there;
+  near = near_there next it.near;
+  same_arguments = it.same_arguments;
+}
+within_there _ never other _ = absurd grind_qf
+within_there _ outside other _ = absurd grind_qf
+within_there _ gone other _ = absurd grind_qf
+within_there _ (finishing _) other _ = absurd grind_qf
+within_there _ (aimed _ _) other _ = absurd grind_qf
+within_there _ (reading _ _ _ _ _ _ _ _ _) other _ = absurd grind_qf
+within_there _ (looked _ _ _ _ _ _ _ _ _) other _ = absurd grind_qf
+within_there _ (owing _ _ _) other _ = absurd grind_qf
+within_there _ (returning _) other _ = absurd grind_qf
+within_there _ (locked _ _) other _ = absurd grind_qf
+within_there _ (decided _ _ _) other _ = absurd grind_qf
+within_there _ (slept _ _) other _ = absurd grind_qf
+within_there _ (newborn _ _ _ _) other _ = absurd grind_qf
+within_there _ (born _) other _ = absurd grind_qf
+
+one_more_held : (seen : ℕ → ℕ) (address : ℕ) (bytes : List ℕ) (done : ℕ)
+    → Held seen address bytes done
+    → seen (address + done) ≡ byte_at bytes done
+    → Held seen address bytes (suc done)
+one_more_held seen address bytes done held last offset early = go (eqb offset done) refl
+  where
+    go : (is_last : Bool)
+        → eqb offset done ≡ is_last
+        → seen (address + offset) ≡ byte_at bytes offset
+    go true same =
+        subst (λ offset. seen (address + offset) ≡ byte_at bytes offset)
+          (sym ((eqb-eq-true_iff _ _).0 same)) last
+    go false other = held offset (grind (other, early))
+
+mod _ (T : Tables) (steady : Steady T) (places lasts : ThreadId → Place) (start : Process buffers)
+    (calm : IsRaceFree start) where
+  -- What only goes on if a test succeeds.
+  ends_if : {one : Buffered} {u : ThreadId} (t : State) (test : Bool) (next : ℕ)
+      → (test ≡ true
+          → Advanced T places lasts start (with_phase one u (Phase.ready (goes_to t next))))
+      → Ends T places lasts start one u
+          (inside t 0 0 (cond test (ret (goes_to t next)) (exit (stuck no_meaning))))
+  ends_if _ true _ it = it refl
+  ends_if _ false _ _ = tt
+
+  -- Only the script goes on.
+  goes_to_place :
+      {one : Buffered} (u : ThreadId) {t : State} (t' : State) {at k : ℕ} {place after : Place}
+      (it : Found T steady places lasts start one u t place)
+      → t'.pc ≡ pair at k
+      → Way T places u (lasts u) after k
+      → At T places u (here_at one u it.now it.beside.ahead) after t' (it.now.threads u) (it.beside.owed u)
+      → Advanced T places lasts start (with_phase one u (Phase.ready t'))
+  goes_to_place u t' {at} {k} {after = after} it is_at way at' =
+      only_script T places lasts start u {now = it.now} it.reached it.beside is_set stays_so refl
+        refl (it.beside.buffers_so u)
+        (rests refl
+          (subst (Way T places u (lasts u) after) (sym (ap second is_at ∙ second_paired at k)) way)
+          at')
+
+  -- The process's thread goes on too.
+  both_go :
+      {one : Buffered} (u : ThreadId) {t : State} (t' : State) {at k : ℕ} {place after : Place}
+      {label : Label} {thread : Thread} (it : Found T steady places lasts start one u t place)
+      → is_there (it.now.threads u) ≡ true
+      → is_there thread ≡ true
+      → label.event ≡ none
+      → RawStep it.now label (set_all it.now u thread it.now.memory (it.now.views u))
+      → t'.pc ≡ pair at k
+      → Way T places u (lasts u) after k
+      → At T places u (here_at one u it.now it.beside.ahead) after t' thread (it.beside.owed u)
+      → Advanced T places lasts start (with_phase one u (Phase.ready t'))
+  both_go u t' {at} {k} {after = after} it lived lives no_event step is_at way at' =
+      both T places lasts start u it.reached it.beside step no_event is_set stays_so refl refl
+        is_set is_set refl refl it.beside.is_on lived lives (it.beside.buffers_so u)
+        (rests refl
+          (subst (Way T places u (lasts u) after) (sym (ap second is_at ∙ second_paired at k)) way)
+          at')
+
+  ends_piece :
+      {one : Buffered} (u : ThreadId) {t : State} {k : ℕ} {piece : Piece} {place after : Place}
+      → is_straight piece ≡ true
+      → place_of piece ≡ first t.pc
+      → (it : Found T steady places lasts start one u t place) → Does T places u piece k place after
+      → Way T places u (lasts u) after (suc k)
+      → Ends T places lasts start one u (inside t 0 0 ((does piece k).step t))
+  ends_piece u {t} {k} straight placed it (loses {at} {value} small) way =
+      both_go u _ {at = at} it (ap is_there it.at.fits) refl refl (lose_x18 it.at.fits small) refl
+        way
+        (record {
+          fits =
+              ap (λ pc. ready (record t { x = change t.x 18 value; pc = pc }))
+                (sym placed ∙ sym (first_paired at (suc k)));
+          level = it.at.level;
+          owes = it.at.owes;
+        })
+  ends_piece {one} u {t} {k} straight placed it (begins_call {at} {those} {function} was_so) way =
+      ends_if t _ _ λ test.
+        let (_, _, there, lived, next) = was_so in
+        let lives : ltb u it.now.thread_count ≡ true = it.beside.alive u (ap is_there it.at.fits) in
+        let next_now : next_at it.now.environment u at ≡ call function =
+          steady.same_call there it.beside.shape lived lives next in
+        let same_arguments : arguments t ≡ arguments those = same_arguments_so t those test in
+        both_go u (goes_to t (pair 0 (suc k))) {at = 0} it (ap is_there it.at.fits) refl refl
+          (enter it.at.fits
+            (subst (λ at. next_at it.now.environment u at ≡ call function) placed next_now))
+          refl way
+          (record {
+            fits = record {
+              caller = at_pc (first t.pc) t;
+              is_there =
+                  ap
+                    (λ (given : State).
+                      calling function (at_pc (first t.pc) t)
+                        [ record { address = given.sp - room; size = room; is_lent = true } ]
+                        (contract function u given))
+                    same_arguments;
+              near = record {
+                general = λ _ _ _. refl;
+                stack = refl;
+                flags = refl;
+                vectors = λ _. refl;
+                fpcr = refl;
+                fpsr = refl;
+              };
+              same_arguments = same_arguments;
+            };
+            level = it.at.level;
+            owes = it.at.owes;
+          })
+  ends_piece u straight placed it aims_within way = goes_to_place u _ it refl way (record {
+    fits = (refl, calls_still 17 _ _ refl it.at.fits);
+    level = it.at.level;
+    owes = it.at.owes;
+  })
+  ends_piece u straight placed it (looks_next _) way = tt
+  ends_piece {one} u {t} {k} straight placed it
+        (found_it {function} {those} {pins} {asked} {given} {rest} {address} {bytes} {done}) way =
+      ends_if t _ _ λ test.
+        let (caller, for_it, early, held, last) = it.at.fits in
+        goes_to_place u (goes_to t (pair 0 (suc k))) {at = 0} it refl way (record {
+          fits =
+              (record {
+                caller = caller.caller;
+                is_there = caller.is_there;
+                near = near_there _ caller.near;
+                same_arguments = caller.same_arguments;
+              },
+                for_it, omega early,
+                one_more_held (seen_by it.now u) address bytes done held
+                  (last ((eqb-eq-true_iff _ _).0 test)));
+          level = it.at.level;
+          owes = it.at.owes;
+        })
+  ends_piece u straight placed it (stores_next _) way = tt
+  ends_piece u {t} {k} straight placed it (returns {left}) way =
+      goes_to_place u _ {at = t.x 30} it refl way (record {
+        fits = it.at.fits ∙ ap (λ pc. ready (back left t pc)) (sym (first_paired (t.x 30) (suc k)));
+        level = it.at.level;
+        owes = it.at.owes;
+      })
+  ends_piece u crooked placed it (instructs _) way = absurd grind_qf
+  ends_piece u crooked placed it (shares_it _ _) way = absurd grind_qf
+  ends_piece u crooked placed it (maps_pages _ _) way = absurd grind_qf
+  ends_piece u crooked placed it (starts_thread _ _ _ _) way = absurd grind_qf
+  ends_piece u crooked placed it (locks _ _) way = absurd grind_qf
+  ends_piece u straight placed it (compares_it _) way = tt
+  ends_piece {one} u {t} {k} straight placed it (goes_on {before} {after} {j}) way =
+      ends_if t _ _ λ test.
+        goes_to_place u (goes_to t (pair 0 (suc k))) {at = 0} it refl way (record {
+          fits = elim it.at.fits.1 [
+            | inl (_, ahead_so, there) ↦ (it.at.fits.0, ahead_so,
+                within_there {here = here_at one u it.now it.beside.ahead} _ after
+                  {thread = it.now.threads u} it.at.level.2 there)
+            | inr (other, _, _) ↦ absurd (other ((eqb-eq-true_iff _ _).0 test))
+          ];
+          level = (it.at.level.0, it.at.level.2);
+          owes = it.at.owes;
+        })
+  ends_piece {one} u straight placed it (aims_again {place}) way =
+      goes_to_place u _ it refl way (record {
+        fits = (refl, (it.at.fits.0, it.at.fits.1,
+            within_still {here = here_at one u it.now it.beside.ahead} 17 _ _ place
+              {thread = it.now.threads u} refl it.at.level.1 it.at.fits.2));
+        level = it.at.level;
+        owes = it.at.owes;
+      })
+  ends_piece u crooked placed it (unlocks _ _) way = absurd grind_qf
+  ends_piece u crooked placed it (begins_life _) way = absurd grind_qf
+  ends_piece u {t} {k} straight placed it (is_born {registers}) way =
+      goes_to_place u _ {at = registers.pc} it refl way (record {
+        fits =
+            it.at.fits.0
+            ∙ ap (λ s. ready s) (sym it.at.fits.1)
+            ∙ ap (λ pc. ready (record t { x = change t.x 17 (registers.x 17); pc = pc }))
+                (sym (first_paired registers.pc (suc k)));
+        level = it.at.level;
+        owes = it.at.owes;
+      })
+  ends_piece u straight placed it aims_at_end way = goes_to_place u _ it refl way (record {
+    fits = (refl, (_, it.at.fits, sym placed));
+    level = it.at.level;
+    owes = it.at.owes;
+  })
+  ends_piece u crooked placed it (finishes _ _) way = absurd grind_qf
+
+  -- An instruction ends.
+  ends_instruction :
+      {one : Buffered} (u : ThreadId) {now : Process buffers} {t : State} {loaded stored : ℕ}
+      (tree : Program State)
+      → Reachable start now
+      → (beside : Beside T places lasts one now)
+      → now.threads u ≡ running (at_pc (first t.pc) t) tree
+      → Way T places u (lasts u) outside (suc (second t.pc))
+      → (T.owner (length one.trace) ≡ some u → beside.ahead ≡ length one.trace)
+      → beside.owed u ≡ []
+      → Ends T places lasts start one u
+          (inside t loaded stored (relabelled (λ to. pair to (suc (second t.pc))) tree))
+  unfolding bind
+  ends_instruction u (exit _) _ _ _ _ _ _ = tt
+  ends_instruction u (ask _ _) _ _ _ _ _ _ = tt
+  ends_instruction {one} u {t = t} (ret after) reached beside it_runs way level none_owed =
+      both T places lasts start u reached beside (commit it_runs) refl is_set stays_so refl refl
+        is_set is_set refl refl beside.is_on (ap is_there it_runs) refl (beside.buffers_so u)
+        (rests refl
+          (subst (Way T places u (lasts u) outside)
+            (sym (second_paired after.pc (suc (second t.pc)))) way)
+          (record {
+            fits =
+                ap (λ pc. ready (record after { pc = pc }))
+                  (sym (first_paired after.pc (suc (second t.pc))));
+            level = level;
+            owes = none_owed;
+          }))
+
+  pub ends : {one : Buffered} (u : ThreadId) {now : Process buffers}
+      → Reachable start now
+      → (beside : Beside T places lasts one now) {phase : Phase}
+      → Stage T places
+          (lasts u)
+          u
+          (here_at one u now beside.ahead)
+          phase
+          (now.threads u)
+          (beside.owed u)
+      → one.threads u ≡ phase
+      → Ends T places lasts start one u phase
+  ends {one} u reached beside (rests is_ready _ _) _ =
+      subst (Ends T places lasts start one u) (sym is_ready) tt
+  ends {one} u {now} reached beside
+        (begun {t} {place} {piece} there placed straight is_inside way at) is_phase =
+      let caught =
+        catch_up T steady places lasts start one u
+          (λ _ _ _ _. begun there placed straight (is_phase ∙ is_inside)) way
+          (record { now = now; reached = reached; beside = beside; at = at }) in
+      let (_, does_it, way) = known_head T places lasts start steady calm there caught.head in
+      subst (Ends T places lasts start one u) (sym is_inside)
+        (ends_piece u straight placed caught.found does_it way)
+  ends {one} u reached beside (in_instruction {loaded = loaded} {stored} {rest} is_inside runs way level none_owed) _ =
+      subst (Ends T places lasts start one u) (sym is_inside)
+        (ends_instruction u {loaded = loaded} {stored = stored} rest reached beside runs way level none_owed)
+  ends {one} u {now} reached beside (Stage.done is_inside way at) _ =
+      subst (Ends T places lasts start one u) (sym is_inside) (
+        only_script T places lasts start u {now = now} reached beside is_set stays_so refl refl
+          (beside.buffers_so u) (rests refl way at))

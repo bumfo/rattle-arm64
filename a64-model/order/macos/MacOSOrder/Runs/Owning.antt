@@ -1,0 +1,397 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Views` hold as a thread's own registers is of no matter to the order of memory, but for the answer
+-- to a load. In the model of macOS and in a script these registers differ, since a script uses x16 and x17
+-- for itself, and all else is the same.
+
+from A64.Machine.Program use LoadKind, Request, StoreKind, acquires, barrier, load, store, update
+from A64.Machine.State use Flags, State
+from A64.Meaning.Uses use counted
+from A64.Syntax.Integer use Barrier, all, instructions, loads, stores
+from A64Order.Arm use asking, ending, known_from, order_of, order_of_store, result
+from A64Order.Code use chosen_by
+from A64Order.Doing use Needs, Put, deciding, storing
+from A64Order.Registers use answer_to, number, numbers
+use ByteOrder.Language as Small
+from ByteOrder.Language use
+    Thread, Write, called, is_acquire, is_release, is_whole, jump, parts, set
+from ByteOrder.Promising use
+    Memory, Views, after_call, after_read, after_write, all_in, before_call, before_load,
+    before_store, events, execute, finished, found, goes_on, is_quiet, make_all, may_read,
+    may_write, read_rests, read_view, taken, view_of, with_views
+from MacOS.Machine.Interface use ThreadId
+from MacOSOrder.Model use always, answer_of
+from Prim.Native.Nat use max, suc, ℕ, ◌-◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective, some-ne-none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_own : Views → Thread → Views
+with_own v own = record v { own = own }
+
+-- The same but for those registers.
+abbrev pub Alike : Views → Views → Type 0
+Alike v w = (own : Thread) × (w ≡ with_own v own)
+
+-- What a step comes to for a thread with other registers. `Same` says what of them is the same.
+abbrev pub Follows : (Same : Views → Thread → Type 0) → Option Views → (after : Views) → Type 0
+Follows Same found after = (own : Thread) × (found ≡ some (with_own after own)) × Same after own
+
+-- ## Starts
+
+pub jumps_alike :
+    (memory : Memory) (id : ThreadId) (uses : List ℕ) (to : ℕ) (v : Views) (own : Thread)
+    (choice : ℕ → ℕ)
+    → Follows
+        (λ _ _. Unit)
+        (execute memory id (with_own v own) (jump (known_from uses to)) choice)
+        (always (jump (known_from uses to)) v)
+jumps_alike _ _ _ _ _ _ _ = (_, refl, tt)
+
+-- ## Ends
+
+-- Each result comes from the same registers, whatever the flags are.
+unfoldable pub SameSources : List Put → (one other : Flags) → Type 0
+SameSources [] _ _ = Unit
+SameSources (it ∷ rest) one other =
+    (counted one it.written.from ≡ counted other it.written.from) × SameSources rest one other
+
+pub all_same : (puts : List Put) (flags : Flags) → SameSources puts flags flags
+unfolding SameSources
+all_same [] _ = tt
+all_same (_ ∷ rest) flags = (refl, all_same rest flags)
+
+same_views :
+    (puts : List Put) (one two : Flags) (after other_after : State) (v : Views) (own : Thread)
+    (known rests : ℕ → ℕ)
+    → SameSources puts one two
+    → with_views (with_own v own) (map (result one after) puts) known rests
+      ≡ with_views v (map (result two other_after) puts) known rests
+unfolding with_views SameSources
+same_views [] _ _ _ _ _ _ _ _ _ = refl
+same_views (it ∷ rest) one two after other_after v own known rests (same, more) =
+    let uses : List ℕ → List ℕ =
+      λ from. cond it.carries (from ++ map answer_to it.written.loaded) [] in
+    ap
+      (λ from.
+        with_views (with_own v own) (map (result one after) rest)
+          (set known (A64Order.Registers.number it.written.to)
+            (view_of (uses (numbers from)) v.known))
+          (set rests (A64Order.Registers.number it.written.to) (
+            max (view_of (cond it.carries (numbers (chosen_by it.written)) []) v.rests)
+              (view_of (uses (numbers from)) v.rests))))
+      same
+    ∙ same_views rest one two after other_after v own _ _ more
+
+pub finishes_alike :
+    (memory : Memory) (id : ThreadId) (needs : Needs) {start other after other_after : State}
+    (v : Views) (own : Thread) (choice : ℕ → ℕ)
+    → SameSources needs.puts start.flags other.flags
+    → Follows
+        (λ _ _. Unit)
+        (execute memory id (with_own v own) (ending needs start after) choice)
+        (always (ending needs other other_after) v)
+finishes_alike memory id needs {start} {other} {after} {other_after} v own choice same =
+    let views =
+      same_views needs.puts start.flags other.flags after other_after v own v.known v.rests same in
+    (_,
+      ap
+        (λ (both : (ℕ → ℕ) × (ℕ → ℕ)).
+          some
+            (record (finished (with_own v own) (map (result start.flags after) needs.puts)
+              (known_from (numbers needs.target) 0) (numbers needs.control)) {
+                known = both.0;
+                rests = both.1;
+              }))
+        views,
+      tt)
+
+-- ## Requests
+
+abbrev pub same_answer : (asked : Request) (place : ℕ) (after : Views) (own : Thread) → Type 0
+same_answer asked place after own =
+    answer_of asked (own.registers place) ≡ answer_of asked (after.own.registers place)
+
+may_be : {A : Type 0} (may : Bool) {it after : A}
+    → cond may (some it) none ≡ some after
+    → (may ≡ true) × (it ≡ after)
+may_be true step = (refl, some-injective _ _ step)
+may_be false step = absurd (some-ne-none _ (sym step))
+
+may_go : {A : Type 0} (may : Bool) {it : Option A} {after : A}
+    → cond may it none ≡ some after
+    → (may ≡ true) × (it ≡ some after)
+may_go true step = (refl, step)
+may_go false step = absurd (some-ne-none _ (sym step))
+
+here_same :
+    (place it one other : ℕ) → cond (eqb place place) it one ≡ cond (eqb place place) it other
+here_same place it one other =
+    let here : eqb place place ≡ true = grind_qf in
+    ap (λ test. cond test it one) here ∙ sym (ap (λ test. cond test it other) here)
+
+make_alike :
+    (memory : Memory) (id : ThreadId) (writes : List Write) (is_release : Bool)
+    (before needs rests : ℕ) (choice : ℕ → ℕ) (v : Views) (own : Thread)
+    → make_all memory id writes is_release before needs rests choice (with_own v own)
+      ≡ elim (make_all memory id writes is_release before needs rests choice v) [
+        | some made ↦ some (with_own made own)
+        | none ↦ none
+      ]
+unfolding make_all
+make_alike _ _ [] _ _ _ _ _ _ _ = refl
+make_alike memory id (write ∷ rest) is_release before needs rests choice v own =
+    go (may_write memory id v before write (choice 0)) (
+      make_alike memory id rest is_release before needs rests (λ n. choice (suc n))
+        (after_write memory id v is_release write needs rests (choice 0)) own)
+  where
+    go : (may : Bool) {found there : Option Views}
+        → found ≡ elim there [ some made ↦ some (with_own made own) | none ↦ none ]
+        → cond may found none
+          ≡ elim (cond may there none) [ some made ↦ some (with_own made own) | none ↦ none ]
+    go true same = same
+    go false _ = refl
+
+-- What a request does, as `execute` says it.
+mod _ (memory : Memory) (id : ThreadId) (needs : Needs) (loaded stored : ℕ) (choice : ℕ → ℕ) where
+  uses : List ℕ
+  uses = numbers needs.address
+
+  abbrev time_for : Request → (place : ℕ) → ℕ
+  time_for (load kind address bytes) = λ place.
+      choice (cond (is_acquire (order_of kind) || is_whole bytes address) 0 (place - address))
+  time_for _ = λ _. choice 0
+
+  abbrev may_load : LoadKind → (address bytes : ℕ) → Views → Bool
+  may_load kind address bytes v =
+      may_read memory v (before_load v (order_of kind) (view_of (numbers needs.address) v.known))
+        bytes address (time_for (load kind address bytes))
+
+  abbrev has_loaded : LoadKind → (address bytes : ℕ) → Views → Views
+  has_loaded kind address bytes v = goes_on (
+      after_read memory v (is_acquire (order_of kind)) (answer_to loaded) bytes address
+        (view_of (numbers needs.address) v.rests)
+        (before_load v (order_of kind) (view_of (numbers needs.address) v.known))
+        (time_for (load kind address bytes)))
+
+  abbrev fetched : (address bytes : ℕ) → Views → Views
+  fetched address bytes v =
+      after_read memory v true (answer_to loaded) bytes address
+        (view_of (numbers needs.address) v.rests)
+        (before_load v Small.acquires (view_of (numbers needs.address) v.known)) λ _. choice 0
+
+  asks_alike_load : {v after : Views} (own : Thread) (kind : LoadKind) (address bytes : ℕ)
+      → execute memory id v (asking needs loaded stored (load kind address bytes)) choice
+        ≡ some after
+      → Follows
+          (same_answer (load kind address bytes) (answer_to loaded))
+          (execute memory id
+            (with_own v own)
+            (asking needs loaded stored (load kind address bytes))
+            choice)
+          after
+  asks_alike_load {v} own kind address bytes step =
+      let (may, comes) = may_be (may_load kind address bytes v) step in
+      let new : Views = has_loaded kind address bytes (with_own v own) in
+      (new.own,
+        ap (λ may. cond may (some new) none) may
+          ∙ ap (λ after. some (with_own after new.own)) comes,
+        here_same (answer_to loaded) _ _ _
+          ∙ ap (λ (after : Views). after.own.registers (answer_to loaded)) comes)
+
+  abbrev after_all : (control : ℕ) → Option Views → Option Views
+  after_all control found = elim found [
+    | some made ↦ some (goes_on (record made { control = control }))
+    | none ↦ none
+  ]
+
+  asks_alike_store : {v after : Views} (own : Thread) (kind : StoreKind) (address bytes value : ℕ)
+      → execute memory id v (asking needs loaded stored (store kind address bytes value)) choice
+        ≡ some after
+      → Follows
+          (same_answer (store kind address bytes value) (answer_to loaded))
+          (execute memory id
+            (with_own v own)
+            (asking needs loaded stored (store kind address bytes value))
+            choice)
+          after
+  asks_alike_store {v} {after} own kind address bytes value step =
+      go (made v) (made (with_own v own))
+        (make_alike memory id
+          (parts (order_of_store kind)
+            (record { at = address; bytes = bytes; value = value; is_call = false }))
+          (is_release (order_of_store kind))
+          (before_store v (is_release (order_of_store kind)) rests)
+          (max (view_of (numbers needs.address) v.known) (view_of values v.known)) rests choice v
+          own)
+        step
+    where
+      values : List ℕ
+      values = numbers (deciding needs.stored stored ++ storing needs.stored stored)
+
+      address_rests : ℕ
+      address_rests = view_of (numbers needs.address) v.rests
+
+      rests : ℕ
+      rests = max address_rests (view_of values v.rests)
+
+      made : Views → Option Views
+      made w =
+          make_all memory id
+            (parts (order_of_store kind)
+              (record { at = address; bytes = bytes; value = value; is_call = false }))
+            (is_release (order_of_store kind))
+            (before_store v (is_release (order_of_store kind)) rests)
+            (max (view_of (numbers needs.address) v.known) (view_of values v.known)) rests choice w
+
+      go : (there found : Option Views)
+          → found ≡ elim there [ some it ↦ some (with_own it own) | none ↦ none ]
+          → after_all (max address_rests v.control) there ≡ some after
+          → Follows
+              (same_answer (store kind address bytes value) (answer_to loaded))
+              (after_all (max address_rests v.control) found)
+              after
+      go (some it) found same step = ((goes_on (with_own it own)).own,
+          ap (after_all (max address_rests v.control)) same
+            ∙ ap (λ after. some (with_own after (goes_on (with_own it own)).own))
+                (some-injective _ _ step),
+          refl)
+      go none _ _ step = absurd (some-ne-none _ (sym step))
+
+  abbrev update_needs : (address bytes : ℕ) → Views → ℕ
+  update_needs address bytes v = max (view_of (numbers needs.address) v.known) (
+      max (view_of (numbers (deciding needs.stored stored ++ storing needs.stored stored)) v.known)
+        (read_view memory v (before_load v Small.acquires (view_of (numbers needs.address) v.known))
+          bytes address λ _. choice 0))
+
+  abbrev update_rests : (address bytes : ℕ) → Views → ℕ
+  update_rests address bytes v =
+      max (view_of (numbers (deciding needs.stored stored ++ storing needs.stored stored)) v.rests)
+        (read_rests memory v (view_of (numbers needs.address) v.rests)
+          (before_load v Small.acquires (view_of (numbers needs.address) v.known)) bytes address
+          λ _. choice 0)
+
+  abbrev written_there : (address bytes value : ℕ) → Write
+  written_there address bytes value = record {
+    at = address;
+    bytes = bytes;
+    value = value;
+    is_call = false;
+  }
+
+  abbrev may_exchange : (address bytes value : ℕ) → Views → Bool
+  may_exchange address bytes value v =
+      may_write memory id (fetched address bytes v)
+        (before_store (fetched address bytes v) true (update_rests address bytes v))
+        (written_there address bytes value) (choice 1)
+      && all_in bytes address
+          λ place. is_quiet memory id place (taken memory v (λ _. choice 0) place) (choice 1)
+
+  abbrev has_exchanged : (address bytes value : ℕ) → Views → Views
+  has_exchanged address bytes value v =
+      goes_on
+        (record (after_write memory id (fetched address bytes v) true
+          (written_there address bytes value) (update_needs address bytes v)
+          (update_rests address bytes v) (choice 1)) {
+            acquired = max (choice 1) (fetched address bytes v).acquired;
+          })
+
+  abbrev exchanged : (address bytes : ℕ) → Option ℕ → Views → Option Views
+  exchanged address bytes new v = elim new [
+    | none ↦ some (goes_on (fetched address bytes v))
+    | some value ↦
+        cond (may_exchange address bytes value v) (some (has_exchanged address bytes value v)) none
+  ]
+
+  asks_alike_update : {v after : Views} (own : Thread) (address bytes : ℕ) (new : ℕ → Option ℕ)
+      → execute memory id v (asking needs loaded stored (update address bytes new)) choice
+        ≡ some after
+      → Follows
+          (same_answer (update address bytes new) (answer_to loaded))
+          (execute memory id
+            (with_own v own)
+            (asking needs loaded stored (update address bytes new))
+            choice)
+          after
+  asks_alike_update {v} {after} own address bytes new step =
+      let (may, comes) = may_go (may_load acquires address bytes v) step in
+      let value : Option ℕ = new (Small.number bytes address (found memory v λ _. choice 0)) in
+      let (own_after, there, same) = go value comes in
+      (own_after,
+        ap (λ may. cond may (exchanged address bytes value (with_own v own)) none) may ∙ there,
+        same)
+    where
+      go : (value : Option ℕ)
+          → exchanged address bytes value v ≡ some after
+          → Follows
+              (same_answer (update address bytes new) (answer_to loaded))
+              (exchanged address bytes value (with_own v own))
+              after
+      go none step =
+          let comes = some-injective _ _ step in
+          let next : Views = goes_on (fetched address bytes (with_own v own)) in
+          (next.own, ap (λ after. some (with_own after next.own)) comes,
+            here_same (answer_to loaded) _ _ _
+              ∙ ap (λ (after : Views). after.own.registers (answer_to loaded)) comes)
+      go (some value) step =
+          let (may, comes) = may_be (may_exchange address bytes value v) step in
+          let next : Views = has_exchanged address bytes value (with_own v own) in
+          (next.own,
+            ap (λ may. cond may (some next) none) may
+              ∙ ap (λ after. some (with_own after next.own)) comes,
+            here_same (answer_to loaded) _ _ _
+              ∙ ap (λ (after : Views). after.own.registers (answer_to loaded)) comes)
+
+  pub asks_alike : {v after : Views} (own : Thread) (asked : Request)
+      → execute memory id v (asking needs loaded stored asked) choice ≡ some after
+      → Follows
+          (same_answer asked (answer_to loaded))
+          (execute memory id (with_own v own) (asking needs loaded stored asked) choice)
+          after
+  unfolding with_views Small.with_results
+  asks_alike own (load kind address bytes) step = asks_alike_load own kind address bytes step
+  asks_alike own (store kind address bytes value) step =
+      asks_alike_store own kind address bytes value step
+  asks_alike own (update address bytes new) step = asks_alike_update own address bytes new step
+  asks_alike own (barrier all) step =
+      let next : Thread = record { pc = suc own.pc; registers = own.registers } in
+      (next, ap (λ after. some (with_own after next)) (some-injective _ _ step), refl)
+  asks_alike own (barrier loads) step =
+      let next : Thread = record { pc = suc own.pc; registers = own.registers } in
+      (next, ap (λ after. some (with_own after next)) (some-injective _ _ step), refl)
+  asks_alike own (barrier stores) step =
+      let next : Thread = record { pc = suc own.pc; registers = own.registers } in
+      (next, ap (λ after. some (with_own after next)) (some-injective _ _ step), refl)
+  asks_alike own (barrier instructions) step =
+      let next : Thread = record { pc = 0; registers = own.registers } in
+      (next, ap (λ after. some (with_own after next)) (some-injective _ _ step), refl)
+
+-- ## Steps on what the threads share
+
+pub calls_alike :
+    (memory : Memory) (id : ThreadId) {v after : Views} (own : Thread) (into asked : ℕ)
+    (is_drained : Bool) (allows : List Small.Event → ℕ → ℕ → Bool) (choice : ℕ → ℕ)
+    → execute memory id v (Small.call into (known_from [] asked) is_drained allows) choice
+      ≡ some after
+    → Follows
+        (λ after own. own.registers into ≡ after.own.registers into)
+        (execute memory id
+          (with_own v own)
+          (Small.call into (known_from [] asked) is_drained allows)
+          choice)
+        after
+calls_alike memory id {v} own into asked is_drained allows choice step =
+    let answer = (memory.message (choice 0)).write.at in
+    let may : Bool =
+      may_write memory id v (before_call v is_drained (view_of [] v.rests)) (called asked answer)
+        (choice 0)
+      && allows (events memory (choice 0 - 1)) asked answer in
+    let next : Views → Views = λ v. goes_on (after_call v into answer (choice 0)) in
+    let (allowed, comes) = may_be may {it = next v} step in
+    ((next (with_own v own)).own,
+      ap (λ may. cond may (some (next (with_own v own))) none) allowed
+        ∙ ap (λ after. some (with_own after (next (with_own v own)).own)) comes,
+      here_same into _ _ _ ∙ ap (λ (after : Views). after.own.registers into) comes)

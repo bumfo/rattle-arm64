@@ -1,0 +1,322 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread stays at its place while others take steps: what it has loaded for a function is still in memory,
+-- since no other thread may change it, and the steps on what the threads share have their order.
+
+from A64.Machine.State use State
+from A64Order.Code use Phase
+from ByteOrder.Buffers use Store
+from ByteOrder.Language use in_part
+from MacOS.Bytes use has_zero
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use IsString, Pin, Process, Thread, absent, calling, ends, goes_on, ready
+from MacOS.Machine.Service use Ask, Gives, Service
+from MacOS.Numbers use path_bytes
+from MacOSOrder.Buffers use buffers, filling
+from MacOSOrder.Runs.Beside use
+    At, IsBirth, Level, Passes, Stage, begun, in_instruction, is_within, on, rests, same
+from MacOSOrder.Runs.Calm use LoadsNext, by_read, by_string, seen_by
+from MacOSOrder.Runs.Parting use ReadsFor, Shares, buffer, string
+from MacOSOrder.Runs.Script use Tables, passes
+from MacOSOrder.Runs.Way use
+    Fits, Held, Here, Place, aimed, born, byte_at, decided, finishing, gone, locked, looked, never,
+    newborn, outside, owing, pending, reading, returning, slept, within
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use
+    eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A string
+
+no_zero : (bytes : List ℕ) (offset : ℕ)
+    → has_zero bytes ≡ false
+    → offset < length bytes
+    → byte_at bytes offset ≡ 0
+    → ⊥
+no_zero [] _ _ past _ = absurd (omega past)
+no_zero (byte ∷ _) zero none_there _ is_zero = grind (none_there, is_zero)
+no_zero (byte ∷ rest) (suc offset) none_there past is_zero =
+    no_zero rest offset (go (eqb byte 0) none_there) (omega past) is_zero
+  where
+    go : (first : Bool) → cond first true (has_zero rest) ≡ false → has_zero rest ≡ false
+    go true nope = absurd grind_qf
+    go false it = it
+
+byte_before : (bytes after : List ℕ) (offset : ℕ)
+    → offset < length bytes
+    → byte_at (bytes ++ after) offset ≡ byte_at bytes offset
+byte_before [] _ _ past = absurd (omega past)
+byte_before (_ ∷ _) _ zero _ = refl
+byte_before (_ ∷ rest) after (suc offset) past = byte_before rest after offset (omega past)
+
+pub string_so_far : {bytes after : List ℕ} (before offset : ℕ)
+    → IsString bytes after
+    → offset < length (bytes ++ after)
+    → before < offset
+    → byte_at (bytes ++ after) before ≡ 0
+    → ⊥
+string_so_far {bytes} before offset (ends it) past early is_zero =
+    let inside : before < length bytes = omega (past, early, length-append bytes [ 0 ]) in
+    no_zero bytes before grind_qf inside (sym (byte_before bytes [ 0 ] before inside) ∙ is_zero)
+string_so_far {bytes} before offset (goes_on it) past early is_zero =
+    let none_after : List ℕ = [] in
+    let inside : before < length bytes = omega (past, early, length-append bytes none_after) in
+    no_zero bytes before grind_qf inside (sym (byte_before bytes [] before inside) ∙ is_zero)
+
+pub string_length :
+    {bytes after : List ℕ} → IsString bytes after → length (bytes ++ after) ≤ path_bytes
+string_length {bytes} (ends it) =
+    let short : ltb (length bytes) path_bytes ≡ true = grind_qf in
+    omega (length-append bytes [ 0 ], (ltb-eq-true_iff _ _).0 short)
+string_length {bytes} (goes_on it) =
+    let long : eqb (length bytes) path_bytes ≡ true = grind_qf in
+    let none_after : List ℕ = [] in
+    omega (length-append bytes none_after, (eqb-eq-true_iff _ _).0 long)
+
+-- ## What a thread may load next
+
+mod _ (now : Process buffers) (u : ThreadId) where
+  -- The next byte that the script loads for a function, of which the process may read any.
+  pub may_load :
+      {function : Function} {s : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+      {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ} (done : ℕ)
+      → ReadsFor asked given address bytes
+      → now.threads u ≡ calling function s pins (Service.ask asked rest)
+      → done < length bytes
+      → Held (seen_by now u) address bytes done
+      → LoadsNext now u (address + done) true
+  unfolding in_part
+  may_load {address = address} done (buffer size_so) there past held = by_read there grind
+  may_load done (string it) there past held =
+      by_string done there refl (omega (past, string_length it)) λ before early is_zero.
+        string_so_far before done it past early (sym (held before early) ∙ is_zero)
+
+-- ## Others' steps
+
+mod _ (T : Tables) (places : ThreadId → Place) (now : Process buffers) (u : ThreadId)
+    {done ahead : ℕ} {seen : (address : ℕ) → ℕ} {done_after ahead_after : ℕ}
+    (passes : Passes T u done ahead done_after ahead_after)
+    (same_bytes : (address : ℕ)
+      → LoadsNext now u address true
+      → seen address ≡ seen_by now u address) where
+  abbrev here : Here
+  here = record { seen = seen_by now u; done = done; ahead = ahead }
+
+  abbrev after : Here
+  after = record { seen = seen; done = done_after; ahead = ahead_after }
+
+  level_after :
+      (T.owner done ≡ some u → ahead ≡ done)
+      → T.owner done_after ≡ some u
+      → ahead_after ≡ done_after
+  level_after level is_its = go passes level is_its
+    where
+      go : {done_after ahead_after : ℕ}
+          → Passes T u done ahead done_after ahead_after
+          → (T.owner done ≡ some u → ahead ≡ done)
+          → T.owner done_after ≡ some u
+          → ahead_after ≡ done_after
+      go same level is_its = level is_its
+      go (on _ not_its _ (inl stays)) _ is_its = absurd (not_its (ap T.owner (sym stays) ∙ is_its))
+      go (on _ _ _ (inr goes)) _ _ = sym goes
+
+  -- Around a sleeper's comparison nobody else takes a step on what the threads share.
+  sleeper_stays : {j : ℕ}
+      → done ≡ suc j
+      → T.owner (suc j) ≡ some u
+      → (done_after ≡ done) × (ahead_after ≡ ahead)
+  sleeper_stays there is_its = go passes there is_its
+    where
+      go : {done_after ahead_after j : ℕ}
+          → Passes T u done ahead done_after ahead_after
+          → done ≡ suc j
+          → T.owner (suc j) ≡ some u
+          → (done_after ≡ done) × (ahead_after ≡ ahead)
+      go same _ _ = (refl, refl)
+      go (on _ not_its _ _) there is_its = absurd (not_its (ap T.owner there ∙ is_its))
+
+  starts_later : {j : ℕ}
+      → (ahead ≡ done) ⊎ (ahead ≡ suc done)
+      → IsBirth T u j
+      → ¬ IsBirth T u done
+      → ahead ≤ j
+      → suc done ≤ j
+  starts_later (inl near) birth other early =
+      let apart : ¬ (done ≡ _) = λ same. other (subst (IsBirth T u) (sym same) birth) in
+      omega (near, early, apart)
+  starts_later (inr near) _ _ early = omega (near, early)
+
+  born_stays : {j : ℕ} {registers : State} {thread : Thread}
+      → IsBirth T u j
+      → ((ahead ≤ j) × (thread ≡ absent)) ⊎ ((suc j ≤ ahead) × (thread ≡ ready registers))
+      → ((ahead_after ≤ j) × (thread ≡ absent))
+        ⊎ ((suc j ≤ ahead_after) × (thread ≡ ready registers))
+  born_stays birth = go passes birth
+    where
+      go : {done_after ahead_after j : ℕ} {registers : State} {thread : Thread}
+          → Passes T u done ahead done_after ahead_after
+          → IsBirth T u j
+          → ((ahead ≤ j) × (thread ≡ absent)) ⊎ ((suc j ≤ ahead) × (thread ≡ ready registers))
+          → ((ahead_after ≤ j) × (thread ≡ absent))
+            ⊎ ((suc j ≤ ahead_after) × (thread ≡ ready registers))
+      go same _ it = it
+      go (on near _ other _) birth (inl (early, there)) =
+          inl (starts_later near birth other early, there)
+      go (on (inl near) _ _ _) _ (inr (late, there)) = inr (omega (near, late), there)
+      go (on (inr near) _ _ _) _ (inr (late, there)) = inr (omega (near, late), there)
+
+  as_late : {j : ℕ} → IsBirth T u j → leb (suc j) ahead_after ≡ leb (suc j) ahead
+  as_late birth = go passes birth
+    where
+      go : {done_after ahead_after j : ℕ}
+          → Passes T u done ahead done_after ahead_after
+          → IsBirth T u j
+          → leb (suc j) ahead_after ≡ leb (suc j) ahead
+      go same _ = refl
+      go {j = j} (on near _ other _) birth = by_time (leb (suc j) ahead) refl
+        where
+          by_time : (it : Bool) → leb (suc j) ahead ≡ it → leb (suc j) (suc done) ≡ it
+          by_time true late = by_near near ((leb-eq-true_iff _ _).0 late)
+            where
+              by_near :
+                  (ahead ≡ done) ⊎ (ahead ≡ suc done)
+                  → suc j ≤ ahead
+                  → leb (suc j) (suc done) ≡ true
+              by_near (inl near) late = grind (near, late)
+              by_near (inr near) late = grind (near, late)
+          by_time false early =
+              grind (starts_later near birth other (omega ((leb-eq-false_iff _ _).0 early)))
+
+  of_within : (place : Place) {t : State} {thread : Thread}
+      → is_within place ≡ true
+      → Fits here t place thread
+      → Fits after t place thread
+  of_within (within _ _ _ _) _ it = it
+  of_within never other _ = absurd grind_qf
+  of_within outside other _ = absurd grind_qf
+  of_within gone other _ = absurd grind_qf
+  of_within (finishing _) other _ = absurd grind_qf
+  of_within (aimed _ _) other _ = absurd grind_qf
+  of_within (reading _ _ _ _ _ _ _ _ _) other _ = absurd grind_qf
+  of_within (looked _ _ _ _ _ _ _ _ _) other _ = absurd grind_qf
+  of_within (owing _ _ _) other _ = absurd grind_qf
+  of_within (returning _) other _ = absurd grind_qf
+  of_within (locked _ _) other _ = absurd grind_qf
+  of_within (decided _ _ _) other _ = absurd grind_qf
+  of_within (slept _ _) other _ = absurd grind_qf
+  of_within (newborn _ _ _ _) other _ = absurd grind_qf
+  of_within (born _) other _ = absurd grind_qf
+
+  held_after :
+      {function : Function} {s : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+      {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ} (read : ℕ)
+      → ReadsFor asked given address bytes
+      → now.threads u ≡ calling function s pins (Service.ask asked rest)
+      → read ≤ length bytes
+      → Held (seen_by now u) address bytes read
+      → Held seen address bytes read
+  held_after read for_it there past held offset early =
+      same_bytes _ (
+        may_load now u offset for_it there (omega (early, past))
+          λ before less. held before (omega (less, early)))
+      ∙ held offset early
+
+  fits_after : (place : Place) {t : State} {thread : Thread}
+      → thread ≡ now.threads u
+      → Fits here t place thread
+      → Level T places u here place
+      → Fits after t place thread
+  fits_after never _ it _ = it
+  fits_after outside _ it _ = it
+  fits_after (within _ _ _ _) _ it _ = it
+  fits_after gone _ it _ = it
+  fits_after (finishing _) _ it _ = it
+  fits_after (aimed _ place) is_it (aim, it) level = (aim, fits_after place is_it it level)
+  fits_after (reading _ _ _ _ _ _ address bytes read) is_it (caller, for_it, past, held) _ =
+      (caller, for_it, past, held_after read for_it (sym is_it ∙ caller.is_there) past held)
+  fits_after (looked _ _ _ _ _ _ address bytes read) is_it (caller, for_it, past, held, last) _ =
+      let there = sym is_it ∙ caller.is_there in
+      (caller, for_it, past, held_after read for_it there (omega past) held,
+        λ found. same_bytes _ (may_load now u read for_it there past held) ∙ last found)
+  fits_after (owing _ _ place) is_it it level = fits_after place is_it it level
+  fits_after (returning _) _ it _ = it
+  fits_after (locked _ place) is_it (first, second, it) (is_its, inner) =
+      let (done_so, ahead_so) = sleeper_stays first is_its in
+      (done_so ∙ first, ahead_so ∙ second, of_within place inner it)
+  fits_after (decided _ one two) is_it (first, it) (is_its, before_in, after_in) =
+      let (done_so, ahead_so) = sleeper_stays first is_its in
+      (done_so ∙ first,
+        elim it [
+          | inl (found, second, it) ↦ inl (found, ahead_so ∙ second, of_within two after_in it)
+          | inr (other, second, it) ↦ inr (other, ahead_so ∙ second, of_within one before_in it)
+        ])
+  fits_after (slept _ place) is_it (first, second, it) (is_its, inner) =
+      let (done_so, ahead_so) = sleeper_stays first is_its in
+      (done_so ∙ first, ahead_so ∙ second, of_within place inner it)
+  fits_after (newborn _ _ _ _) _ (there, it) (birth, _, _) = (there, born_stays birth it)
+  fits_after (born _) _ it _ = it
+
+  -- The same of the other two parts.
+  level_stays : (place : Place) → Level T places u here place → Level T places u after place
+  level_stays (aimed _ place) it = level_stays place it
+  level_stays (owing _ _ place) it = level_stays place it
+  level_stays (locked _ _) it = it
+  level_stays (decided _ _ _) it = it
+  level_stays (slept _ _) it = it
+  level_stays (newborn _ _ _ _) (birth, starts, it) = (birth, starts, level_after it)
+  level_stays never (starts, it) = (starts, level_after it)
+  level_stays outside it = level_after it
+  level_stays (within _ _ _ _) it = level_after it
+  level_stays gone it = level_after it
+  level_stays (finishing _) it = level_after it
+  level_stays (reading _ _ _ _ _ _ _ _ _) it = level_after it
+  level_stays (looked _ _ _ _ _ _ _ _ _) it = level_after it
+  level_stays (returning _) it = level_after it
+  level_stays (born _) it = level_after it
+
+  owes_stays : (place : Place)
+      → Level T places u here place
+      → pending ahead_after place ≡ pending ahead place
+  owes_stays (aimed _ place) it = owes_stays place it
+  owes_stays (owing address bytes place) it =
+      ap (λ rest. filling address bytes ++ rest) (owes_stays place it)
+  owes_stays (newborn _ _ address bytes) (birth, _, _) =
+      ap (λ late. cond late (filling address bytes) []) (as_late birth)
+  owes_stays (locked _ _) _ = refl
+  owes_stays (decided _ _ _) _ = refl
+  owes_stays (slept _ _) _ = refl
+  owes_stays never _ = refl
+  owes_stays outside _ = refl
+  owes_stays (within _ _ _ _) _ = refl
+  owes_stays gone _ = refl
+  owes_stays (finishing _) _ = refl
+  owes_stays (reading _ _ _ _ _ _ _ _ _) _ = refl
+  owes_stays (looked _ _ _ _ _ _ _ _ _) _ = refl
+  owes_stays (returning _) _ = refl
+  owes_stays (born _) _ = refl
+
+  pub at_after : {place : Place} {t : State} {owed : List Store}
+      → At T places u here place t (now.threads u) owed
+      → At T places u after place t (now.threads u) owed
+  at_after {place} it = record {
+    fits = fits_after place refl it.fits it.level;
+    level = level_stays place it.level;
+    owes = it.owes ∙ sym (owes_stays place it.level);
+  }
+
+  pub stage_after : {last : Place} {phase : Phase} {owed : List Store}
+      → Stage T places last u here phase (now.threads u) owed
+      → Stage T places last u after phase (now.threads u) owed
+  stage_after (rests there way it) = rests there way (at_after it)
+  stage_after (begun piece placed straight there way it) =
+      begun piece placed straight there way (at_after it)
+  stage_after (in_instruction there runs way level none_owed) =
+      in_instruction there runs way (level_after level) none_owed
+  stage_after (Stage.done there way it) = Stage.done there way (at_after it)
