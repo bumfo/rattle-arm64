@@ -77,7 +77,9 @@ CONTRACTS = {
     ('macos/threads.rt', 'jump_if_error'): '\n    requires { IsMade asm.old to_failed }',
     ('macos/threads.rt', 'protect_first_page'): '\n    requires { IsMade asm.old to_refused }',
     ('macos/start.rt', 'enter_region'): '\n    requires made { IsMade asm.old to_failed }\n    requires reserve { pos 0 ≤ℤ reserve }',
-    ('macos/library.rt', 'names'): '\n    ensures { length result ≡ 16 }',
+    ('macos/library.rt', 'names'): '''
+    ensures few { length result ≡ 16 }
+    ensures listed { All (λ name. is_listed name.now ≡ true) result }''',
     ('system_library.rt', 'call'): '\n    requires { slot ≤ 2 ^ 20 }',
     ('system_library.rt', 'take_error'): '\n    requires { slot ≤ 2 ^ 20 }',
     ('system_library.rt', 'call_slot'): '\n    requires { slot ≤ 2 ^ 20 }',
@@ -95,10 +97,13 @@ NOT_FOR_MAC = {('thread.rt', 'start'), ('thread.rt', 'start_hosted'), ('thread.r
                ('thread.rt', 'run_main'), ('lib.rt', 'with_start')}
 IMPORTS = {
     'Rattle.assembler.specs.Labels': ('IsMade', 'SettlesWithin'),
+    'Rattle.runtime.specs.Library': ('is_listed',),
     'Rattle.runtime.specs.Object': ('CountsReserve', 'IsRuntimeWith', 'wanted_by'),
     'Rattle.runtime.specs.Routines': ('AreFew',),
     'RattleIntegers.Integer': ('pos', '◌≤ℤ◌'),
+    'RattleLemmas.Quantifiers': ('All',),
     'native.List': ('length',),
+    'std.Bool': ('true',),
 }
 
 
@@ -132,6 +137,7 @@ def main():
     open(path, 'w').write(text)
     edit('proofs/Answers/Root.antt', ('pub mod WithStart\n', ''), ('from RattleIntegers.Integer use pos\n', ''),
          ('use bounds as rules, elements', 'use elements'), ('from RattleLemmas.Widths use to_ℤ, w32\n', ''))
+    edit('specs/Lib.antt', ('pub mod Launch\n', 'pub mod Launch\npub mod Library\n'))
     edit('proofs/Answers.antt', ('pub mod Launch\n', 'pub mod Launch\npub mod Mac\n'))
     edit('proofs/Invariants.antt', ('pub mod Fills\n', 'pub mod Fills\npub mod Mac\n'),
          ('pub from Rattle.runtime.crate.invariants.Root', """pub from Rattle.runtime.crate.invariants.Mac {𝓁} use

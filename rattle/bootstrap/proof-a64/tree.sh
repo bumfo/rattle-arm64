@@ -111,7 +111,7 @@ edit('bootstrap/darwin/prove.py', (other, other + "    if label == '//compiler/b
 p = 'compiler/backend/runtime/specs/Object.antt'
 s = open(p).read()
 start, end = s.index('pub record IsRuntime '), s.index('abbrev pub IsRuntimeWith')
-s = s[:start] + '''pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
+s = s[:start].replace('from Rattle.runtime.specs.Launch use StartCode\n', 'from Rattle.runtime.specs.Launch use StartCode\nfrom Rattle.runtime.specs.Library use AreListed, list_name\nfrom Rattle.runtime.specs.Names use IsList\n') + '''pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
     (object : Object) : Type 0 where
   pub tables : ℕ
   pub has_page : 4096 ≤ tables
@@ -120,6 +120,10 @@ s = s[:start] + '''pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) 
   pub settings : Any (IsSettings tables) object.definitions
   pub reserve_fits : reserve < 2 ^ 31
   pub counts_reserve : CountsReserve defaults reserve
+  -- dyld binds a slot for each of these.
+  pub names : List Text
+  pub lists_names : Any (IsList list_name names) object.definitions
+  pub are_listed : AreListed names
 
 ''' + s[end:]
 open(p, 'w').write(s)
