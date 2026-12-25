@@ -1,0 +1,249 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread of the thread library's machine does at the functions of libSystem. A function asks the kernel for
+-- one service there, or for none, and then comes back to its caller by a step of the chip. That step does what the
+-- model of macOS does as a function returns: it overwrites the room below `sp`, and the registers that aren't kept.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Allowed use is_int
+use MacOS.Contracts.Param.{Result}
+from MacOS.Contracts.Param use Result, any_long, same_as, zero_or_told
+from MacOS.Contracts.Table use row_of
+use MacOS.Function.{Function}
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, create_thread, errno_address, exit, mmap,
+    mprotect, sysconf
+from MacOS.Machine.Process use IsKept
+from MacOS.Numbers use
+    PROT_NONE, PTHREAD_CREATE_DETACHED, _SC_PAGESIZE, attribute_bytes, page_bytes, room
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use MayRun, Registers, a64_chip, code_only, word_at
+from Rattle.assembler.specs.Follows use Chip, Performs
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Buffers use IsPlain, lets_write
+from RattleWhole.Chip use Extra, performs_more, with_extra
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use subst, ◌≡◌
+
+-- ## Besides the registers
+
+pub data Doing : Type 0 where
+  -- It runs the image's code, or is about to begin a function.
+  in_code : Doing
+  -- The kernel has answered, and the function has yet to come back.
+  returns : ℤ → Doing
+  -- It is in `_exit`, which has overwritten the room.
+  exits : Doing
+  -- It has unmapped the region that it ran on. What it still does is on libpthread's stack, which only the model of
+  -- macOS has.
+  is_over : Doing
+
+-- What the runtime has done to the one attribute that all its threads start with.
+pub data Attribute : Type 0 where
+  unmade made detached : Attribute
+
+-- The region on which the thread runs.
+pub data Home : Type 0 where
+  -- The first thread has none until it has asked for one.
+  none_yet : Home
+  of_first_thread : (start : ℕ) → Home
+  of_other_thread : Home
+
+pub record Ghost : Type 0 where
+  pub errno : ℕ
+  pub doing : Doing
+  pub home : Home
+  -- libpthread's `sp`, to which a thread goes back at its end.
+  pub c_stack : ℕ
+  pub attribute : Attribute
+
+-- ## What the file and the start of the runtime fix
+
+pub record Fixed : Type 0 where
+  pub image : Image
+  -- The addresses that dyld gives.
+  pub entries : (address : ℕ) → Option Function
+  -- Where the runtime has its attribute.
+  pub attribute_at : ℕ
+  -- The size of the region that it maps for the first thread.
+  pub region_size : ℕ
+
+abbrev pub is_at_code : Image → Registers → Bool
+is_at_code image registers = is_some ((code_only image).bytes registers.state.pc)
+
+abbrev pub low : ℕ → ℕ
+low word = word % 2 ^ 32
+
+abbrev pub room_of : State → Range
+room_of s = range (s.sp - room) room
+
+-- Every function needs this of its caller.
+abbrev pub may_call : State → Bool
+may_call s = eqb (s.sp % 16) 0 && leb room s.sp
+
+-- None of these bytes are in the room.
+abbrev pub is_outside : State → Range → Bool
+is_outside s part =
+    eqb part.size 0 || leb (part.start + part.size) (s.sp - room) || leb s.sp part.start
+
+-- `ldr w1, [x0]`, by which the runtime loads `errno` right after it has asked where that is.
+abbrev pub loads_errno : ℕ
+loads_errno = 0xb9400001
+
+-- ## Steps that ask the kernel for nothing
+
+pub data Quiet : Type 0 where
+  -- After a service with this answer.
+  comes_back : Function → ℤ → Quiet
+  sizes_pages protects makes_attribute detaches : Quiet
+  -- This is `__error` and the load after it. Here no thread has the bytes of `errno`.
+  finds_errno : Quiet
+  begins_exit : Quiet
+
+mod _ (fixed : Fixed) where
+  abbrev pub quiet_call : State → Ghost → Function → Option Quiet
+  quiet_call s _ sysconf = only_if (eqb (low (s.x 0)) _SC_PAGESIZE) sizes_pages
+  -- The runtime protects the lowest page of the first thread's region. That page isn't mapped here.
+  quiet_call s ghost mprotect = elim ghost.home [
+    | of_first_thread start ↦
+        only_if
+          (eqb (s.x 0) start
+            && eqb (s.x 1) page_bytes
+            && eqb (low (s.x 2)) PROT_NONE
+            && is_outside s (range start page_bytes))
+          protects
+    | _ ↦ none
+  ]
+  quiet_call s _ attribute_init =
+      only_if (eqb (s.x 0) fixed.attribute_at && is_outside s (range (s.x 0) attribute_bytes))
+        makes_attribute
+  quiet_call s ghost attribute_set_detached = elim ghost.attribute [
+    | unmade ↦ none
+    | _ ↦
+        only_if
+          (eqb (s.x 0) fixed.attribute_at
+            && eqb (low (s.x 1)) PTHREAD_CREATE_DETACHED
+            && is_outside s (range (s.x 0) attribute_bytes))
+          detaches
+  ]
+  quiet_call s _ errno_address =
+      only_if (eqb (word_at (code_only fixed.image) (s.x 30)) loads_errno && eqb (s.x 30 % 4) 0)
+        finds_errno
+  quiet_call _ _ exit = some begins_exit
+  quiet_call _ _ _ = none
+
+  -- What the thread does next, if its next step is one of these.
+  abbrev pub quiet_at : State → Ghost → Option Quiet
+  quiet_at s ghost = bind (fixed.entries s.pc) λ function. elim ghost.doing [
+    | in_code ↦ cond (may_call s) (quiet_call s ghost function) none
+    | returns result ↦ some (comes_back function result)
+    | exits ↦ none
+    | is_over ↦ none
+  ]
+
+-- What the caller finds after an answer: `x0`, and `errno` after a failure. `s` has the registers of the call.
+abbrev pub Finds : Result → (s : State) → ℤ → (x0 errno : ℕ) → Type 0
+Finds any_long _ result x0 _ = from_bits i64 x0 ≡ result
+Finds (same_as argument) s (pos _) x0 _ = x0 ≡ s.x argument
+Finds (same_as _) _ (negsuc error) x0 errno = (x0 ≡ 0) × (errno ≡ suc error)
+Finds zero_or_told _ (negsuc _) x0 _ = low x0 ≡ 2 ^ 32 - 1
+Finds kind _ (pos n) x0 _ = cond (is_int kind) (low x0) x0 ≡ n
+Finds kind _ (negsuc error) x0 errno =
+    (cond (is_int kind) (low x0) x0 ≡ cond (is_int kind) (2 ^ 32 - 1) (2 ^ 64 - 1))
+    × (errno ≡ suc error)
+
+abbrev pub FindsAfter : Function → (s : State) → ℤ → (x0 errno : ℕ) → Type 0
+FindsAfter mmap _ (pos start) x0 _ = x0 ≡ start
+FindsAfter mmap _ (negsuc _) x0 _ = x0 ≡ 2 ^ 64 - 1
+FindsAfter create_thread _ (pos _) x0 _ = low x0 ≡ 0
+FindsAfter create_thread _ (negsuc _) x0 _ = ¬ (low x0 ≡ 0)
+FindsAfter function s result x0 errno = elim (row_of function) [
+  | some row ↦ Finds row.result s result x0 errno
+  -- The runtime doesn't look at the results of the others.
+  | none ↦ Unit
+]
+
+-- The bytes that such a step may change. `pthread_create` gives the thread's name too.
+abbrev pub may_change : Quiet → State → (address : ℕ) → Bool
+may_change (comes_back create_thread _) s address =
+    in_range (room_of s) address || in_range (range (s.x 0) 8) address
+may_change _ s address = in_range (room_of s) address
+
+pub record IsBack (s after : State) : Type 0 where
+  pub at_caller : after.pc ≡ s.x 30
+  pub keeps : IsKept s after
+
+
+-- With an `errno` that may be any number after most functions.
+abbrev pub back_with : Ghost → (errno : ℕ) → Ghost
+back_with ghost errno = record ghost { errno = errno; doing = in_code }
+
+abbrev pub Goes : Quiet → (before after : Registers × Ghost) → Type 0
+Goes (comes_back function result) (before, ghost) (after, later) =
+    IsBack before.state after.state
+    × (later ≡ back_with ghost later.errno)
+    × FindsAfter function before.state result (after.state.x 0) later.errno
+Goes sizes_pages (before, ghost) (after, later) =
+    IsBack before.state after.state × (later ≡ back_with ghost later.errno)
+Goes protects (before, ghost) (after, later) =
+    IsBack before.state after.state × (later ≡ back_with ghost later.errno)
+Goes makes_attribute (before, ghost) (after, later) =
+    IsBack before.state after.state
+    × (((low (after.state.x 0) ≡ 0)
+          × (later ≡ record (back_with ghost later.errno) { attribute = made }))
+        ⊎ (¬ (low (after.state.x 0) ≡ 0) × (later ≡ back_with ghost later.errno)))
+Goes detaches (before, ghost) (after, later) =
+    IsBack before.state after.state
+    × (low (after.state.x 0) ≡ 0)
+    × (later ≡ record (back_with ghost later.errno) { attribute = detached })
+Goes finds_errno (before, ghost) (after, later) =
+    (after.state.pc ≡ before.state.x 30 + 4)
+    × IsKept before.state after.state
+    × (after.state.x 1 ≡ ghost.errno)
+    × (later ≡ ghost)
+Goes begins_exit (before, ghost) (after, later) =
+    (after ≡ before) × (later ≡ record ghost { doing = exits })
+
+-- ## The chip
+
+abbrev pub libsystem : Fixed → Extra a64_chip Ghost
+libsystem fixed = record {
+  is_at_code = is_at_code;
+  MayRun = λ _ rights cpu.
+      (what : Quiet)
+      × (quiet_at fixed cpu.registers.0.state cpu.registers.1 ≡ some what)
+      × IsPlain rights
+      × ((address : ℕ)
+          → may_change what cpu.registers.0.state address ≡ true
+          → lets_write rights address ≡ true);
+  Step = λ _ _ before after.
+      (what : Quiet)
+      × (quiet_at fixed before.registers.0.state before.registers.1 ≡ some what)
+      × Goes what before.registers after.registers
+      × ((address : ℕ)
+          → may_change what before.registers.0.state address ≡ false
+          → after.bytes address ≡ before.bytes address);
+}
+
+abbrev pub mac_chip : Fixed → Chip
+mac_chip fixed = with_extra a64_chip Ghost (libsystem fixed)
+
+runs_at_code : (image : Image) (rights : Rights) (cpu : Cpu Registers)
+    → MayRun image rights cpu
+    → is_at_code image cpu.registers ≡ true
+runs_at_code image _ cpu may =
+    let same : cpu.registers.state.pc + 0 ≡ cpu.registers.state.pc = omega in
+    subst (λ (it : ℕ). is_some ((code_only image).bytes it) ≡ true) same (may.is_code 0 omega)
+
+-- So what is proved of compiled functions for any chip that performs the assembler's instructions is true of this one.
+pub mac_performs : (fixed : Fixed) → Performs a64_chip → Performs (mac_chip fixed)
+mac_performs fixed = performs_more a64_chip Ghost (libsystem fixed) runs_at_code
