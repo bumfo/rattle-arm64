@@ -1,38 +1,39 @@
 -- Copyright 2026 The rattle-arm64 authors
 -- SPDX-License-Identifier: Apache-2.0
 
--- The program of `Programs` can start with any inputs that a launch may have, so a run of MIR to compare
--- a process with always exists.
+-- A program with no statics of its own can start with any inputs that a launch may have, so a run of MIR
+-- to compare a process with always exists. And its memory then has room for more.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleBehavior.TheTarget use the_target
-from RattleBehaviorTests.Starting use as_usual, starts_fresh
-from RattleDarwinTests.Programs use program
-from RattleDescriptions.Io.Inputs {0} use bounds_type, bytes_type, input_offsets, pointers_type
-from RattleGuarantees.Guarantee use main_call
+from RattleBehaviorTests.Starting use as_usual, starts_fresh, world_from
+from RattleDarwinTests.Room use AreAll, IsSmallBlock
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, end_of, overwrite, range
 from RattleLanguage.Layout use Layout, layout_of
-from RattleContracts.Proofs.Loading {0} use first_fit
-from RattleLanguage.Bytes use end_of
 from RattleLanguage.Layout.Scalars use int_layout, pointer_layout
 from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape
+from RattleLanguage.Options use all, bind
 from RattleLanguage.Proofs.Usable.Numbers use round_up_is_multiple
-from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Syntax use Static, Ty, u8
 from RattleLanguage.Target use address_space
-from RattleLanguage.Types use Declarations
-from RattleLinuxHost.Statics {0} use all_within, array_laid_out, same_statics, three_statics
-from RattleDenotation.Program use Program
+from RattleLanguage.Types use Declarations, Environment, instantiate
+from RattleLanguage.Value use Pointer, uninit
 from RattleLinuxInputs.Inputs use Inputs, are_possible, input_bytes
-from RattleMachine.Machine use Starts, State, faulted, halted, start
-from RattleMachine.Statics use Placement, initial_memory
-from RattleMemory.Result use undefined
-from RattleStatements.Linking.Loading {0} use HaveOwnIds, fits_in, have_room, load_if_defined
-from RattleStatements.Linking.Statics {0} use is_there_with
-from native.Bool use ltb
+from RattleMachine.Machine use Starts, State, faulted, halted, running, start
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use
+    Block, Memory, allocate, holds_static, is_clear_of, new_block, pointer_into, static
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from native.Bool use eqb, ltb
 from native.List use length
 from native.Nat use mod-eq-zero_of_dvd, mod-lt
-from std.Bool use Bool, true, ◌&&◌
-from std.List use []
-from std.Option use Option, some
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- The check of `have_room`, for the layouts that it finds.
@@ -57,9 +58,74 @@ fits_there from_here it rest is_low has_align is_small then =
     let is_in : from_here + gap + it.size < 18446744073709551616 = omega in
     grind_qf only (is_aligned, after, is_in)
 
-mod _ (n : ℕ) (inputs : Inputs) (is_possible : are_possible inputs ≡ true) where
+-- If the operation gives a result, this holds of it.
+abbrev IfDone : {A : Type 0} → (A → Type 0) → Result A → Type 0
+IfDone P (done it) = P it
+IfDone _ _ = Unit
+
+after_require : {A : Type 0} {P : A → Type 0} (test : Bool) (rest : Unit {0} → Result A)
+    → IfDone P (rest tt)
+    → IfDone P (require test >>= rest)
+after_require true _ holds = holds
+after_require false _ _ = tt
+
+after_required : {A B : Type 0} {P : B → Type 0} (it : Option A) (rest : A → Result B)
+    → ((found : A) → it ≡ some found → IfDone P (rest found))
+    → IfDone P (required it >>= rest)
+after_required (some found) _ holds = holds found refl
+after_required none _ _ = tt
+
+then_ :
+    {A B : Type 0} {P : B → Type 0} (First : A → Type 0) (first : Result A) (rest : A → Result B)
+    → IfDone First first
+    → ((it : A) → First it → IfDone P (rest it))
+    → IfDone P (first >>= rest)
+then_ _ (done it) _ holds next = next it holds
+then_ _ undefined _ _ _ = tt
+then_ _ impossible _ _ _ = tt
+
+anything : {A : Type 0} (it : Result A) → IfDone (λ _. Unit {0}) it
+anything (done _) = tt
+anything undefined = tt
+anything impossible = tt
+
+abbrev IsFew : (count : ℕ) → Memory → Type 0
+IsFew count memory = AreAll IsSmallBlock memory × (length memory ≡ count)
+
+one_more : (memory : Memory) (block : Block) {count : ℕ}
+    → IsSmallBlock block
+    → IsFew count memory
+    → IsFew (suc count) (memory ++ [ block ])
+one_more [] _ small few = ((small, tt), ap suc few.1)
+one_more (first ∷ rest) block {count = zero} _ few = absurd (cc only few.1)
+one_more (first ∷ rest) block {count = suc count} small ((own, others), many) =
+    let (all, more) = one_more rest block {count = count} small (others, omega many) in
+    ((own, all), ap suc more)
+
+allocates : (block : Block) (align : ℕ) (memory : Memory)
+    → IfDone
+        (λ (it : Pointer × Memory). it.1 ≡ memory ++ [ block ])
+        (allocate the_target block align memory)
+allocates block align memory =
+    by_checks (pointer_into (length memory) block.addresses.start)
+      (ltb 0 block.addresses.start && eqb (block.addresses.start % align) 0)
+      (ltb (end_of block.addresses) (address_space the_target))
+      (all (is_clear_of block.addresses) memory)
+  where
+    by_checks : (pointer : Pointer) (a b c : Bool)
+        → IfDone
+            (λ (it : Pointer × Memory). it.1 ≡ memory ++ [ block ])
+            (assume a >>= λ _.
+              assume b >>= λ _. assume c >>= λ _. done (pointer, memory ++ [ block ]))
+    by_checks _ true true true = refl
+    by_checks _ true true false = tt
+    by_checks _ true false _ = tt
+    by_checks _ false _ _ = tt
+
+mod _ (own : Program) (main : Invocation) (inputs : Inputs)
+    (is_possible : are_possible inputs ≡ true) where
   abbrev D : Declarations
-  D = (as_usual (program n) inputs).declarations
+  D = (as_usual own inputs).declarations
 
   is_small : length (input_bytes inputs) < 2 ^ 31
   is_small = grind_qf only is_possible
@@ -102,20 +168,124 @@ mod _ (n : ℕ) (inputs : Inputs) (is_possible : are_possible inputs ≡ true) w
             λ _ _. refl
 
   abbrev whole : Program
-  whole = as_usual (program n) inputs
+  whole = as_usual own inputs
 
   never_fails : (placement : Placement the_target) → ¬ (initial_memory whole placement ≡ undefined)
   never_fails placement bad =
       let it =
-        starts_fresh (program n) inputs is_possible (main_call 0) (halted faulted [])
-          (placement, ap (start (main_call 0)) bad) in
+        starts_fresh own inputs is_possible main (halted faulted [])
+          (placement, ap (start main) bad) in
       cc it.1
 
-  pub can_start : (first : State) × Starts whole (main_call 0) first
+  -- ## Its first memory
+  -- The placement is some that fits, so the addresses aren't known, but the sizes are.
+
+  abbrev IsSmall : Static → Type 0
+  IsSmall item =
+      (environment : Environment) (layout : Layout)
+      → type_layout (record { declarations = D; environment = environment }) item.type ≡ some layout
+      → layout.size < 2 ^ 40
+
+  are_small : AreAll IsSmall (three_statics inputs)
+  are_small =
+      (λ _ layout found.
+          omega (ap (λ (l : Layout). l.size) (some-injective _ _ (sym bytes_laid_out ∙ found)),
+            is_small),
+        (λ _ layout found.
+          omega (ap (λ (l : Layout). l.size) (some-injective _ _ (sym pointers_laid_out ∙ found)),
+            is_small, are_few),
+        (λ _ layout found.
+          omega (ap (λ (l : Layout). l.size) (some-injective bounds_layout _ found)),
+        tt)))
+
+  mod _ (placement : Placement the_target)
+      (contents : Static → Context → Layout → Option Bytes) where
+    adds : (item : Static) (memory : Memory) (count : ℕ)
+        → IsSmall item
+        → IsFew count memory
+        → IfDone (IsFew (suc count)) (add_static whole placement contents item memory)
+    adds item memory count small few =
+        let context_in = λ (e : Environment).
+          let it : Context = record { declarations = D; environment = e } in it in
+        let made = λ (layout : Layout) (bytes : Bytes).
+          let addresses = range (placement.of_static item.id) layout.size in
+          record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+            writable = item.writable;
+          } in
+        let placing = λ (layout : Layout) (bytes : Bytes).
+          allocate the_target (made layout bytes) layout.align memory in
+        let with_bytes =
+          λ (layout : Layout) (bytes : Bytes). placing layout bytes >>= λ it. done it.1 in
+        let with_layout = λ (e : Environment) (layout : Layout).
+          required (contents item (context_in e) layout) >>= with_bytes layout in
+        let with_terms =
+          λ (e : Environment). required (type_layout (context_in e) item.type) >>= with_layout e in
+        let terms = instantiate D (record { parameter_count = 0; terms = item.terms }) [] in
+        after_require (all (λ old. not (holds_static item.id old)) memory)
+          (λ _. required terms >>= with_terms)
+          (after_required terms with_terms λ e _.
+            after_required (type_layout (context_in e) item.type) (with_layout e) λ layout found.
+              after_required (contents item (context_in e) layout) (with_bytes layout) λ bytes _.
+                then_ (λ (it : Pointer × Memory). it.1 ≡ memory ++ [ made layout bytes ])
+                  (placing layout bytes) (λ it. done it.1)
+                  (allocates (made layout bytes) layout.align memory)
+                  λ _ same.
+                    subst (IsFew (suc count)) (sym same)
+                      (one_more memory (made layout bytes) (small e layout found) few))
+
+    adds_all : (items : List Static) (memory : Memory) (count : ℕ)
+        → AreAll IsSmall items
+        → IsFew count memory
+        → IfDone (IsFew (count + length items)) (add_statics whole placement contents items memory)
+    adds_all [] memory count _ few = (few.0, omega few.1)
+    adds_all (item ∷ rest) memory count (small, others) few =
+        then_ (IsFew (suc count)) (add_static whole placement contents item memory)
+          (add_statics whole placement contents rest) (adds item memory count small few)
+          λ larger more.
+            subst (λ all. IfDone (IsFew all) (add_statics whole placement contents rest larger))
+              (let e : suc count + length rest ≡ count + suc (length rest) = omega in e)
+              (adds_all rest larger (suc count) others more)
+
+  loads : Loads whole
+  loads =
+      load_if_defined whole
+        (subst HaveOwnIds (sym (same_statics inputs)) (refl, (refl, (refl, tt))))
+        (ap (have_room D) (same_statics inputs) ∙ have) never_fails
+
+  pub can_start : (first : State) × Starts whole main first
   can_start =
-      let loads =
-        load_if_defined whole
-          (subst HaveOwnIds (sym (same_statics inputs)) (refl, (refl, (refl, tt))))
-          (ap (have_room D) (same_statics inputs) ∙ have) never_fails in
+      let (placement, memory, loaded) = loads.somewhere in (_, (placement, ap (start main) loaded))
+
+  all_small : AreAll IsSmall whole.statics × (length whole.statics ≡ 3)
+  all_small =
+      subst (λ items. AreAll IsSmall items × (length items ≡ 3)) (sym (same_statics inputs))
+        (are_small, refl)
+
+  pub record Beginning : Type 0 where
+    pub memory : Memory
+    pub starts : Starts whole main (running [ new_thread main ] (world_from memory))
+    pub are_small : AreAll IsSmallBlock memory
+    pub are_few : length memory ≡ 3
+
+  pub begins : Beginning
+  begins =
       let (placement, memory, loaded) = loads.somewhere in
-      (_, (placement, ap (start (main_call 0)) loaded))
+      let blank = λ (_ : Static) (_ : Context) (_ : Layout). some λ (_ : ℕ). uninit in
+      let real = λ (item : Static) (context : Context) (layout : Layout).
+        bind (value_of_constant whole placement item.id context item.initial)
+          (layout.encode (placement.of_nans item.id)) in
+      let few : IfDone (IsFew 3) (initial_memory whole placement) =
+        then_ (λ _. Unit {0}) (add_statics whole placement blank whole.statics [])
+          (λ _. add_statics whole placement real whole.statics [])
+          (anything (add_statics whole placement blank whole.statics []))
+          λ _ _.
+            subst
+              (λ count. IfDone (IsFew count) (add_statics whole placement real whole.statics []))
+              all_small.1 (adds_all placement real whole.statics [] 0 all_small.0 (tt, refl)) in
+      let own : IsFew 3 memory = subst (IfDone (IsFew 3)) loaded few in
+      record {
+        memory = memory;
+        starts = (placement, ap (start main) loaded);
+        are_small = own.0;
+        are_few = own.1;
+      }

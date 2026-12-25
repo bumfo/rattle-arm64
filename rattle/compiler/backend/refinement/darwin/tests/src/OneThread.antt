@@ -1,0 +1,378 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How to show that a file with one thread runs as its MIR says, one instruction and one step of a call at
+-- a time. That is with the simple model of memory, for which nothing is claimed about a real processor.
+
+use A64.Machine.Program as Code
+from A64.Machine.State use State, change as set_register
+from MacOS.Bytes use bytes_at, bytes_of, number_of, repeat
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+use MacOS.Machine.Environment
+from MacOS.Machine.Environment use Environment, IsFree, change, map_pages, open_pages
+from MacOS.Machine.Interface use
+    Event, Reply, Status, ThreadId, exited, killed, noticed, replied, requested
+from MacOS.Machine.Process use
+    Next, Pin, Process, Thread, absent, allowed, call, calling, instruction, next_at, no_code,
+    ready, running, verdict
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Ask, Errno, Gives, Service
+use MacOS.Machine.Step.{RawStep, Serves, SetsErrno}
+from MacOS.Machine.Step use
+    Activity, IsReturn, Label, MayAnswer, RawStep, Serves, SetsErrno, add_event, after_answer,
+    background, ends_with, new_page, pins_after, progress, set_thread
+from MacOS.Numbers use page_bytes, room
+from MacOS.Proofs.Simple use
+    Bytes, Fills, fills, length_of_bytes, loads, reads, simple, stores, updates, waits, written
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDarwinLemmas.Bools use no_way
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a process with one thread is, but for its status and what no step here changes.
+pub record Local : Type 0 where
+  pub environment : Environment
+  pub memory : Bytes
+  pub trace : List Event
+  pub thread : Thread
+
+pub record At (now : Process simple) (here : Local) : Type 0 where
+  pub environment : now.environment ≡ here.environment
+  pub memory : now.memory ≡ here.memory
+  pub trace : now.trace ≡ here.trace
+  pub own : now.threads 0 ≡ here.thread
+  pub others : (id : ℕ) → now.threads (suc id) ≡ absent
+  pub is_only : now.thread_count ≡ 1
+
+abbrev pub with_x18 : ℕ → Thread → Thread
+with_x18 value (ready s) = ready (record s { x = set_register s.x 18 value })
+with_x18 _ thread = thread
+
+pub written_apart : (bytes : List ℕ) (start : ℕ) (memory : Bytes) (address : ℕ)
+    → (address < start) ⊎ (start + length bytes ≤ address)
+    → written start bytes memory address ≡ memory address
+written_apart [] _ _ _ _ = refl
+written_apart (first ∷ rest) start memory address apart =
+    let other : eqb address start ≡ false = grind_qf only apart in
+    written_apart rest (suc start) (λ it. cond (eqb it start) first (memory it)) address
+      (omega apart)
+    ∙ ap (λ test. cond test first (memory address)) other
+
+-- What a call may have changed at its end: the room below `sp`, and `errno`.
+abbrev pub KeepsOthers : (here : Local) → State → (after : Bytes) → Type 0
+KeepsOthers here s memory =
+    (address : ℕ)
+    → (address < s.sp - room) ⊎ (s.sp - room + room ≤ address)
+    → (address < here.environment.errno_at 0) ⊎ (here.environment.errno_at 0 + 4 ≤ address)
+    → memory address ≡ here.memory address
+
+-- ## What holds after the thread's next step
+
+mod _ (Then : Local → Type 0) (Ends : (code : ℕ) → Type 0) (here : Local) where
+  abbrev goes : Thread → Type 0
+  goes thread = Then (record here { thread = thread })
+
+  abbrev pub after_next : State → Next → Type 0
+  after_next s (instruction i) = goes (running s (A64.Meaning.Instruction.step i s))
+  after_next s (call function) = goes (
+      calling function s [ record { address = s.sp - room; size = room; is_lent = true } ]
+        (contract function 0 s))
+  after_next _ _ = ⊥
+
+  abbrev pub after_access :
+      (s : State) (asked : Code.Request) → (Code.Answer asked → Code.Program State) → Type 0
+  after_access s (Code.load _ address bytes) rest =
+      goes (running s (rest (number_of (bytes_at here.memory address bytes))))
+  after_access s (Code.store _ address bytes value) rest = Then (record here {
+    memory = written address (bytes_of bytes value) here.memory;
+    thread = running s (rest tt);
+  })
+  after_access _ _ _ = ⊥
+
+  mod _ (then : Local → (pins : List Pin) → Service → Type 0) (pins : List Pin) where
+    abbrev pinned : (address size : ℕ) (is_lent : Bool) → List Pin
+    pinned address size is_lent =
+        record { address = address; size = size; is_lent = is_lent } ∷ pins
+
+    abbrev logged : Event → Local
+    logged event = record here { trace = here.trace ++ [ event ] }
+
+    abbrev after_ask : (asked : Ask) → (Gives asked → Service) → Type 0
+    after_ask (Service.read address size) rest =
+        then here (pinned address size false) (rest (bytes_at here.memory address size))
+    after_ask (Service.lend address size) rest = then here (pinned address size true) (rest tt)
+    after_ask (Service.fill address bytes) rest =
+        then (record here { memory = written address bytes here.memory }) pins (rest tt)
+    after_ask (Service.request asked) rest = then (logged (requested 0 asked)) pins (rest tt)
+    after_ask (Service.answer asked) rest =
+        (reply : Reply)
+        → MayAnswer here.environment asked reply
+        → then (record here { environment = after_answer asked reply here.environment }) pins
+            (rest reply)
+    after_ask (Service.show asked reply) rest = then (logged (replied 0 asked reply)) pins (rest tt)
+    after_ask (Service.choose test) rest =
+        (number : ℕ) → test number ≡ true → then here pins (rest number)
+    after_ask Service.look rest = then here pins (rest here.environment)
+    after_ask (Service.change f) rest =
+        then (record here { environment = f here.environment }) pins (rest tt)
+    after_ask (Service.notify notice) rest = then (logged (noticed 0 notice)) pins (rest tt)
+    after_ask (Service.map size count) rest =
+        ((first : ℕ)
+          → IsFree here.environment first count
+          → then
+              (record here {
+                environment = map_pages first count (new_page 0) here.environment;
+                memory = written (first * page_bytes) (repeat (count * page_bytes) 0) here.memory;
+              })
+              pins (rest (some (first * page_bytes))))
+        × then here pins (rest none)
+    after_ask _ _ = ⊥
+
+  abbrev after_service : (function : Function) (s : State) → List Pin → Service → Type 0
+  after_service function s pins (Service.ask asked rest) =
+      after_ask
+        (λ there pins service. Then (record there { thread = calling function s pins service }))
+        pins asked rest
+  after_service _ s _ (Service.give is_int result _) =
+      (after : State) (memory : Bytes)
+      → IsReturn s is_int result after
+      → KeepsOthers here s memory
+      → Then (record here {
+        environment = open_pages 0 here.environment;
+        memory = memory;
+        thread = ready after;
+      })
+  after_service _ _ _ (Service.exit code) = Ends code
+  after_service _ _ _ Service.undefined = ⊥
+
+  abbrev pub after_thread : Thread → Type 0
+  after_thread (ready s) = after_next s (next_at here.environment 0 s.pc)
+  after_thread (running s (Code.ret after)) = goes (ready after)
+  after_thread (running s (Code.ask asked rest)) =
+      (verdict here.environment 0 asked ≡ allowed) × after_access s asked rest
+  after_thread (calling function s pins service) = after_service function s pins service
+  after_thread _ = ⊥
+
+  abbrev pub After : Type 0
+  After = after_thread here.thread
+
+  -- ## Every step is one of these
+
+  pub data Result (now : Process simple) : Activity → Process simple → Type 0 where
+    goes_on : {after : Process simple} {there : Local}
+        → At after there
+        → Then there
+        → after.status ≡ now.status
+        → Result now (progress 0) after
+    ends : {function : Function} {s : State} {pins : List Pin} {code : ℕ}
+        → here.thread ≡ calling function s pins (Service.exit code)
+        → Ends code
+        → Result now (progress 0) (ends_with now (exited code))
+    loses_x18 : {after : Process simple} (value : ℕ)
+        → At after (record here { thread = with_x18 value here.thread })
+        → after.status ≡ now.status
+        → Result now background after
+    dies : {signal : ℕ} → Result now background (ends_with now (killed signal))
+
+  abbrev is_there : Thread → Bool
+  is_there absent = false
+  is_there _ = true
+
+  mod _ {now : Process simple} (it : At now here) where
+    nobody : {t : Thread} (id : ℕ) → now.threads (suc id) ≡ t → is_there t ≡ true → {A : Type 0} → A
+    nobody id found there = no_way (ap is_there (sym (it.others id) ∙ found) ∙ there)
+
+    -- The process after a step of its only thread.
+    moved :
+        {environment : Environment} {memory : Bytes} {trace : List Event} {thread : Thread}
+        {views : ThreadId → simple.View} {status : Option Status} (there : Local)
+        → environment ≡ there.environment
+        → memory ≡ there.memory
+        → trace ≡ there.trace
+        → thread ≡ there.thread
+        → At
+            (record now {
+              threads = change now.threads 0 thread;
+              environment = environment;
+              memory = memory;
+              views = views;
+              trace = trace;
+              status = status;
+            })
+            there
+    moved {thread} there same_environment same_memory same_trace same = record {
+      environment = same_environment;
+      memory = same_memory;
+      trace = same_trace;
+      own = same;
+      others = λ id.
+          let other : eqb (suc id) 0 ≡ false = grind_qf in
+          ap (λ test. cond test thread (now.threads (suc id))) other ∙ it.others id;
+      is_only = it.is_only;
+    }
+
+    mod _ (function : Function) (s : State) (pins : List Pin) where
+      abbrev Goes : Local → List Pin → Service → Type 0
+      Goes there pins service = Then (record there { thread = calling function s pins service })
+
+      one_serve :
+          {asked : Ask} (rest : Gives asked → Service) {given : Gives asked} {event : Option Event}
+          {after : Process simple}
+          → after_ask Goes pins asked rest
+          → Serves now 0 asked given event after
+          → Result now (progress 0) (
+              add_event event (
+                set_thread after 0 (calling function s (pins_after asked given pins) (rest given))))
+      one_serve {asked = Service.read address size} rest holds
+            (Serves.read is_long (reads {size = long})) =
+          let same_size : long ≡ size = sym (length_of_bytes now.memory address long) ∙ is_long in
+          goes_on
+            (moved _ it.environment it.memory it.trace λ i.
+              calling function s (pinned Goes pins address size false)
+                (rest (bytes_at (it.memory i) address (same_size i))))
+            holds refl
+      one_serve _ holds Serves.lend =
+          goes_on (moved _ it.environment it.memory it.trace refl) holds refl
+      one_serve {asked = Service.fill address bytes} _ holds (Serves.fill fills) =
+          goes_on (moved _ it.environment (ap (written address bytes) it.memory) it.trace refl)
+            holds refl
+      one_serve _ holds Serves.request =
+          goes_on (moved _ it.environment it.memory (ap (λ t. t ++ [ _ ]) it.trace) refl) holds refl
+      one_serve {asked = Service.answer asked} _ holds (Serves.answer {reply} may) =
+          goes_on (moved _ (ap (after_answer asked reply) it.environment) it.memory it.trace refl)
+            (holds reply (subst (λ e. MayAnswer e asked reply) it.environment may)) refl
+      one_serve _ holds Serves.show =
+          goes_on (moved _ it.environment it.memory (ap (λ t. t ++ [ _ ]) it.trace) refl) holds refl
+      one_serve _ holds (Serves.choose {number} passes) =
+          goes_on (moved _ it.environment it.memory it.trace refl) (holds number passes) refl
+      one_serve rest holds Serves.look =
+          goes_on
+            (moved _ it.environment it.memory it.trace
+              (ap (λ e. calling function s pins (rest e)) it.environment))
+            holds refl
+      one_serve _ holds (Serves.change {f}) =
+          goes_on (moved _ (ap f it.environment) it.memory it.trace refl) holds refl
+      one_serve _ holds Serves.notify =
+          goes_on (moved _ it.environment it.memory (ap (λ t. t ++ [ _ ]) it.trace) refl) holds refl
+      one_serve _ holds (Serves.map {count} {first} is_free fills) =
+          goes_on
+            (moved _ (ap (map_pages first count (new_page 0)) it.environment)
+              (ap (written (first * page_bytes) (repeat (count * page_bytes) 0)) it.memory) it.trace
+              refl)
+            (holds.0 first (subst (λ e. IsFree e first count) it.environment is_free)) refl
+      one_serve _ holds Serves.refuse_map =
+          goes_on (moved _ it.environment it.memory it.trace refl) holds.1 refl
+      one_serve _ never _ = absurd never
+
+    errno_apart : {memory with_errno : Bytes} {errno : Errno} (address : ℕ)
+        → (address < here.environment.errno_at 0) ⊎ (here.environment.errno_at 0 + 4 ≤ address)
+        → SetsErrno {M = simple} 0 (now.environment.errno_at 0) memory tt errno with_errno tt
+        → with_errno address ≡ memory address
+    errno_apart address apart sets =
+        by_kind (subst (λ (e : Environment). Apart (e.errno_at 0)) (sym it.environment) apart) sets
+      where
+        Apart : ℕ → Type 0
+        Apart at = (address < at) ⊎ (at + 4 ≤ address)
+
+        by_fill : {start : ℕ} {bytes : List ℕ} {memory after : Bytes}
+            → (address < start) ⊎ (start + length bytes ≤ address)
+            → Fills memory start bytes after
+            → after address ≡ memory address
+        by_fill {start} {bytes} {memory} apart fills =
+            written_apart bytes start memory address apart
+
+        by_kind : {memory : Bytes} {errno : Errno} {with_errno : Bytes}
+            → Apart (now.environment.errno_at 0)
+            → SetsErrno {M = simple} 0 (now.environment.errno_at 0) memory tt errno with_errno tt
+            → with_errno address ≡ memory address
+        by_kind {memory} apart (SetsErrno.holds {error} f) = by_fill apart f
+        by_kind {memory} apart (SetsErrno.anything {bytes} is_long f) =
+            by_fill (omega (apart, is_long)) f
+        by_kind _ SetsErrno.as_before = refl
+
+    pub one_step : {label : Label} {after : Process simple}
+        → After
+        → RawStep now label after
+        → Result now label.activity (add_event label.event after)
+    one_step _ (RawStep.start {id = suc id} found _) = nobody id found refl
+    one_step holds (RawStep.start {id = zero} {s} {i} found next) =
+        let same = sym it.own ∙ found in
+        let known : next_at here.environment 0 s.pc ≡ instruction i =
+          ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+        goes_on (moved _ it.environment it.memory it.trace refl)
+          (subst (after_next s) known (subst after_thread same holds)) refl
+    one_step _ (RawStep.enter {id = suc id} found _) = nobody id found refl
+    one_step holds (RawStep.enter {id = zero} {s} {function} found next) =
+        let same = sym it.own ∙ found in
+        let known : next_at here.environment 0 s.pc ≡ call function =
+          ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+        goes_on (moved _ it.environment it.memory it.trace refl)
+          (subst (after_next s) known (subst after_thread same holds)) refl
+    one_step _ (RawStep.commit {id = suc id} found) = nobody id found refl
+    one_step holds (RawStep.commit {id = zero} found) =
+        goes_on (moved _ it.environment it.memory it.trace refl)
+          (subst after_thread (sym it.own ∙ found) holds) refl
+    one_step _ (RawStep.access {id = suc id} found _ _) = nobody id found refl
+    one_step holds (RawStep.access {id = zero} {s} {rest} found _ (loads {address} {bytes})) =
+        goes_on
+          (moved _ it.environment it.memory it.trace
+            (ap (λ held. running s (rest (number_of (bytes_at held address bytes)))) it.memory))
+          (subst after_thread (sym it.own ∙ found) holds).1 refl
+    one_step holds (RawStep.access {id = zero} found _ (stores {address} {bytes} {value})) =
+        goes_on
+          (moved _ it.environment (ap (written address (bytes_of bytes value)) it.memory) it.trace
+            refl)
+          (subst after_thread (sym it.own ∙ found) holds).1 refl
+    one_step holds (RawStep.access {id = zero} found _ updates) =
+        absurd (subst after_thread (sym it.own ∙ found) holds).1
+    one_step holds (RawStep.access {id = zero} found _ waits) =
+        absurd (subst after_thread (sym it.own ∙ found) holds).1
+    one_step _ (RawStep.fault {id = suc id} found _ _) = nobody id found refl
+    one_step holds (RawStep.fault {id = zero} {asked} found never _) =
+        let fine = (subst after_thread (sym it.own ∙ found) holds).0 in
+        cc (fine, ap (λ e. verdict e 0 asked) (sym it.environment) ∙ never)
+    one_step _ (RawStep.fault_at_code {id = suc id} found _ _) = nobody id found refl
+    one_step holds (RawStep.fault_at_code {id = zero} {s} found next _) =
+        let known : next_at here.environment 0 s.pc ≡ no_code =
+          ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+        absurd (subst (after_next s) known (subst after_thread (sym it.own ∙ found) holds))
+    one_step _ (RawStep.trap {id = suc id} found) = nobody id found refl
+    one_step holds (RawStep.trap {id = zero} found) =
+        absurd (subst after_thread (sym it.own ∙ found) holds)
+    one_step _ (RawStep.illegal {id = suc id} found) = nobody id found refl
+    one_step holds (RawStep.illegal {id = zero} found) =
+        absurd (subst after_thread (sym it.own ∙ found) holds)
+    one_step _ (RawStep.serve {id = suc id} found _) = nobody id found refl
+    one_step holds (RawStep.serve {id = zero} {function} {s} {pins} {rest} found serves) =
+        one_serve function s pins rest (subst after_thread (sym it.own ∙ found) holds) serves
+    one_step _ (RawStep.leave {id = suc id} found _ _ _ _) = nobody id found refl
+    one_step holds (RawStep.leave {id = zero} {s} {left} found is_return is_long fills sets) =
+        goes_on (moved _ (ap (open_pages 0) it.environment) refl it.trace refl)
+          (subst after_thread (sym it.own ∙ found) holds _ _ is_return
+            λ address outside_room outside_errno.
+              errno_apart address outside_errno sets
+              ∙ written_apart left (s.sp - room) now.memory address (omega (is_long, outside_room))
+              ∙ ap (λ m. m address) it.memory)
+          refl
+    one_step _ (RawStep.finish {id = suc id} found _) = nobody id found refl
+    one_step holds (RawStep.finish {id = zero} {s} found next) =
+        let known : next_at here.environment 0 s.pc ≡ Next.finish =
+          ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+        absurd (subst (after_next s) known (subst after_thread (sym it.own ∙ found) holds))
+    one_step _ (RawStep.exit {id = suc id} found) = nobody id found refl
+    one_step holds (RawStep.exit {id = zero} found) =
+        let same = sym it.own ∙ found in ends same (subst after_thread same holds)
+    one_step _ (RawStep.lose_x18 {id = suc id} found _) = nobody id found refl
+    one_step _ (RawStep.lose_x18 {id = zero} {value} found _) =
+        loses_x18 value
+          (moved _ it.environment it.memory it.trace
+            (sym (ap (with_x18 value) (sym it.own ∙ found))))
+          refl
+    one_step _ (RawStep.memory never) = absurd never
+    one_step _ (RawStep.kill _) = dies

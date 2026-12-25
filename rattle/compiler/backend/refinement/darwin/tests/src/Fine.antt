@@ -1,0 +1,490 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What to show of a file with one thread, state by state, so that it runs as its MIR says.
+
+use A64.Machine.Program as Code
+from A64.Machine.State use State
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, Page, is_some, may_read, may_write, page_of
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Process use
+    IsAskDefined, IsDefined, IsNextDefined, IsThreadDefined, IsUndisturbed,
+    MayLend as ProcessMayLend, MayTake as ProcessMayTake, Next as NextStep, Pin, Process, Thread,
+    absent, allowed, call, calling, disturbs_any, ended, instruction, next_at, pins_of, ready,
+    running, unclear, verdict
+use MacOS.Machine.Run
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Ask, Service
+from MacOS.Machine.Step use Activity, Label, Step, progress, takes
+from MacOS.Numbers use room, tagged_from
+from MacOS.Proofs.Simple use simple
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use RattleBehavior.Behavior as Mir
+from RattleBehavior.Behavior use HangingCalls, Snapshot, Source
+from RattleDarwin.Executable use may_wait
+from RattleDarwin.Observe use
+    all_stuck, is_stuck, ledger_of, snapshot, status_of, trace_of, was_killed
+from RattleDarwin.Rights use HasRights, IsOurs, KeepsToSubset, NeedsByte, WaitsForReturn
+from RattleDarwinLemmas.Bools use no_way
+from RattleDarwinLemmas.Simulates use ExplainsAt, Moves, Next, Point, Rests, Simulates, stays
+use RattleDarwinTests.OneThread.{Result}
+from RattleDarwinTests.OneThread use
+    After, At, Local, Result, after_access, after_thread, one_step, with_x18
+from RattleMachine.Machine use State as MirState
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the model says what happens
+
+mod _ (now : Environment) where
+  abbrev pub MayTake : (address size : ℕ) → Type 0
+  MayTake address size =
+      (size ≡ 0) ⊎ ((address + size ≤ tagged_from) × (may_read now 0 address size ≡ true))
+
+  abbrev pub MayLend : (address size : ℕ) → Type 0
+  MayLend address size =
+      (size ≡ 0) ⊎ ((address + size ≤ tagged_from) × (may_write now address size ≡ true))
+
+  abbrev pub IsOutsideRoom : (caller : State) (address size : ℕ) → Type 0
+  IsOutsideRoom caller address size =
+      (size ≡ 0) ⊎ (address + size ≤ caller.sp - room) ⊎ (caller.sp ≤ address)
+
+  -- No call of another thread is still mapping these bytes.
+  abbrev pub IsOpen : (address size : ℕ) → Type 0
+  IsOpen start size =
+      (address : ℕ) (page : Page) (other : ℕ)
+      → start ≤ address
+      → address < start + size
+      → now.pages (page_of address) ≡ some page
+      → ¬ (page.opened_by ≡ some (suc other))
+
+  abbrev pub IsNextClear : State → NextStep → Type 0
+  IsNextClear _ (instruction _) = Unit
+  IsNextClear s (call _) = (s.sp % 16 ≡ 0) × (room ≤ s.sp) × MayLend (s.sp - room) room
+  IsNextClear _ _ = ⊥
+
+  abbrev IsAskClear : (caller : State) → Ask → Type 0
+  IsAskClear caller (Service.read address size) =
+      MayTake address size × IsOutsideRoom caller address size
+  IsAskClear caller (Service.lend address size) =
+      MayLend address size × IsOutsideRoom caller address size
+  IsAskClear _ _ = Unit
+
+  -- `After` excludes what is missing here.
+  abbrev pub IsClear : Thread → Type 0
+  IsClear (ready s) = IsNextClear s (next_at now 0 s.pc)
+  IsClear (running _ (Code.ask (Code.load _ address size) _)) = IsOpen address size
+  IsClear (running _ (Code.ask (Code.store _ address size _) _)) = IsOpen address size
+  IsClear (calling _ caller _ (Service.ask asked _)) = IsAskClear caller asked
+  IsClear _ = Unit
+
+abbrev is_between : Thread → Bool
+is_between (ready _) = true
+is_between _ = false
+
+abbrev is_inside : Thread → Bool
+is_inside (running _ _) = true
+is_inside _ = false
+
+abbrev Keeps : Process simple → Type 0
+Keeps now = KeepsToSubset now × HasRights now × WaitsForReturn now
+
+-- ## The claim about a state
+
+mod _ (source : Source) (may_hang : HangingCalls) where
+  abbrev pub seen_with : Mir.Status → List Mac.Event → Snapshot
+  seen_with status events = record {
+    status = status;
+    trace = trace_of events;
+    ledger = ledger_of events;
+  }
+
+  -- While the outside may leave a call without an answer, MIR has to wait too.
+  abbrev pub Hangs : Thread → Point source → Type 0
+  Hangs (calling _ _ _ (Service.ask (Service.answer asked) _)) mir =
+      (may_wait may_hang asked ≡ false) ⊎ Rests may_hang mir.0
+  Hangs (calling _ _ _ (Service.ask (Service.show asked _) _)) mir =
+      (may_wait may_hang asked ≡ false) ⊎ Rests may_hang mir.0
+  Hangs _ _ = Unit
+
+  pub record EndsWell (events : List Mac.Event) (mir : Point source) (code : ℕ) : Type 0 where
+    pub point : Point source
+    pub moved : Moves source mir point
+    pub looks : ExplainsAt source point (seen_with (Mir.exited code) events)
+    pub rests : Rests may_hang point.0
+
+  abbrev pub Onward : (Later : Local → Point source → Type 0) → Point source → Local → Type 0
+  Onward Later mir there = (point : Point source) × Moves source mir point × Later there point
+
+  pub record Body (Later : Local → Point source → Type 0) (here : Local) (mir : Point source)
+      : Type 0 where
+    pub is_clear : IsClear here.environment here.thread
+    pub looks : ExplainsAt source mir (seen_with Mir.running here.trace)
+    pub hangs : Hangs here.thread mir
+    pub steps : After (Onward Later mir) (EndsWell here.trace mir) here
+
+  abbrev pub lose : Option ℕ → Thread → Thread
+  lose (some value) thread = with_x18 value thread
+  lose none thread = thread
+
+  -- The thread runs well from here on, and ends in fewer steps than this. The system may change x18 before
+  -- any of them.
+  abbrev pub Fine : (left : ℕ) → Local → Point source → Type 0
+  Fine zero _ _ = ⊥
+  Fine (suc left) here mir =
+      (value : Option ℕ) → Body (Fine left) (record here { thread = lose value here.thread }) mir
+
+  -- ## It holds in every state
+
+  data Related (left : ℕ) (now : Process simple) (mir : Point source) : Type 0 where
+    is_alive :
+        {here : Local} → At now here → now.status ≡ none → Fine left here mir → Related left now mir
+    has_ended : {here : Local} {function : Function} {s : State} {pins : List Pin} {code : ℕ}
+        → At now here
+        → here.thread ≡ calling function s pins (Service.exit code)
+        → now.status ≡ some (Mac.Status.exited code)
+        → ExplainsAt source mir (seen_with (Mir.exited code) here.trace)
+        → Rests may_hang mir.0
+        → Related left now mir
+
+  mod _ {now : Process simple} {here : Local} (it : At now here) where
+    undisturbed : (writes : Bool) (address size : ℕ) → IsUndisturbed now 0 writes address size
+    undisturbed _ _ _ zero other = absurd (other refl)
+    undisturbed writes address size (suc id) _ =
+        ap (λ thread. disturbs_any writes address size (pins_of thread)) (it.others id)
+
+    may_take : {address size : ℕ}
+        → MayTake here.environment address size
+        → ProcessMayTake now 0 address size
+    may_take (inl empty) = inl empty
+    may_take {address} {size} (inr (low, may)) = inr (low,
+        ap (λ e. may_read e 0 address size) it.environment ∙ may, undisturbed false address size)
+
+    may_lend : {address size : ℕ}
+        → MayLend here.environment address size
+        → ProcessMayLend now 0 address size
+    may_lend (inl empty) = inl empty
+    may_lend {address} {size} (inr (low, may)) = inr (low,
+        ap (λ e. may_write e address size) it.environment ∙ may, undisturbed true address size)
+
+    not_unclear : {asked : Code.Request}
+        → verdict here.environment 0 asked ≡ allowed
+        → ¬ (verdict now.environment 0 asked ≡ unclear)
+    not_unclear {asked} fine never = cc (fine, ap (λ e. verdict e 0 asked) it.environment, never)
+
+    next_is_defined : (s : State) (next : NextStep)
+        → IsNextClear here.environment s next
+        → IsNextDefined now 0 s next
+    next_is_defined _ (instruction _) _ = tt
+    next_is_defined _ (call _) (aligned, has_room, may) = (aligned, has_room, may_lend may)
+    next_is_defined _ _ never = absurd never
+
+    mod _ (Then : Local → Type 0) (Ends : (code : ℕ) → Type 0) where
+      ask_is_defined :
+          {function : Function} {s : State} {pins : List Pin} (asked : Ask)
+          (rest : Service.Gives asked → Service)
+          → IsAskClear here.environment s asked
+          → after_thread Then Ends here (calling function s pins (Service.ask asked rest))
+          → IsAskDefined now 0 s asked
+      ask_is_defined (Service.read _ _) _ (may, apart) _ = (may_take may, apart)
+      ask_is_defined (Service.lend _ _) _ (may, apart) _ = (may_lend may, apart)
+      ask_is_defined (Service.read_string _) _ _ never = absurd never
+      ask_is_defined (Service.unmap _ _) _ _ never = absurd never
+      ask_is_defined (Service.forbid _ _) _ _ never = absurd never
+      ask_is_defined (Service.sleep _ _) _ _ never = absurd never
+      ask_is_defined _ _ _ _ = tt
+
+      thread_is_defined : (thread : Thread)
+          → IsClear here.environment thread
+          → after_thread Then Ends here thread
+          → IsThreadDefined now 0 thread
+      thread_is_defined (ready s) clear _ =
+          subst (IsNextDefined now 0 s) (sym (ap (λ e. next_at e 0 s.pc) it.environment))
+            (next_is_defined s _ clear)
+      thread_is_defined (running _ (Code.ret _)) _ _ = tt
+      thread_is_defined (running _ (Code.exit _)) _ never = absurd never
+      thread_is_defined (running _ (Code.ask (Code.load kind address size) _)) _ (fine, _) =
+          (not_unclear {asked = Code.load kind address size} fine, undisturbed false address size)
+      thread_is_defined (running _ (Code.ask (Code.store kind address size value) _)) _ (fine, _) =
+          (not_unclear {asked = Code.store kind address size value} fine,
+            undisturbed true address size)
+      thread_is_defined (running _ (Code.ask _ _)) _ (_, never) = absurd never
+      thread_is_defined (calling _ _ _ (Service.ask asked rest)) clear after =
+          ask_is_defined asked rest clear after
+      thread_is_defined (calling _ _ _ Service.undefined) _ never = absurd never
+      thread_is_defined (calling _ _ _ _) _ _ = tt
+      thread_is_defined _ _ _ = tt
+
+      -- The thread is neither at its end nor asleep.
+      isnt_stuck : (thread : Thread)
+          → now.threads 0 ≡ thread
+          → after_thread Then Ends here thread
+          → is_stuck now 0 ≡ false
+      isnt_stuck (calling _ _ _ (Service.ask (Service.wait _) _)) _ never = absurd never
+      isnt_stuck (calling _ _ _ (Service.ask _ _)) own _ = rw own refl
+      isnt_stuck (calling _ _ _ _) own _ = rw own refl
+      isnt_stuck (ready _) own _ = rw own refl
+      isnt_stuck (running _ _) own _ = rw own refl
+      isnt_stuck _ _ never = absurd never
+
+      is_seen :
+          After Then Ends here → now.status ≡ none → snapshot now ≡ seen_with Mir.running here.trace
+      is_seen after runs = λ i. record {
+        status =
+            ((λ i. status_of now (runs i))
+                ∙ ap (λ all. cond all Mir.deadlocked Mir.running)
+                    (ap (all_stuck now) it.is_only
+                      ∙ ap (λ first. first && true) (isnt_stuck here.thread it.own after)))
+              i;
+        trace = trace_of (it.trace i);
+        ledger = ledger_of (it.trace i);
+      }
+
+      -- Whether it may wait.
+      goes_on : (thread : Thread) (mir : Point source)
+          → now.threads 0 ≡ thread
+          → after_thread Then Ends here thread
+          → Hangs thread mir
+          → Rests may_hang mir.0 ⊎ (MacOS.Machine.Run.may_wait (may_wait may_hang) now 0 ≡ false)
+      goes_on (calling _ _ _ (Service.ask (Service.wait _) _)) _ _ never _ = absurd never
+      goes_on (calling _ _ _ (Service.ask (Service.answer _) _)) _ own _ (inl never) =
+          inr (rw own never)
+      goes_on (calling _ _ _ (Service.ask (Service.show _ _) _)) _ own _ (inl never) =
+          inr (rw own never)
+      goes_on (calling _ _ _ (Service.ask (Service.answer _) _)) _ _ _ (inr rests) = inl rests
+      goes_on (calling _ _ _ (Service.ask (Service.show _ _) _)) _ _ _ (inr rests) = inl rests
+      goes_on (calling _ _ _ (Service.ask _ _)) _ own _ _ = inr (rw own refl)
+      goes_on (calling _ _ _ _) _ own _ _ = inr (rw own refl)
+      goes_on (ready _) _ own _ _ = inr (rw own refl)
+      goes_on (running _ _) _ own _ _ = inr (rw own refl)
+      goes_on _ _ _ never _ = absurd never
+
+      next_is_ours :
+          (s : State) (next : NextStep) → IsNextClear here.environment s next → IsOurs now next
+      next_is_ours _ (instruction _) _ = tt
+      next_is_ours _ (call _) _ = tt
+      next_is_ours _ _ never = absurd never
+
+      nobody_waits :
+          (s : State) (asked : Code.Request) (rest : Code.Answer asked → Code.Program State)
+          → IsClear here.environment (running s (Code.ask asked rest))
+          → after_access Then Ends here s asked rest
+          → (address : ℕ) (page : Page) (other : ℕ) → NeedsByte now asked address
+          → here.environment.pages (page_of address) ≡ some page
+          → ¬ (page.opened_by ≡ some (suc other))
+      nobody_waits _ (Code.load _ _ _) _ clear _ address page other needs found =
+          clear address page other needs.0 needs.1 found
+      nobody_waits _ (Code.store _ _ _ _) _ clear _ address page other needs found =
+          clear address page other needs.0 needs.1 found
+      nobody_waits _ _ _ _ never _ _ _ _ _ = absurd never
+
+      keeps : (thread : Thread)
+          → now.threads 0 ≡ thread
+          → IsClear here.environment thread
+          → after_thread Then Ends here thread
+          → Keeps now
+      keeps thread own clear after = (subset, rights, waits)
+        where
+          subset : KeepsToSubset now
+          subset (suc id) _ found = no_way (ap is_between (sym (it.others id) ∙ found))
+          subset zero s found =
+              subst (IsOurs now) (sym (ap (λ e. next_at e 0 s.pc) it.environment))
+                (next_is_ours s _ (subst (IsClear here.environment) (sym own ∙ found) clear))
+
+          rights : HasRights now
+          rights (suc id) _ _ _ found = no_way (ap is_inside (sym (it.others id) ∙ found))
+          rights zero _ asked _ found =
+              ap (λ e. verdict e 0 asked) it.environment
+              ∙ (subst (after_thread Then Ends here) (sym own ∙ found) after).0
+
+          waits : WaitsForReturn now
+          waits (suc id) _ _ _ _ _ _ _ found _ _ =
+              no_way (ap is_inside (sym (it.others id) ∙ found))
+          waits zero zero _ _ _ _ _ other _ _ _ = absurd (other refl)
+          waits zero (suc other) s asked rest address page _ found needs there =
+              let same = sym own ∙ found in
+              nobody_waits s asked rest (subst (IsClear here.environment) same clear)
+                (subst (after_thread Then Ends here) same after).1 address page other needs
+                (sym (ap (λ (e : Environment). e.pages (page_of address)) it.environment) ∙ there)
+
+    -- A thread in a call runs no instruction.
+    keeps_in_call : {function : Function} {s : State} {pins : List Pin} {service : Service}
+        → now.threads 0 ≡ calling function s pins service
+        → Keeps now
+    keeps_in_call own =
+        (elim [
+          | zero ↦ λ _ found. no_way (ap is_between (sym own ∙ found))
+          | suc id ↦ λ _ found. no_way (ap is_between (sym (it.others id) ∙ found))
+        ],
+          elim [
+            | zero ↦ λ _ _ _ found. no_way (ap is_inside (sym own ∙ found))
+            | suc id ↦ λ _ _ _ found. no_way (ap is_inside (sym (it.others id) ∙ found))
+          ],
+          elim [
+            | zero ↦ λ _ _ _ _ _ _ _ found. no_way (ap is_inside (sym own ∙ found))
+            | suc id ↦ λ _ _ _ _ _ _ _ found. no_way (ap is_inside (sym (it.others id) ∙ found))
+          ])
+
+  abbrev is_active : Activity → Bool
+  is_active it = elim it [ progress _ ↦ true | _ ↦ false ]
+
+  twice : (value first : ℕ) (thread : Thread)
+      → with_x18 value thread ≡ with_x18 value (with_x18 first thread)
+  twice value first (ready s) =
+      λ i. ready (record s { x = λ n. by_test value first (s.x n) (eqb n 18) i })
+    where
+      by_test : (value first old : ℕ) (test : Bool)
+          → cond test value old ≡ cond test value (cond test first old)
+      by_test _ _ _ true = refl
+      by_test _ _ _ false = refl
+  twice _ _ (running _ _) = refl
+  twice _ _ (calling _ _ _ _) = refl
+  twice _ _ absent = refl
+  twice _ _ ended = refl
+
+  again : (value : Option ℕ) (first : ℕ) (thread : Thread)
+      → (which : Option ℕ) × (lose which thread ≡ lose value (with_x18 first thread))
+  again none first thread = (some first, refl)
+  again (some value) first thread = (some value, twice value first thread)
+
+  still_fine : {left : ℕ} {here : Local} {mir : Point source} (first : ℕ)
+      → Fine (suc left) here mir
+      → Fine (suc left) (record here { thread = with_x18 first here.thread }) mir
+  still_fine {left} {here} {mir} first fine value =
+      let (which, same) = again value first here.thread in
+      subst (λ thread. Body (Fine left) (record here { thread = thread }) mir) same (fine which)
+
+  at_end : {now : Process simple} {here : Local} (it : At now here) {status : Option Mac.Status}
+      → At (record now { status = status }) here
+  at_end it = record {
+    environment = it.environment;
+    memory = it.memory;
+    trace = it.trace;
+    own = it.own;
+    others = it.others;
+    is_only = it.is_only;
+  }
+
+  follows :
+      {left : ℕ} {now : Process simple} {mir : Point source} {label : Label}
+      {after : Process simple}
+      → Related left now mir
+      → Step now label after
+      → was_killed after ≡ false
+      → Next {M = simple} source may_hang Related left (is_active label.activity) after mir
+  follows (has_ended _ _ is_over _ _) (takes runs _ _) _ =
+      absurd (none-ne-some _ (sym runs ∙ is_over))
+  follows {left = zero} (is_alive _ _ never) _ _ = absurd never
+  follows {left = suc left} {now} {mir} {label} (is_alive {here} it runs fine) (takes _ raw _)
+        lives =
+      by_result (one_step _ _ here it (fine none).steps raw) lives
+    where
+      by_result : {activity : Activity} {after : Process simple}
+          → Result (Onward (Fine left) mir) (EndsWell here.trace mir) here now activity after
+          → was_killed after ≡ false
+          → Next {M = simple} source may_hang Related (suc left) (is_active activity) after mir
+      by_result (Result.goes_on at (point, moved, more) same) _ = record {
+        fewer = left;
+        point = point;
+        moved = moved;
+        related = is_alive at (same ∙ runs) more;
+        is_less = omega;
+        gets_on = λ _. omega;
+      }
+      by_result
+            (Result.ends same
+              (record { point = point; moved = moved; looks = looks; rests = rests }))
+            _ =
+          record {
+            fewer = left;
+            point = point;
+            moved = moved;
+            related = has_ended (at_end it) same refl looks rests;
+            is_less = omega;
+            gets_on = λ _. omega;
+          }
+      by_result (Result.loses_x18 value at same) _ = record {
+        fewer = suc left;
+        point = mir;
+        moved = stays;
+        related = is_alive at (same ∙ runs) (still_fine {here = here} {mir = mir} value fine);
+        is_less = omega;
+        gets_on = λ never. no_way never;
+      }
+      by_result Result.dies never = no_way (sym never)
+
+  pub simulates : {start : Process simple} {left : ℕ} {here : Local} (first : MirState)
+      → Mir.StartsIn source first
+      → At start here
+      → start.status ≡ none
+      → Fine left here (first, λ _. 0)
+      → Simulates source may_hang start
+  simulates {left} first starts it runs fine = record {
+    Related = Related;
+    most = left;
+    first = first;
+    starts = starts;
+    begins = is_alive it runs fine;
+    goes_on = follows;
+    is_defined = defined;
+    keeps = kept;
+    looks = looks_like;
+    gets_on = waits_or_not;
+  }
+    where
+      defined : {left : ℕ} {now : Process simple} {mir : Point source}
+          → Related left now mir
+          → IsDefined now
+      defined (has_ended _ _ is_over _ _) = λ never. no_way (sym never ∙ ap is_some is_over)
+      defined {left = zero} (is_alive _ _ never) = absurd never
+      defined {left = suc left} {now} {mir} (is_alive {here} it _ fine) = λ _. elim [
+        | zero ↦ subst (IsThreadDefined now 0) (sym it.own) (
+            thread_is_defined it (Onward (Fine left) mir) (EndsWell here.trace mir) here.thread
+              (fine none).is_clear (fine none).steps)
+        | suc id ↦ subst (IsThreadDefined now (suc id)) (sym (it.others id)) tt
+      ]
+
+      kept :
+          {left : ℕ} {now : Process simple} {mir : Point source} → Related left now mir → Keeps now
+      kept (has_ended it same _ _ _) = keeps_in_call it (it.own ∙ same)
+      kept {left = zero} (is_alive _ _ never) = absurd never
+      kept {left = suc left} {mir} (is_alive {here} it _ fine) =
+          keeps it (Onward (Fine left) mir) (EndsWell here.trace mir) here.thread it.own
+            (fine none).is_clear (fine none).steps
+
+      looks_like : {left : ℕ} {now : Process simple} {mir : Point source}
+          → Related left now mir
+          → ExplainsAt source mir (snapshot now)
+      looks_like {now} {mir} (has_ended {code} it _ is_over looks _) =
+          subst (ExplainsAt source mir)
+            (λ i. record {
+              status = status_of now (sym is_over i);
+              trace = trace_of (sym it.trace i);
+              ledger = ledger_of (sym it.trace i);
+            })
+            looks
+      looks_like {left = zero} (is_alive _ _ never) = absurd never
+      looks_like {left = suc left} {mir} (is_alive {here} it runs fine) =
+          subst (ExplainsAt source mir)
+            (sym (
+              is_seen it (Onward (Fine left) mir) (EndsWell here.trace mir) (fine none).steps runs))
+            (fine none).looks
+
+      waits_or_not : {left : ℕ} {now : Process simple} {mir : Point source}
+          → Related left now mir
+          → Rests may_hang mir.0
+            ⊎ ((now.status ≡ none)
+                × (id : ℕ) × (MacOS.Machine.Run.may_wait (may_wait may_hang) now id ≡ false))
+      waits_or_not (has_ended _ _ _ _ rests) = inl rests
+      waits_or_not {left = zero} (is_alive _ _ never) = absurd never
+      waits_or_not {left = suc left} {mir} (is_alive {here} it runs fine) =
+          elim (goes_on it (Onward (Fine left) mir) (EndsWell here.trace mir) here.thread mir it.own
+            (fine none).steps (fine none).hangs) [
+              | inl rests ↦ inl rests
+              | inr no_wait ↦ inr (runs, 0, no_wait)
+            ]
