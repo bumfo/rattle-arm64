@@ -8,11 +8,17 @@ from A64.Machine.Program use Program, ask, ret, update
 from A64.Machine.State use State
 from A64.Meaning.Instruction use step
 from A64.Proofs.Instruction use decode_encode
-from A64.Syntax.Instruction use Instruction as Word
+from A64.Syntax.Instruction use Instruction as Word, integer
+from A64.Syntax.Integer use compare_branch
+from A64.Syntax.Operand use reg, x64
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Aarch64.Chip use
     Fails, MayRun, Outcome, Permits, Registers, Step, a64_chip, but_x18, code_only, instruction_at,
     outcome, word_at
+from Rattle.assembler.specs.Aarch64.Sequences use wait_for
+from Rattle.assembler.specs.Aarch64.Waiting use
+    Before, adds, anything, awaits, copies, is_chained, is_link_wait, is_met, knows, leads,
+    loads_link, nothing, zeroes
 from Rattle.assembler.specs.Encoding use bytes_of
 from Rattle.assembler.specs.Follows use HasCode, Quietly, steps
 from Rattle.assembler.specs.Loaded use HasText, Linked
@@ -24,6 +30,7 @@ from native.Bool use ltb
 from native.List use length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -150,28 +157,144 @@ IsMissed _ _ = ⊥
 some-injective : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
 some-injective same = cc only same
 
--- From a state to one where `Goal` holds, by words that ask memory for nothing. A branch may go to any word. After each
--- word x18 may hold anything.
-pub data Runs (code : List Word) (base : ℕ) (Goal : State → Type 0) : State → Type 0 where
-  stops : {s : State} → Goal s → Runs code base Goal s
-  goes : {s middle : State} (k : ℕ) (i : Word)
+-- Where a word goes: to the next one, or to one that any word may come before.
+pub data Onward (code : List Word) (base k : ℕ) (after : State) : Type 0 where
+  to_next : after.pc ≡ base + 4 * suc k → Onward code base k after
+  jumps_to : (there : ℕ) (i : Word)
+      → item code there ≡ some i
+      → leads none i ≡ true
+      → after.pc ≡ base + 4 * there
+      → Onward code base k after
+
+-- From a state to one where `Goal` holds, by words that ask memory for nothing. After each word x18 may hold anything.
+-- If `leaves`, the last word may go to any address.
+pub data Runs (code : List Word) (base : ℕ) (Goal : State → Type 0)
+    : (leaves : Bool) → State → Type 0 where
+  stops : {leaves : Bool} {s : State} → Goal s → Runs code base Goal leaves s
+  goes : {leaves : Bool} {s middle : State} (k : ℕ) (i : Word)
       → item code k ≡ some i
       → IsValid i
       → s.pc ≡ base + 4 * k
       → step i s ≡ ret middle
-      → ((x18 : ℕ) → Runs code base Goal (but_x18 x18 middle))
-      → Runs code base Goal s
+      → Onward code base k middle
+      → ((x18 : ℕ) → Runs code base Goal leaves (but_x18 x18 middle))
+      → Runs code base Goal leaves s
+  ends_with : {s middle : State} (k : ℕ) (i : Word)
+      → item code k ≡ some i
+      → IsValid i
+      → s.pc ≡ base + 4 * k
+      → step i s ≡ ret middle
+      → ((x18 : ℕ) → Goal (but_x18 x18 middle))
+      → Runs code base Goal true s
+
+-- Whatever word of the code the registers are at, it may run after the last one.
+abbrev pub Arrived : (code : List Word) (base : ℕ) → Registers → Type 0
+Arrived code base registers =
+    (k : ℕ) (i : Word)
+    → item code k ≡ some i
+    → registers.state.pc ≡ base + 4 * k
+    → leads registers.last i ≡ true
+
+pub chained_on : {last : Option Word} {first : Word} {rest : List Word}
+    → is_chained last (first ∷ rest) ≡ true
+    → (leads last first ≡ true) × (is_chained (some first) rest ≡ true)
+unfolding is_chained
+chained_on {last = none} chained = (grind_qf chained, grind_qf chained)
+chained_on {last = some _} chained = (grind_qf chained, grind_qf chained)
+
+-- What a word has to do with the next one in a chained sequence.
+chained_at : (last : Option Word) (code : List Word) (k : ℕ) (i : Word)
+    → is_chained last code ≡ true
+    → item code k ≡ some i
+    → ((next : Word) → item code (suc k) ≡ some next → leads (some i) next ≡ true)
+      × (loads_link i ≡ true
+          → (next : Word) × (item code (suc k) ≡ some next) × (is_link_wait next ≡ true))
+unfolding item is_chained
+chained_at _ [] _ _ _ never = absurd (cc only never)
+chained_at last (first ∷ rest) (suc k) i chained found =
+    chained_at (some first) rest k i (chained_on {last = last} {rest = rest} chained).1 found
+chained_at last (first ∷ rest) zero i chained found =
+    let same : first ≡ i = cc only found in
+    subst
+      (λ i.
+        ((next : Word) → item rest 0 ≡ some next → leads (some i) next ≡ true)
+        × (loads_link i ≡ true
+            → (next : Word) × (item rest 0 ≡ some next) × (is_link_wait next ≡ true)))
+      same (go rest (chained_on {last = last} {rest = rest} chained).1)
+  where
+    go : (rest : List Word)
+        → is_chained (some first) rest ≡ true
+        → ((next : Word) → item rest 0 ≡ some next → leads (some first) next ≡ true)
+          × (loads_link first ≡ true
+              → (next : Word) × (item rest 0 ≡ some next) × (is_link_wait next ≡ true))
+    go [] alone = (λ _ never. absurd (cc only never), λ loads. absurd (grind_qf (alone, loads)))
+    go (next ∷ rest) more =
+        (λ other is_next.
+            let same : next ≡ other = cc only is_next in
+            subst (λ next. leads (some first) next ≡ true) same
+              (chained_on {last = some first} {first = next} {rest = rest} more).0,
+          λ loads. (next, refl, grind_qf (more, loads)))
+
+pub free_after :
+    (last : Option Word) (next : Word) → leads none next ≡ true → leads last next ≡ true
+free_after none _ is_free = is_free
+free_after (some i) next is_free = go (awaits next) is_free
+  where
+    go : (it : Before) → elim it [ anything ↦ true | _ ↦ false ] ≡ true → is_met it i ≡ true
+    go anything _ = refl
+    go nothing never = absurd (cc only never)
+    go (knows _) never = absurd (cc only never)
+    go zeroes never = absurd (cc only never)
+    go adds never = absurd (cc only never)
+    go copies never = absurd (cc only never)
+
+is_wait_for : (i : Word) → is_link_wait i ≡ true → i ≡ wait_for (reg 30)
+is_wait_for (integer (compare_branch x64 false (reg n) distance)) is_wait =
+    let link : n ≡ 30 = grind_qf only is_wait in
+    let four : distance ≡ 4 = grind_qf only is_wait in
+    ap (λ n. integer (compare_branch x64 false (reg n) distance)) link
+    ∙ ap (λ d. integer (compare_branch x64 false (reg 30) d)) four
+is_wait_for _ never = absurd (grind_qf never)
+
+-- `cbz x30, +4` has an encoding.
+wait_is_valid : IsValid (wait_for (reg 30))
+wait_is_valid = (refl, ((refl, inl (omega only)), (omega only, tt)), tt)
+
+pub but_x18_onward : {code : List Word} {base k : ℕ} {middle after : State} (x18 : ℕ)
+    → Onward code base k middle
+    → after ≡ but_x18 x18 middle
+    → Onward code base k after
+but_x18_onward x18 (to_next is_at) same = to_next (ap State.pc same ∙ is_at)
+but_x18_onward x18 (jumps_to there i found is_free is_at) same =
+    jumps_to there i found is_free (ap State.pc same ∙ is_at)
 
 mod _ {image : Image} {code : List Word} {base : ℕ} (holds : Holds image base code)
-    (is_aligned : base % 4 ≡ 0) where
+    (is_aligned : base % 4 ≡ 0) (chained : is_chained none code ≡ true) where
+  pub arrives_after : (k : ℕ) (i : Word) (registers : Registers)
+      → item code k ≡ some i
+      → registers.last ≡ some i
+      → Onward code base k registers.state
+      → Arrived code base registers
+  arrives_after k i registers found is_last (to_next is_at) other next found_next at_next =
+      let same : other ≡ suc k = omega only (is_at, at_next) in
+      ap (λ last. leads last next) is_last
+      ∙ (chained_at none code k i chained found).0 next (ap (item code) (sym same) ∙ found_next)
+  arrives_after k i registers found is_last (jumps_to there target is_target is_free is_at) other
+        next found_next at_next =
+      let same : other ≡ there = omega only (is_at, at_next) in
+      let same_word : target ≡ next =
+        some-injective (sym is_target ∙ ap (item code) (sym same) ∙ found_next) in
+      free_after registers.last next (subst (λ i. leads none i ≡ true) same_word is_free)
+
   -- What `MayRun` asks of any word of ours.
   pub may_run : (k : ℕ) (i : Word) (rights : Rights) (cpu : Cpu Registers)
       → item code k ≡ some i
       → IsValid i
       → cpu.registers.state.pc ≡ base + 4 * k
       → Permits rights cpu.bytes (step i cpu.registers.state)
+      → Arrived code base cpu.registers
       → MayRun image rights cpu
-  may_run k i rights cpu found valid is_at is_permitted = record {
+  may_run k i rights cpu found valid is_at is_permitted arrived = record {
     instruction = i;
     is_aligned = omega only (is_at, is_aligned);
     is_code = λ j inside.
@@ -179,7 +302,29 @@ mod _ {image : Image} {code : List Word} {base : ℕ} (holds : Holds image base 
           (holds.is_code k i found j inside);
     decodes = ap (instruction_at image) is_at ∙ holds.decodes k i found valid;
     is_permitted = is_permitted;
+    arrives = arrived k i found is_at;
+    is_followed = λ loads.
+        let (next, is_next, is_wait) = (chained_at none code k i chained found).1 loads in
+        let there =
+          ap (λ at. instruction_at image at) {x = cpu.registers.state.pc + 4} {y = base + 4 * suc k}
+            (omega only is_at)
+          ∙ holds.decodes (suc k) next is_next
+              (subst IsValid (sym (is_wait_for next is_wait)) wait_is_valid) in
+        ap (λ found. elim found [ some next ↦ is_link_wait next | none ↦ false ]) there ∙ is_wait;
   }
+
+  -- The registers after a word of ours.
+  pub left_so : (k : ℕ) (i : Word) (rights : Rights) (before after : Cpu Registers)
+      → item code k ≡ some i
+      → IsValid i
+      → before.registers.state.pc ≡ base + 4 * k
+      → Step image rights before after
+      → after.registers.last ≡ some i
+  left_so k i rights before after found valid is_at went =
+      went.leaves
+      ∙ sym went.decodes
+      ∙ ap (instruction_at image) is_at
+      ∙ holds.decodes k i found valid
 
   pub fails_so : (k : ℕ) (i : Word) (cpu : Cpu Registers)
       → item code k ≡ some i
@@ -207,17 +352,21 @@ mod _ {image : Image} {code : List Word} {base : ℕ} (holds : Holds image base 
           (sym went.decodes ∙ ap (instruction_at image) is_at ∙ holds.decodes k i found valid) in
       subst (λ it. outcome (step it before.registers.state) before.bytes ≡ _) same went.ends
 
-  pub runs_quietly : {There : State → Type 0} (Goal : Registers → Type 0) {s : State}
-      → Runs code base There s
-      → ((registers : Registers) → There registers.state → Quietly a64_chip image Goal registers)
-      → (registers : Registers) → registers.state ≡ s
+  -- A word that asks memory for nothing.
+  one_word_quietly :
+      (Goal : Registers → Type 0) {registers : Registers} {middle : State} (k : ℕ) (i : Word)
+      → item code k ≡ some i
+      → IsValid i
+      → registers.state.pc ≡ base + 4 * k
+      → step i registers.state ≡ ret middle
+      → Arrived code base registers
+      → ((after : Registers) (x18 : ℕ)
+          → after.state ≡ but_x18 x18 middle
+          → after.last ≡ some i
+          → Quietly a64_chip image Goal after)
       → Quietly a64_chip image Goal registers
   unfolding Permits outcome
-  runs_quietly {There} Goal (stops there) done registers same =
-      done registers (subst There (sym same) there)
-  runs_quietly Goal {s} (goes {middle} k i found valid is_at steps_to rest) done registers same =
-      let now : step i registers.state ≡ ret middle = ap (step i) same ∙ steps_to in
-      let at_word : registers.state.pc ≡ base + 4 * k = ap (λ (it : State). it.pc) same ∙ is_at in
+  one_word_quietly Goal {registers} {middle} k i found valid at_word now arrived rest =
       let ends =
         λ (readable writable : ℕ → Bool) (bytes : ℕ → ℕ) (after : Cpu Registers)
             (went : Step image (plain readable writable)
@@ -229,14 +378,41 @@ mod _ {image : Image} {code : List Word} {base : ℕ} (holds : Holds image base 
       steps
         (λ readable writable bytes.
           may_run k i (plain readable writable) (record { registers = registers; bytes = bytes })
-            found valid at_word (subst⁻¹ (Permits (plain readable writable) bytes) now tt))
+            found valid at_word (subst⁻¹ (Permits (plain readable writable) bytes) now tt) arrived)
         (λ readable writable bytes after went.
           sym (ap (λ (it : Outcome). it.memory) (ends readable writable bytes after went)))
         λ readable writable bytes after went.
           let left : middle ≡ went.left =
             ap (λ (it : Outcome). it.state) (ends readable writable bytes after went) in
-          runs_quietly Goal (rest went.x18) done after.registers
-            (went.same_but_x18 ∙ ap (but_x18 went.x18) (sym left))
+          rest after.registers went.x18 (went.same_but_x18 ∙ ap (but_x18 went.x18) (sym left)) (
+            left_so k i (plain readable writable) (record { registers = registers; bytes = bytes })
+              after found valid at_word went)
+
+  pub runs_quietly :
+      {There : State → Type 0} (Goal : Registers → Type 0) {leaves : Bool} {s : State}
+      → Runs code base There leaves s
+      → ((registers : Registers)
+          → There registers.state
+          → (leaves ≡ false → Arrived code base registers)
+          → Quietly a64_chip image Goal registers)
+      → (registers : Registers) → registers.state ≡ s
+      → Arrived code base registers
+      → Quietly a64_chip image Goal registers
+  runs_quietly {There} Goal (stops there) done registers same arrived =
+      done registers (subst There (sym same) there) λ _. arrived
+  runs_quietly Goal {leaves} {s} (goes {middle} k i found valid is_at steps_to onward rest) done
+        registers same arrived =
+      one_word_quietly Goal k i found valid (ap (λ (it : State). it.pc) same ∙ is_at)
+        (ap (step i) same ∙ steps_to) arrived
+        λ after x18 is_there is_last.
+          runs_quietly Goal {leaves = leaves} (rest x18) done after is_there
+            (arrives_after k i after found is_last (but_x18_onward x18 onward is_there))
+  runs_quietly {There} Goal (ends_with k i found valid is_at steps_to there) done registers same
+        arrived =
+      one_word_quietly Goal k i found valid (ap (λ (it : State). it.pc) same ∙ is_at)
+        (ap (step i) same ∙ steps_to) arrived
+        λ after x18 is_there _.
+          done after (subst There (sym is_there) (there x18)) λ never. absurd (cc only never)
 
 -- ## Parts of a list
 
@@ -257,33 +433,74 @@ item_back (first ∷ front) back k =
       (omega only)
     ∙ item_back front back k
 
+-- Only a sequence that goes on to its end can stand before another.
+pub front_onward : (front back : List Word) {base k : ℕ} {after : State}
+    → Onward front base k after
+    → Onward (front ++ back) base k after
+front_onward front back (to_next is_at) = to_next is_at
+front_onward front back (jumps_to there i found is_free is_at) =
+    jumps_to there i (item_front front back there found) is_free is_at
+
+pub back_onward : (front back : List Word) {base k : ℕ} {after : State}
+    → Onward back (base + 4 * length front) k after
+    → Onward (front ++ back) base (length front + k) after
+back_onward front back (to_next is_at) = to_next (is_at ∙ omega only)
+back_onward front back (jumps_to there i found is_free is_at) =
+    jumps_to (length front + there) i (item_back front back there ∙ found) is_free
+      (is_at ∙ omega only)
+
 pub runs_front :
-    {front : List Word} {base : ℕ} {There : State → Type 0} {s : State} (back : List Word)
-    → Runs front base There s
-    → Runs (front ++ back) base There s
+    {front : List Word} {base : ℕ} {There : State → Type 0} {leaves : Bool} {s : State}
+    (back : List Word)
+    → Runs front base There leaves s
+    → Runs (front ++ back) base There leaves s
 runs_front back (stops there) = stops there
-runs_front {front} back (goes k i found valid is_at steps_to rest) =
-    goes k i (item_front front back k found) valid is_at steps_to λ x18. runs_front back (rest x18)
+runs_front {front} back (goes k i found valid is_at steps_to onward rest) =
+    goes k i (item_front front back k found) valid is_at steps_to (front_onward front back onward)
+      λ x18. runs_front back (rest x18)
+runs_front {front} back (ends_with k i found valid is_at steps_to there) =
+    ends_with k i (item_front front back k found) valid is_at steps_to there
 
 pub runs_back :
-    (front : List Word) {back : List Word} {base : ℕ} {There : State → Type 0} {s : State}
-    → Runs back (base + 4 * length front) There s
-    → Runs (front ++ back) base There s
+    (front : List Word) {back : List Word} {base : ℕ} {There : State → Type 0} {leaves : Bool}
+    {s : State}
+    → Runs back (base + 4 * length front) There leaves s
+    → Runs (front ++ back) base There leaves s
 runs_back front (stops there) = stops there
-runs_back front {back} {base} (goes k i found valid is_at steps_to rest) =
+runs_back front {back} {base} (goes k i found valid is_at steps_to onward rest) =
     goes (length front + k) i (item_back front back k ∙ found) valid (is_at ∙ omega only) steps_to
-      λ x18. runs_back front (rest x18)
+      (back_onward front back onward) λ x18. runs_back front (rest x18)
+runs_back front {back} {base} (ends_with k i found valid is_at steps_to there) =
+    ends_with (length front + k) i (item_back front back k ∙ found) valid (is_at ∙ omega only)
+      steps_to there
 
-pub runs_then : {code : List Word} {base : ℕ} {Between There : State → Type 0} {s : State}
-    → Runs code base Between s
-    → ((t : State) → Between t → Runs code base There t)
-    → Runs code base There s
+pub runs_then :
+    {code : List Word} {base : ℕ} {Between There : State → Type 0} {leaves : Bool} {s : State}
+    → Runs code base Between false s
+    → ((t : State) → Between t → Runs code base There leaves t)
+    → Runs code base There leaves s
 runs_then (stops there) then = then _ there
-runs_then (goes k i found valid is_at steps_to rest) then =
-    goes k i found valid is_at steps_to λ x18. runs_then (rest x18) then
+runs_then (goes k i found valid is_at steps_to onward rest) then =
+    goes k i found valid is_at steps_to onward λ x18. runs_then (rest x18) then
 
-pub runs_so : {code : List Word} {base : ℕ} {There So : State → Type 0} {s : State}
-    → Runs code base There s
+pub runs_so : {code : List Word} {base : ℕ} {There So : State → Type 0} {leaves : Bool} {s : State}
+    → Runs code base There leaves s
     → ((t : State) → There t → So t)
-    → Runs code base So s
-runs_so runs so = runs_then runs λ t there. stops (so t there)
+    → Runs code base So leaves s
+runs_so (stops there) so = stops (so _ there)
+runs_so (goes k i found valid is_at steps_to onward rest) so =
+    goes k i found valid is_at steps_to onward λ x18. runs_so (rest x18) so
+runs_so (ends_with k i found valid is_at steps_to there) so =
+    ends_with k i found valid is_at steps_to λ x18. so _ (there x18)
+
+-- The same, where the last word may also leave.
+pub runs_leaving :
+    {code : List Word} {base : ℕ} {There So : State → Type 0} {leaves : Bool} {s : State}
+    → Runs code base There leaves s
+    → ((t : State) → There t → So t)
+    → Runs code base So true s
+runs_leaving (stops there) so = stops (so _ there)
+runs_leaving (goes k i found valid is_at steps_to onward rest) so =
+    goes k i found valid is_at steps_to onward λ x18. runs_leaving (rest x18) so
+runs_leaving (ends_with k i found valid is_at steps_to there) so =
+    ends_with k i found valid is_at steps_to λ x18. so _ (there x18)
