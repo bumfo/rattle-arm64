@@ -17,10 +17,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MOUNT = os.path.join(HERE, "../../build/mounts-a64/assembler/src/specs")
 ANTT = os.environ.get("ANTT", os.path.join(HERE, "../../build/cargo/release/antt"))
 CODE, OWN = "Aarch64/Sequences.antt", "Own.antt"
-SYMBOLS, PROCESSOR = "Aarch64/Symbols.antt", "Processor.antt"
+SYMBOLS, PROCESSOR, CHIP = "Aarch64/Symbols.antt", "Processor.antt", "Aarch64/Chip.antt"
 DISTANCES, FIELDS = "../../../object/src/specs/Distances.antt", "../../../object/src/specs/Fields.antt"
 # The files with the proofs.
 PERFORMS, LABELS, LINKED = "Lemmas/Aarch64/Performs.antt", "Lemmas/Jumps.antt", "Lemmas/Symbols.antt"
+KEPT, WAITS, REFUSED = (os.path.join(HERE, "src", name + ".antt") for name in ("Kept", "Waits", "Refused"))
 
 # What is wrong, the file, the text there, what stands in its place, and the proof that must be refused, if it is
 # another than that of `a64_performs`.
@@ -108,6 +109,17 @@ VARIANTS = [
      "lead (Branch19 _) = 4", "lead (Branch19 _) = 0", LABELS),
     ("a label may be between two words", PROCESSOR,
      "eqb (distance place target % 4) 0 && reaches", "reaches", LABELS),
+    ("x24 counts as 0, so that a function may change it", CHIP, "unnamed_of s X24 = s.x 24 % 2 ^ 64", "unnamed_of s X24 = 0", KEPT),
+    ("v9 stands for v8", CHIP, "unnamed_of s V8 = s.v 8 ", "unnamed_of s V8 = s.v 9 ", KEPT),
+    ("CASAL's address doesn't depend on what it compares with", CODE,
+     "eor (reg 9) (reg 0) (reg 0) lsl 0)", "eor (reg 9) (reg 17) (reg 17) lsl 0)", WAITS),
+    ("CASAL's address depends on the new value instead", CODE,
+     "eor (reg 9) (reg 0) (reg 0) lsl 0)", "eor (reg 9) r r lsl 0)", WAITS),
+    ("an atomic access may take two requests", CHIP,
+     "Grants (atomic only) q × HasEnded (rest (answer q memory))", "Grants (atomic only) q × Unit", REFUSED),
+    ("a plain store may be atomic", CHIP,
+     "Grants (atomic only) (store_request releases address bytes _)", "Grants (atomic only) (store_request _ address bytes _)",
+     REFUSED),
 ]
 
 
@@ -119,7 +131,7 @@ def is_refused(proof=PERFORMS):
 
 
 def main():
-    for proof in (PERFORMS, LABELS, LINKED):
+    for proof in (PERFORMS, LABELS, LINKED, KEPT, WAITS, REFUSED):
         if is_refused(proof)[0]:
             sys.exit(f"variants.py: {proof} is refused as it is")
     wrong = 0

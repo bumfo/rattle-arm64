@@ -1,0 +1,190 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The load of CASAL comes after what its address was computed from, but Arm lets it come before the load that gave the
+-- compare register its value. Here is that in our code the address was computed from all that the compare register was
+-- computed from. Then the exchange waits for the word that it compares with, as `ExchangesWait` in `a64-model/order`
+-- asks. `Performs` says nothing of this: an exchange without the two instructions for it does the same to registers and
+-- memory.
+
+from A64.Meaning.Uses use
+    Register, Sources, Written, flag_c, flag_n, flag_v, flag_z, fpsr, general, integer_uses,
+    of_base, of_reg, sp, these, uses, vector
+from A64.Syntax.Instruction use Instruction as Word, integer, memory
+from A64.Syntax.Integer use add_extended
+from A64.Syntax.Memory use compare_swap
+from A64.Syntax.Operand use add, d64, reg, reg_sp, uxtx, x64
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Registers use Spot, at_spot_or_sp, is_sp, named, spare
+from Rattle.assembler.specs.Aarch64.Sequences use
+    Based, add_offset, base_of, blank, copy, fill, first_piece, is_below_zero, materialize, move_by,
+    piece, size_of, start_filling, starts_with_ones, word_of, words_of
+from Rattle.assembler.specs.Instructions use Address, Locked, LockedOp, Register as Named, Width
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The time from which on the value of each register is known.
+abbrev pub Known : Type 0
+Known = Register → ℕ
+
+unfoldable pub latest : Known → List Register → ℕ
+latest known [] = 0
+latest known (r ∷ rest) = max (known r) (latest known rest)
+
+abbrev pub is_same : Register → Register → Bool
+is_same (general n) (general m) = eqb n m
+is_same (vector n) (vector m) = eqb n m
+is_same sp sp = true
+is_same flag_n flag_n = true
+is_same flag_z flag_z = true
+is_same flag_c flag_c = true
+is_same flag_v flag_v = true
+is_same fpsr fpsr = true
+is_same _ _ = false
+
+-- A result that is computed from registers alone, always from the same ones.
+abbrev pub IsComputed : Written → Type 0
+IsComputed (record { to = _; from = these _; picked_by = []; loaded = [] }) = Unit
+IsComputed _ = ⊥
+
+abbrev pub sources : Sources → List Register
+sources (these rs) = rs
+sources _ = []
+
+unfoldable pub AreComputed : List Written → Type 0
+AreComputed [] = Unit
+AreComputed (first ∷ rest) = IsComputed first × AreComputed rest
+
+-- After an instruction with these results. What it doesn't write stays as it was.
+unfoldable pub known_after : (before : Known) → List Written → Known
+known_after before [] r = before r
+known_after before (first ∷ rest) r =
+    cond (is_same r first.to) (latest before (sources first.from)) (known_after before rest r)
+
+-- When CASAL comes, its address isn't known before its compare register is. The instructions before it only compute.
+unfoldable pub Waits : Known → List Word → Type 0
+Waits known [] = ⊥
+Waits known (memory (compare_swap _ old _ base) ∷ _) =
+    latest known (of_reg old) ≤ latest known (of_base base)
+Waits known (first ∷ rest) =
+    AreComputed (uses first).results × Waits (known_after known (uses first).results) rest
+
+-- ## The words that compute the address
+
+abbrev Computes : Word → Type 0
+Computes (integer i) = AreComputed (integer_uses i).results
+Computes _ = ⊥
+
+unfoldable AllCompute : List Word → Type 0
+AllCompute [] = Unit
+AllCompute (first ∷ rest) = Computes first × AllCompute rest
+
+none_left : AllCompute []
+unfolding AllCompute
+none_left = tt
+
+then_ :
+    {first : Word} {rest : List Word} → Computes first → AllCompute rest → AllCompute (first ∷ rest)
+unfolding AllCompute
+then_ computes others = (computes, others)
+
+joined : (a : List Word) {b : List Word} → AllCompute a → AllCompute b → AllCompute (a ++ b)
+unfolding AllCompute
+joined [] _ those = those
+joined (_ ∷ rest) (first, others) those = (first, joined rest others those)
+
+either :
+    (which : Bool) {a b : List Word} → AllCompute a → AllCompute b → AllCompute (cond which a b)
+either true these_ _ = these_
+either false _ those = those
+
+pieces_compute :
+    (ones : Bool) (value index left : ℕ) → AllCompute (fill (spare 17) ones value index left)
+unfolding AreComputed fill integer_uses
+pieces_compute ones value index zero = none_left
+pieces_compute ones value index (suc left) =
+    let rest = pieces_compute ones value (index + 1) left in
+    either (eqb (piece value index) (blank ones)) rest (then_ (tt, tt) rest)
+
+first_computes : (ones : Bool) (bits index : ℕ) → Computes (first_piece (spare 17) ones bits index)
+unfolding AreComputed integer_uses
+first_computes true bits index = (tt, tt)
+first_computes false bits index = (tt, tt)
+
+start_computes : (ones : Bool) (value index left : ℕ)
+    → AllCompute (start_filling (spare 17) ones value index left)
+unfolding start_filling
+start_computes ones value index zero = then_ (first_computes ones (blank ones) 0) none_left
+start_computes ones value index (suc left) =
+    either (eqb (piece value index) (blank ones)) (start_computes ones value (index + 1) left)
+      (then_ (first_computes ones _ index) (pieces_compute ones value (index + 1) left))
+
+moves : (takes : Bool) (n : Spot) (number : ℕ) (shifted : Bool) {rest : List Word}
+    → AllCompute rest
+    → AllCompute (move_by takes (spare 17) n number shifted ∷ rest)
+unfolding AreComputed AllCompute integer_uses
+moves _ _ _ _ others = ((tt, tt), others)
+
+adds : (n : Spot)
+    → AllCompute
+        [ integer
+            (add_extended x64 add (at_spot_or_sp (spare 17)) (at_spot_or_sp n) (reg 17) uxtx 0) ]
+unfolding AreComputed AllCompute integer_uses
+adds _ = ((tt, tt), tt)
+
+offset_computes : (n : Spot) (by : ℤ) → AllCompute (add_offset (spare 17) n by)
+unfolding add_offset materialize
+offset_computes n by =
+    let takes = is_below_zero by in
+    let size = size_of by in
+    either (ltb size 4096) (moves takes n size false none_left) (
+      either (ltb size (2 ^ 24))
+        (moves takes n (size / 4096) true (
+          either (eqb (size % 4096) 0) none_left
+            (moves takes (spare 17) (size % 4096) false none_left)))
+        (joined (materialize (spare 17) (word_of by))
+          (start_computes (starts_with_ones (word_of by)) (word_of by) 0 4) (adds n)))
+
+before_computes : (a : Address) → AllCompute (base_of a).before
+unfolding AllCompute base_of
+before_computes a = go (not (is_sp a.base) && eqb (size_of a.offset) 0)
+  where
+    go : (is_alone : Bool)
+        → AllCompute
+            (cond {A = Based} is_alone
+              (record { before = []; base = named a.base })
+              (record {
+                before = add_offset (spare 17) (named a.base) a.offset;
+                base = spare 17;
+              })).before
+    go true = tt
+    go false = offset_computes (named a.base) a.offset
+
+after_these : (before : List Word) {rest : List Word} (known : Known)
+    → AllCompute before
+    → ((now : Known) → Waits now rest)
+    → Waits known (before ++ rest)
+unfolding AllCompute Waits uses
+after_these [] known _ then = then known
+after_these (integer i ∷ more) known (computes, others) then =
+    (computes, after_these more (known_after known (integer_uses i).results) others then)
+after_these (memory _ ∷ _) _ (never, _) _ = absurd never
+after_these (_ ∷ _) _ (never, _) _ = absurd never
+
+-- Whatever is known before the exchange, and when.
+pub exchange_waits : (w : Width) (a : Address) (r : Named) (known : Known)
+    → Waits known (words_of (Locked LockedOp.CompareSwap w a r))
+unfolding Waits AreComputed known_after latest uses integer_uses
+exchange_waits w a r known =
+    after_these (base_of a).before known (before_computes a)
+      λ now. ((tt, tt), ((tt, tt), ((tt, tt), omega)))
+
+-- Without the two instructions it may come too early: here all but the compare register is known from the start.
+pub bare_exchange_does_not_wait :
+    ¬ Waits
+      (λ r. cond (is_same r (general 0)) 1 0)
+      [ copy (reg 16) (reg 0), memory (compare_swap d64 (reg 16) (reg 2) (reg_sp 4)) ]
+unfolding Waits AreComputed known_after latest uses integer_uses
+bare_exchange_does_not_wait (_, never) = omega only never
