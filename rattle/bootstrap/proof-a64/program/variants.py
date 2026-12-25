@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """variants.py OUT WORK [WORD]: checks that wrong code and wrong statements on the way to a linked program are refused:
-in the table routines, the generator, the runtime, the theorem about linked programs, and the example. OUT is a folder
-that tree.sh made, WORK a folder of prove.py in which //bootstrap/proof-a64/program:a64_program is proved, and RATTLE and
-ANTT are set as for prove.py, which PROVE may name if it is another. Each variant changes one place of the tree, and the
-proof of the crate named beside it must then fail, with the given words in an error. WORD picks those with this word in
-their names. compiler/backend/link/a64/check.py has the linker's variants."""
+in the table routines, the generator, the runtime, the theorem about linked programs, the pass that drops items, and
+the example. OUT is a folder that tree.sh made, WORK a folder of prove.py in which
+//bootstrap/proof-a64/program:a64_program is proved, and RATTLE and ANTT are set as for prove.py, which PROVE may name
+if it is another. Each variant changes one place of the tree, and the proof of the crate named beside it must then
+fail, with the given words in an error. WORD picks those with this word in their names.
+compiler/backend/link/a64/check.py has the linker's variants."""
 
 import os
 import subprocess
@@ -19,6 +20,7 @@ TABLES, GENERATOR = B + "abi/tables:tables", B + "codegen/baseline:x64_backend"
 LINKING, RUNTIME = B + "codegen/common/linking:x64_linking", B + "runtime:runtime"
 EXAMPLE = "bootstrap/proof-a64/program:a64_program"
 PROGRAM = B + "codegen/common/linking/specs/Program.antt"
+PRUNED = B + "passes/prune/executable:pruned"
 GENERIC, EXAMPLE_CODE = B + "codegen/baseline/src/generic.rt", "bootstrap/proof-a64/program/src/example.rt"
 
 # What is wrong, the crate that has to fail, the file, its text there, what stands in its place, and words of the error.
@@ -66,6 +68,10 @@ VARIANTS = [
      "no field `vec!settings`"),
     ("the runtime lists a function that the model of macOS lacks", RUNTIME, B + "runtime/src/system_library.rt",
      'of("fsync", Answer::Int)', 'of("fork", Answer::Int)', ""),
+    ("the pass keeps what main can't reach", PRUNED, B + "passes/prune/executable/specs/Kept.antt",
+     "      → Reaches (program_of limits crates) main id\n", "", ""),
+    ("the baseline's build doesn't run the pass", EXAMPLE, "bootstrap/proof-a64/program/src/lib.rt",
+     "build_as_is(kept.as_slice(), neighbors", "build_as_is(crates, neighbors", "`build` has goals"),
     ("the example returns another number", EXAMPLE, EXAMPLE_CODE,
      "Operand::Constant(BYTE, 42)", "Operand::Constant(BYTE, 43)",
      "`example-main_function` has goals"),

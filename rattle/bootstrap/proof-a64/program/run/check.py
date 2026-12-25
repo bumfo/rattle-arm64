@@ -2,10 +2,11 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""check.py OUT LIBRARY: builds and runs on a Mac the example of bootstrap/proof-a64/program, whose `main` calls a generic
-function. That `build_example` gives a file shows that the theorem's premises hold together for this program, for its
-contract says that they do whenever there is a file. The file has to end with status 42. OUT is a folder that tree.sh
-made, LIBRARY has the standard library's outputs for build-target.py, RATTLE is the compiler, and ANTT is antt."""
+"""check.py OUT LIBRARY: builds and runs on a Mac the example of bootstrap/proof-a64/program, whose `main` calls a
+generic function. That `build_example` gives a file shows that the theorem's premises hold together for this program,
+for its contract says that they do whenever there is a file. The file has to end with status 42, and `build` has to
+give the same one if a crate is added that `main` doesn't use. OUT is a folder that tree.sh made, LIBRARY has the
+standard library's outputs for build-target.py, RATTLE is the compiler, and ANTT is antt."""
 
 import os
 import subprocess
@@ -27,7 +28,7 @@ subprocess.run([sys.executable, "bootstrap/darwin/build-target.py", "--level", "
                 "//bootstrap/proof-a64/program/run:run", WRITER], check=True, cwd=OUT + "/rattle")
 said = subprocess.run([WRITER, FILE], check=True, capture_output=True, text=True).stdout.strip()
 print(said)
-if said != "written: true":
+if said != "written: true\nwithout what isn't used: true, with it: false":
     sys.exit(1)
 os.chmod(FILE, 0o755)
 status = subprocess.run([FILE]).returncode
