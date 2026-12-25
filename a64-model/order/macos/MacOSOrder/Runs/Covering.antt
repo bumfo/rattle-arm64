@@ -1,0 +1,276 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process on Arm beside the script of its run so far, on Arm: the same memory, and each thread at the
+-- same place. This holds for any tables that have what the log has.
+use ByteOrder.Language as Small
+from A64.Machine.State use State
+from A64Order.Arm use Arm, ArmReaches, Runner, executes, promises, then_step
+from A64Order.Code use Phase
+from A64Order.Statement use GoesAlone, executes_next, no_more, promises_own
+from ByteOrder.Language use Write, set
+from ByteOrder.Promising use Memory, execute, with_message
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process, Thread
+from MacOSOrder.Model use View, arm, calls_in
+from MacOSOrder.Runs.Beside use IsBirth, is_there
+from MacOSOrder.Runs.Changing use Changed, for_all, is_set
+from MacOSOrder.Runs.Log use Has, Log, Stand, Taken, adds, had_before
+from MacOSOrder.Runs.Owning use with_own
+from MacOSOrder.Runs.Script use Piece, Shape, Tables, code, shape_of
+from MacOSOrder.Runs.Thread use Onward, Stands
+from MacOSOrder.Runs.Way use Place, Way, born_with, never, newborn
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use length, length-append
+from std.Bool use false, true, true≢false
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One thread
+
+pub record ThreadAt (T : Tables) (places : ThreadId → Place) (u : ThreadId) (k : ℕ) (v : View)
+    (thread : Thread) (runner : Runner) : Type 0 where
+  pub phase : Phase
+  pub place : Place
+  pub own : Small.Thread
+  pub is_it : runner ≡ record { phase = phase; views = with_own v.views own }
+  pub stands : Stands T places u k v thread phase place
+  pub way : (last : Place) → Way T places u last place k → Way T places u last (places u) 0
+
+at_same :
+    {T : Tables} {places : ThreadId → Place} {u : ThreadId} {k k' : ℕ} {v v' : View}
+    {thread thread' : Thread} {runner runner' : Runner}
+    → k' ≡ k
+    → v' ≡ v
+    → thread' ≡ thread
+    → runner' ≡ runner
+    → ThreadAt T places u k v thread runner
+    → ThreadAt T places u k' v' thread' runner'
+at_same {T} {places} {u} {k} {k'} {v} {v'} {thread} {thread'} {runner} {runner'} ks vs threads
+      runners it =
+    subst (λ k. ThreadAt T places u k v' thread' runner') (sym ks)
+      (subst (λ v. ThreadAt T places u k v thread' runner') (sym vs)
+        (subst (λ thread. ThreadAt T places u k v thread runner') (sym threads)
+          (subst (λ runner. ThreadAt T places u k v thread runner) (sym runners) it)))
+
+pub record Goes_to {T : Tables} (arm : Arm) (u : ThreadId) (last : Memory) (end : Runner)
+    : Type 0 where
+  pub after : Arm
+  pub reached : ArmReaches (code T) after
+  pub same_memory : after.memory ≡ last
+  pub threads : Changed arm.threads u end after.threads
+
+-- One thread's steps are steps of the whole.
+arm_goes : {T : Tables} {u : ThreadId} {memory last : Memory} {it end : Runner} (arm : Arm)
+    → ArmReaches (code T) arm
+    → arm.memory ≡ memory
+    → arm.threads u ≡ it
+    → GoesAlone (code T) u memory it last end
+    → Goes_to {T = T} arm u last end
+arm_goes {T} {u} {memory} {it = it} arm reached same_memory is_it no_more = record {
+  after = arm;
+  reached = reached;
+  same_memory = same_memory;
+  threads = record { here = is_it; others = λ _ _. refl };
+}
+arm_goes {T} {u} {it = it} arm reached same_memory is_it (promises_own new _ rest) =
+    let next : Arm = record arm { memory = with_message arm.memory new } in
+    let done =
+      arm_goes {T = T} next (then_step reached (promises new))
+        (ap (λ memory. with_message memory new) same_memory) is_it rest in
+    record {
+      after = done.after;
+      reached = done.reached;
+      same_memory = done.same_memory;
+      threads = done.threads;
+    }
+arm_goes {T} {u} {memory} {it = it} arm reached same_memory is_it
+      (executes_next {instruction = instruction} choice {after} here step rest) =
+    let next : Arm = record arm {
+      threads = set arm.threads u (A64Order.Arm.goes_on (code T) u (arm.threads u) after);
+    } in
+    let done =
+      arm_goes {T = T} next
+        (then_step reached (
+          executes u choice
+            (ap (λ (runner : Runner). A64Order.Arm.next (code T) u runner.phase) is_it ∙ here)
+            (ap₂ (λ memory (runner : Runner). execute memory u runner.views instruction choice)
+                same_memory is_it
+              ∙ step)))
+        same_memory
+        ((is_set {before = arm.threads} {u = u}).here
+          ∙ ap (λ runner. A64Order.Arm.goes_on (code T) u runner after) is_it)
+        rest in
+    record {
+      after = done.after;
+      reached = done.reached;
+      same_memory = done.same_memory;
+      threads = record {
+        here = done.threads.here;
+        others = λ id other.
+            done.threads.others id other ∙ (is_set {before = arm.threads} {u = u}).others id other;
+      };
+    }
+
+-- ## All threads
+
+-- Who has started a thread, and with what.
+pub record Born (T : Tables) (places : ThreadId → Place) (u : ThreadId) : Type 0 where
+  pub step : ℕ
+  pub registers : State
+  pub address : ℕ
+  pub bytes : List ℕ
+  pub birth : IsBirth T u step
+  pub place : places u ≡ newborn step registers address bytes
+  pub state : T.states u ≡ born_with registers
+
+pub record Covers (log : Log) (T : Tables) (places : ThreadId → Place) (now : Process arm)
+    : Type 0 where
+  pub on_arm : Arm
+  pub reached : ArmReaches (code T) on_arm
+  pub same_memory : on_arm.memory ≡ now.memory
+  pub threads : (u : ThreadId)
+      → ThreadAt T places u (length (log.pieces u)) (now.views u) (now.threads u) (on_arm.threads u)
+  pub shape : T.shapes (calls_in now.memory) ≡ some (shape_of now)
+  pub births : (u : ThreadId) → ltb u log.count ≡ true → (u ≡ 0) ⊎ Born T places u
+
+-- What the log is for a process.
+pub record IsLog (log : Log) (now : Process arm) : Type 0 where
+  pub is_on : now.status ≡ none
+  pub count : log.count ≡ now.thread_count
+  pub steps : calls_in now.memory ≡ length log.taken
+  pub alive : (u : ThreadId) → is_there (now.threads u) ≡ ltb u now.thread_count
+  pub no_pieces : (u : ThreadId) → ltb u log.count ≡ false → log.pieces u ≡ []
+  pub no_place : (u : ThreadId) → ltb u log.count ≡ false → log.places u ≡ never
+
+pub record Covered (now : Process arm) : Type 0 where
+  pub log : Log
+  pub is_log : IsLog log now
+  pub covers : (T : Tables) (places : ThreadId → Place) → Has log T places → Covers log T places now
+
+-- ## One thread's step
+
+-- What the log of the longer run has for it.
+pub record Facts (T : Tables) (places : ThreadId → Place) (u : ThreadId) (now : Process arm) (k : ℕ)
+    (new : List Piece) (steps : List (ThreadId × Shape)) : Type 0 where
+  pub counted : ltb u T.count ≡ true
+  pub lives : ltb u now.thread_count ≡ true
+  pub shape : T.shapes (calls_in now.memory) ≡ some (shape_of now)
+  pub pieces : Stand T u k new
+  pub taken : Taken T (calls_in now.memory) steps
+
+-- The step of a thread that starts no other.
+pub record ByOne (now after : Process arm) (u : ThreadId) (new : List Piece)
+    (steps : List (ThreadId × Shape)) : Type 0 where
+  pub thread : Thread
+  pub view : View
+  pub threads : Changed now.threads u thread after.threads
+  pub views : Changed now.views u view after.views
+  pub is_on : after.status ≡ none
+  pub was_there : is_there (now.threads u) ≡ true
+  pub still_there : is_there thread ≡ true
+  pub count : after.thread_count ≡ now.thread_count
+  pub calls : calls_in after.memory ≡ length steps + calls_in now.memory
+  pub shape : (T : Tables)
+      → T.shapes (calls_in now.memory) ≡ some (shape_of now)
+      → Taken T (calls_in now.memory) steps
+      → T.shapes (calls_in after.memory) ≡ some (shape_of after)
+  pub goes : (T : Tables) (places : ThreadId → Place) (k : ℕ) (phase : Phase) (place : Place)
+      → Facts T places u now k new steps
+      → Stands T places u k (now.views u) (now.threads u) phase place
+      → Onward T places u now.memory k
+          (now.views u)
+          phase place after.memory
+          (length new + k)
+          view thread
+
+mod _ {now after : Process arm} {u : ThreadId} {new : List Piece} {steps : List (ThreadId × Shape)}
+    (it : ByOne now after u new steps) (before : Covered now) where
+  abbrev log : Log
+  log = before.log
+
+  lives : ltb u now.thread_count ≡ true
+  lives = sym (before.is_log.alive u) ∙ it.was_there
+
+  log_after : IsLog (adds log u new steps) after
+  log_after = record {
+    is_on = it.is_on;
+    count = before.is_log.count ∙ sym it.count;
+    steps =
+        it.calls
+        ∙ ap (λ n. length steps + n) before.is_log.steps
+        ∙ omega
+        ∙ sym (length-append log.taken steps);
+    alive =
+        for_all (λ id. is_there (after.threads id) ≡ ltb id after.thread_count) u
+          (ap is_there it.threads.here ∙ it.still_there ∙ sym lives ∙ ap (ltb u) (sym it.count))
+          λ id other.
+            ap is_there (it.threads.others id other)
+            ∙ before.is_log.alive id
+            ∙ ap (ltb id) (sym it.count);
+    no_pieces =
+        for_all (λ id. ltb id log.count ≡ false → (adds log u new steps).pieces id ≡ []) u
+          (λ never. absurd (true≢false (sym lives ∙ ap (ltb u) (sym before.is_log.count) ∙ never)))
+          λ id other late.
+            (is_set {before = log.pieces} {u = u}).others id other
+            ∙ before.is_log.no_pieces id late;
+    no_place = before.is_log.no_place;
+  }
+
+  covers_after : (T : Tables) (places : ThreadId → Place)
+      → Has (adds log u new steps) T places
+      → Covers (adds log u new steps) T places after
+  covers_after T places has =
+      let (old, there, taken) = had_before {log = log} u new steps has in
+      let covers : Covers log T places now = before.covers T places old in
+      let here = covers.threads u in
+      let k : ℕ = length (log.pieces u) in
+      let facts : Facts T places u now k new steps = record {
+        counted =
+            (ltb-eq-true_iff _ _).1 (
+              omega ((ltb-eq-true_iff u now.thread_count).0 lives, before.is_log.count, old.count));
+        lives = lives;
+        shape = covers.shape;
+        pieces = there;
+        taken = subst (λ j. Taken T j steps) (sym before.is_log.steps) taken;
+      } in
+      let onward = it.goes T places k here.phase here.place facts here.stands in
+      let (own_after, goes) = onward.goes.goes here.own in
+      let arm_after =
+        arm_goes {T = T} covers.on_arm covers.reached covers.same_memory here.is_it goes in
+      record {
+        on_arm = arm_after.after;
+        reached = arm_after.reached;
+        same_memory = arm_after.same_memory;
+        threads =
+            for_all
+              (λ id.
+                ThreadAt T places id (length ((adds log u new steps).pieces id)) (after.views id)
+                  (after.threads id) (arm_after.after.threads id))
+              u
+              (at_same
+                (ap length (is_set {before = log.pieces} {u = u}).here
+                  ∙ length-append _ new
+                  ∙ omega)
+                it.views.here it.threads.here arm_after.threads.here
+                (record {
+                  phase = onward.end;
+                  place = onward.at_end;
+                  own = own_after;
+                  is_it = refl;
+                  stands = onward.stands;
+                  way = λ last way. here.way last (onward.way last way);
+                }))
+              λ id other.
+                at_same (ap length ((is_set {before = log.pieces} {u = u}).others id other))
+                  (it.views.others id other) (it.threads.others id other)
+                  (arm_after.threads.others id other) (covers.threads id);
+        shape = it.shape T covers.shape facts.taken;
+        births = covers.births;
+      }
+
+  pub covered_after : Covered after
+  covered_after = record { log = adds log u new steps; is_log = log_after; covers = covers_after }
