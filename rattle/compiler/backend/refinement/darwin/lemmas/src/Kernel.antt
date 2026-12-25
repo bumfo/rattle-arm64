@@ -1,0 +1,353 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the model of macOS does for a thread is what the kernel of `RattleThreads.Machine` may do. These
+-- lemmas take the premises of a `KernelStep` from the model's step. They leave to the caller how the memories
+-- and the threads of the two processes agree, and that a store buffer is empty, which only the model of
+-- memory can say. Nothing is needed for a refusal, a yield, or a wait that doesn't begin or ends early:
+-- `KernelStep` allows these at any time.
+
+from MacOS.Bytes use number_of
+from MacOS.Contracts.Allowed use rooms
+from MacOS.Machine.Environment use
+    Environment, IsFree, Sleeper, any_sleeper, is_asleep_at, is_in, is_sleeper, page_of
+use MacOS.Machine.Interface.{Event, Notice}
+from MacOS.Machine.Interface use Event, Notice, Reply, Request
+from MacOS.Machine.Memory use MemoryModel
+use MacOS.Machine.Process as Mac
+use MacOS.Machine.Service
+from MacOS.Machine.Step use Serves, wake_all, wake_nobody, wake_one
+from MacOS.Numbers use page_bytes, pages_for
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleBehavior.Behavior use Ledger
+from RattleBehavior.Budget use Resource, bytes_for, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Calls use darwin_calls
+from RattleDarwin.Observe use
+    asked_bytes, asks_for_thread, count, exchange_of, is_refused_map, is_refused_thread,
+    is_unmapping, ledger_of, request_of
+from RattleDarwinLemmas.Bools use either_false, no_way
+from RattleDarwinLemmas.Requests use IsAllowed
+from RattleDenotation.Platform use replied
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLinuxDescriptors.Proofs.Steps use either_way
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use seen_by
+from RattleThreads.Kernel use
+    Transfer, bytes_in, filled_with, maps, request_for, starts_thread, transfers, unmaps, waits,
+    wakes, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Process, answered, asking, asleep, charged, copying, count_below, entered,
+    grants_pages, replies, sleeps, sleeps_at, wakes_some, woken_up, working
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Pages
+
+same_test : (a b c d : ℕ) → (a ≤ b → c ≤ d) → (c ≤ d → a ≤ b) → leb a b ≡ leb c d
+same_test a b c d there back =
+    either_way (leb a b)
+      (λ is.
+        let is_too : leb c d ≡ true = grind only (there (grind only is)) in rw (is, is_too) refl)
+      λ is_not.
+        either_way (leb c d)
+          (λ is. let big : b < a = grind only is_not in absurd (omega (back (grind only is), big)))
+          λ neither. rw (is_not, neither) refl
+
+-- The model counts pages, and the other side the bytes in them.
+pub same_pages : (start size address : ℕ)
+    → start % page_bytes ≡ 0
+    → in_range (whole_pages (range start size)) address
+      ≡ is_in (start / page_bytes) (pages_for size) (page_of address)
+same_pages start size address aligned =
+    let first : leb start address ≡ leb (start / page_bytes) (address / page_bytes) =
+      same_test start address (start / page_bytes) (address / page_bytes) (λ le. omega le)
+        λ le. omega (aligned, le) in
+    let last : leb (suc address) (start + pages_for size * page_bytes)
+        ≡ leb (suc (address / page_bytes)) (start / page_bytes + pages_for size) =
+      same_test (suc address) (start + pages_for size * page_bytes) (suc (address / page_bytes))
+        (start / page_bytes + pages_for size) (λ le. omega (aligned, le))
+        λ le. omega (aligned, le) in
+    rw (first, last) refl
+
+-- ## The ledger
+
+abbrev pub AreEqual : Ledger → Ledger → Type 0
+AreEqual one other =
+    ((resource : Resource) → one.asked resource ≡ other.asked resource)
+    × ((has_size : ℕ → Bool) → one.refused_maps has_size ≡ other.refused_maps has_size)
+    × (one.refused_threads ≡ other.refused_threads)
+
+count_ends : (amount : Notice → ℕ) (events : List Event) (id : ThreadId) (notice : Notice)
+    → count amount (events ++ [ Event.noticed id notice ]) ≡ count amount events + amount notice
+count_ends _ [] _ _ = omega
+count_ends amount (Event.noticed _ _ ∷ rest) id notice =
+    omega only (count_ends amount rest id notice)
+count_ends amount (Event.requested _ _ ∷ rest) id notice = count_ends amount rest id notice
+count_ends amount (Event.replied _ _ _ ∷ rest) id notice = count_ends amount rest id notice
+
+mod _ (events : List Event) (id : ThreadId) where
+  abbrev after : Notice → Ledger
+  after notice = ledger_of (events ++ [ Event.noticed id notice ])
+
+  -- Each field of the ledger counts one thing.
+  pub charges : (notice : Notice)
+      → let before = ledger_of events in
+        ((resource : Resource)
+          → (after notice).asked resource
+            ≡ before.asked resource + (ledger_of [ Event.noticed id notice ]).asked resource)
+        × ((has_size : ℕ → Bool)
+            → (after notice).refused_maps has_size
+              ≡ before.refused_maps has_size
+                + (ledger_of [ Event.noticed id notice ]).refused_maps has_size)
+        × ((after notice).refused_threads
+            ≡ before.refused_threads + (ledger_of [ Event.noticed id notice ]).refused_threads)
+  charges notice =
+      (λ resource.
+          elim resource
+            as (λ resource.
+              (after notice).asked resource
+              ≡ (ledger_of events).asked resource
+                + (ledger_of [ Event.noticed id notice ]).asked resource) [
+                  | mapped_bytes ↦ omega (count_ends asked_bytes events id notice)
+                  | unmappings ↦ omega (count_ends is_unmapping events id notice)
+                  | new_threads ↦ omega (count_ends asks_for_thread events id notice)
+                ],
+        λ has_size. omega (count_ends (is_refused_map has_size) events id notice),
+        omega (count_ends is_refused_thread events id notice))
+
+  pub map_charges :
+      (size : ℕ) → AreEqual (after (Notice.mapped size)) (charged (ledger_of events) (maps size))
+  map_charges size =
+      let (asked, maps_, threads) = charges (Notice.mapped size) in
+      (λ resource.
+          elim resource
+            as (λ resource.
+              (after (Notice.mapped size)).asked resource
+              ≡ (charged (ledger_of events) (maps size)).asked resource) [
+                | mapped_bytes ↦ omega only (asked mapped_bytes)
+                | unmappings ↦ omega only (asked unmappings)
+                | new_threads ↦ omega only (asked new_threads)
+              ],
+        λ has_size. omega only (maps_ has_size), omega only threads)
+
+  pub refused_map_charges : (size : ℕ)
+      → AreEqual
+          (after (Notice.map_refused size))
+          (record (charged (ledger_of events) (maps size)) {
+            refused_maps = λ has_size.
+                (ledger_of events).refused_maps has_size
+                + cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0;
+          })
+  refused_map_charges size =
+      let (asked, maps_, threads) = charges (Notice.map_refused size) in
+      (λ resource.
+          elim resource
+            as (λ resource.
+              (after (Notice.map_refused size)).asked resource
+              ≡ (record (charged (ledger_of events) (maps size)) {
+                refused_maps = λ has_size.
+                    (ledger_of events).refused_maps has_size
+                    + cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0;
+              }).asked
+                  resource) [
+                    | mapped_bytes ↦ omega only (asked mapped_bytes)
+                    | unmappings ↦ omega only (asked unmappings)
+                    | new_threads ↦ omega only (asked new_threads)
+                  ],
+        λ has_size. omega only (maps_ has_size), omega only threads)
+
+  pub unmap_charges :
+      (part : Range) → AreEqual (after Notice.unmapped) (charged (ledger_of events) (unmaps part))
+  unmap_charges part =
+      let (asked, maps_, threads) = charges Notice.unmapped in
+      (λ resource.
+          elim resource
+            as (λ resource.
+              (after Notice.unmapped).asked resource
+              ≡ (charged (ledger_of events) (unmaps part)).asked resource) [
+                | mapped_bytes ↦ omega only (asked mapped_bytes)
+                | unmappings ↦ omega only (asked unmappings)
+                | new_threads ↦ omega only (asked new_threads)
+              ],
+        λ has_size. omega only (maps_ has_size), omega only threads)
+
+  pub thread_charges : (thread : ThreadId)
+      → AreEqual (after (Notice.thread_started thread)) (charged (ledger_of events) starts_thread)
+  thread_charges thread =
+      let (asked, maps_, threads) = charges (Notice.thread_started thread) in
+      (λ resource.
+          elim resource
+            as (λ resource.
+              (after (Notice.thread_started thread)).asked resource
+              ≡ (charged (ledger_of events) starts_thread).asked resource) [
+                | mapped_bytes ↦ omega only (asked mapped_bytes)
+                | unmappings ↦ omega only (asked unmappings)
+                | new_threads ↦ omega only (asked new_threads)
+              ],
+        λ has_size. omega only (maps_ has_size), omega only threads)
+
+  pub refused_thread_charges :
+      AreEqual (after Notice.thread_refused) (record (charged (ledger_of events) starts_thread) {
+        refused_threads = suc (ledger_of events).refused_threads;
+      })
+  refused_thread_charges =
+      let (asked, maps_, threads) = charges Notice.thread_refused in
+      (λ resource.
+          elim resource
+            as (λ resource.
+              (after Notice.thread_refused).asked resource
+              ≡ (record (charged (ledger_of events) starts_thread) {
+                refused_threads = suc (ledger_of events).refused_threads;
+              }).asked
+                  resource) [
+                    | mapped_bytes ↦ omega only (asked mapped_bytes)
+                    | unmappings ↦ omega only (asked unmappings)
+                    | new_threads ↦ omega only (asked new_threads)
+                  ],
+        λ has_size. omega only (maps_ has_size), omega only threads)
+
+-- What was granted is counted in full, since no process has room for a size that `bytes_for` calls zero.
+pub granted_counts : {now : Environment} (size first : ℕ)
+    → 0 < size
+    → IsFree now first (pages_for size)
+    → (bytes_for size ≡ pages_for size * page_bytes) × 0 < bytes_for size
+granted_counts size first some_ (above, below, _) =
+    let fits_ : size ≤ 2 ^ 47 - 2 * page_bytes = omega (above, below) in
+    let is_small : leb size (2 ^ 47 - 2 * page_bytes) ≡ true = grind only fits_ in
+    rw is_small (omega some_, omega some_)
+
+-- ## Counting
+
+counted : (limit other : ℕ) → other < limit → 1 ≤ count_below limit λ it. eqb it other
+counted zero _ never = absurd (omega never)
+counted (suc limit) other low =
+    either_way (eqb limit other) (λ is. rw is omega)
+      λ is_not.
+        let lower : other < limit = grind only (low, is_not) in
+        rw is_not (omega (counted limit other lower))
+
+none_there : (address : ℕ) (other : ThreadId) (sleepers : List Sleeper)
+    → any_sleeper (is_asleep_at address) sleepers ≡ false
+    → any_sleeper (λ it. is_asleep_at address it && is_sleeper other it) sleepers ≡ false
+none_there _ _ [] _ = refl
+none_there address other (first ∷ rest) none_ =
+    let (own, others) =
+      either_false (is_asleep_at address first) (any_sleeper (is_asleep_at address) rest) none_ in
+    rw (own, none_there address other rest others) refl
+
+mod _ {processor : Processor} (host : Host processor) (mid : Process processor) (id : ThreadId)
+    (registers : processor.Registers) where
+  -- ## Replies
+
+  pub may_reply : {asked : Request} {reply : Reply} {it : Transfer} {sent : List (List ℕ)}
+      → host.system_calls ≡ darwin_calls
+      → request_for it sent ≡ request_of asked
+      → map (λ (it : Range). it.size) it.filled ≡ rooms asked.arguments
+      → IsAllowed asked reply
+      → KernelStep host mid id registers
+          (transfers it)
+          (asking sent)
+          (copying
+            (filled_with it.filled reply.outputs (seen_by mid.memory id))
+            (exchange_of asked reply).result)
+          (record mid { trace = mid.trace ++ [ replied id (exchange_of asked reply) ] })
+  may_reply {asked} {reply} {it} {sent} calls same sizes allowed_ =
+      let event = exchange_of asked reply in
+      replies allowed_.call reply.outputs event.result event
+        (ap
+          (λ request. record { request = request; received = reply.outputs; result = event.result })
+          (sym same))
+        (ap (λ calls. calls it.name) calls
+          ∙ ap (λ request. darwin_calls request.name) same
+          ∙ allowed_.is_its_call)
+        (allowed_.is_allowed mid.trace) allowed_.fits_word (allowed_.fits_buffers_ it.filled sizes)
+
+  -- ## Memory
+
+  -- The pages that `mmap` gives. A page that the model has no owner for has to be free on the other side.
+  pub may_grant : {now : Environment} {size first : ℕ}
+      → IsFree now first (pages_for size)
+      → ((address : ℕ)
+          → now.pages (page_of address) ≡ none
+          → host.is_loaded address || mid.mapped address || mid.leaving address ≡ false)
+      → let part = whole_pages (range (first * page_bytes) size) in
+        KernelStep host mid id registers
+          (maps size)
+          working
+          (answered (pos (first * page_bytes)))
+          (record mid {
+            mapped = λ address. in_range part address || mid.mapped address;
+            memory.ram = λ address. cond (in_range part address) 0 (mid.memory.ram address);
+          })
+  may_grant {now} {size} {first} (above, below, are_free) agree =
+      let same_first : first ≡ first * page_bytes / page_bytes = omega in
+      grants_pages (first * page_bytes) omega (omega only above) (omega only below)
+        λ address is_there. agree address (
+          are_free (page_of address) (
+            ap (λ n. is_in n (pages_for size) (page_of address)) same_first
+            ∙ sym (same_pages (first * page_bytes) size address omega)
+            ∙ is_there))
+
+  -- ## Waiting
+
+  -- The four bytes that a thread compares are those in memory.
+  pub may_sleep : {address value : ℕ} {timeout : Option Range}
+      → eqb (number_of (bytes_in mid.memory.ram address 4)) value ≡ true
+      → mid.memory.buffers id ≡ []
+      → KernelStep host mid id registers (waits address value timeout) entered (asleep true) mid
+  may_sleep {address} {value} is_equal is_empty =
+      let same : number_of (bytes_in mid.memory.ram address 4) ≡ value = grind only is_equal in
+      let ram = mid.memory.ram in
+      let second : ram (address + 1) ≡ ram (suc address) = ap ram omega in
+      let third : ram (address + 2) ≡ ram (suc (suc address)) = ap ram omega in
+      let fourth : ram (address + 3) ≡ ram (suc (suc (suc address))) = ap ram omega in
+      sleeps is_empty (omega (same, second, third, fourth))
+
+  -- MIR's `wake` of one thread is `wake_any`, and that of all is `wake_all`.
+  abbrev count_of : (all : Bool) → Option ℕ
+  count_of all = cond all none (some 1)
+
+  -- The same threads sleep there.
+  abbrev pub AgreeAt : (address : ℕ) → List Sleeper → Type 0
+  AgreeAt address sleepers =
+      (other : ThreadId)
+      → sleeps_at address (mid.tasks other)
+        ≡ any_sleeper (λ it. is_asleep_at address it && is_sleeper other it) sleepers
+
+  pub may_wake :
+      {M : MemoryModel} {now : Mac.Process M} {address : ℕ} {all was_any : Bool}
+      {event : Option Event} {after : Mac.Process M}
+      → Serves now id (MacOS.Machine.Service.wake address all) was_any event after
+      → AgreeAt address now.environment.sleepers
+      -- A thread's number is below their count.
+      → ((other : ThreadId) → sleeps_at address (mid.tasks other) ≡ true → other < mid.task_count)
+      → mid.memory.buffers id ≡ []
+      → (is_woken : ThreadId → Bool) × ((result : ℤ)
+          → KernelStep host mid id registers
+              (wakes address (count_of all))
+              entered
+              (answered result)
+              (record mid {
+                tasks =
+                    λ other. cond (is_woken other) (woken_up (mid.tasks other)) (mid.tasks other);
+              }))
+  may_wake (wake_all _) agree _ is_empty = (λ other. sleeps_at _ (mid.tasks other),
+      λ result. wakes_some _ result (λ _ _. is_empty) (λ _ is. is) (inr λ _. refl))
+  may_wake {address} (wake_one other _ is_there) agree are_low is_empty =
+      let is_asleep = agree other ∙ is_there in
+      (λ it. eqb it other,
+        λ result.
+          wakes_some (λ it. eqb it other) result (λ _ _. is_empty)
+            (λ it is.
+              subst (λ it. sleeps_at address (mid.tasks it) ≡ true) (sym (grind only is)) is_asleep)
+            (inl (counted mid.task_count other (are_low other is_asleep))))
+  may_wake {address} (wake_nobody _ none_) agree _ is_empty = (λ _. false,
+      λ result.
+        wakes_some (λ _. false) result (λ _ _. is_empty) (λ _ never. no_way never)
+          (inr λ other. sym (agree other ∙ none_there address other _ none_)))

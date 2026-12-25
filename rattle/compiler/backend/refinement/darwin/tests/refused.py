@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Changes the statement in one place and expects that an example in src then fails.
+"""Changes the statement in one place and expects that an example in src then fails. Then it changes the
+statement or the model of macOS so that MIR would not allow all that the model does, and expects that a
+lemma in ../lemmas fails.
 
     refused.py FOLDER [NAME]
 
-FOLDER gets a changed copy of ../specs and of src. Run ../check.py first, which writes what they need.
-ANTT names the `antt` program. With NAME only that change is tried."""
+FOLDER gets a changed copy of ../specs, of src, and for a lemma of ../lemmas and of the model. Run
+../check.py first, which writes what they need. ANTT names the `antt` program. With NAME only that change is
+tried."""
 
 import json
 import os
@@ -17,6 +20,7 @@ import sys
 from pathlib import Path
 
 DARWIN = Path(__file__).resolve().parent.parent
+MACOS = DARWIN.parents[4] / "a64-model/macos/antt"
 
 # The file in specs, what stands there once, and what to write instead.
 CHANGES = {
@@ -42,7 +46,7 @@ CHANGES = {
     "mmap isn't counted": ("Observe", "asked_bytes (mapped size) = bytes_for size\n", ""),
     "threads aren't counted": ("Observe", "asks_for_thread (thread_started _) = 1\n", ""),
     "munmap isn't counted": ("Observe", "is_unmapping unmapped = 1\n", ""),
-    "a refused map isn't counted": ("Observe", "is_refused_map has_size (map_refused size) = cond (has_size (bytes_for size)) 1 0\n", ""),
+    "a refused map isn't counted": ("Observe", "is_refused_map has_size (map_refused size) =\n    cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0\n", ""),
     "a refused thread isn't counted": ("Observe", "is_refused_thread thread_refused = 1\n", ""),
     "replies aren't shown": ("Observe", "cond (sizes_pages it) [] [ replied id (exchange_of it reply) ]", "[]"),
     "requests aren't shown": ("Observe", "events_of (Mac.Event.requested id it) = cond (sizes_pages it) [] [ requested id (request_of it) ]", "events_of (Mac.Event.requested id it) = []"),
@@ -59,44 +63,84 @@ CHANGES = {
     "O_ASYNC may pass": ("Calls", "(has_bit flags O_CREAT || eqb mode 0) && not (has_bit flags O_ASYNC)", "(has_bit flags O_CREAT || eqb mode 0)"),
     "_exit isn't there": ("Calls", "  (\"_exit\", exit),\n", ""),
     "follows_table left out": ("Executable", "    pub follows_table : (now : Process M)\n        → Reachable start now\n        → IsRunFrom start.environment.is_open (snapshot now).trace\n", ""),
+    "an impossible size excuses a thread": ("Observe", "cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0", "cond (has_size (bytes_for size)) 1 0"),
+    "any flags of a message may pass": ("Messages", "only_if (may_pass flags && all ", "only_if (all "),
     "main gives anything": ("Executable", "(f.result ≡ Ty.int u8)", "(f.result ≡ f.result)"),
 }
 
+# The same for ../lemmas. A path that starts with MacOS is a file of the model.
+FOR_LEMMAS = {
+    "a failure's number is one too high": ("Observe", "(negsuc (reply.error - 1))", "(negsuc reply.error)"),
+    "a report shows as another call": ("Observe", "  name = \"report\";", "  name = \"write\";"),
+    "a mapping may end at 2 ^ 47": ("MacOS/Numbers", "address_end = 0x7fff_fe00_0000", "address_end = 2 ^ 47"),
+    "an error may be 5000": ("MacOS/Numbers", "leb 1 number && leb number 4095", "leb 1 number && leb number 5000"),
+    "a new descriptor may be open": ("MacOS/Machine/Step", "are_all_new now.is_open (new_descriptors asked.function asked.arguments reply) ≡ true", "Unit {0}"),
+    "close frees no number": ("MacOS/Contracts/Allowed", "closed_descriptors close arguments = [ value_at arguments 0 ]\n", ""),
+    "pipe's numbers lie elsewhere": ("MacOS/Contracts/Allowed", "take 4 (drop 4 bytes)", "take 4 (drop 2 bytes)"),
+    "write may take more than it was given": ("MacOS/Contracts/Allowed", "is_used count (input bytes) _ = leb count (length bytes)", "is_used count (input bytes) _ = true"),
+    "more may come back than there is room for": ("MacOS/Contracts/Allowed", "leb (length bytes) room && are_bytes", "are_bytes"),
+    "fcntl knows F_DUPFD": ("MacOS/Contracts/Contract", "is_among [ F_GETFD, F_SETFD, F_GETFL,", "is_among [ 0, F_GETFD, F_SETFD, F_GETFL,"),
+    "SIGPIPE becomes deadly again": ("MacOS/Contracts/Contract", "changed now.is_deadly SIGPIPE false", "changed now.is_deadly SIGPIPE true"),
+    "mmap of nothing": ("MacOS/Contracts/Contract", "\n        && ltb 0 (s.x 1) in", " in"),
+    "a wait compares 8 bytes": ("MacOS/Contracts/Contract", "is_word && ltb (s.x 1) (2 ^ 32) && eqb", "is_word && eqb"),
+}
 
-def failure(folder):
+
+def failure(folder, file):
     """Which declaration AnTT refuses, or nothing. A change that is no AnTT any more counts as nothing."""
     env = dict(os.environ)
     env.setdefault("ANTT_CACHE_DIR", str(folder.parent / "cache"))
-    result = subprocess.run([env.get("ANTT", "antt"), "check", "-j", "4", "."], cwd=folder, env=env, capture_output=True, text=True)
+    result = subprocess.run([env.get("ANTT", "antt"), "check", "-j", "4", file], cwd=folder, env=env, capture_output=True, text=True)
     shown = result.stdout + result.stderr
-    failed = [m for m in re.findall(r"(\w+)\.antt:\d+:\d+: (\w+)[^\n]*?in `([^`]+)`", shown) if m[1] not in ("note", "warning")]
-    if result.returncode and (not failed or re.search(r"\.antt:\d+:\d+: (Scope|Parse)", shown)):
+    failed = [m for m in re.findall(r"^(\S*?)(\w+)\.antt:\d+:\d+: (\w+)[^\n]*?in `([^`]+)`", shown, re.M) if m[2] not in ("note", "warning")]
+    # Where only lemmas are to fail, the changed model itself has to be right.
+    broken = file != "." and any("/model/" in path for path, *_ in failed)
+    if result.returncode and (not failed or broken or re.search(r"\.antt:\d+:\d+: (Scope|Parse)", shown)):
         sys.exit(shown[-3000:])
-    return f"{failed[0][2]} of {failed[0][0]} fails" if result.returncode else ""
+    return f"{failed[0][3]} of {failed[0][1]} fails" if result.returncode else ""
+
+
+def copy_changed(copy, file, old, new, parts):
+    """Copies these parts of the statement, and the model if the change is there, with that change."""
+    shutil.rmtree(copy, ignore_errors=True)
+    in_model = file.startswith("MacOS/")
+    for part in parts:
+        project = json.loads((DARWIN / part / "antt-project.json").read_text())
+        for library, path in project["mounts"].items():
+            real = (DARWIN / part / path).resolve()
+            real = copy if real == DARWIN else copy / "model" if in_model and real == MACOS else real
+            project["mounts"][library] = str(real)
+        source = Path(part, project["src"])
+        shutil.copytree(DARWIN / source, copy / source)
+        (copy / part / "antt-project.json").write_text(json.dumps(project))
+    if in_model:
+        shutil.copytree(MACOS, copy / "model")
+        project = json.loads((MACOS / "antt-project.json").read_text())
+        for library, path in project["mounts"].items():
+            project["mounts"][library] = str((MACOS / path).resolve())
+        (copy / "model/antt-project.json").write_text(json.dumps(project))
+    target = copy / ("model" if in_model else "specs") / f"{file}.antt"
+    text = target.read_text()
+    if text.count(old) != 1:
+        sys.exit(f"{file} has {text.count(old)} times {old}")
+    target.write_text(text.replace(old, new))
 
 
 def main(folder, only):
     copy, accepted = folder.resolve() / "changed", 0
-    for name, (file, old, new) in CHANGES.items():
-        if only not in (None, name):
-            continue
-        shutil.rmtree(copy, ignore_errors=True)
-        for part in (".", "tests"):
-            project = json.loads((DARWIN / part / "antt-project.json").read_text())
-            for library, path in project["mounts"].items():
-                real = (DARWIN / part / path).resolve()
-                project["mounts"][library] = str(copy if real == DARWIN else real)
-            source = Path(part, project["src"])
-            shutil.copytree(DARWIN / source, copy / source)
-            (copy / part / "antt-project.json").write_text(json.dumps(project))
-        target = copy / "specs" / f"{file}.antt"
-        text = target.read_text()
-        if text.count(old) != 1:
-            sys.exit(f"{name}: {file} has {text.count(old)} times {old}")
-        target.write_text(text.replace(old, new))
-        how = failure(copy) or failure(copy / "tests")
-        accepted += not how
-        print(f"{'refused' if how else 'ACCEPTED'}: {name}: {how}", flush=True)
+    for changes, part in ((CHANGES, "tests"), (FOR_LEMMAS, "lemmas")):
+        for name, change in changes.items():
+            if only not in (None, name):
+                continue
+            copy_changed(copy, *change, (".", part))
+            if part == "lemmas":
+                # These two use all others. A check of the folder would also try the model's own examples.
+                how = failure(copy / part, "src/Kernel.antt") or failure(copy / part, "src/Signals.antt")
+            else:
+                how = failure(copy, ".") or failure(copy / part, ".")
+            accepted += not how
+            print(f"{'refused' if how else 'ACCEPTED'}: {name}: {how}", flush=True)
+    shutil.rmtree(copy, ignore_errors=True)
     print(accepted, "changes accepted")
     return bool(accepted)
 

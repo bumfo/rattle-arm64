@@ -1,0 +1,571 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds in every state that any program can reach, whatever its code is: each reply is one that
+-- MIR allows, and the calls act on descriptors as the table of `RattleLinuxDescriptors` says.
+
+from A64.Machine.State use State
+from MacOS.Bytes use number_of
+from MacOS.Contracts.Allowed use closed_descriptors, new_descriptors
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function, sysconf
+from MacOS.Machine.Environment use Environment, are_new, change, close_all, open_all
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Interface use Reply, Request, ThreadId
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use Pin, Process, Thread, absent, calling, ended, ready, running
+use MacOS.Machine.Run.{Reachable}
+from MacOS.Machine.Run use Reachable
+use MacOS.Machine.Service.{Ask, Service}
+from MacOS.Machine.Service use Ask, Gives, Service
+use MacOS.Machine.Step.{RawStep, Serves}
+from MacOS.Machine.Step use
+    Label, RawStep, Serves, Step as MacStep, add_event, pins_after, set_thread, takes
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleDarwin.Observe use events_of, exchange_of, sizes_pages, trace_of
+from RattleDarwinLemmas.Bools use no_way
+from RattleDarwinLemmas.Contracts use all_good
+from RattleDarwinLemmas.Plain use IsFine, IsRight
+from RattleDarwinLemmas.Services use
+    Answers, Sound, Stage, Suits, Talks, Throughout, asking, at_answer, at_give, at_request,
+    at_show, quiet, speaks, stays_quiet, told
+from RattleDarwinLemmas.Tables use Reaches, answers, goes_on, is_self, mirrored
+from RattleLinuxDescriptors.Proofs.Steps use either_way
+from RattleLinuxDescriptors.Table use
+    Progress, Table, acted_on, idle, replies, requests, under_way, with_call
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One thread
+
+-- Outside of a listed function there is no call under way.
+abbrev pub InCall : Stage → Thread → Type 0
+InCall stage (calling _ _ _ rest) = Talks IsFine stage rest × Throughout Sound rest
+InCall stage _ = stage ≡ quiet
+
+abbrev is_outside : Thread → Bool
+is_outside (calling _ _ _ _) = false
+is_outside absent = false
+is_outside _ = true
+
+-- The table's call for it. `future` is the reply that it will get.
+abbrev pub progress_of : (future : Reply) → Stage → Progress
+progress_of _ quiet = idle
+progress_of future (asking asked) =
+    cond (sizes_pages asked) idle
+      let call = exchange_of asked future in under_way call (acted_on call)
+progress_of _ (told asked reply) =
+    cond (sizes_pages asked) idle (under_way (exchange_of asked reply) [])
+
+-- What is known of the call that is under way.
+abbrev pub Knows : Stage → Type 0
+Knows (asking asked) = IsFine asked
+Knows (told asked reply) = IsRight asked reply
+Knows _ = Unit
+
+-- ## All of them
+
+abbrev pub first_table : (inherited : ℕ → Bool) → Table
+first_table inherited = record { live = inherited; calls = λ _. idle }
+
+pub record Follows (inherited : ℕ → Bool) (stage : ThreadId → Stage) (is_open : ℕ → Bool)
+    (trace : List Mac.Event) (future : ThreadId → Reply) : Type 0 where
+  pub table : Table
+  pub reached : Reaches (first_table inherited) (trace_of trace) table
+  pub has_live : (n : ℕ) → table.live n ≡ is_open n
+  pub has_calls : (id : ThreadId) → table.calls id ≡ progress_of (future id) (stage id)
+
+-- Each reply in a trace.
+abbrev pub AreRight : List Mac.Event → Type 0
+AreRight [] = Unit
+AreRight (Mac.Event.replied _ asked reply ∷ rest) = IsRight asked reply × AreRight rest
+AreRight (_ ∷ rest) = AreRight rest
+
+pub record IsOrderly (inherited : ℕ → Bool) (threads : ThreadId → Thread) (count : ℕ)
+    (is_open : ℕ → Bool) (trace : List Mac.Event) : Type 0 where
+  pub stage : ThreadId → Stage
+  pub in_call : (id : ThreadId) → InCall (stage id) (threads id)
+  pub is_right : (id : ThreadId) → Knows (stage id)
+  pub later_absent : (id : ThreadId) → count ≤ id → threads id ≡ absent
+  pub are_right : AreRight trace
+  -- Whatever the replies to the calls under way will be.
+  pub follows : (future : ThreadId → Reply) → Follows inherited stage is_open trace future
+
+-- ## Steps
+
+trace_ends : (before : List Mac.Event) (event : Mac.Event)
+    → trace_of (before ++ [ event ]) ≡ trace_of before ++ events_of event
+trace_ends [] event = append-nil (events_of event)
+trace_ends (first ∷ rest) event =
+    ap (λ it. events_of first ++ it) (trace_ends rest event)
+    ∙ sym (append_assoc (events_of first) (trace_of rest) (events_of event))
+
+right_ends : (before : List Mac.Event) (event : Mac.Event)
+    → AreRight before
+    → AreRight [ event ]
+    → AreRight (before ++ [ event ])
+right_ends [] _ _ last = last
+right_ends (Mac.Event.replied _ _ _ ∷ rest) event (first, are) last =
+    (first, right_ends rest event are last)
+right_ends (Mac.Event.requested _ _ ∷ rest) event are last = right_ends rest event are last
+right_ends (Mac.Event.noticed _ _ ∷ rest) event are last = right_ends rest event are last
+
+at_each :
+    {A : Type 0} (Holds : ThreadId → A → Type 0) (all : ThreadId → A) (id : ThreadId) (new : A)
+    → Holds id new
+    → ((other : ThreadId) → eqb other id ≡ false → Holds other (all other))
+    → (other : ThreadId) → Holds other (change all id new other)
+at_each Holds all id new own others other =
+    either_way (eqb other id) (λ is. rw is (subst (λ it. Holds it new) (sym (grind only is)) own))
+      λ differs. rw differs (others other differs)
+
+-- The page's size shows nowhere, and it changes no descriptors.
+sizes_alone : (asked : Request) (reply : Reply)
+    → sizes_pages asked ≡ true
+    → (new_descriptors asked.function asked.arguments reply ≡ [])
+      × (closed_descriptors asked.function asked.arguments ≡ [])
+sizes_alone record { function = sysconf; arguments = args; mark = mark } _ _ = (refl, refl)
+sizes_alone record { function = _; arguments = args; mark = mark } _ never = no_way never
+
+with_open :
+    {inherited : ℕ → Bool} {threads : ThreadId → Thread} {count : ℕ} {old new : ℕ → Bool}
+    {trace : List Mac.Event}
+    → new ≡ old
+    → IsOrderly inherited threads count old trace
+    → IsOrderly inherited threads count new trace
+with_open {inherited} {threads} {count} {trace} same before =
+    subst (λ is_open. IsOrderly inherited threads count is_open trace) (sym same) before
+
+mod _ {inherited : ℕ → Bool} {threads : ThreadId → Thread} {count : ℕ} {is_open : ℕ → Bool}
+    {trace : List Mac.Event} (before : IsOrderly inherited threads count is_open trace) where
+  -- A thread that is there has a number below the count.
+  still_absent : (id : ThreadId) (new : Thread)
+      → ¬ (threads id ≡ absent)
+      → (other : ThreadId) → count ≤ other
+      → change threads id new other ≡ absent
+  still_absent id new is_there =
+      at_each (λ other it. count ≤ other → it ≡ absent) threads id new
+        (λ late. absurd (is_there (before.later_absent id late)))
+        λ other _. before.later_absent other
+
+  -- ## A step that shows no call
+
+  -- The thread goes on, and its place in its call is the same.
+  pub moves : (id : ThreadId) (new : Thread)
+      → ¬ (threads id ≡ absent)
+      → InCall (before.stage id) new
+      → IsOrderly inherited (change threads id new) count is_open trace
+  moves id new is_there own = record {
+    stage = before.stage;
+    in_call =
+        at_each (λ other it. InCall (before.stage other) it) threads id new own
+          λ other _. before.in_call other;
+    is_right = before.is_right;
+    later_absent = still_absent id new is_there;
+    are_right = before.are_right;
+    follows = before.follows;
+  }
+
+  notices : (id : ThreadId) (notice : Mac.Notice)
+      → IsOrderly inherited threads count is_open (trace ++ [ Mac.Event.noticed id notice ])
+  notices id notice = record {
+    stage = before.stage;
+    in_call = before.in_call;
+    is_right = before.is_right;
+    later_absent = before.later_absent;
+    are_right = right_ends trace _ before.are_right tt;
+    follows = λ future.
+        let it = before.follows future in
+        record {
+          table = it.table;
+          reached =
+              subst (λ shown. Reaches (first_table inherited) shown it.table)
+                (sym (trace_ends trace (Mac.Event.noticed id notice) ∙ append-nil (trace_of trace)))
+                it.reached;
+          has_live = it.has_live;
+          has_calls = it.has_calls;
+        };
+  }
+
+  -- A new thread.
+  born :
+      (s : State) → IsOrderly inherited (change threads count (ready s)) (suc count) is_open trace
+  born s = record {
+    stage = before.stage;
+    in_call =
+        at_each (λ other it. InCall (before.stage other) it) threads count (ready s)
+          (subst (InCall (before.stage count)) (before.later_absent count omega)
+            (before.in_call count))
+          λ other _. before.in_call other;
+    is_right = before.is_right;
+    later_absent = λ other late.
+        let differs : eqb other count ≡ false = grind only late in
+        rw differs (before.later_absent other (omega only late));
+    are_right = before.are_right;
+    follows = before.follows;
+  }
+
+  -- ## Steps of a call
+
+  mod _ (id : ThreadId) (new : Thread) (is_there : ¬ (threads id ≡ absent)) (asked : Request) where
+    -- A thread's stage changes, and those of the others don't.
+    others_too : (future : ThreadId → Reply) (stage : Stage) (calls : ThreadId → Progress)
+        → calls id ≡ progress_of (future id) stage
+        → ((other : ThreadId)
+            → eqb other id ≡ false
+            → calls other ≡ progress_of (future other) (before.stage other))
+        → (other : ThreadId)
+        → calls other ≡ progress_of (future other) (change before.stage id stage other)
+    others_too future stage calls =
+        at_each (λ other it. calls other ≡ progress_of (future other) it) before.stage id stage
+
+    in_all : (stage : Stage)
+        → InCall stage new
+        → (other : ThreadId)
+        → InCall (change before.stage id stage other) (change threads id new other)
+    in_all stage own other =
+        either_way (eqb other id) (λ is. rw is own) λ differs. rw differs (before.in_call other)
+
+    right_too : (stage : Stage)
+        → Knows stage
+        → (other : ThreadId) → Knows (change before.stage id stage other)
+    right_too stage own =
+        at_each (λ _. Knows) before.stage id stage own λ other _. before.is_right other
+
+    pub asks :
+        before.stage id ≡ quiet
+        → IsFine asked
+        → InCall (asking asked) new
+        → IsOrderly inherited
+            (change threads id new)
+            count is_open
+            (trace ++ [ Mac.Event.requested id asked ])
+    asks was_quiet fine own = record {
+      stage = change before.stage id (asking asked);
+      in_call = in_all (asking asked) own;
+      is_right = right_too (asking asked) fine;
+      later_absent = still_absent id new is_there;
+      are_right = right_ends trace _ before.are_right tt;
+      follows = λ future.
+          let it = before.follows future in
+          let event = Mac.Event.requested id asked in
+          let call = exchange_of asked (future id) in
+          let idle_before : it.table.calls id ≡ idle =
+            it.has_calls id ∙ ap (progress_of (future id)) was_quiet in
+          either_way (sizes_pages asked)
+            (λ is. record {
+              table = it.table;
+              reached =
+                  subst (λ shown. Reaches (first_table inherited) shown it.table)
+                    (sym (trace_ends trace event ∙ rw is (append-nil (trace_of trace)))) it.reached;
+              has_live = it.has_live;
+              has_calls =
+                  others_too future (asking asked) it.table.calls (rw is idle_before)
+                    λ other _. it.has_calls other;
+            })
+            λ is_not. record {
+              table = with_call it.table id (under_way call (acted_on call));
+              reached =
+                  subst
+                    (λ shown.
+                      Reaches (first_table inherited) shown
+                        (with_call it.table id (under_way call (acted_on call))))
+                    (sym (trace_ends trace event ∙ rw is_not refl))
+                    (goes_on it.reached (requests id call));
+              has_live = it.has_live;
+              has_calls =
+                  others_too future (asking asked)
+                    (with_call it.table id (under_way call (acted_on call))).calls
+                    (rw (is_not, is_self id) refl)
+                    λ other differs. rw (mirrored id other, differs) (it.has_calls other);
+            };
+    }
+
+    pub shows : (reply : Reply)
+        → before.stage id ≡ told asked reply
+        → InCall quiet new
+        → IsOrderly inherited
+            (change threads id new)
+            count is_open
+            (trace ++ [ Mac.Event.replied id asked reply ])
+    shows reply was_told own = record {
+      stage = change before.stage id quiet;
+      in_call = in_all quiet own;
+      is_right = right_too quiet tt;
+      later_absent = still_absent id new is_there;
+      are_right =
+          right_ends trace _ before.are_right (subst Knows was_told (before.is_right id), tt);
+      follows = λ future.
+          let it = before.follows future in
+          let event = Mac.Event.replied id asked reply in
+          let call = exchange_of asked reply in
+          let own_before : it.table.calls id ≡ progress_of (future id) (told asked reply) =
+            it.has_calls id ∙ ap (progress_of (future id)) was_told in
+          either_way (sizes_pages asked)
+            (λ is. record {
+              table = it.table;
+              reached =
+                  subst (λ shown. Reaches (first_table inherited) shown it.table)
+                    (sym (trace_ends trace event ∙ rw is (append-nil (trace_of trace)))) it.reached;
+              has_live = it.has_live;
+              has_calls =
+                  others_too future quiet it.table.calls (own_before ∙ rw is refl)
+                    λ other _. it.has_calls other;
+            })
+            λ is_not. record {
+              table = with_call it.table id idle;
+              reached =
+                  subst
+                    (λ shown. Reaches (first_table inherited) shown (with_call it.table id idle))
+                    (sym (trace_ends trace event ∙ rw is_not refl))
+                    (goes_on it.reached (replies id call (own_before ∙ rw is_not refl)));
+              has_live = it.has_live;
+              has_calls =
+                  others_too future quiet (with_call it.table id idle).calls (rw (is_self id) refl)
+                    λ other differs. rw (mirrored id other, differs) (it.has_calls other);
+            };
+    }
+
+    pub decides : (reply : Reply)
+        → before.stage id ≡ asking asked
+        → IsRight asked reply
+        → are_new is_open (new_descriptors asked.function asked.arguments reply) ≡ true
+        → InCall (told asked reply) new
+        → IsOrderly inherited
+            (change threads id new)
+            count
+            (close_all
+              (closed_descriptors asked.function asked.arguments)
+              (open_all (new_descriptors asked.function asked.arguments reply) is_open))
+            trace
+    decides reply was_asking right new_ own = record {
+      stage = change before.stage id (told asked reply);
+      in_call = in_all (told asked reply) own;
+      is_right = right_too (told asked reply) right;
+      later_absent = still_absent id new is_there;
+      are_right = before.are_right;
+      follows = λ future.
+          -- The call was made with the reply that it gets now.
+          let it = before.follows (change future id reply) in
+          let same : change future id reply id ≡ reply = rw (is_self id) refl in
+          let own_before : it.table.calls id ≡ progress_of reply (asking asked) =
+            it.has_calls id
+            ∙ ap (progress_of (change future id reply id)) was_asking
+            ∙ ap (λ (given : Reply). progress_of given (asking asked)) same in
+          let other_calls : (other : ThreadId)
+              → eqb other id ≡ false
+              → it.table.calls other ≡ progress_of (future other) (before.stage other) =
+            λ other differs. it.has_calls other ∙ rw differs refl in
+          either_way (sizes_pages asked)
+            (λ is.
+              let (no_new, no_closed) = sizes_alone asked reply is in
+              record {
+                table = it.table;
+                reached = it.reached;
+                has_live = λ n. it.has_live n ∙ rw (no_new, no_closed) refl;
+                has_calls =
+                    others_too future (told asked reply) it.table.calls (own_before ∙ rw is refl)
+                      other_calls;
+              })
+            λ is_not.
+              let after_ =
+                answers (first_table inherited) it.table (trace_of trace) id is_open right.1 new_
+                  it.reached (own_before ∙ rw is_not refl) it.has_live in
+              record {
+                table = after_.table;
+                reached = after_.reached;
+                has_live = after_.has_live;
+                has_calls =
+                    others_too future (told asked reply) after_.table.calls
+                      (rw is_not after_.has_call)
+                      λ other differs.
+                        after_.keeps_others other (mirrored id other ∙ differs)
+                        ∙ other_calls other differs;
+              };
+    }
+
+  -- The thread's own part.
+  pub own_call :
+      (id : ThreadId) {thread : Thread} → threads id ≡ thread → InCall (before.stage id) thread
+  own_call id calls = subst (InCall (before.stage id)) calls (before.in_call id)
+
+  mod _ {id : ThreadId} {function : Function} {s : State} {pins : List Pin} {rest : Service}
+      (calls : threads id ≡ calling function s pins rest) where
+    is_somewhere : ¬ (threads id ≡ absent)
+    is_somewhere none_ = cc only (calls, none_)
+
+    -- Another one starts.
+    not_the_new : eqb id count ≡ false
+    not_the_new =
+        either_way (eqb id count)
+          (λ is. absurd (is_somewhere (before.later_absent id (grind only is)))) λ differs. differs
+
+  -- A step from outside of a function to outside of a function.
+  outside : {id : ThreadId} {old new : Thread}
+      → threads id ≡ old
+      → is_outside old ≡ true
+      → is_outside new ≡ true
+      → IsOrderly inherited (change threads id new) count is_open trace
+  outside {id} {old} {new} calls was is =
+      moves id new (λ none_. no_way (sym (ap is_outside (sym calls ∙ none_)) ∙ was))
+        (in_outside (before.stage id) new is (was_quiet old was (own_call id calls)))
+    where
+      was_quiet : (thread : Thread)
+          → is_outside thread ≡ true
+          → InCall (before.stage id) thread
+          → before.stage id ≡ quiet
+      was_quiet (calling _ _ _ _) never _ = no_way never
+      was_quiet absent never _ = no_way never
+      was_quiet ended _ own = own
+      was_quiet (ready _) _ own = own
+      was_quiet (running _ _) _ own = own
+
+      in_outside : (stage : Stage) (thread : Thread)
+          → is_outside thread ≡ true
+          → stage ≡ quiet
+          → InCall stage thread
+      in_outside _ (calling _ _ _ _) never _ = no_way never
+      in_outside _ absent never _ = no_way never
+      in_outside _ ended _ own = own
+      in_outside _ (ready _) _ own = own
+      in_outside _ (running _ _) _ own = own
+
+  -- A step that says nothing.
+  quietly :
+      {id : ThreadId} {function : Function} {s : State} {pins more : List Pin} {asked : Ask}
+      {rest : Gives asked → Service} (given : Gives asked)
+      → speaks asked ≡ false
+      → threads id ≡ calling function s pins (Service.ask asked rest)
+      → Suits asked given
+      → IsOrderly inherited
+          (change threads id (calling function s more (rest given)))
+          count is_open trace
+  quietly {id} {function} {s} {more} {asked} {rest} given silent calls suits_ =
+      let (talks, sound) = own_call id calls in
+      let (is_quiet_, later) = stays_quiet (before.stage id) asked silent talks in
+      moves id (calling function s more (rest given)) (is_somewhere calls)
+        (subst (λ it. Talks IsFine it (rest given)) (sym is_quiet_) (later given suits_),
+          sound.1 given suits_)
+
+-- ## A whole step
+
+mod _ {M : MemoryModel} where
+  -- `inherited` are the descriptors that were open at the start.
+  abbrev pub Orderly : (inherited : ℕ → Bool) → Process M → Type 0
+  Orderly inherited now =
+      IsOrderly inherited now.threads now.thread_count now.environment.is_open now.trace
+
+  after_serve :
+      {inherited : ℕ → Bool} {now : Process M} {id : ThreadId} {function : Function} {s : State}
+      {pins : List Pin} {asked : Ask} {rest : Gives asked → Service} {given : Gives asked}
+      {event : Option Mac.Event} {after : Process M}
+      → Orderly inherited now
+      → now.threads id ≡ calling function s pins (Service.ask asked rest)
+      → Serves now id asked given event after
+      → Orderly inherited (
+          add_event event
+            (set_thread after id (calling function s (pins_after asked given pins) (rest given))))
+  after_serve before calls (Serves.read size _) = quietly before _ refl calls size
+  after_serve before calls (Serves.read_string is_string _) =
+      quietly before _ refl calls (_, is_string)
+  after_serve before calls Serves.lend = quietly before _ refl calls tt
+  after_serve before calls (Serves.fill _) = quietly before _ refl calls tt
+  after_serve before calls (Serves.choose holds) = quietly before _ refl calls holds
+  after_serve before calls Serves.look = quietly before _ refl calls tt
+  after_serve before calls (Serves.change {f}) =
+      with_open ((own_call before _ calls).1.0 _).0 (quietly before _ refl calls tt)
+  after_serve before calls Serves.notify = notices (quietly before _ refl calls tt) _ _
+  after_serve before calls Serves.unmap = quietly before _ refl calls tt
+  after_serve before calls Serves.forbid = quietly before _ refl calls tt
+  after_serve before calls (Serves.map _ _) = quietly before _ refl calls tt
+  after_serve before calls Serves.refuse_map = quietly before _ refl calls tt
+  after_serve {now} {id} before calls (Serves.spawn birth _ _ _) =
+      let same : change now.threads now.thread_count (ready birth.registers) id ≡ now.threads id =
+        rw (not_the_new before calls) refl in
+      notices (quietly (born before birth.registers) true refl (same ∙ calls) tt) _ _
+  after_serve before calls Serves.refuse_spawn = quietly before _ refl calls tt
+  after_serve {now} {id} before calls (Serves.sleep {address} {value} {bytes} _ _) =
+      let sleeps : Environment = record now.environment {
+        sleepers =
+            record { thread = id; address = address; is_woken = false } ∷ now.environment.sleepers;
+      } in
+      let after_ : Environment = elim (eqb (number_of bytes) value) [
+        | true ↦ sleeps
+        | false ↦ now.environment
+      ] in
+      let same : after_.is_open ≡ now.environment.is_open =
+        either_way (eqb (number_of bytes) value) (λ is. rw is refl) λ is_not. rw is_not refl in
+      with_open same (quietly before _ refl calls tt)
+  after_serve before calls (Serves.wait _) = quietly before _ refl calls tt
+  after_serve before calls (Serves.wake_all _) = quietly before _ refl calls tt
+  after_serve before calls (Serves.wake_one _ _ _) = quietly before _ refl calls tt
+  after_serve before calls (Serves.wake_nobody _ _) = quietly before _ refl calls tt
+  after_serve {id} {rest} before calls (Serves.request {asked}) =
+      let (talks, sound) = own_call before id calls in
+      let (was_quiet, fine, later) =
+        at_request {Fine = IsFine} {asked = asked} (before.stage id) {rest = rest} talks in
+      asks before id _ (is_somewhere before calls) asked was_quiet fine (later, sound.1 tt tt)
+  after_serve {id} {rest} {given} before calls (Serves.answer {asked} may) =
+      let (talks, sound) = own_call before id calls in
+      let (was_asking, later) =
+        at_answer {Fine = IsFine} {asked = asked} (before.stage id) {rest = rest} talks in
+      let its_row : Answers asked given = record {
+        row = may.row;
+        is_its_row = may.is_its_row;
+        is_allowed = may.is_allowed;
+      } in
+      let fine : IsFine asked = subst Knows was_asking (before.is_right id) in
+      decides before id _ (is_somewhere before calls) asked given was_asking (fine given its_row)
+        may.are_new (later given its_row, sound.1 given its_row)
+  after_serve {id} {rest} before calls (Serves.show {asked} {reply}) =
+      let (talks, sound) = own_call before id calls in
+      let (was_told, later) =
+        at_show {Fine = IsFine} {asked = asked} {reply = reply} (before.stage id) {rest = rest}
+          talks in
+      shows before id _ (is_somewhere before calls) asked reply was_told (later, sound.1 tt tt)
+
+  after_raw : {inherited : ℕ → Bool} {now : Process M} {label : Label} {after : Process M}
+      → Orderly inherited now
+      → RawStep now label after
+      → Orderly inherited (add_event label.event after)
+  after_raw {now} before (RawStep.start {id} calls _) = outside before calls refl refl
+  after_raw before (RawStep.access calls _ _) = outside before calls refl refl
+  after_raw before (RawStep.commit calls) = outside before calls refl refl
+  after_raw before (RawStep.fault _ _ _) = before
+  after_raw before (RawStep.fault_at_code _ _ _) = before
+  after_raw before (RawStep.trap _) = before
+  after_raw before (RawStep.illegal _) = before
+  after_raw {now} before (RawStep.enter {id} {s} {function} calls _) =
+      let was_quiet : before.stage id ≡ quiet = own_call before id calls in
+      let good = all_good function id s in
+      moves before id _ (λ none_. cc only (calls, none_))
+        (subst (λ it. InCall it (calling function s [] (contract function id s))) (sym was_quiet)
+          (good.talks, good.sound))
+  after_raw before (RawStep.serve calls serves) = after_serve before calls serves
+  after_raw before (RawStep.leave {id} {is_int} {result} {errno} calls _ _ _ _) =
+      moves before id _ (is_somewhere before calls) (
+        at_give {Fine = IsFine} (before.stage id) {is_int = is_int} {result = result}
+          {errno = errno} (own_call before id calls).0)
+  after_raw before (RawStep.finish {id} calls _) = notices (outside before calls refl refl) id _
+  after_raw before (RawStep.exit _) = before
+  after_raw before (RawStep.lose_x18 calls _) = outside before calls refl refl
+  after_raw before (RawStep.memory _) = before
+  after_raw before (RawStep.kill _) = before
+
+  pub after_step : {inherited : ℕ → Bool} {now : Process M} {label : Label} {after : Process M}
+      → Orderly inherited now
+      → MacStep now label after
+      → Orderly inherited after
+  after_step before (takes _ raw _) = after_raw before raw
+
+  -- ## Every state
+
+  pub always : {inherited : ℕ → Bool} {start now : Process M}
+      → Orderly inherited start
+      → Reachable start now
+      → Orderly inherited now
+  always first Reachable.at_start = first
+  always first (Reachable.later before step) = after_step (always first before) step
