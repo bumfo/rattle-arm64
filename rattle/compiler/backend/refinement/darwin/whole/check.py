@@ -8,7 +8,7 @@ usage: check.py [--trial] [--same] [arguments of `antt check`]
 The repository has several libraries twice under one name, for the two processors and page sizes. These proofs need
 the libraries of the Mac and those of the thread library together. So this copies what antt reads to
 rattle/build/whole and gives each name one folder there, with pages of 16 KiB. bootstrap/mounts/generate.sh,
-refinement/darwin/check.py, refinement/races/a64/check.sh and bootstrap/proof-a64/check.sh have to have made
+refinement/darwin/check.py (JOBS=4) and bootstrap/proof-a64/check.sh have to have made
 rattle/build before.
 
 The patches in `next` are changes that other agents have yet to make to shared files. They are applied to the copy.
