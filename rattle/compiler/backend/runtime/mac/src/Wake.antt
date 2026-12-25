@@ -1,0 +1,223 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime's `wake` does: for a count above 1 it wakes all threads that sleep at the address, otherwise one of
+-- them if there is one.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function, wake_all, wake_any
+from MacOS.Machine.Environment use Environment, open_pages
+from MacOS.Machine.Interface use Event, ThreadId
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Errno, Service, any_error, anything, ask, give
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Fragment, ◌▹◌
+from Rattle.assembler.specs.Instructions use Rdi, Rdx, Rsi, Rsp
+from Rattle.assembler.specs.Machine use Core
+from Rattle.runtime.specs.Mac use CallsSlot, Leaves, WakeCode
+from Rattle.runtime.types use system_library-Slots as Slots
+from RattleIntegers.Integer use pos
+from RattleRuntimeMac.Frame use HasStack, Passes, begins, calls_slot, passed, passes_arguments
+from RattleRuntimeMac.Inside use
+    Inside, Returned, is_inside, leaves, passes_inside, returns_inside, sets_flags, sets_low
+from RattleRuntimeMac.Ready use HasSlot, IsReady, continues, room_inside, still_bound
+from RattleRuntimeMac.Rules use
+    Performs, Task, branches, compares, cuts, here, jumps, labeled, later, passes, regroups, sets,
+    ◌◁◌
+from RattleRuntimeMac.Sleepers use Same, same_pages, with_sleepers
+from RattleRuntimeMac.World use Does, IsDefined, Wakes, World, exits, gives, gives≢exits
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the two functions do
+
+abbrev fails : (error : ℕ) → Service
+fails error = give true (2 ^ 32 - 1) (Errno.holds error)
+
+abbrev wakes : (address : ℕ) (all : Bool) → Service
+wakes address all =
+    ask (Service.wake address all)
+      λ was_any. cond was_any (give true 0 anything) (ask any_error fails)
+
+-- Nothing but the sleepers has changed.
+record HasWoken (id : ThreadId) (address : ℕ) (all : Bool) (trace trace_after : List Event)
+    (now after : World) : Type 0 where
+  was_any : Bool
+  environment : Environment
+  woke : Wakes address all was_any now.environment environment
+  same_trace : trace_after ≡ trace
+  same_world : after ≡ record now { environment = open_pages id environment }
+
+wakes_what :
+    {id : ThreadId} {address : ℕ} {all : Bool} {trace trace_after : List Event} {now after : World}
+    {is_int : Bool} {result : ℕ} {kept : Errno}
+    → Does id (wakes address all) trace now (gives is_int result kept) trace_after after
+    → HasWoken id address all trace trace_after now after
+wakes_what (true, _, _, (environment, woke, no_event, same), (_, traced, ended)) = record {
+  was_any = _;
+  environment = environment;
+  woke = woke;
+  same_trace = rw (traced, no_event) refl;
+  same_world = rw (ended, same) refl;
+}
+wakes_what (false, _, _, (environment, woke, no_event, same), (_, _, _, (_, no_other, at_end), (_,
+        traced, ended))) =
+    record {
+      was_any = _;
+      environment = environment;
+      woke = woke;
+      same_trace = rw (traced, no_other, no_event) refl;
+      same_world = rw (ended, at_end, same) refl;
+    }
+
+never_ends :
+    {id : ThreadId} {address code : ℕ} {all : Bool} {trace trace_after : List Event}
+    {now after : World}
+    → ¬ Does id (wakes address all) trace now (exits code) trace_after after
+never_ends (true, _, _, _, (gift, _, _)) = gives≢exits (sym gift)
+never_ends (false, _, _, _, (_, _, _, _, (gift, _, _))) = gives≢exits (sym gift)
+
+is_defined : {id : ThreadId} {sp address : ℕ} {all : Bool} {now : World}
+    → IsDefined id sp (wakes address all) now
+is_defined {id} {sp} {address} {all} = (tt, λ was_any _ after _. go was_any after)
+  where
+    go : (was_any : Bool) (after : World)
+        → IsDefined id sp (cond was_any (give true 0 anything) (ask any_error fails)) after
+    go true _ = tt
+    go false _ = (tt, λ _ _ _ _. tt)
+
+-- The function for `all`.
+abbrev waker : (all : Bool) → Function
+waker all = cond all wake_all wake_any
+
+record HasWakeArguments (t : State) (address : ℕ) : Type 0 where
+  x0 : t.x 0 ≡ address
+  x1 : t.x 1 ≡ 4
+  x2 : t.x 2 ≡ 0
+  is_word : address % 4 ≡ 0
+
+-- The same of the contracts themselves.
+mod _ {id : ThreadId} {t : State} {address : ℕ} (arguments : HasWakeArguments t address) where
+  asks_to_wake : (all : Bool) → contract (waker all) id t ≡ wakes address all
+  asks_to_wake true = rw (arguments.x0, arguments.x1, arguments.x2, arguments.is_word) refl
+  asks_to_wake false = rw (arguments.x0, arguments.x1, arguments.x2, arguments.is_word) refl
+
+  call_is_defined :
+      (all : Bool) {sp : ℕ} {now : World} → IsDefined id sp (contract (waker all) id t) now
+  call_is_defined all = rw (asks_to_wake all) is_defined
+
+  call_never_ends : (all : Bool) {code : ℕ} {trace trace_after : List Event} {now after : World}
+      → ¬ Does id (contract (waker all) id t) trace now (exits code) trace_after after
+  call_never_ends all = rw (asks_to_wake all) never_ends
+
+  call_wakes :
+      (all : Bool) {trace trace_after : List Event} {now after : World} {is_int : Bool} {result : ℕ}
+      {kept : Errno}
+      → Does id (contract (waker all) id t) trace now (gives is_int result kept) trace_after after
+      → HasWoken id address all trace trace_after now after
+  call_wakes all = rw (asks_to_wake all) wakes_what
+
+-- ## The routine
+
+only_sleepers : {id : ThreadId} {address top : ℕ} {all was_any : Bool} {now after : Environment}
+    → open_pages id now ≡ now
+    → HasStack now top
+    → Wakes address all was_any now after
+    → Same id top now after
+only_sleepers {id} {top} {now} {after} is_between stack woke =
+    subst (Same id top now) (sym (is_so woke)) (same_pages after.sleepers is_between stack)
+  where
+    is_so : {address : ℕ} {all was_any : Bool} {now after : Environment}
+        → Wakes address all was_any now after
+        → after ≡ with_sleepers now after.sleepers
+    is_so Wakes.each = refl
+    is_so (Wakes.one _ _) = refl
+    is_so (Wakes.nobody _) = refl
+
+mod _ {task : Task} {trace : List Event} {now : Environment} {s : Core} where
+  abbrev e : ℕ
+  e = now.errno_at task.id
+
+  abbrev Woke : (all : Bool) → Type 0
+  Woke all =
+      (was_any : Bool) (environment : Environment) (after : Core)
+      → Wakes (s.register Rdi) all was_any now environment
+      → Returned e s after
+      → task.Then trace environment s.link after
+
+  -- One of the two calls, and the end after it.
+  calls_waker : {before : Core} {Rest : Fragment} (all : Bool) (slot : ℕ)
+      → IsReady task now s
+      → HasSlot task now s slot (waker all)
+      → Inside 0 e s before
+      → before.register Rdi ≡ s.register Rdi
+      → before.register Rsi ≡ 4
+      → before.register Rdx ≡ 0
+      → s.register Rdi % 4 ≡ 0
+      → ((environment : Environment) (after : Core)
+          → Performs task trace environment (Leaves (pos 0)) after
+          → Performs task trace environment Rest after)
+      → Woke all
+      → Performs task trace now (CallsSlot Slots.Page slot ▹ Rest) (passed before)
+  calls_waker {before} all slot ready has inside at_address is_four is_zero is_word ending next =
+      let before_call = passes_inside inside in
+      calls_slot slot (waker all) (still_bound has before_call)
+        (room_inside ready omega refl before_call)
+        (λ _ holds. call_is_defined (arguments holds) all)
+        (λ _ _ _ _ holds does. absurd (call_never_ends (arguments holds) all does))
+        λ t is_int result errno trace_after world after holds does back.
+          let what = call_wakes (arguments holds) all does in
+          let same = only_sleepers {id = task.id} ready.is_between_calls ready.stack what.woke in
+          let same_environment : world.environment ≡ what.environment =
+            ap (λ w. w.environment) what.same_world ∙ same.between in
+          let same_memory = ap (λ w. w.bytes) what.same_world in
+          continues what.same_trace same_environment
+          ◁ ending _ _
+          ◁ leaves 0
+              (returns_inside s.bytes before_call
+                (ap (λ w. w.errno_at task.id) same_environment
+                  ∙ ap (λ f. f task.id) same.same_errno)
+                ready.stack.is_deep omega ready.errno_is_apart (rw same_memory before_call.memory)
+                (rw same_memory before_call.link) back)
+              same.stack ready.returns omega
+              λ ended returned _ _. next what.was_any what.environment ended what.woke returned
+    where
+      arguments : {t : State} → Passes t (passed before) → HasWakeArguments t (s.register Rdi)
+      arguments holds = record {
+        x0 = holds.x0 ∙ at_address;
+        x1 = holds.x1 ∙ is_four;
+        x2 = holds.x2 ∙ is_zero;
+        is_word = is_word;
+      }
+
+  pub wakes_sleepers :
+      IsReady task now s
+      → HasSlot task now s 10 wake_any
+      → HasSlot task now s 11 wake_all
+      → s.register Rdi % 4 ≡ 0
+      → Woke (ltb 1 (s.register Rsi % 2 ^ 32))
+      → Performs task trace now WakeCode s
+  wakes_sleepers ready has_any has_all is_word next = labeled λ all. labeled λ done.
+      begins 0 ready.stack omega λ flags.
+        let inside = is_inside {s = s} 0 e flags ready.stack ready.returns in
+        let set =
+          sets_low Rdx omega ◁ sets_low Rsi omega ◁ sets_flags ◁ sets_low Rsi omega inside in
+        cuts
+        ◁ compares refl
+        ◁ sets
+        ◁ sets
+        ◁ branches (later (later here)) refl
+            (λ is_above.
+              regroups
+              ◁ passes_arguments
+              ◁ calls_waker true 11 ready has_all set refl refl refl is_word
+                  (λ _ _ rest. passes rest) (subst Woke is_above next))
+            λ isnt_above.
+              regroups
+              ◁ passes_arguments
+              ◁ calls_waker false 10 ready has_any set refl refl refl is_word
+                  (λ _ _ rest. jumps (later (later here)) rest) (subst Woke isnt_above next)
