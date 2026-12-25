@@ -16,28 +16,6 @@ BOTTOM = '\n    requires { ⊥ }'
 
 # How many instructions each function adds, counting each as `most_bytes`, 72. Those that call others count theirs too.
 INSTRUCTIONS = {
-    ('system_library.rt', 'enter'): 2,
-    ('system_library.rt', 'leave'): 2,
-    ('system_library.rt', 'pass_arguments'): 6,
-    ('system_library.rt', 'call_at'): 2,
-    ('system_library.rt', 'call_slot'): 3,
-    ('system_library.rt', 'take_error'): 8,
-    ('macos/library.rt', 'call'): 9,
-    ('macos/pages.rt', 'wish_for_segment'): 5,
-    ('macos/pages.rt', 'call_mmap_at'): 13,
-    ('macos/pages.rt', 'call_mmap'): 14,
-    ('macos/pages.rt', 'round_up_to_pages'): 3,
-    ('macos/threads.rt', 'load_attributes'): 2,
-    ('macos/threads.rt', 'jump_if_error'): 3,
-    ('macos/threads.rt', 'prepare'): 29,
-    ('macos/threads.rt', 'protect_first_page'): 15,
-    ('macos/threads.rt', 'leave_record'): 24,
-    ('macos/threads.rt', 'save_c'): 12,
-    ('macos/threads.rt', 'restore_c'): 13,
-    ('macos/threads.rt', 'run_child'): 80,
-    ('macos/start.rt', 'enter_region'): 81,
-    ('macos/start.rt', 'copy_strings'): 48,
-    ('macos/start.rt', 'ignore_broken_pipes'): 12,
     ('darwin.rt', 'call_host'): 3,
 }
 # The same for functions that x86-64's runtime shares, in the place of the count of x86-64's bytes.
@@ -54,44 +32,29 @@ SHARED = {
     ('thread.rt', 'fill_in_pointer'): 5,
     ('thread.rt', 'fill_in_pointers'): 12,
     ('thread.rt', 'record_settings'): 6,
-    ('inputs.rt', 'pass_list'): 13,
     ('inputs.rt', 'record_bounds'): 7,
     ('fills.rt', 'start'): 3,
     ('fills.rt', 'fill'): 4,
 }
 # What else a function requires and ensures.
 CONTRACTS = {
-    ('macos.rt', 'object'): '''
-    requires few { AreFew fills.now.ids fills.now.holes }
-    requires reserve { pos 0 ≤ℤ reserve }
-    ensures {
-        (below : ℕ) → reserve ≡ pos below → below < 2 ^ 31 → CountsReserve defaults below
-        → IsRuntimeWith fills.now.ids fills.now.holes
-            (wanted_by calls.now)
-            main.symbol defaults below result
-    }''',
-    ('macos/start.rt', 'start'): '\n    requires few { AreFew fills.now.ids fills.now.holes }\n    requires reserve { pos 0 ≤ℤ reserve }',
-    ('system_library.rt', 'enter'): '\n    requires { pos 0 ≤ℤ room × room ≤ℤ pos 4096 }',
-    ('system_library.rt', 'leave'): '\n    requires { pos 0 ≤ℤ room × room ≤ℤ pos 4096 }',
-    ('macos/threads.rt', 'prepare'): '\n    requires { IsMade asm.old to_failed }',
-    ('macos/threads.rt', 'jump_if_error'): '\n    requires { IsMade asm.old to_failed }',
-    ('macos/threads.rt', 'protect_first_page'): '\n    requires { IsMade asm.old to_refused }',
-    ('macos/start.rt', 'enter_region'): '\n    requires made { IsMade asm.old to_failed }\n    requires reserve { pos 0 ≤ℤ reserve }',
-    ('macos/library.rt', 'names'): '''
-    ensures few { length result ≡ 16 }
-    ensures listed { All (λ name. is_listed name.now ≡ true) result }''',
-    ('system_library.rt', 'call'): '\n    requires { slot ≤ 2 ^ 20 }',
-    ('system_library.rt', 'take_error'): '\n    requires { slot ≤ 2 ^ 20 }',
-    ('system_library.rt', 'call_slot'): '\n    requires { slot ≤ 2 ^ 20 }',
-    ('system_library.rt', 'call_at'): '\n    requires { offset < 2 ^ 31 }',
     ('darwin.rt', 'object'): '\n    requires few { AreFew fills.now.ids fills.now.holes }',
     ('darwin.rt', 'start'): '\n    requires few { AreFew fills.now.ids fills.now.holes }',
-    ('darwin.rt', 'words'): '\n    requires { length list.now ≤ 1000 }',
     ('darwin.rt', 'tables_offset'): '''
     requires { imports ≤ 2 ^ 20 }
     ensures { (n : ℕ) × (result ≡ pos n) × (n < 2 ^ 24) }''',
     ('foreign.rt', 'foreign_functions'): '\n    requires { length names.now ≤ 2 ^ 20 }',
     ('foreign.rt', 'go_on'): '\n    requires { slot ≤ 2 ^ 20 }',
+}
+# What a function ensures here besides, before the clause that starts like this.
+MORE = {
+    ('macos.rt', 'object'): ('    ensures routines {', '''    ensures {
+        (below : ℕ) → reserve ≡ pos below → below < 2 ^ 31 → CountsReserve defaults below
+        → IsRuntimeWith fills.now.ids fills.now.holes
+            (wanted_by calls.now)
+            main.symbol defaults below result
+    }
+'''),
 }
 NOT_FOR_MAC = {('thread.rt', 'start'), ('thread.rt', 'start_hosted'), ('thread.rt', 'run_program'),
                ('thread.rt', 'run_main'), ('lib.rt', 'with_start')}
@@ -141,7 +104,7 @@ def main():
     edit('proofs/Answers.antt', ('pub mod Launch\n', 'pub mod Launch\npub mod Mac\n'))
     edit('proofs/Invariants.antt', ('pub mod Fills\n', 'pub mod Fills\npub mod Mac\n'),
          ('pub from Rattle.runtime.crate.invariants.Root', """pub from Rattle.runtime.crate.invariants.Mac {𝓁} use
-    darwin-object, darwin-words, foreign-foreign_functions, macos-object, macos-threads-restore_c, macos-threads-save_c
+    darwin-object, foreign-foreign_functions
 pub from Rattle.runtime.crate.invariants.Root"""))
     found = set()
     for folder, _, files in os.walk(CRATE + '/src'):
@@ -166,6 +129,10 @@ pub from Rattle.runtime.crate.invariants.Root"""))
                     assert n == 1, (where, function)
             text = re.sub(r'(SettlesWithin asm\.old asm\.new )(\d+) \}', lambda it: '%s%d }' % (it[1], int(it[2]) if name == 'fills.rt' else 5 * int(it[2])), text)
             text = text.replace('SettlesWithin asm.old asm.new =', 'SettlesWithin asm.old asm.new ')
+            for (where, function), (clause, more) in MORE.items():
+                if where == name:
+                    assert text.count(clause) == 1, (where, function)
+                    text = text.replace(clause, more + clause)
             for where, function in NOT_FOR_MAC:
                 if where == name:
                     found.add((where, function))
