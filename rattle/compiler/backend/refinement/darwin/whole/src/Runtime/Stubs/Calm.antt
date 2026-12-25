@@ -1,0 +1,203 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which notes stay through an instruction, by its words. After `dmb ish` the chip notes that nothing can have been
+-- stored since, as long as only words follow that surely store nothing.
+
+from A64.Encoding.Instruction use IsValid
+from A64.Machine.Program use Program, ret
+from A64.Machine.State use State, get, go_to, next
+from A64.Meaning.Instruction use step as runs_word
+from A64.Meaning.Integer use integer_step, link
+from A64.Syntax.Instruction use Instruction as Word, integer
+from A64.Syntax.Integer use all, barrier, blr, jump
+from A64.Syntax.Operand use reg, x64
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use
+    Outcome, Registers, Step, but_x18, code_only, instruction_at, outcome
+from Rattle.assembler.specs.Aarch64.Registers use named
+from Rattle.assembler.specs.Aarch64.Sequences use wait_for, words_of
+from Rattle.assembler.specs.Encoding use bytes_of, encode
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.assembler.specs.Instructions use CallIndirect, R11
+from Rattle.assembler.specs.Lemmas.Aarch64.Goes use wait_is_valid, wait_steps
+from Rattle.assembler.specs.Lemmas.Aarch64.Performing use count_bytes
+from Rattle.assembler.specs.Lemmas.Aarch64.Running use Holds, holds_code, item
+from Rattle.assembler.specs.Loaded use HasText, Linked
+from Rattle.assembler.specs.Own use fence, own_words
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Distances use little_endian
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleThreads.Build use Build
+from RattleWhole.Libsystem use Fixed, Ghost, keeps_clean, mac_chip, notes
+from RattleWhole.Runtime.Stubs.Bridge use Keeps, taken_by
+from RattleWhole.Runtime.Calling use isnt_true
+from native.List use get_or, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The notes are those that were kept, but for `is_clean`. Of that it is only known that it is set if `clean` is.
+pub record Fits (kept : Ghost) (clean : Bool) (ghost : Ghost) : Type 0 where
+  pub same : ghost ≡ record kept { is_clean = ghost.is_clean }
+  pub still_clean : clean ≡ true → ghost.is_clean ≡ true
+
+abbrev pub AreCalm : List Word → Type 0
+AreCalm [] = Unit
+AreCalm (first ∷ rest) = IsValid first × (keeps_clean first true ≡ true) × AreCalm rest
+
+calm_at : (code : List Word) (k : ℕ)
+    → AreCalm code
+    → k < length code
+    → (word : Word) × (item code k ≡ some word) × IsValid word × (keeps_clean word true ≡ true)
+unfolding item
+calm_at [] _ _ never = absurd omega
+calm_at (first ∷ _) zero (valid, calm, _) _ = (first, refl, valid, calm)
+calm_at (_ ∷ rest) (suc k) (_, _, calm) inside = calm_at rest k calm (omega only inside)
+
+mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed))
+    (build : Build (processor_of (mac_chip fixed) abi)) (kept : Ghost) where
+  noted : {clean later : Bool} (registers : Registers) (ghost : Ghost)
+      → Fits kept clean ghost
+      → (later ≡ true → (notes build.host.image registers ghost).is_clean ≡ true)
+      → Fits kept later (notes build.host.image registers ghost)
+  noted registers ghost fits is_clean = record {
+    same =
+        ap
+          (λ (it : Ghost). record it {
+            is_clean = (notes build.host.image registers ghost).is_clean;
+          })
+          fits.same;
+    still_clean = is_clean;
+  }
+
+  -- All other notes stay through any word.
+  pub keeps_others : {part : Range} → Keeps fixed abi build part λ it. Fits kept false it.1
+  keeps_others _ before _ ghost _ _ _ fits =
+      noted before.registers ghost fits λ never. absurd (false≢true never)
+
+  pub keeps_calm : {clean : Bool} {linked : Linked} {from : ℕ} {code : List Word}
+      → HasCode build.host.image linked
+      → HasText linked.text from (bytes_of code)
+      → AreCalm code
+      → from % 4 ≡ 0
+      → Keeps fixed abi build (taken_by from (bytes_of code)) λ it. Fits kept clean it.1
+  keeps_calm {clean} {linked} {from} {code} has_code text calm is_aligned rights before after ghost
+        inside at_word step fits =
+      let pc = before.registers.state.pc in
+      let k = (pc - from) / 4 in
+      let size = count_bytes code in
+      let there : (pc ≡ from + 4 * k) × (k < length code) =
+        grind only (inside, at_word, is_aligned, size) in
+      let (word, is_there, valid, keeps) = calm_at code k calm there.1 in
+      let found =
+        ap (instruction_at build.host.image) there.0
+        ∙ (holds_code {linked = linked} code from has_code text).decodes k word is_there valid in
+      noted before.registers ghost fits λ is_clean. rw (found, fits.still_clean is_clean) keeps
+
+  -- A function of macOS finds the whole return address in x30, and not only its lower 64 bits.
+  abbrev pub HasLinked : (part : Range) (back : ℕ) → Registers → Type 0
+  HasLinked part back registers =
+      in_range part registers.state.pc ≡ false → registers.state.x 30 ≡ back
+
+  left_by : {program : Program State} {s left : State} {memory later : ℕ → ℕ}
+      → program ≡ ret s
+      → outcome program memory ≡ some (record { state = left; memory = later })
+      → left ≡ s
+  unfolding outcome
+  left_by {memory} same ends = sym (
+      ap (λ (it : Outcome). it.state)
+        (some-injective _ _ (ap (λ it. outcome it memory) (sym same) ∙ ends)))
+
+  -- After the first word it goes on with the second, which is `blr`.
+  links : (from : ℕ) {rights : Rights} {before after : Cpu Registers} (k : ℕ) (word : Word)
+      → k < 2
+      → before.registers.state.pc ≡ from + 4 * k
+      → from + 8 < 2 ^ 64
+      → item (words_of (CallIndirect R11)) k ≡ some word
+      → instruction_at build.host.image before.registers.state.pc ≡ some word
+      → Step build.host.image rights before after
+      → HasLinked (range from 8) (from + 8) after.registers
+  unfolding item runs_word integer_step
+  links from {before} {after} zero word _ is_at is_low is_there is step outside =
+      let s = before.registers.state in
+      let first : step.instruction ≡ wait_for (reg 8) = cc only (step.decodes, is, is_there) in
+      let left : step.left ≡ next s =
+        left_by (ap (λ it. runs_word it s) first ∙ wait_steps (reg 8) s) step.ends in
+      let at_next : after.registers.state.pc ≡ (from + 4) % 2 ^ 64 =
+        ap (λ (it : State). it.pc) (step.same_but_x18 ∙ ap (but_x18 step.x18) left)
+        ∙ omega only is_at in
+      absurd (grind only (outside, at_next, is_low))
+  links from {before} {after} (suc zero) word _ is_at is_low is_there is step outside =
+      let s = before.registers.state in
+      let second : step.instruction ≡ integer (jump blr (reg 8)) =
+        cc only (step.decodes, is, is_there) in
+      let left : step.left ≡ go_to (get s x64 (reg 8)) (link s) =
+        left_by (ap (λ it. runs_word it s) second) step.ends in
+      ap (λ (it : State). it.x 30) (step.same_but_x18 ∙ ap (but_x18 step.x18) left)
+      ∙ omega only (is_at, is_low)
+  links _ (suc (suc _)) _ never _ _ _ _ _ _ = absurd omega
+
+  pub call_is_calm : AreCalm (words_of (CallIndirect R11))
+  call_is_calm =
+      (wait_is_valid (named R11) (omega only), refl, ((refl, (omega only, tt), tt), refl, tt))
+
+  pub keeps_linked : {clean : Bool} {linked : Linked} {from : ℕ}
+      → HasCode build.host.image linked
+      → HasText linked.text from (encode (CallIndirect R11))
+      → from % 4 ≡ 0
+      → Keeps fixed abi build (taken_by from (encode (CallIndirect R11))) λ it.
+        Fits kept clean it.1 × HasLinked (taken_by from (encode (CallIndirect R11))) (from + 8) it.0
+  unfolding little_endian
+  keeps_linked {clean} {linked} {from} has_code text is_aligned rights before after ghost inside
+        at_word step (fits, _) =
+      let code = words_of (CallIndirect R11) in
+      let pc = before.registers.state.pc in
+      let k = (pc - from) / 4 in
+      let size = count_bytes code in
+      let low = text.in_user_space in
+      let there : (pc ≡ from + 4 * k) × (k < 2) = grind only (inside, at_word, is_aligned, size) in
+      let (word, is_there, valid, _) = calm_at code k call_is_calm there.1 in
+      let found =
+        ap (instruction_at build.host.image) there.0
+        ∙ (holds_code {linked = linked} code from has_code text).decodes k word is_there valid in
+      (keeps_calm {clean = clean} {linked = linked} {code = code} has_code text call_is_calm
+          is_aligned rights before after ghost inside at_word step fits,
+        links from k word there.1 there.0 (omega only low) is_there found step)
+
+  -- After `dmb ish` nothing can have been stored since.
+  pub keeps_fence : {linked : Linked} {from : ℕ}
+      → HasCode build.host.image linked
+      → HasText linked.text from (bytes_of (own_words fence))
+      → from % 4 ≡ 0
+      → let part = taken_by from (bytes_of (own_words fence)) in
+        Keeps fixed abi build part
+          (λ it.
+            Fits kept false it.1
+            × (in_range part it.0.state.pc ≡ false → it.1.is_clean ≡ true))
+  unfolding little_endian item
+  keeps_fence {linked} {from} has_code text is_aligned _ before _ ghost inside at_word _ (fits, _) =
+      let code = own_words fence in
+      let at_first : before.registers.state.pc ≡ from + 4 * 0 =
+        grind only (inside, at_word, is_aligned) in
+      let found =
+        ap (instruction_at build.host.image) at_first
+        ∙ (holds_code {linked = linked} code from has_code text).decodes 0 (integer (barrier all))
+            refl (refl, tt, tt) in
+      (noted before.registers ghost fits λ never. absurd (false≢true never), λ _. rw found refl)
+
+  pub outside_text : {linked : Linked} {from address : ℕ} (bytes : Bytes)
+      → HasCode build.host.image linked
+      → HasText linked.text from bytes
+      → (code_only build.host.image).bytes address ≡ none
+      → in_range (taken_by from bytes) address ≡ false
+  outside_text {linked} {from} {address} bytes has_code text no_code = isnt_true _ λ inside.
+      let k = address - from in
+      let there : (from + k ≡ address) × (k < length bytes) = grind only inside in
+      let (is_byte, is_code) = has_code (from + k) _ (text.byte k there.1) in
+      none-ne-some _ (sym no_code ∙ subst
+        (λ it. (code_only build.host.image).bytes it ≡ some (get_or bytes k 0)) there.0
+        (rw (is_code, is_byte) refl))
