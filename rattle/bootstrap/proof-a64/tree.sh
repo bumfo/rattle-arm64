@@ -2,15 +2,16 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# tree.sh OUT: makes in OUT/rattle the tree of a compiler that only writes A64 code, to prove its emission
-# functions:
+# tree.sh OUT: makes in OUT/rattle the tree of a compiler that only writes A64 code, to prove its crates:
 #
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
 # The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt and
-# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. The crates aarch64,
-# object and assembler are proved in full there; the crates that use the assembler haven't been brought to this tree
-# yet.
+# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. These crates are
+# proved in full there: aarch64, object and assembler; abi/layout, abi/tables/{recipes,linking}, abi/ffi/foreign,
+# codegen/baseline/refinement and codegen/baseline; and bootstrap/proof-a64/functions, which exists only there and has
+# the theorem about the functions that the baseline compiles. These aren't: the rest of abi and abi/ffi, runtime, and
+# the crates of codegen/common, which need O3's crates for x86-64.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd)
