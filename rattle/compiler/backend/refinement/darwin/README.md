@@ -7,6 +7,7 @@
 | [`specs`](specs) | The claim. A user has to read these files |
 | [`lemmas`](lemmas/src) | What a proof about generated code can start from. It holds for every program and every model of memory |
 | [`tests`](tests/src) | Examples, and wrong statements that are refused |
+| [`order`](order/src) | That the claim holds with Arm's memory if it holds with store buffers and the code keeps two rules |
 | [`file`](file/src) | That a file which the linker's crate `macho` writes is one of the model's plain files |
 
 It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The process is the one of [`a64-model/macos`](../../../../../a64-model/macos/README.md). `Behavior.antt` names its target in one line, so `check.py` builds the same library with `lp64 16384` in place of `x86_64` and leaves everything else as it is.
@@ -15,7 +16,7 @@ It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The p
 
 | Upstream | Here | Difference |
 |---|---|---|
-| **`IsCompiledFrom`** | `IsCompiledForMac` | It takes the model of memory as an argument, until `a64-model/order` has Arm's |
+| **`IsCompiledFrom`** | `IsCompiledForMac` | It takes the model of memory as an argument. The claim about a real Mac is the one with `arm` of [`a64-model/order/macos`](../../../../../a64-model/order/macos/MacOSOrder/Model.antt). A proof about code uses `buffers`, see below |
 | `is_for_linux` | `is_for_mac` | The target is `lp64 16384`, and the calls are `darwin_calls` |
 | `has_signature` | `has_signature` | None |
 | `is_executable` | `is_executable` | None |
@@ -91,6 +92,17 @@ Which items the body holds is the linker's part. [`link/a64`](../../link/a64/tre
 
 The runtime's `darwin::listed` writes such a list of names as `IsList` in [`runtime/specs/Names.antt`](../../runtime/specs/Names.antt) says, and by `reads_list` in [`link/lemmas/Bound.antt`](../../link/lemmas/Bound.antt) the linker reads the same names back, if none is empty or holds a zero. That the runtime's object has the list isn't proved: `macos::object` has no contract yet.
 
+## Arm's memory
+
+A proof about a generator's code needs to know nothing of Arm's order. It proves `IsCompiledForMac buffers`, for processes whose threads have store buffers ([`Buffers.antt`](../../../../../a64-model/order/macos/MacOSOrder/Buffers.antt)), and `OrderIsHidden` for each start of the file. `is_compiled_for_mac` in [`order/src/Compiled.antt`](order/src/Compiled.antt) then gives `IsCompiledForMac arm`, for the same file and with every field of `RunsAs`. `OrderIsHidden` has two parts:
+
+- `is_race_free`: in each state that the process with store buffers reaches, no other thread is about to load a byte for which a plain store waits in a buffer, or has a store to it in its own, and nobody's next step changes a byte that another may load plainly next. What a function reads for a call counts as plain loads. Upstream's proof for x86-64 has the like among its invariants.
+- `waits`: later stores wait for what a CASAL compares, for what a jump's target rests on, and for `sp`. This is a property of the code.
+
+Nothing computes either for the generator's code here. `runs_as` in [`Runs.antt`](order/src/Runs.antt) says the same of one start.
+
+The fields that are asked of a state with all promised stores made come from a state with store buffers that is the same in all but the buffers (`Defined`, `Transfers`). `is_explained` is asked of any state, and there a snapshot is the same (`Looks`, `Explained`). For `is_allowed` a fair run on Arm has a fair run with store buffers beside it that shows the same at each time (`Endless`).
+
 ## One file at a time
 
 [`Simulates`](lemmas/src/Simulates.antt) is a relation between states of MIR and of the process that is enough for `RunsAs`. In it each step of a thread lowers a number, so it serves programs whose runs all end or wait for ever. `tests/src/Fine` gives such a relation for a process with one thread: `Fine left here mir` says that the thread runs well from here on and ends in fewer than `left` steps, whatever the outside answers and wherever new pages lie. `Rules` has a rule for each kind of step.
@@ -105,7 +117,9 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 |---|---|
 | The processor acts as the A64 model | `start`, `access` and `commit` of `RawStep` in `M/Machine/Step` run `step` of `a64-model/a64`. That a real one does so is said nowhere |
 | Its features | `Host.Feature` and `IsMacHost.has_features` |
-| Order of memory | The parameter `M` of `IsCompiledForMac`, a `MemoryModel` |
+| Order of memory | `arm` in `a64-model/order/macos`, given for the parameter `M` of `IsCompiledForMac` |
+| What the system reads and fills for a call are plain loads and stores of the calling thread, and each of its steps on what threads share has a place in the order of memory | `Reads`, `Fills` and `Calls` of `arm` |
+| Each store reaches the other threads in finite time | `IsFair` of `arm`, which `is_allowed` uses |
 | FPCR is 0 at the start and in new threads, and functions keep it | `HasFirstThread.fpcr` in `M/Start`, `Birth.fpcr` in `M/Machine/Step`, `IsKept.fpcr` in `M/Machine/Process` |
 | Pages of 16 KiB | `IsMacHost.has_pages` |
 | macOS 14.4 or later | `IsMacHost.is_new_enough` |
@@ -181,6 +195,6 @@ ANTT=.../antt python3 check.py --calls CALLS 30
 ANTT=.../antt python3 tests/refused.py FOLDER
 ```
 
-The first checks the definitions, the lemmas and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call, and MIR allows all those that the model does. This tests the definitions that `Replies` is about.
+The first checks the definitions, the lemmas, the examples and `order`. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call, and MIR allows all those that the model does. This tests the definitions that `Replies` is about.
 
 The third makes mistakes, one after another, and expects a proof to fail for each: 57 in the statement or the model, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 17 in the statement or the model that would let the model give a reply, a step, a sleeper or a descriptor that MIR doesn't allow, which the lemmas find.

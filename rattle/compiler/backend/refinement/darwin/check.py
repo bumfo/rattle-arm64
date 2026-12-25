@@ -2,7 +2,7 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 """Checks the statement about programs for macOS, the proof about the linker's files, the lemmas about the
-statement and the examples in tests, with plain antt.
+statement, the step from store buffers to Arm's memory in order, and the examples in tests, with plain antt.
 
 usage: check.py [arguments of `antt check`]
        check.py --calls FILE [COUNT]
