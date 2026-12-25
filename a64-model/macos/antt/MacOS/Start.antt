@@ -1,0 +1,194 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The state in which the kernel and dyld leave a process, just before the program's first instruction.
+-- dyld calls the entry as C's `main`: dyld(1), and LC_MAIN in mach-o/loader.h.
+
+from A64.Machine.State use State
+from MacOS.Bytes use are_bytes, bytes_at, bytes_of, has_zero, repeat
+from MacOS.File.Plain use Layout, Shape, end_of, read_execute, slots_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Page, Rights, file, is_in, of_thread, page_of, read_write
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use AreWords, Process, absent, ready
+from MacOS.Numbers use SIGKILL, address_end, ends_by_default, main_stack, page_bytes
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## How it is started
+
+pub record Launch : Type 0 where
+  -- Strings, without the zero that ends each.
+  pub arguments : List (List ℕ)
+  -- As the program gets them. For a plain file dyld takes out all whose names start with `DYLD_`.
+  pub environment : List (List ℕ)
+  pub is_open : (descriptor : ℕ) → Bool
+  -- Not blocked and not ignored, as the parent left it: posix_spawn(2), execve(2).
+  pub lets_in : (signal : ℕ) → Bool
+  -- RLIMIT_STACK of getrlimit(2).
+  pub stack_limit : ℕ
+
+abbrev pub are_strings : List (List ℕ) → Bool
+are_strings [] = true
+are_strings (first ∷ rest) = are_bytes first && not (has_zero first) && are_strings rest
+
+abbrev pub total_bytes : List (List ℕ) → ℕ
+total_bytes [] = 0
+total_bytes (first ∷ rest) = length first + 1 + total_bytes rest
+
+pub record IsLaunch (it : Launch) : Type 0 where
+  pub are_strings : MacOS.Start.are_strings (it.arguments ++ it.environment) ≡ true
+  -- With a zero after each. macOS allows much less: ARG_MAX in sys/syslimits.h is 2 ^ 20.
+  pub are_short : total_bytes (it.arguments ++ it.environment) < 2 ^ 31
+  pub has_standard_files : it.is_open 0 && it.is_open 1 && it.is_open 2 ≡ true
+  -- What `main_stack` promises has to be left after the strings and the lists of their addresses, for
+  -- which macOS allows 1 MiB together. With a limit of 1 MiB, a real start had only 127 KiB.
+  pub has_stack : 2 ^ 21 ≤ it.stack_limit
+  -- Nobody can block or ignore it.
+  pub lets_kill_in : it.lets_in SIGKILL ≡ true
+
+-- ## Where the file lies
+
+mod _ (layout : Layout) (at : ℕ) where
+  -- A page of a segment, whose first page is `first`.
+  abbrev in_segment :
+      (first count : ℕ) → Rights → (page : ℕ) (otherwise : Option Page) → Option Page
+  in_segment first count rights page otherwise =
+      cond (is_in first count page)
+        (some (record { owner = file; rights = rights; opened_by = none })) otherwise
+
+  abbrev pub zero_pages_after : List Shape → ℕ
+  zero_pages_after [] = layout.zero_pages
+  zero_pages_after _ = 0
+
+  abbrev pub segment_page : (first : ℕ) → List Shape → (page : ℕ) → Option Page
+  segment_page _ [] _ = none
+  segment_page first (segment ∷ rest) page =
+      let count = segment.size / page_bytes + zero_pages_after rest in
+      in_segment first count segment.rights page (segment_page (first + count) rest page)
+
+  -- The pages of the program's own segments, of a file that lies at `at`.
+  abbrev pub file_page : (page : ℕ) → Option Page
+  file_page page =
+      let first = page_of at in
+      let count = layout.head_size / page_bytes in
+      in_segment first count read_execute page (segment_page (first + count) layout.segments page)
+
+-- ## The state
+
+mod _ {M : MemoryModel} (layout : Layout) (bytes : List ℕ) (launch : Launch) (now : Process M) where
+  -- What `mmap` hasn't given, but the first thread needs: its stack, the program's inputs above that,
+  -- and its `errno`.
+  abbrev first_thread_page : Page
+  first_thread_page = record { owner = of_thread 0; rights = read_write; opened_by = none }
+
+  -- The program may read these bytes, and nobody ever changes them.
+  abbrev HoldsInput : (byte : ℕ → ℕ) (address : ℕ) (content : List ℕ) → Type 0
+  HoldsInput byte address content =
+      (offset : ℕ)
+      → offset < length content
+      → (byte (address + offset) ≡ get_or content offset 0)
+        × (now.environment.is_input (address + offset) ≡ true)
+
+  -- A list of strings, as `argv` and `envp`: their addresses, and then a null.
+  pub record HasStrings (byte : ℕ → ℕ) (list : ℕ) (strings : List (List ℕ)) : Type 0 where
+    pub string_at : (index : ℕ) → ℕ
+    pub has_addresses : (index : ℕ)
+        → index < length strings
+        → HoldsInput byte (list + 8 * index) (bytes_of 8 (string_at index))
+    pub ends_with_null : HoldsInput byte (list + 8 * length strings) (repeat 8 0)
+    pub are_there : (index : ℕ) (string : List ℕ)
+        → get_elem? strings index ≡ some string
+        → HoldsInput byte (string_at index) (string ++ [ 0 ])
+
+  -- `at` is where the file's first byte lies.
+  pub record HasFile (byte : ℕ → ℕ) (at : ℕ) : Type 0 where
+    pub is_aligned : at % page_bytes ≡ 0
+    pub is_low : at + end_of layout + layout.zero_pages * page_bytes ≤ address_end
+    -- But for the slots, all is as in the file.
+    pub has_bytes : (offset : ℕ)
+        → offset < end_of layout
+        → is_in (slots_of layout) (8 * length layout.imports) offset ≡ false
+        → byte (at + offset) ≡ get_or bytes offset 0
+    pub has_zeros : (offset : ℕ)
+        → offset < layout.zero_pages * page_bytes
+        → byte (at + end_of layout + offset) ≡ 0
+    -- Each slot has the address of its function. That is code of libSystem, which the program can't read.
+    pub function_at : (index : ℕ) → ℕ
+    pub has_slots : (index : ℕ) (function : Function)
+        → get_elem? layout.imports index ≡ some function
+        → (bytes_at byte (at + slots_of layout + 8 * index) 8 ≡ bytes_of 8 (function_at index))
+          × (now.environment.entries (function_at index) ≡ some function)
+    pub are_outside : (address : ℕ) (function : Function)
+        → now.environment.entries address ≡ some function
+        → (address < address_end) × (now.environment.pages (page_of address) ≡ none)
+    -- Every other page is the first thread's or not the program's.
+    pub has_pages : (page : ℕ) (it : Page)
+        → file_page layout at page ≡ some it
+        → now.environment.pages page ≡ some it
+    pub has_no_other : (page : ℕ) (it : Page)
+        → file_page layout at page ≡ none
+        → now.environment.pages page ≡ some it
+        → it ≡ first_thread_page
+
+  -- C's `int main(int argc, char **argv, char **envp)`.
+  pub record HasFirstThread (byte : ℕ → ℕ) (at : ℕ) : Type 0 where
+    pub registers : State
+    pub others_are_absent : now.threads ≡ λ id. cond (eqb id 0) (ready registers) absent
+    pub is_only : now.thread_count ≡ 1
+    pub at_entry : registers.pc ≡ at + layout.entry
+    pub has_count : registers.x 0 % 2 ^ 32 ≡ length launch.arguments
+    pub has_arguments : HasStrings byte (registers.x 1) launch.arguments
+    pub has_environment : HasStrings byte (registers.x 2) launch.environment
+    pub fpcr : registers.fpcr ≡ 0
+    pub are_words : AreWords registers
+    pub are_kept : now.environment.first_registers 0 ≡ registers
+    pub returns_outside :
+        (now.environment.pages (page_of (registers.x 30)) ≡ none)
+        × (now.environment.entries (registers.x 30) ≡ none)
+    -- The stack.
+    pub is_aligned : registers.sp % 16 ≡ 0
+    pub has_stack : now.environment.stack_from 0 + main_stack ≤ registers.sp
+    pub has_stack_pages : (address : ℕ)
+        → now.environment.stack_from 0 ≤ address
+        → address < registers.sp
+        → now.environment.pages (page_of address) ≡ some first_thread_page
+    -- No input and not `errno` is in the part of it that the program may use.
+    pub has_input_pages : (address : ℕ)
+        → now.environment.is_input address ≡ true
+        → (now.environment.pages (page_of address) ≡ some first_thread_page)
+          × ((address < now.environment.stack_from 0) ⊎ (registers.sp ≤ address))
+          × ((address < now.environment.errno_at 0) ⊎ (now.environment.errno_at 0 + 4 ≤ address))
+    pub has_errno :
+        (now.environment.errno_at 0 % 4 ≡ 0)
+        × (now.environment.pages (page_of (now.environment.errno_at 0)) ≡ some first_thread_page)
+        × ((now.environment.errno_at 0 + 4 ≤ now.environment.stack_from 0)
+            ⊎ (registers.sp ≤ now.environment.errno_at 0))
+
+  pub record Loaded : Type 0 where
+    pub byte : (address : ℕ) → ℕ
+    pub at : ℕ
+    pub are_bytes : (address : ℕ) → byte address < 256
+    pub has_file : HasFile byte at
+    -- As all that `mmap` gives: mach/arm/vm_param.h has the end of a process's addresses.
+    pub are_low : (page : ℕ) (it : Page)
+        → now.environment.pages page ≡ some it
+        → page * page_bytes < address_end
+    pub has_first_thread : HasFirstThread byte at
+    pub memory : now.memory ≡ M.first_memory byte
+    pub views : now.views ≡ λ _. M.first_view
+    pub wakers : now.wakers ≡ λ _. M.first_knowledge
+    pub code : now.environment.code ≡ byte
+    pub no_sleepers : now.environment.sleepers ≡ []
+    pub no_attributes : now.environment.attributes ≡ λ _. none
+    pub descriptors : now.environment.is_open ≡ launch.is_open
+    pub signals :
+        now.environment.is_deadly ≡ λ signal. ends_by_default signal && launch.lets_in signal
+    pub is_running : now.status ≡ none
+    pub no_events : now.trace ≡ []

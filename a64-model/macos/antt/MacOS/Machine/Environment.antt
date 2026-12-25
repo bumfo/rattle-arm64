@@ -1,0 +1,241 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What macOS and its libraries keep for a process, as far as a program can notice it, and how a call
+-- changes that.
+
+from A64.Machine.State use State
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Numbers use address_end, page_bytes, pagezero_end
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Pages
+
+pub record Rights : Type 0 where
+  pub readable : Bool
+  pub writable : Bool
+  pub executable : Bool
+
+abbrev pub read_write : Rights
+read_write = record { readable = true; writable = true; executable = false }
+
+abbrev pub no_rights : Rights
+no_rights = record { readable = false; writable = false; executable = false }
+
+pub data Owner : Type 0 where
+  -- A segment of the program's file.
+  file : Owner
+  -- From `mmap`.
+  ours : Owner
+  -- What macOS or libpthread made for a thread: the stack that it starts on, and where its `errno` is.
+  of_thread : (thread : ThreadId) → Owner
+
+pub record Page : Type 0 where
+  pub owner : Owner
+  pub rights : Rights
+  -- The thread that is still in the call that maps it.
+  pub opened_by : Option ThreadId
+
+abbrev pub is_ours : Owner → Bool
+is_ours ours = true
+is_ours _ = false
+
+abbrev pub is_of_thread : ThreadId → Owner → Bool
+is_of_thread id (of_thread it) = eqb it id
+is_of_thread _ _ = false
+
+-- ## Waiting
+
+pub record Sleeper : Type 0 where
+  pub thread : ThreadId
+  pub address : ℕ
+  pub is_woken : Bool
+
+-- ## The state
+
+pub record Environment : Type 0 where
+  -- `none` is a page that isn't the program's. It is free, or dyld, libSystem or the kernel has it, and
+  -- the model doesn't know which.
+  pub pages : (page : ℕ) → Option Page
+  -- The bytes of the file's executable segments. They never change, since no page is ever both writable
+  -- and executable.
+  pub code : (address : ℕ) → ℕ
+  -- The address that dyld bound for each listed function that the file imports.
+  pub entries : (address : ℕ) → Option Function
+  -- What a thread's registers held at its start. x30 is where its first function returns to, which is
+  -- in dyld or libpthread.
+  pub first_registers : ThreadId → State
+  -- The program may use the stack that a thread starts on from here up to the thread's first `sp`.
+  pub stack_from : ThreadId → ℕ
+  pub errno_at : ThreadId → ℕ
+  -- The bytes of the program's arguments and variables, and of the lists of their addresses.
+  pub is_input : (address : ℕ) → Bool
+  pub sleepers : List Sleeper
+  -- For each `pthread_attr_t` that was made, its bytes and whether it says "detached".
+  pub attributes : (address : ℕ) → Option (List ℕ × Bool)
+  pub is_open : (descriptor : ℕ) → Bool
+  -- The signals that end the process if the outside sends one.
+  pub is_deadly : (signal : ℕ) → Bool
+
+-- ## Looking at pages
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some (some _) = true
+is_some none = false
+
+abbrev pub page_of : (address : ℕ) → ℕ
+page_of address = address / page_bytes
+
+abbrev pub is_in : (first count page : ℕ) → Bool
+is_in first count page = leb first page && ltb page (first + count)
+
+mod _ (now : Environment) where
+  -- In a thread's mapping, the program has only a part.
+  abbrev pub has_byte : Owner → (address : ℕ) → Bool
+  has_byte (of_thread id) address =
+      leb (now.stack_from id) address && ltb address (now.first_registers id).sp
+  has_byte _ _ = true
+
+  -- The page has the right, and the call that maps it is done.
+  abbrev pub allows_byte : (Rights → Bool) → (address : ℕ) → Bool
+  allows_byte wanted address = elim (now.pages (page_of address)) [
+    | some it ↦ wanted it.rights && has_byte it.owner address && not (is_some it.opened_by)
+    | none ↦ false
+  ]
+
+  -- All of a buffer, of any size.
+  abbrev pub HasRights : (Rights → Bool) → (address size : ℕ) → Type 0
+  HasRights wanted address size =
+      (offset : ℕ) → offset < size → allows_byte wanted (address + offset) ≡ true
+
+  abbrev pub allows_first : (Rights → Bool) → (address size : ℕ) → Bool
+  allows_first wanted address zero = true
+  allows_first wanted address (suc size) =
+      allows_byte wanted (address + size) && allows_first wanted address size
+
+  -- A thread may read its own `errno`, and all threads the program's inputs.
+  abbrev pub is_own_errno : ThreadId → (address size : ℕ) → Bool
+  is_own_errno id address size =
+      leb (now.errno_at id) address && leb (address + size) (now.errno_at id + 4)
+
+  abbrev pub are_inputs : (address size : ℕ) → Bool
+  are_inputs _ zero = true
+  are_inputs address (suc size) = now.is_input (address + size) && are_inputs address size
+
+  abbrev pub may_read : ThreadId → (address size : ℕ) → Bool
+  may_read id address size =
+      allows_first (λ it. it.readable) address size
+      || is_own_errno id address size
+      || are_inputs address size
+
+  abbrev pub may_write : (address size : ℕ) → Bool
+  may_write = allows_first λ it. it.writable
+
+  -- A page of the program without the right, for some byte. macOS maps nothing below 4 GiB, as the
+  -- file's first segment says.
+  abbrev pub refuses_byte : (Rights → Bool) → (address : ℕ) → Bool
+  refuses_byte wanted address = ltb address pagezero_end || elim (now.pages (page_of address)) [
+    | some it ↦ not (wanted it.rights) && not (is_some it.opened_by)
+    | none ↦ false
+  ]
+
+  abbrev pub refuses_some : (Rights → Bool) → (address size : ℕ) → Bool
+  refuses_some wanted address zero = false
+  refuses_some wanted address (suc size) =
+      refuses_byte wanted (address + size) || refuses_some wanted address size
+
+  -- Room for a new mapping, as far as the model knows.
+  abbrev pub IsFree : (first count : ℕ) → Type 0
+  IsFree first count =
+      (pagezero_end ≤ first * page_bytes)
+      × ((first + count) * page_bytes ≤ address_end)
+      × ((page : ℕ) → is_in first count page ≡ true → now.pages page ≡ none)
+
+-- ## Changing it
+
+abbrev pub set_pages : (first count : ℕ) → (Option Page → Option Page) → Environment → Environment
+set_pages first count change now = record now {
+  pages = λ page. cond (is_in first count page) (change (now.pages page)) (now.pages page);
+}
+
+abbrev pub map_pages : (first count : ℕ) → Page → Environment → Environment
+map_pages first count page = set_pages first count λ _. some page
+
+abbrev pub unmap_pages : (first count : ℕ) → Environment → Environment
+unmap_pages first count = set_pages first count λ _. none
+
+abbrev pub with_rights : Rights → Option Page → Option Page
+with_rights rights (some it) = some (record it { rights = rights })
+with_rights _ none = none
+
+abbrev pub protect_pages : (first count : ℕ) → Rights → Environment → Environment
+protect_pages first count rights = set_pages first count (with_rights rights)
+
+abbrev pub is_thread : (Option ThreadId) → ThreadId → Bool
+is_thread (some it) id = eqb it id
+is_thread none _ = false
+
+abbrev pub opened : ThreadId → Option Page → Option Page
+opened id (some it) =
+    some (record it { opened_by = cond (is_thread it.opened_by id) none it.opened_by })
+opened _ none = none
+
+-- The call has returned, so all threads may use what it mapped.
+abbrev pub open_pages : ThreadId → Environment → Environment
+open_pages id now = record now { pages = λ page. opened id (now.pages page) }
+
+abbrev pub without_thread : ThreadId → Option Page → Option Page
+without_thread id (some it) = cond (is_of_thread id it.owner) none (some it)
+without_thread _ none = none
+
+-- What a thread that has ended had is gone.
+abbrev pub free_thread : ThreadId → Environment → Environment
+free_thread id now = record now { pages = λ page. without_thread id (now.pages page) }
+
+abbrev pub change : {A : Type 0} → (ℕ → A) → (at : ℕ) → A → ℕ → A
+change f at new n = cond (eqb n at) new (f n)
+
+-- ## Descriptors
+
+abbrev pub close_all : List ℕ → (ℕ → Bool) → ℕ → Bool
+close_all [] is_open = is_open
+close_all (first ∷ rest) is_open = close_all rest (change is_open first false)
+
+abbrev pub open_all : List ℕ → (ℕ → Bool) → ℕ → Bool
+open_all [] is_open = is_open
+open_all (first ∷ rest) is_open = open_all rest (change is_open first true)
+
+-- They are different, and none is open.
+abbrev pub are_new : (ℕ → Bool) → List ℕ → Bool
+are_new _ [] = true
+are_new is_open (first ∷ rest) = not (is_open first) && are_new (change is_open first true) rest
+
+-- ## Sleepers
+
+abbrev pub is_sleeper : ThreadId → Sleeper → Bool
+is_sleeper id it = eqb it.thread id
+
+abbrev pub is_asleep_at : (address : ℕ) → Sleeper → Bool
+is_asleep_at address it = eqb it.address address && not it.is_woken
+
+abbrev pub any_sleeper : (Sleeper → Bool) → List Sleeper → Bool
+any_sleeper _ [] = false
+any_sleeper test (first ∷ rest) = test first || any_sleeper test rest
+
+abbrev pub change_sleepers :
+    (Sleeper → Bool) → (Sleeper → List Sleeper) → List Sleeper → List Sleeper
+change_sleepers _ _ [] = []
+change_sleepers test change (first ∷ rest) =
+    cond (test first) (change first) [ first ] ++ change_sleepers test change rest
+
+abbrev pub woken : Sleeper → List Sleeper
+woken it = [ record it { is_woken = true } ]
+
+abbrev pub gone : Sleeper → List Sleeper
+gone _ = []

@@ -1,0 +1,227 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program `fn main() -> u8 { n }` for the Mac, and all that MIR lets it do.
+
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Start use Launch
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleBehavior.Behavior use IsSafe, Shows, Snapshot, Source, StartsIn, Status
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.TheTarget use the_target
+from RattleBehaviorTests.Starting use IsFirst, IsFresh, starts_fresh
+from RattleDarwin.Calls use darwin_calls
+from RattleDarwin.Executable use MayShow
+from RattleDarwin.Settings use inputs_of, launched
+from RattleDenotation.Operations use abort, call, for_frame, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Crates use all_code, link
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Function, Ty, stack_overflow, u8, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleLinuxInputs.Inputs use are_possible
+from RattleMachine.Fairness use Run
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, aborted, cleans_up, exhausts, first_step, halted, halts,
+    is_asleep, moves, pauses, returned, running, schedules, wakes_up
+from RattleMachine.Thread use Thread, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World
+from RattleMachineTests.Run use ScriptCaller, at_root, callers_of, thread_of
+from RattleMachineTests.Script use Script, no_scripts, op_script, ret_script, scripted_enter
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, root
+from native.Nat use ℕ_set
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub giving : ℕ → Function
+giving n = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [];
+  result = Ty.int u8;
+  variables = [];
+  body = Mir.return (Mir.constant (Ty.int u8) n) ⨾ Mir.skip;
+}
+
+abbrev pub program : ℕ → Program
+program n =
+    link the_target (record { max_type_depth = 128 }) darwin_calls
+      [ record (all_code []) { functions = [ (0, giving n) ] } ]
+
+abbrev pub some_config : RuntimeConfig
+some_config = record {
+  stack_size = 2 ^ 23;
+  thread_overhead = 16384;
+  table_space = 2 ^ 27;
+  uses_avx512 = false;
+  inputs = none;
+}
+
+abbrev pub source : ℕ → Source
+source n = record { program = program n; main = main_call 0; config = some_config }
+
+-- ## Its steps
+
+mod _ (n : ℕ) where
+  abbrev pub result : Value
+  result = Value.int u8 (pos n)
+
+  -- In this many steps it returns that.
+  abbrev pub Returns : (steps : ℕ) → Thread → Type 0
+  Returns (suc left) (at_node (op (inr (call callee values type)) next) callers) =
+      Returns left (at_node (root (enter (program n) (call callee values type))) (next ∷ callers))
+  Returns (suc left) (at_node (op (inl (reserve for_frame)) next) callers) =
+      Returns left (at_node (root (next tt)) callers)
+  Returns (suc left) (at_node (ret value) (caller ∷ callers)) =
+      Returns left (at_node (root (caller value)) callers)
+  Returns (suc _) (at_node (ret value) []) = result ≡ value
+  Returns _ _ = ⊥
+
+  -- The same for a script, which computes where a tree doesn't.
+  abbrev pub result_of : (steps : ℕ) → Script Value → List ScriptCaller → Option Value
+  result_of (suc left) (op_script (inr (call callee values type)) next) callers =
+      result_of left
+        (scripted_enter (program n) (no_scripts (program n)) (call callee values type)).script
+        (next ∷ callers)
+  result_of (suc left) (op_script (inl (reserve for_frame)) next) callers =
+      result_of left (next tt) callers
+  result_of (suc left) (ret_script value) (caller ∷ callers) = result_of left (caller value) callers
+  result_of (suc _) (ret_script value) [] = some value
+  result_of _ _ _ = none
+
+  by_script : (steps : ℕ) (script : Script Value) (callers : List ScriptCaller)
+      → result_of steps script callers ≡ some result
+      → Returns steps (thread_of (script, callers))
+  by_script (suc left) (op_script (inr (call callee values type)) next) callers p =
+      let it = scripted_enter (program n) (no_scripts (program n)) (call callee values type) in
+      at_root (Returns (suc left)) _ _ (
+        subst (λ tree. Returns left (at_node (root tree) (callers_of (next ∷ callers))))
+          (it.denotes tt) (by_script left it.script (next ∷ callers) p))
+  by_script (suc left) (op_script (inl (reserve for_frame)) next) callers p =
+      at_root (Returns (suc left)) _ _ (by_script left (next tt) callers p)
+  by_script (suc left) (ret_script value) (caller ∷ callers) p =
+      at_root (Returns (suc left)) _ _ (by_script left (caller value) callers p)
+  by_script (suc left) (ret_script value) [] p =
+      at_root (Returns (suc left)) _ _ (sym (some-injective value result p))
+  by_script _ _ _ never = absurd (none-ne-some result never)
+
+  -- It may have run out of stack.
+  abbrev Invariant : State → Type 0
+  Invariant (running [ thread ] world) = IsFresh world × (left : ℕ) × Returns left thread
+  Invariant (running _ _) = ⊥
+  Invariant (halted outcome trace) =
+      ([] ≡ trace) × ((returned result ≡ outcome) ⊎ (aborted stack_overflow ≡ outcome))
+
+  after_own : (left : ℕ) (alone : Thread) {thread : Thread} {after : State} (world : World)
+      → StepBy (program n) [ alone ] world 0 thread after
+      → IsFresh world
+      → Returns (suc left) thread
+      → Invariant after
+  after_own left _ _ (moves (calls (call _ _ _) _ _)) same it = (same, left, it)
+  after_own left _ _ (moves (reserves for_frame _ _)) same it = (same, left, it)
+  after_own left _ _ (moves (returns _ _ _)) same it = (same, left, it)
+  after_own _ _ _ (halts (at_node (ret value) []) outcome ends) same it =
+      (λ i. (same.0 i).trace, inl (ap returned it ∙ some-injective (returned value) outcome ends))
+  after_own _ _ _ (halts (at_node (op (inl (abort _)) _) _) _ _) _ never = absurd never
+  after_own _ _ _ (halts (at_node fault _) _ _) _ never = absurd never
+  after_own _ _ _ (halts _ outcome never) _ _ = absurd (none-ne-some outcome never)
+  after_own _ _ _ (exhausts {kind = stack_overflow} (at_node (op (inl (reserve for_frame)) _) _) _)
+        same _ =
+      (λ i. (same.0 i).trace, inr refl)
+  after_own _ _ _ (exhausts (at_node (op (inl (reserve for_frame)) _) _) never) _ _ =
+      absurd (grind_qf only never)
+  after_own _ _ _ (exhausts {kind} (at_node (ret _) _) never) _ _ = absurd (none-ne-some kind never)
+  after_own _ _ _ (exhausts {kind} (at_node (op (inr _) _) _) never) _ _ =
+      absurd (none-ne-some kind never)
+  after_own _ _ _ (cleans_up _ id o p) same _ = absurd (none-ne-some o (same.1 id ∙ p))
+  after_own _ _ _ _ _ never = absurd never
+
+  after_step : {a b : State} → Step (program n) a b → Invariant a → Invariant b
+  after_step (schedules [ alone ] world zero thread {after} found _ step) (same, left, it) =
+      by_count left (subst (Returns left) (some-injective alone thread found) it)
+    where
+      by_count : (left : ℕ) → Returns left thread → Invariant after
+      by_count zero never = absurd never
+      by_count (suc left) own = after_own left alone world step same own
+  after_step (schedules [ _ ] _ (suc _) thread never _ _) _ = absurd (none-ne-some thread never)
+  after_step (wakes_up [ _ ] _ id asleep) it =
+      absurd (false≢true (ap (λ w. is_asleep w id) it.0.0 ∙ asleep))
+  after_step (pauses _) it = it
+  after_step _ never = absurd never
+
+  after_steps : {a b : State} → Steps (program n) a b → Invariant a → Invariant b
+  after_steps (Steps.no_steps _) it = it
+  after_steps (first_step step more) it = after_steps more (after_step step it)
+
+  after_time :
+      (run : Run (program n)) (time : ℕ) → Invariant (run.state 0) → Invariant (run.state time)
+  after_time _ zero it = it
+  after_time run (suc time) it = after_step (run.step time) (after_time run time it)
+
+  -- ## With any inputs
+
+  abbrev pub GivesIt : Type 0
+  GivesIt = result_of 20 (op_script (inr (main_call 0)) ret_script) [] ≡ some result
+
+  pub main_returns : GivesIt → Returns 20 (new_thread (main_call 0))
+  main_returns goes =
+      subst (λ node. Returns 20 (at_node node [])) (root-node (op (inr (main_call 0)) pure))
+        (by_script 20 (op_script (inr (main_call 0)) ret_script) [] goes)
+
+  mod _ (goes : GivesIt) (launch : Launch) (size : ℕ)
+      (is_possible : are_possible (inputs_of launch) ≡ true) where
+    abbrev pub this : Source
+    this = launched launch size (source n)
+
+    pub starts_first : (first : State) → StartsIn this first → IsFirst (main_call 0) first
+    starts_first = starts_fresh (program n) (inputs_of launch) is_possible (main_call 0)
+
+    at_first : (first : State) → StartsIn this first → Invariant first
+    at_first first starts =
+        let it = starts_first first starts in subst Invariant it.1 (it.2, 20, main_returns goes)
+
+    pub is_safe : IsSafe this
+    is_safe outcome trace (first, starts, steps) =
+        let Shown = λ (it : Outcome).
+          (status : Status) × (shown : List Event) × Shows (halted it trace) status shown in
+        ∣ elim (after_steps steps (at_first first starts)).1 [
+          | inl p ↦ subst Shown p (Status.exited n, _, Shows.has_returned)
+          | inr p ↦ subst Shown p (_, _, Shows.has_aborted)
+        ] ∣₁
+
+    shows_it : (code : ℕ) {state : State} {status : Status} {shown : List Event}
+        → Shows state status shown
+        → status ≡ Status.exited code
+        → Invariant state
+        → code ≡ n
+    shows_it _ Shows.has_returned same (_, inl is) = grind_qf only (same, is)
+    shows_it _ Shows.has_returned _ (_, inr never) = grind_qf only never
+    shows_it _ (Shows.has_exited _ _ _ _) _ (_, inl never) = grind_qf only never
+    shows_it _ (Shows.has_exited _ _ _ _) _ (_, inr never) = grind_qf only never
+    shows_it _ (Shows.has_aborted {kind = Mir.user_abort}) never _ = grind_qf only never
+    shows_it _ (Shows.has_aborted {kind}) _ (_, inl never) = grind_qf only never
+    shows_it _ (Shows.has_aborted {kind = stack_overflow}) never _ = grind_qf only never
+    shows_it _ (Shows.has_aborted {kind}) _ (_, inr never) = grind_qf only never
+    shows_it _ Shows.is_running never _ = grind_qf only never
+    shows_it _ (Shows.is_deadlocked _) never _ = grind_qf only never
+
+    -- So it can't end with another number.
+    pub ends_with_it : (code : ℕ) {M : MemoryModel} (seen : Snapshot)
+        → MayShow {M = M} this seen
+        → seen.status ≡ Status.exited code
+        → code ≡ n
+    ends_with_it code seen shows status = ∥∥₁_elim shows (ℕ_set code n) λ why.
+        shows_it code why.3.0 status (after_time why.0 why.1 (at_first (why.0.state 0) why.2))
+
+pub gives_41 : GivesIt 41
+gives_41 = refl
+
+pub gives_42 : GivesIt 42
+gives_42 = refl

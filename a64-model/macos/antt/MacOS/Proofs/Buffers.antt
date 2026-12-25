@@ -1,0 +1,233 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is defined, by examples: a call may not use the 64 KiB below its caller's `sp`, and a thread may
+-- not end while another's call uses its stack.
+
+use A64.Machine.Program.{Program}
+from A64.Machine.Program use LoadKind, load
+from A64.Machine.State use State
+use MacOS.Contracts.Contract.{contract}
+use MacOS.Function.{Function}
+from MacOS.Function use munmap, read, write
+from MacOS.Machine.Environment use Page, is_of_thread, is_ours, is_some, of_thread, ours, read_write
+from MacOS.Machine.Process use
+    IsCallDefined, IsKept, IsNextDefined, IsThreadDefined, IsUndisturbed, Process, Thread, absent,
+    calling, disturbs_any, finish, pins_of, ready, running
+from MacOS.Machine.Service use anything, ask, give, unmap
+from MacOS.Numbers use page_bytes, room
+from MacOS.Proofs.Loading use left
+from MacOS.Proofs.Running use first
+from MacOS.Proofs.Simple use simple
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The tiny program with 64 pages from `mmap`, and a thread with its `sp` in the middle of them.
+abbrev mapped : ℕ
+mapped = 2 ^ 20
+
+abbrev our_page : Page
+our_page = record { owner = ours; rights = read_write; opened_by = none }
+
+abbrev now : Process simple
+now = record first {
+  environment = record first.environment {
+    pages = λ page.
+        cond (leb mapped page && ltb page (mapped + 64)) (some our_page)
+          (first.environment.pages page);
+  };
+}
+
+abbrev sp : ℕ
+sp = (mapped + 32) * page_bytes
+
+abbrev calls_with : (x0 x1 x2 : ℕ) → State
+calls_with x0 x1 x2 = record {
+  x = λ n. cond (eqb n 0) x0 (cond (eqb n 1) x1 (cond (eqb n 2) x2 0));
+  sp = sp;
+  pc = 0;
+  flags = record { n = false; z = false; c = false; v = false };
+  v = λ _. 0;
+  fpcr = 0;
+  fpsr = 0;
+}
+
+-- The call is defined, and so is the function's first step.
+abbrev Is : Function → State → Type 0
+Is function s =
+    IsCallDefined now 0 s × IsThreadDefined now 0 (calling function s [] (contract function 0 s))
+
+undisturbed : (writes : Bool) (address size : ℕ) → IsUndisturbed now 0 writes address size
+undisturbed writes address size other _ = go (eqb other 0)
+  where
+    go : (is_first : Bool)
+        → disturbs_any writes address size (pins_of (cond is_first (first.threads 0) absent))
+          ≡ false
+    go true = refl
+    go false = refl
+
+room_is_there : (x0 x1 x2 : ℕ) → IsCallDefined now 0 (calls_with x0 x1 x2)
+room_is_there _ _ _ = (refl, omega, inr (omega, refl, undisturbed true _ room))
+
+-- ## Allowed
+
+-- From `sp` on, as a function's own variables are.
+pub writes_a_variable : Is write (calls_with 1 (sp + 32) 16)
+writes_a_variable =
+    (room_is_there 1 (sp + 32) 16, (inr (omega, refl, undisturbed false _ 16), inr (inr omega)))
+
+pub reads_to_a_variable : Is read (calls_with 0 sp 4096)
+reads_to_a_variable =
+    (room_is_there 0 sp 4096, (inr (omega, refl, undisturbed true _ 4096), inr (inr omega)))
+
+-- Up to the room.
+pub writes_from_far_below : Is write (calls_with 1 (sp - 65552) 16)
+writes_from_far_below =
+    (room_is_there 1 (sp - 65552) 16, (inr (omega, refl, undisturbed false _ 16), inr (inl omega)))
+
+-- ## Refused
+
+pub writes_from_the_room : ¬ Is write (calls_with 1 (sp - 16) 16)
+writes_from_the_room (_, (_, inl e)) = absurd omega
+writes_from_the_room (_, (_, inr (inl h))) = absurd omega
+writes_from_the_room (_, (_, inr (inr h))) = absurd omega
+
+-- One byte of it.
+pub reads_to_the_room : ¬ Is read (calls_with 0 (sp - 65552) 17)
+reads_to_the_room (_, (_, inl e)) = absurd omega
+reads_to_the_room (_, (_, inr (inl h))) = absurd omega
+reads_to_the_room (_, (_, inr (inr h))) = absurd omega
+
+-- ## `munmap`, once it isn't to fail
+
+abbrev MayUnmap : (count : ℕ) → Type 0
+MayUnmap count =
+    IsThreadDefined now 0
+      (calling munmap (calls_with 0 0 0) [] (ask (unmap mapped count) λ _. give true 0 anything))
+
+-- All pages below the room.
+pub unmaps_below : MayUnmap 28
+unmaps_below = ((are_ours, undisturbed true _ (28 * page_bytes)), inr (inl omega))
+  where
+    go : (is_here : Bool) (other : Option Page)
+        → is_here ≡ true
+        → elim (cond is_here (some our_page) other) [
+          | some it ↦ is_ours it.owner && not (is_some it.opened_by)
+          | none ↦ false
+        ]
+          ≡ true
+    go true _ _ = refl
+    go false _ e = absurd (false≢true e)
+
+    is_here : (page : ℕ)
+        → mapped ≤ page
+        → page < mapped + 28
+        → leb mapped page && ltb page (mapped + 64) ≡ true
+    is_here page low high =
+        ap (λ is. is && ltb page (mapped + 64)) ((leb-eq-true_iff mapped page).1 low)
+        ∙ (ltb-eq-true_iff page (mapped + 64)).1 omega
+
+    are_ours : (page : ℕ)
+        → mapped ≤ page
+        → page < mapped + 28
+        → elim (now.environment.pages page) [
+          | some it ↦ is_ours it.owner && not (is_some it.opened_by)
+          | none ↦ false
+        ]
+          ≡ true
+    are_ours page low high = go _ _ (is_here page low high)
+
+-- One of the room too, or the stack that the thread is on.
+pub unmaps_the_room : ¬ MayUnmap 29
+unmaps_the_room (_, inl e) = absurd omega
+unmaps_the_room (_, inr (inl h)) = absurd omega
+unmaps_the_room (_, inr (inr h)) = absurd omega
+
+pub unmaps_the_stack : ¬ MayUnmap 64
+unmaps_the_stack (_, inl e) = absurd omega
+unmaps_the_stack (_, inr (inl h)) = absurd omega
+unmaps_the_stack (_, inr (inr h)) = absurd omega
+
+-- ## The end of a thread
+
+abbrev last : State
+last = calls_with 0 0 0
+
+abbrev its_page : Page
+its_page = record { owner = of_thread 1; rights = read_write; opened_by = none }
+
+abbrev reads_to : (address size : ℕ) → Thread
+reads_to address size =
+    calling read (calls_with 0 address size)
+      [ record { address = address; size = size; is_lent = true } ] (give true 0 anything)
+
+-- Thread 1 has the 64 pages for its stack, and is about to return. The first thread is in a call that
+-- writes to this buffer.
+abbrev while_reading : (address size : ℕ) → Process simple
+while_reading address size = record now {
+  threads = λ id. cond (eqb id 0) (reads_to address size) (cond (eqb id 1) (ready last) absent);
+  thread_count = 2;
+  environment = record now.environment {
+    pages = λ page. cond (leb mapped page && ltb page (mapped + 64)) (some its_page) none;
+    first_registers = λ _. last;
+  };
+}
+
+abbrev MayEnd : (address size : ℕ) → Type 0
+MayEnd address size = IsNextDefined (while_reading address size) 1 last finish
+
+-- The buffer is on the stack that goes away.
+pub ends_under_a_buffer : ¬ MayEnd (sp + 32) 16
+ends_under_a_buffer (_, _, is_free) =
+    false≢true (sym (is_free (mapped + 32) refl 0 λ e. absurd (cc e)))
+
+pub ends_beside_a_buffer : MayEnd (2 ^ 33) 16
+ends_beside_a_buffer = (λ e. absurd (cc e), kept, is_free)
+  where
+    kept : IsKept last last
+    kept = record { registers = λ _ _ _. refl; stack = refl; vectors = λ _ _ _. refl; fpcr = refl }
+
+    is_above : (page : ℕ) (is_here : Bool)
+        → leb mapped page && ltb page (mapped + 64) ≡ is_here
+        → elim (cond is_here (some its_page) none) [
+          | some it ↦ is_of_thread 1 it.owner
+          | none ↦ false
+        ]
+          ≡ true
+        → mapped ≤ page
+    is_above page true e _ = (leb-eq-true_iff mapped page).0 (left e)
+    is_above page false _ e = absurd (false≢true e)
+
+    others : (address : ℕ) (is_first is_second : Bool)
+        → 2 ^ 34 ≤ address
+        → disturbs_any true address page_bytes
+            (pins_of (cond is_first (reads_to (2 ^ 33) 16) (cond is_second (ready last) absent)))
+          ≡ false
+    others address true _ h =
+        ap (λ b. b && ltb (2 ^ 33) (address + page_bytes) && true || false)
+          ((ltb-eq-false_iff address (2 ^ 33 + 16)).1 omega)
+    others _ false true _ = refl
+    others _ false false _ = refl
+
+    is_free : (page : ℕ)
+        → elim ((while_reading (2 ^ 33) 16).environment.pages page) [
+          | some it ↦ is_of_thread 1 it.owner
+          | none ↦ false
+        ]
+          ≡ true
+        → IsUndisturbed (while_reading (2 ^ 33) 16) 1 true (page * page_bytes) page_bytes
+    is_free page e other _ =
+        let low = is_above page _ refl e in others (page * page_bytes) _ _ omega
+
+-- Until the call returns, no other thread's instruction may read the buffer either.
+pub loads_a_lent_buffer :
+    ¬ IsThreadDefined
+      (while_reading (sp + 32) 16)
+      1
+      (running last (Program.ask (load LoadKind.plain (sp + 40) 8) λ _. Program.ret last))
+loads_a_lent_buffer (_, is_free) = false≢true (sym (is_free 0 λ e. absurd (cc e)))

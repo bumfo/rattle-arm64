@@ -1,0 +1,801 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each file of the plain form can be loaded, with any arguments that a launch may have. So a statement
+-- about all processes that are `Loaded` is about at least one for each file and launch.
+
+from A64.Machine.State use State
+from MacOS.Bytes use are_bytes, bytes_at, bytes_of, repeat
+from MacOS.File.Plain use
+    Layout, Plain, Segment, Shape, content_bytes, end_of, has_slots, is_valid, layout_of, link_at,
+    shapes, size_of, slots_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Page, is_in, of_thread, page_of, read_write
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use Process, absent, ready
+from MacOS.Numbers use address_end, ends_by_default, main_stack, page_bytes
+from MacOS.Start use
+    HasStrings, IsLaunch, Launch, Loaded, are_strings, file_page, segment_page, total_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use
+    eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, get_elem?, get_or, length, length-append, take
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Tests
+
+pub left : {a b : Bool} → a && b ≡ true → a ≡ true
+left {a = true} _ = refl
+left {a = false} h = h
+
+pub right : {a b : Bool} → a && b ≡ true → b ≡ true
+right {a = true} h = h
+right {a = false} h = absurd (cc h)
+
+both : {a b : Bool} → a ≡ true → b ≡ true → a && b ≡ true
+both h k = rw (h, k) refl
+
+is_below : {a b : ℕ} → a < b → ltb a b ≡ true
+is_below {a} {b} = (ltb-eq-true_iff a b).1
+
+not_below : {a b : ℕ} → b ≤ a → ltb a b ≡ false
+not_below {a} {b} = (ltb-eq-false_iff a b).1
+
+from_in :
+    (first count page : ℕ) → is_in first count page ≡ true → (first ≤ page) × (page < first + count)
+from_in first count page h =
+    ((leb-eq-true_iff first page).0 (left h), (ltb-eq-true_iff page (first + count)).0 (right h))
+
+pub to_in :
+    (first count page : ℕ) → first ≤ page → page < first + count → is_in first count page ≡ true
+to_in first count page h k = both ((leb-eq-true_iff first page).1 h) (is_below k)
+
+pub below_in : (first count page : ℕ) → page < first → is_in first count page ≡ false
+below_in first count page h = rw ((leb-eq-false_iff first page).1 h) refl
+
+pub above_in : (first count page : ℕ) → first + count ≤ page → is_in first count page ≡ false
+above_in first count page h =
+    rw ((ltb-eq-false_iff page (first + count)).1 h) (no_and (leb first page))
+  where
+    no_and : (a : Bool) → a && false ≡ false
+    no_and true = refl
+    no_and false = refl
+
+-- ## What memory holds
+
+-- Each byte of the list has the property, at its address.
+pub record Each (P : (address byte : ℕ) → Type 0) (address : ℕ) (content : List ℕ) : Type 0 where
+  pub at : (offset : ℕ) → offset < length content → P (address + offset) (get_or content offset 0)
+
+mod _ {P : (address byte : ℕ) → Type 0} where
+  moved : {address other byte : ℕ} → address ≡ other → P address byte → P other byte
+  moved {byte} e = subst (λ it. P it byte) e
+
+  each_rest : {address first : ℕ} {rest : List ℕ}
+      → Each P address (first ∷ rest)
+      → Each P (suc address) rest
+  each_rest h = record { at = λ offset small. moved omega (h.at (suc offset) omega) }
+
+  each_left : (first : List ℕ) {rest : List ℕ} (address : ℕ)
+      → Each P address (first ++ rest)
+      → Each P address first
+  each_left first {rest} address h = record { at = go first address h }
+    where
+      go : (first : List ℕ) (address : ℕ)
+          → Each P address (first ++ rest)
+          → (offset : ℕ) → offset < length first
+          → P (address + offset) (get_or first offset 0)
+      go [] _ _ _ small = absurd omega
+      go (_ ∷ _) _ h zero _ = h.at 0 omega
+      go (_ ∷ first) address h (suc offset) small =
+          moved omega (go first (suc address) (each_rest h) offset omega)
+
+  each_right : (first : List ℕ) {rest : List ℕ} (address : ℕ)
+      → Each P address (first ++ rest)
+      → Each P (address + length first) rest
+  each_right [] {rest} address h = subst (λ it. Each P it rest) omega h
+  each_right (_ ∷ first) {rest} address h =
+      subst (λ it. Each P it rest) omega (each_right first (suc address) (each_rest h))
+
+-- ## The inputs' bytes
+
+abbrev with_ends : List (List ℕ) → List ℕ
+with_ends [] = []
+with_ends (first ∷ rest) = (first ++ [ 0 ]) ++ with_ends rest
+
+-- Their addresses, if the first is at `address`, and then a null.
+abbrev addresses_from : (address : ℕ) → List (List ℕ) → List ℕ
+addresses_from _ [] = repeat 8 0
+addresses_from address (first ∷ rest) =
+    bytes_of 8 address ++ addresses_from (address + (length first + 1)) rest
+
+abbrev address_of : (address : ℕ) → List (List ℕ) → (index : ℕ) → ℕ
+address_of address strings index = address + total_bytes (take index strings)
+
+length_with_ends : (strings : List (List ℕ)) → length (with_ends strings) ≡ total_bytes strings
+length_with_ends [] = refl
+length_with_ends (first ∷ rest) = omega (length-append (first ++ [ 0 ]) (with_ends rest),
+    length-append first [ 0 ], length_with_ends rest)
+
+length_addresses : (strings : List (List ℕ)) (address : ℕ)
+    → length (addresses_from address strings) ≡ 8 * length strings + 8
+length_addresses [] _ = refl
+length_addresses (first ∷ rest) address =
+    omega (length_addresses rest (address + (length first + 1)))
+
+mod _ {P : (address byte : ℕ) → Type 0} where
+  has_address : (strings : List (List ℕ)) (list address : ℕ)
+      → Each P list (addresses_from address strings)
+      → (index : ℕ) → index < length strings
+      → Each P (list + 8 * index) (bytes_of 8 (address_of address strings index))
+  has_address [] _ _ _ _ small = absurd omega
+  has_address (first ∷ rest) list address h zero _ =
+      let e : address ≡ address + 0 = omega in
+      let f : list ≡ list + 8 * 0 = omega in
+      subst (λ it. Each P it (bytes_of 8 (address + 0))) f
+        (subst (λ it. Each P list (bytes_of 8 it)) e (each_left (bytes_of 8 address) list h))
+  has_address (first ∷ rest) list address h (suc index) small =
+      let later = address + (length first + 1) in
+      let e : later + total_bytes (take index rest)
+          ≡ address + total_bytes (take (suc index) (first ∷ rest)) =
+        omega in
+      let f : list + 8 + 8 * index ≡ list + 8 * suc index = omega in
+      subst (λ it. Each P it (bytes_of 8 (address_of address (first ∷ rest) (suc index)))) f
+        (subst (λ it. Each P (list + 8 + 8 * index) (bytes_of 8 it)) e
+          (has_address rest (list + 8) later (each_right (bytes_of 8 address) list h) index omega))
+
+  has_null : (strings : List (List ℕ)) (list address : ℕ)
+      → Each P list (addresses_from address strings)
+      → Each P (list + 8 * length strings) (repeat 8 0)
+  has_null [] list _ h = subst (λ it. Each P it (repeat 8 0)) omega h
+  has_null (first ∷ rest) list address h =
+      let f : list + 8 + 8 * length rest ≡ list + 8 * suc (length rest) = omega in
+      subst (λ it. Each P it (repeat 8 0)) f
+        (has_null rest (list + 8) (address + (length first + 1))
+          (each_right (bytes_of 8 address) list h))
+
+  has_string : (strings : List (List ℕ)) (address : ℕ)
+      → Each P address (with_ends strings)
+      → (index : ℕ) (string : List ℕ) → get_elem? strings index ≡ some string
+      → Each P (address_of address strings index) (string ++ [ 0 ])
+  has_string [] _ _ _ _ e = absurd (cc e)
+  has_string (first ∷ rest) address h zero string e =
+      let same : first ≡ string = cc e in
+      let f : address ≡ address + 0 = omega in
+      subst (λ it. Each P it (string ++ [ 0 ])) f
+        (subst (λ it. Each P address (it ++ [ 0 ])) same (each_left (first ++ [ 0 ]) address h))
+  has_string (first ∷ rest) address h (suc index) string e =
+      let f : address + length (first ++ [ 0 ]) + total_bytes (take index rest)
+          ≡ address + total_bytes (take (suc index) (first ∷ rest)) =
+        omega (length-append first [ 0 ]) in
+      subst (λ it. Each P it (string ++ [ 0 ])) f
+        (has_string rest (address + length (first ++ [ 0 ])) (each_right (first ++ [ 0 ]) address h)
+          index string e)
+
+-- ## Lists of bytes
+
+small_get : (bytes : List ℕ) (index : ℕ) → are_bytes bytes ≡ true → get_or bytes index 0 < 256
+small_get [] _ _ = omega
+small_get (first ∷ _) zero h = (ltb-eq-true_iff first 256).0 (left h)
+small_get (first ∷ rest) (suc index) h = small_get rest index (right {a = ltb first 256} h)
+
+bytes_append : (a b : List ℕ) → are_bytes a ≡ true → are_bytes b ≡ true → are_bytes (a ++ b) ≡ true
+bytes_append [] _ _ h = h
+bytes_append (first ∷ rest) b h k =
+    both (left h) (bytes_append rest b (right {a = ltb first 256} h) k)
+
+bytes_of_bytes : (count number : ℕ) → are_bytes (bytes_of count number) ≡ true
+bytes_of_bytes zero _ = refl
+bytes_of_bytes (suc count) number =
+    both (is_below (mod-lt number omega)) (bytes_of_bytes count (number / 256))
+
+bytes_of_addresses :
+    (strings : List (List ℕ)) (address : ℕ) → are_bytes (addresses_from address strings) ≡ true
+bytes_of_addresses [] _ = refl
+bytes_of_addresses (first ∷ rest) address =
+    bytes_append (bytes_of 8 address) (addresses_from (address + (length first + 1)) rest)
+      (bytes_of_bytes 8 address) (bytes_of_addresses rest (address + (length first + 1)))
+
+bytes_with_ends :
+    (strings : List (List ℕ)) → are_strings strings ≡ true → are_bytes (with_ends strings) ≡ true
+bytes_with_ends [] _ = refl
+bytes_with_ends (first ∷ rest) h =
+    bytes_append (first ++ [ 0 ]) (with_ends rest) (bytes_append first [ 0 ] (left (left h)) refl)
+      (bytes_with_ends rest (right h))
+
+strings_left : (a b : List (List ℕ)) → are_strings (a ++ b) ≡ true → are_strings a ≡ true
+strings_left [] _ _ = refl
+strings_left (first ∷ rest) b h = both (left h) (strings_left rest b (right h))
+
+strings_right : (a b : List (List ℕ)) → are_strings (a ++ b) ≡ true → are_strings b ≡ true
+strings_right [] _ h = h
+strings_right (first ∷ rest) b h = strings_right rest b (right h)
+
+total_append : (a b : List (List ℕ)) → total_bytes (a ++ b) ≡ total_bytes a + total_bytes b
+total_append [] b = omega
+total_append (first ∷ rest) b = omega (total_append rest b)
+
+count_below : (strings : List (List ℕ)) → length strings ≤ total_bytes strings
+count_below [] = omega
+count_below (_ ∷ rest) = omega (count_below rest)
+
+-- ## Slots
+
+abbrev pointers_from : (address : ℕ) → List Function → List ℕ
+pointers_from _ [] = []
+pointers_from address (_ ∷ rest) = bytes_of 8 address ++ pointers_from (suc address) rest
+
+length_pointers : (functions : List Function) (address : ℕ)
+    → length (pointers_from address functions) ≡ 8 * length functions
+length_pointers [] _ = refl
+length_pointers (_ ∷ rest) address = omega (length_pointers rest (suc address))
+
+bytes_of_pointers :
+    (functions : List Function) (address : ℕ) → are_bytes (pointers_from address functions) ≡ true
+bytes_of_pointers [] _ = refl
+bytes_of_pointers (_ ∷ rest) address =
+    bytes_append (bytes_of 8 address) (pointers_from (suc address) rest) (bytes_of_bytes 8 address)
+      (bytes_of_pointers rest (suc address))
+
+has_pointer :
+    {P : (address byte : ℕ) → Type 0} {function : Function} (functions : List Function)
+    (at address index : ℕ)
+    → Each P at (pointers_from address functions)
+    → get_elem? functions index ≡ some function
+    → Each P (at + 8 * index) (bytes_of 8 (address + index))
+has_pointer [] _ _ _ _ e = absurd (cc e)
+has_pointer {P} (_ ∷ rest) at address zero h _ =
+    let e : address ≡ address + 0 = omega in
+    let f : at ≡ at + 8 * 0 = omega in
+    subst (λ it. Each P it (bytes_of 8 (address + 0))) f
+      (subst (λ it. Each P at (bytes_of 8 it)) e (each_left (bytes_of 8 address) at h))
+has_pointer {P} (_ ∷ rest) at address (suc index) h k =
+    let e : suc address + index ≡ address + suc index = omega in
+    let f : at + 8 + 8 * index ≡ at + 8 * suc index = omega in
+    subst (λ it. Each P it (bytes_of 8 (address + suc index))) f
+      (subst (λ it. Each P (at + 8 + 8 * index) (bytes_of 8 it)) e
+        (has_pointer rest (at + 8) (suc address) index (each_right (bytes_of 8 address) at h) k))
+
+index_below : {function : Function} (functions : List Function) (index : ℕ)
+    → get_elem? functions index ≡ some function
+    → index < length functions
+index_below [] _ e = absurd (cc e)
+index_below (_ ∷ _) zero _ = omega
+index_below (_ ∷ rest) (suc index) e = omega (index_below rest index e)
+
+-- What memory holds at each address is what it holds from there on.
+as_bytes_at : (byte : ℕ → ℕ) (content : List ℕ) (address : ℕ)
+    → Each (λ at value. byte at ≡ value) address content
+    → bytes_at byte address (length content) ≡ content
+as_bytes_at _ [] _ _ = refl
+as_bytes_at byte (first ∷ rest) address h =
+    let here : byte address ≡ first = subst (λ it. byte it ≡ first) omega (h.at 0 omega) in
+    rw (here, as_bytes_at byte rest (suc address) (each_rest h)) refl
+
+-- ## Where the file's pages end
+
+one_of : (test : Bool) {a it : Page} {other : Option Page}
+    → cond test (some a) other ≡ some it
+    → (test ≡ true) ⊎ (other ≡ some it)
+one_of true _ = inl refl
+one_of false e = inr e
+
+mod _ (layout : Layout) where
+  -- The segments' pages are together, so none is beyond their size.
+  segments_end : (segments : List Shape) (first page : ℕ) (it : Page)
+      → segment_page layout (2 ^ 32) first segments page ≡ some it
+      → page * page_bytes < first * page_bytes + size_of segments + layout.zero_pages * page_bytes
+  segments_end [] _ _ _ e = absurd (cc e)
+  segments_end [ segment ] first page it e = go (one_of _ e)
+    where
+      go :
+          (is_in first (segment.size / page_bytes + layout.zero_pages) page ≡ true)
+            ⊎ (none ≡ some it)
+          → page * page_bytes
+            < first * page_bytes + (segment.size + 0) + layout.zero_pages * page_bytes
+      go (inl h) = omega (from_in first _ page h)
+      go (inr h) = absurd (cc h)
+  segments_end (segment ∷ next ∷ rest) first page it e =
+      go (one_of _ e) (segments_end (next ∷ rest) (first + (segment.size / page_bytes + 0)) page it)
+    where
+      count : ℕ
+      count = segment.size / page_bytes + 0
+
+      go :
+          (is_in first count page ≡ true)
+            ⊎ (segment_page layout (2 ^ 32) (first + count) (next ∷ rest) page ≡ some it)
+          → (segment_page layout (2 ^ 32) (first + count) (next ∷ rest) page ≡ some it
+              → page * page_bytes
+                < (first + count) * page_bytes
+                  + size_of (next ∷ rest)
+                  + layout.zero_pages * page_bytes)
+          → page * page_bytes
+            < first * page_bytes
+              + (segment.size + size_of (next ∷ rest))
+              + layout.zero_pages * page_bytes
+      go (inl h) _ = omega (from_in first count page h)
+      go (inr h) later = omega (later h)
+
+  file_end : (page : ℕ) (it : Page)
+      → file_page layout (2 ^ 32) page ≡ some it
+      → page * page_bytes < 2 ^ 32 + end_of layout + layout.zero_pages * page_bytes
+  file_end page it e = go (one_of _ e)
+    where
+      count : ℕ
+      count = layout.head_size / page_bytes
+
+      go :
+          (is_in (2 ^ 32 / page_bytes) count page ≡ true)
+            ⊎ (segment_page layout (2 ^ 32) (2 ^ 32 / page_bytes + count) layout.segments page
+                ≡ some it)
+          → page * page_bytes < 2 ^ 32 + end_of layout + layout.zero_pages * page_bytes
+      go (inl h) = omega (from_in _ count page h)
+      go (inr h) = omega (segments_end layout.segments (2 ^ 32 / page_bytes + count) page it h)
+
+-- ## What `is_valid` says of a layout
+
+pub record Fits (layout : Layout) : Type 0 where
+  pub is_small : end_of layout + layout.zero_pages * page_bytes < 2 ^ 31
+  pub few_imports : length layout.imports ≤ 2048
+  pub slots_inside : slots_of layout + 8 * length layout.imports ≤ end_of layout
+
+pub sizes_same : (segments : List Segment) → size_of (shapes segments) ≡ content_bytes segments
+sizes_same [] = refl
+sizes_same (first ∷ rest) = ap (λ it. length first.content + it) (sizes_same rest)
+
+slots_inside : (plain : Plain) (segments : List Segment) (index : ℕ)
+    → has_slots plain (drop index segments) ≡ true
+    → size_of (take index (shapes segments)) + 8 * length plain.imports ≤ size_of (shapes segments)
+slots_inside _ [] zero h = absurd (cc h)
+slots_inside _ [] (suc _) h = absurd (cc h)
+slots_inside plain (segment ∷ rest) zero h =
+    omega ((leb-eq-true_iff (8 * length plain.imports) (length segment.content)).0 (right h))
+slots_inside plain (_ ∷ rest) (suc index) h = omega (slots_inside plain rest index h)
+
+pub fits : (plain : Plain) → is_valid plain ≡ true → Fits (layout_of plain)
+fits plain valid = record {
+  is_small = go _ (right valid);
+  few_imports = (leb-eq-true_iff _ _).0 (
+      right (left (left (left (left (left (left (left (left (left (left (left
+        (left valid)))))))))))));
+  slots_inside = omega (
+      slots_inside plain plain.segments plain.slots_in
+        (right (left (left (left (left (left (left (left (left (left (left (left valid)))))))))))));
+}
+  where
+    go : (others : ℕ)
+        → ltb (link_at plain + others + plain.zero_pages * page_bytes) (2 ^ 31) ≡ true
+        → end_of (layout_of plain) + plain.zero_pages * page_bytes < 2 ^ 31
+    go others h = omega ((ltb-eq-true_iff _ (2 ^ 31)).0 h, sizes_same plain.segments)
+
+-- ## A process
+
+mod _ (M : MemoryModel) (layout : Layout) (bytes : List ℕ) (launch : Launch) where
+  -- The file is at 4 GiB, the functions at 1 TiB, and the first thread's stack at 8 GiB, with `errno`
+  -- and the inputs above it.
+  abbrev at : ℕ
+  at = 2 ^ 32
+
+  abbrev functions_at : ℕ
+  functions_at = 2 ^ 40
+
+  abbrev stack_at : ℕ
+  stack_at = 2 ^ 33
+
+  abbrev first_sp : ℕ
+  first_sp = 2 ^ 33 + main_stack
+
+  abbrev inputs_at : ℕ
+  inputs_at = first_sp + 16
+
+  abbrev variables_at : ℕ
+  variables_at = inputs_at + (8 * length launch.arguments + 8)
+
+  abbrev argument_strings_at : ℕ
+  argument_strings_at = variables_at + (8 * length launch.environment + 8)
+
+  abbrev variable_strings_at : ℕ
+  variable_strings_at = argument_strings_at + total_bytes launch.arguments
+
+  abbrev strings : List ℕ
+  strings = with_ends launch.arguments ++ with_ends launch.environment
+
+  abbrev variables_and_strings : List ℕ
+  variables_and_strings = addresses_from variable_strings_at launch.environment ++ strings
+
+  abbrev inputs : List ℕ
+  inputs = addresses_from argument_strings_at launch.arguments ++ variables_and_strings
+
+  abbrev slots_at : ℕ
+  slots_at = slots_of layout
+
+  abbrev is_slot : (offset : ℕ) → Bool
+  is_slot = is_in slots_at (8 * length layout.imports)
+
+  -- The file, with its slots filled, and zeros after it.
+  abbrev file_byte : (offset : ℕ) → ℕ
+  file_byte offset =
+      cond (is_slot offset)
+        (get_or (pointers_from functions_at layout.imports) (offset - slots_at) 0)
+        (cond (ltb offset (end_of layout)) (get_or bytes offset 0) 0)
+
+  abbrev is_input : (address : ℕ) → Bool
+  is_input = is_in inputs_at (length inputs)
+
+  abbrev byte : (address : ℕ) → ℕ
+  byte address =
+      cond (is_input address) (get_or inputs (address - inputs_at) 0)
+        (cond (ltb address stack_at) (file_byte (address - at)) 0)
+
+  abbrev first_registers : State
+  first_registers = record {
+    x = λ n.
+        cond (eqb n 0) (length launch.arguments)
+          (cond (eqb n 1) inputs_at (cond (eqb n 2) variables_at (cond (eqb n 30) (2 ^ 41) 0)));
+    sp = first_sp;
+    pc = at + layout.entry;
+    flags = record { n = false; z = false; c = false; v = false };
+    v = λ _. 0;
+    fpcr = 0;
+    fpsr = 0;
+  }
+
+  abbrev stack_page : Page
+  stack_page = record { owner = of_thread 0; rights = read_write; opened_by = none }
+
+  abbrev is_stack_page : (page : ℕ) → Bool
+  is_stack_page = is_in (page_of stack_at) (page_of (main_stack + 16 + length inputs) + 1)
+
+  abbrev pages : (page : ℕ) → Option Page
+  pages page = elim (file_page layout at page) [
+    | some it ↦ some it
+    | none ↦ cond (is_stack_page page) (some stack_page) none
+  ]
+
+  abbrev pub loaded : Process M
+  loaded = record {
+    threads = λ id. cond (eqb id 0) (ready first_registers) absent;
+    thread_count = 1;
+    environment = record {
+      pages = pages;
+      code = byte;
+      entries = λ address.
+          cond (leb functions_at address) (get_elem? layout.imports (address - functions_at)) none;
+      first_registers = λ _. first_registers;
+      stack_from = λ _. stack_at;
+      errno_at = λ _. first_sp;
+      is_input = is_input;
+      sleepers = [];
+      attributes = λ _. none;
+      is_open = launch.is_open;
+      is_deadly = λ signal. ends_by_default signal && launch.lets_in signal;
+    };
+    memory = M.first_memory byte;
+    views = λ _. M.first_view;
+    wakers = λ _. M.first_knowledge;
+    status = none;
+    trace = [];
+  }
+
+  -- ## It is loaded
+
+  length_inputs :
+      length inputs
+      ≡ 8 * length launch.arguments
+        + 8
+        + (8 * length launch.environment + 8)
+        + (total_bytes launch.arguments + total_bytes launch.environment)
+  length_inputs =
+      omega
+        (length-append (addresses_from argument_strings_at launch.arguments) variables_and_strings,
+          length-append (addresses_from variable_strings_at launch.environment) strings,
+          length-append (with_ends launch.arguments) (with_ends launch.environment),
+          length_addresses launch.arguments argument_strings_at,
+          length_addresses launch.environment variable_strings_at,
+          length_with_ends launch.arguments, length_with_ends launch.environment)
+
+  mod _ (fine : IsLaunch launch) (sizes : Fits layout) (are : are_bytes bytes ≡ true) where
+    inputs_end : length inputs < 2 ^ 36
+    inputs_end = omega (length_inputs, fine.are_short,
+        total_append launch.arguments launch.environment, count_below launch.arguments,
+        count_below launch.environment)
+
+    are_inputs : are_bytes inputs ≡ true
+    are_inputs =
+        bytes_append (addresses_from argument_strings_at launch.arguments) variables_and_strings
+          (bytes_of_addresses launch.arguments argument_strings_at)
+          (bytes_append (addresses_from variable_strings_at launch.environment) strings
+            (bytes_of_addresses launch.environment variable_strings_at)
+            (bytes_append (with_ends launch.arguments) (with_ends launch.environment)
+              (bytes_with_ends launch.arguments
+                (strings_left launch.arguments launch.environment fine.are_strings))
+              (bytes_with_ends launch.environment
+                (strings_right launch.arguments launch.environment fine.are_strings))))
+
+    small_byte : (address : ℕ) → byte address < 256
+    small_byte address = small_or (is_input address) (small_get inputs _ are_inputs) (
+        small_or (ltb address stack_at)
+          (small_or (is_slot (address - at))
+            (small_get (pointers_from functions_at layout.imports) _
+              (bytes_of_pointers layout.imports functions_at))
+            (small_or (ltb (address - at) (end_of layout)) (small_get bytes _ are) omega))
+          omega)
+      where
+        small_or : (test : Bool) {a b : ℕ} → a < 256 → b < 256 → cond test a b < 256
+        small_or true h _ = h
+        small_or false _ h = h
+
+    abbrev Holds : (address value : ℕ) → Type 0
+    Holds address value = (byte address ≡ value) × (is_input address ≡ true)
+
+    all_inputs : Each Holds inputs_at inputs
+    all_inputs = record {
+      at = λ offset small.
+          let is_there : is_input (inputs_at + offset) ≡ true =
+            to_in inputs_at (length inputs) (inputs_at + offset) omega (omega small) in
+          let same : inputs_at + offset - inputs_at ≡ offset = omega in
+          (rw (is_there, same) refl, is_there);
+    }
+
+    all_after_arguments : Each Holds variables_at variables_and_strings
+    all_after_arguments =
+        subst (λ it. Each Holds it variables_and_strings)
+          (omega (length_addresses launch.arguments argument_strings_at))
+          (each_right (addresses_from argument_strings_at launch.arguments) inputs_at all_inputs)
+
+    all_strings : Each Holds argument_strings_at strings
+    all_strings =
+        subst (λ it. Each Holds it strings)
+          (omega (length_addresses launch.environment variable_strings_at))
+          (each_right (addresses_from variable_strings_at launch.environment) variables_at
+            all_after_arguments)
+
+    file_byte_at : (offset : ℕ) → offset < 2 ^ 31 → byte (at + offset) ≡ file_byte offset
+    file_byte_at offset small =
+        let not_input : is_input (at + offset) ≡ false = below_in inputs_at _ (at + offset) omega in
+        let is_low : ltb (at + offset) stack_at ≡ true = is_below omega in
+        let same : at + offset - at ≡ offset = omega in rw (not_input, is_low, same) refl
+
+    -- ## Pages
+
+    no_file_page : (page : ℕ) → at + 2 ^ 31 ≤ page * page_bytes → file_page layout at page ≡ none
+    no_file_page page h =
+        go (file_page layout at page) λ it e. omega (file_end layout page it e, sizes.is_small, h)
+      where
+        go : (found : Option Page) → ((it : Page) → found ≡ some it → ⊥) → found ≡ none
+        go none _ = refl
+        go (some it) never = absurd (never it refl)
+
+    is_stack : (address : ℕ)
+        → stack_at ≤ address
+        → address < first_sp + 16 + length inputs
+        → pages (page_of address) ≡ some stack_page
+    is_stack address low high =
+        let outside : file_page layout at (page_of address) ≡ none = no_file_page _ omega in
+        let inside : is_stack_page (page_of address) ≡ true =
+          to_in _ _ (page_of address) omega omega in
+        rw (outside, inside) refl
+
+    no_page : (address : ℕ) → functions_at ≤ address → pages (page_of address) ≡ none
+    no_page address high =
+        let outside : file_page layout at (page_of address) ≡ none = no_file_page _ omega in
+        let beyond : is_stack_page (page_of address) ≡ false =
+          above_in _ _ (page_of address) (omega inputs_end) in
+        rw (outside, beyond) refl
+
+    -- ## The file
+
+    has_file_bytes : (offset : ℕ)
+        → offset < end_of layout
+        → is_slot offset ≡ false
+        → byte (at + offset) ≡ get_or bytes offset 0
+    has_file_bytes offset small no_slot =
+        let is_there : ltb offset (end_of layout) ≡ true = is_below small in
+        file_byte_at offset (omega sizes.is_small) ∙ rw (no_slot, is_there) refl
+
+    has_zero_bytes : (offset : ℕ)
+        → offset < layout.zero_pages * page_bytes
+        → byte (at + end_of layout + offset) ≡ 0
+    has_zero_bytes offset small =
+        let no_slot : is_slot (end_of layout + offset) ≡ false =
+          above_in slots_at _ (end_of layout + offset) (omega sizes.slots_inside) in
+        let is_after : ltb (end_of layout + offset) (end_of layout) ≡ false = not_below omega in
+        let same : at + end_of layout + offset ≡ at + (end_of layout + offset) = omega in
+        ap byte same
+        ∙ file_byte_at (end_of layout + offset) (omega sizes.is_small)
+        ∙ rw (no_slot, is_after) refl
+
+    all_pointers :
+        Each
+          (λ address value. byte address ≡ value)
+          (at + slots_at)
+          (pointers_from functions_at layout.imports)
+    all_pointers = record {
+      at = λ offset small.
+          let below : offset < 8 * length layout.imports =
+            omega (small, length_pointers layout.imports functions_at) in
+          let is_one : is_slot (slots_at + offset) ≡ true =
+            to_in slots_at _ (slots_at + offset) omega omega in
+          let same : at + slots_at + offset ≡ at + (slots_at + offset) = omega in
+          let from : slots_at + offset - slots_at ≡ offset = omega in
+          ap byte same
+          ∙ file_byte_at (slots_at + offset) (omega (sizes.slots_inside, sizes.is_small))
+          ∙ rw (is_one, from) refl;
+    }
+
+    entry_at : (index : ℕ) (function : Function)
+        → get_elem? layout.imports index ≡ some function
+        → loaded.environment.entries (functions_at + index) ≡ some function
+    entry_at index function e =
+        let high : leb functions_at (functions_at + index) ≡ true =
+          (leb-eq-true_iff functions_at (functions_at + index)).1 omega in
+        let same : functions_at + index - functions_at ≡ index = omega in rw (high, same) e
+
+    entry_outside : (address : ℕ) (function : Function)
+        → loaded.environment.entries address ≡ some function
+        → (address < address_end) × (pages (page_of address) ≡ none)
+    entry_outside address function = go (leb functions_at address) refl
+      where
+        go : (high : Bool)
+            → leb functions_at address ≡ high
+            → cond high (get_elem? layout.imports (address - functions_at)) none ≡ some function
+            → (address < address_end) × (pages (page_of address) ≡ none)
+        go true h e =
+            let below = index_below layout.imports (address - functions_at) e in
+            let low : functions_at ≤ address = (leb-eq-true_iff functions_at address).0 h in
+            (omega (below, sizes.few_imports, low), no_page address low)
+        go false _ e = absurd (cc e)
+
+    page_kept : (page : ℕ) (it : Page) → file_page layout at page ≡ some it → pages page ≡ some it
+    page_kept page it e = rw e refl
+
+    page_other : (page : ℕ) (it : Page)
+        → file_page layout at page ≡ none
+        → pages page ≡ some it
+        → it ≡ stack_page
+    page_other page it e h = go (is_stack_page page) (rw e at h)
+      where
+        go : (test : Bool) → cond test (some stack_page) none ≡ some it → it ≡ stack_page
+        go true e = cc e
+        go false e = absurd (cc e)
+
+    -- ## The first thread
+
+    has_arguments : HasStrings {M = M} layout bytes launch loaded byte inputs_at launch.arguments
+    has_arguments =
+        let list =
+          each_left (addresses_from argument_strings_at launch.arguments) inputs_at all_inputs in
+        let all = each_left (with_ends launch.arguments) argument_strings_at all_strings in
+        record {
+          string_at = address_of argument_strings_at launch.arguments;
+          has_addresses = λ index small.
+              (has_address launch.arguments inputs_at argument_strings_at list index small).at;
+          ends_with_null = (has_null launch.arguments inputs_at argument_strings_at list).at;
+          are_there = λ index string e.
+              (has_string launch.arguments argument_strings_at all index string e).at;
+        }
+
+    has_environment :
+        HasStrings {M = M} layout bytes launch loaded byte variables_at launch.environment
+    has_environment =
+        let list =
+          each_left (addresses_from variable_strings_at launch.environment) variables_at
+            all_after_arguments in
+        let all : Each Holds variable_strings_at (with_ends launch.environment) =
+          subst (λ it. Each Holds it (with_ends launch.environment))
+            (omega (length_with_ends launch.arguments))
+            (each_right (with_ends launch.arguments) argument_strings_at all_strings) in
+        record {
+          string_at = address_of variable_strings_at launch.environment;
+          has_addresses = λ index small.
+              (has_address launch.environment variables_at variable_strings_at list index small).at;
+          ends_with_null = (has_null launch.environment variables_at variable_strings_at list).at;
+          are_there = λ index string e.
+              (has_string launch.environment variable_strings_at all index string e).at;
+        }
+
+    few_arguments : length launch.arguments < 2 ^ 31
+    few_arguments = omega (fine.are_short, total_append launch.arguments launch.environment,
+        count_below launch.arguments)
+
+    small_registers : (n : ℕ) → first_registers.x n < 2 ^ 64
+    small_registers n = small_or (eqb n 0) (omega few_arguments) (
+        small_or (eqb n 1) omega
+          (small_or (eqb n 2) (omega few_arguments) (small_or (eqb n 30) omega omega)))
+      where
+        small_or : (test : Bool) {a b : ℕ} → a < 2 ^ 64 → b < 2 ^ 64 → cond test a b < 2 ^ 64
+        small_or true h _ = h
+        small_or false _ h = h
+
+    no_return_entry : loaded.environment.entries (2 ^ 41) ≡ none
+    no_return_entry =
+        go (get_elem? layout.imports (2 ^ 40))
+          λ function e. omega (index_below layout.imports (2 ^ 40) e, sizes.few_imports)
+      where
+        go : (found : Option Function) → ((it : Function) → found ≡ some it → ⊥) → found ≡ none
+        go none _ = refl
+        go (some it) never = absurd (never it refl)
+
+    pages_low : (page : ℕ) (it : Page) → pages page ≡ some it → page * page_bytes < address_end
+    pages_low page it e = go (ltb (page * page_bytes) address_end) refl
+      where
+        go : (test : Bool)
+            → ltb (page * page_bytes) address_end ≡ test
+            → page * page_bytes < address_end
+        go true h = (ltb-eq-true_iff _ _).0 h
+        go false h =
+            let is_high = (ltb-eq-false_iff (page * page_bytes) address_end).0 h in
+            let same : page_of (page * page_bytes) ≡ page = omega in
+            absurd (
+              none-ne-some it
+                (sym (no_page (page * page_bytes) (omega is_high)) ∙ ap pages same ∙ e))
+
+    pub fitting_can_be_loaded : Loaded {M = M} layout bytes launch loaded
+    fitting_can_be_loaded = record {
+      byte = byte;
+      at = at;
+      are_bytes = small_byte;
+      has_file = record {
+        is_aligned = refl;
+        is_low = omega sizes.is_small;
+        has_bytes = has_file_bytes;
+        has_zeros = has_zero_bytes;
+        function_at = λ index. functions_at + index;
+        has_slots = λ index function e.
+            (as_bytes_at byte (bytes_of 8 (functions_at + index)) (at + slots_at + 8 * index)
+                (has_pointer layout.imports (at + slots_at) functions_at index all_pointers e),
+              entry_at index function e);
+        are_outside = entry_outside;
+        has_pages = page_kept;
+        has_no_other = page_other;
+      };
+      are_low = pages_low;
+      has_first_thread = record {
+        registers = first_registers;
+        others_are_absent = refl;
+        is_only = refl;
+        at_entry = refl;
+        has_count = mod-eq_of_lt (omega few_arguments);
+        has_arguments = has_arguments;
+        has_environment = has_environment;
+        fpcr = refl;
+        are_words = record {
+          general = small_registers;
+          vectors = λ _. omega;
+          stack = omega;
+          status = omega;
+        };
+        are_kept = refl;
+        returns_outside = (no_page (2 ^ 41) omega, no_return_entry);
+        is_aligned = refl;
+        has_stack = omega;
+        has_stack_pages = λ address low high. is_stack address low (omega high);
+        has_input_pages = λ address h.
+            let place = from_in inputs_at (length inputs) address h in
+            (is_stack address (omega place) (omega place), inr (omega place), inr (omega place));
+        has_errno = (refl, is_stack first_sp omega omega, inr omega);
+      };
+      memory = refl;
+      views = refl;
+      wakers = refl;
+      code = refl;
+      no_sleepers = refl;
+      no_attributes = refl;
+      descriptors = refl;
+      signals = refl;
+      is_running = refl;
+      no_events = refl;
+    }
+
+pub can_be_loaded : (M : MemoryModel) (plain : Plain) (bytes : List ℕ) (launch : Launch)
+    → is_valid plain ≡ true
+    → are_bytes bytes ≡ true
+    → IsLaunch launch
+    → Loaded {M = M} (layout_of plain) bytes launch (loaded M (layout_of plain) bytes launch)
+can_be_loaded M plain bytes launch valid are fine =
+    fitting_can_be_loaded M (layout_of plain) bytes launch fine (fits plain valid) are

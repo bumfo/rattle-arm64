@@ -1,0 +1,271 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process: threads that run A64 instructions on shared memory, and call listed functions.
+
+from A64.Encoding.Instruction use decode
+use A64.Machine.Program
+from A64.Machine.Program use Program, Request, barrier, load, store, update
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from MacOS.Bytes use bytes_at, has_zero, number_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Environment, allows_first, is_of_thread, is_ours, is_some, may_read, may_write, refuses_some
+from MacOS.Machine.Interface use Event, Status, ThreadId
+from MacOS.Machine.Memory use MemoryModel
+use MacOS.Machine.Service
+from MacOS.Machine.Service use
+    Ask, Service, ask, forbid, lend, read, read_string, sleep, undefined, unmap
+from MacOS.Numbers use page_bytes, path_bytes, room, tagged_from
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Threads
+
+-- Bytes that a function uses until it returns. Nobody else may write them, and nobody else may read those
+-- that are lent to it.
+pub record Pin : Type 0 where
+  pub address : ℕ
+  pub size : ℕ
+  pub is_lent : Bool
+
+pub data Thread : Type 0 where
+  absent ended : Thread
+  -- Between instructions, with `pc` at the next one or at a listed function.
+  ready : State → Thread
+  -- In an instruction that began with these registers.
+  running : (before : State) (rest : Program State) → Thread
+  -- In a listed function, which was called with these registers.
+  calling : (function : Function) (before : State) (pins : List Pin) (rest : Service) → Thread
+
+pub record Process (M : MemoryModel) : Type 0 where
+  pub threads : ThreadId → Thread
+  -- How many were started, so this is the next one's number.
+  pub thread_count : ℕ
+  pub environment : Environment
+  pub memory : M.Memory
+  pub views : ThreadId → M.View
+  -- What those knew that woke threads at this address.
+  pub wakers : (address : ℕ) → M.Knowledge
+  -- After its end a process does nothing.
+  pub status : Option Status
+  pub trace : List Event  -- oldest first
+
+-- ## The next instruction
+
+pub data Next : Type 0 where
+  instruction : Instruction → Next
+  call : Function → Next
+  -- The return from its first function.
+  finish : Next
+  -- The process gets SIGSEGV or SIGBUS.
+  no_code : Next
+  -- The model doesn't know the instruction, or what is there.
+  unknown : Next
+
+abbrev pub next_at : Environment → ThreadId → (address : ℕ) → Next
+next_at now id address =
+    cond (eqb address ((now.first_registers id).x 30)) finish (elim (now.entries address) [
+      | some function ↦ call function
+      | none ↦
+          cond (allows_first now (λ it. it.executable) address 4 && eqb (address % 4) 0)
+            (elim (decode (number_of (bytes_at now.code address 4))) [
+              | some it ↦ instruction it
+              | none ↦ unknown
+            ])
+            (cond (refuses_some now (λ it. it.executable) address 4) no_code unknown)
+    ])
+
+-- ## What an instruction asks of memory
+
+pub data Verdict : Type 0 where
+  allowed : Verdict
+  -- The process gets SIGSEGV or SIGBUS.
+  faults : Verdict
+  -- Nothing is known of the bytes there.
+  unclear : Verdict
+
+mod _ (now : Environment) (id : ThreadId) where
+  abbrev judge : (is_allowed is_refused : Bool) (address bytes : ℕ) → Verdict
+  judge is_allowed is_refused address bytes =
+      cond (leb (address + bytes) tagged_from)
+        (cond is_allowed allowed (cond is_refused faults unclear)) unclear
+
+  abbrev pub verdict : Request → Verdict
+  verdict (load _ address bytes) =
+      judge (may_read now id address bytes) (refuses_some now (λ it. it.readable) address bytes)
+        address bytes
+  verdict (store _ address bytes _) =
+      judge (may_write now address bytes) (refuses_some now (λ it. it.writable) address bytes)
+        address bytes
+  -- It needs both rights, whether it stores or not.
+  verdict (update address bytes _) =
+      judge (may_write now address bytes && allows_first now (λ it. it.readable) address bytes)
+        (refuses_some now (λ it. it.writable) address bytes) address bytes
+  verdict (barrier _) = allowed
+
+-- ## Calls
+
+-- What a function keeps for its caller, by Apple's convention, which here is Arm's: x19 to x29, `sp`,
+-- the low halves of v8 to v15, and FPCR. All else may change, and x18 may even change between any two
+-- instructions.
+pub record IsKept (before after : State) : Type 0 where
+  pub registers : (n : ℕ) → 19 ≤ n → n ≤ 29 → after.x n ≡ before.x n
+  pub stack : after.sp ≡ before.sp
+  pub vectors : (n : ℕ) → 8 ≤ n → n ≤ 15 → after.v n % 2 ^ 64 ≡ before.v n % 2 ^ 64
+  pub fpcr : after.fpcr ≡ before.fpcr
+
+-- The registers hold what registers can.
+pub record AreWords (s : State) : Type 0 where
+  pub general : (n : ℕ) → s.x n < 2 ^ 64
+  pub vectors : (n : ℕ) → s.v n < 2 ^ 128
+  pub stack : s.sp < 2 ^ 64
+  pub status : s.fpsr < 2 ^ 32
+
+-- A string's bytes are those up to its first zero, or the first `path_bytes` ones without one. Then
+-- `after` is what the function has read of the end.
+pub data IsString : (bytes after : List ℕ) → Type 0 where
+  ends : {bytes : List ℕ}
+      → ltb (length bytes) path_bytes && not (has_zero bytes) ≡ true
+      → IsString bytes [ 0 ]
+  goes_on : {bytes : List ℕ}
+      → eqb (length bytes) path_bytes && not (has_zero bytes) ≡ true
+      → IsString bytes []
+
+-- ## Bytes that others use
+
+abbrev pub overlaps : (address size other other_size : ℕ) → Bool
+overlaps address size other other_size =
+    ltb address (other + other_size) && ltb other (address + size)
+
+abbrev pub pins_of : Thread → List Pin
+pins_of (calling _ _ pins _) = pins
+pins_of _ = []
+
+abbrev pub disturbs : (writes : Bool) (address size : ℕ) → Pin → Bool
+disturbs writes address size pin =
+    overlaps address size pin.address pin.size && (writes || pin.is_lent)
+
+abbrev pub disturbs_any : (writes : Bool) (address size : ℕ) → List Pin → Bool
+disturbs_any _ _ _ [] = false
+disturbs_any writes address size (first ∷ rest) =
+    disturbs writes address size first || disturbs_any writes address size rest
+
+mod _ {M : MemoryModel} (now : Process M) (id : ThreadId) where
+  -- No other thread's call uses these bytes, or it only reads them and this only does so too.
+  abbrev pub IsUndisturbed : (writes : Bool) (address size : ℕ) → Type 0
+  IsUndisturbed writes address size =
+      (other : ThreadId)
+      → ¬ (other ≡ id)
+      → disturbs_any writes address size (pins_of (now.threads other)) ≡ false
+
+  -- ## Where the model says what happens
+  -- A program that gets anywhere else is one of which the model claims nothing.
+
+  abbrev IsRequestDefined : Request → Type 0
+  IsRequestDefined it = ¬ (verdict now.environment id it ≡ unclear) × elim it [
+    | load _ address bytes ↦ IsUndisturbed false address bytes
+    | store _ address bytes _ ↦ IsUndisturbed true address bytes
+    | update address bytes _ ↦ IsUndisturbed true address bytes
+    | barrier _ ↦ Unit
+  ]
+
+  abbrev IsProgramDefined : Program State → Type 0
+  IsProgramDefined (A64.Machine.Program.ask it _) = IsRequestDefined it
+  IsProgramDefined (A64.Machine.Program.exit (A64.Machine.Program.stuck _)) = ⊥
+  IsProgramDefined _ = Unit
+
+  -- An empty buffer may be anywhere.
+  abbrev pub MayTake : (address size : ℕ) → Type 0
+  MayTake address size =
+      (size ≡ 0)
+      ⊎ ((address + size ≤ tagged_from)
+          × (may_read now.environment id address size ≡ true)
+          × IsUndisturbed false address size)
+
+  abbrev pub MayLend : (address size : ℕ) → Type 0
+  MayLend address size =
+      (size ≡ 0)
+      ⊎ ((address + size ≤ tagged_from)
+          × (may_write now.environment address size ≡ true)
+          × IsUndisturbed true address size)
+
+  -- Whole pages from `mmap`, whose calls are done, and of which no other thread's call uses a byte.
+  abbrev pub AreOwn : (first count : ℕ) → Type 0
+  AreOwn first count =
+      ((page : ℕ)
+        → first ≤ page
+        → page < first + count
+        → elim (now.environment.pages page) [
+          | some it ↦ is_ours it.owner && not (is_some it.opened_by)
+          | none ↦ false
+        ]
+          ≡ true)
+      × IsUndisturbed true (first * page_bytes) (count * page_bytes)
+
+  -- None of these bytes are in the room below the caller's `sp`. The function may overwrite that from
+  -- its first instruction on, so it needn't find there what the caller has stored, and it needs the
+  -- room until it returns.
+  abbrev pub IsOutsideRoom : (caller : State) (address size : ℕ) → Type 0
+  IsOutsideRoom caller address size =
+      (size ≡ 0) ⊎ (address + size ≤ caller.sp - room) ⊎ (caller.sp ≤ address)
+
+  -- For a string this asks for the bytes that the function will find, whatever they are.
+  abbrev IsAskDefined : (caller : State) (asked : Ask) → Type 0
+  IsAskDefined caller (read address size) = MayTake address size × IsOutsideRoom caller address size
+  IsAskDefined caller (read_string address) =
+      (bytes after : List ℕ) (memory : M.Memory) (view : M.View)
+      → IsString bytes after
+      → M.Reads id now.memory (now.views id) address (bytes ++ after) memory view
+      → MayTake address (length (bytes ++ after))
+        × IsOutsideRoom caller address (length (bytes ++ after))
+  IsAskDefined caller (lend address size) = MayLend address size × IsOutsideRoom caller address size
+  IsAskDefined caller (sleep address _) = MayTake address 4 × IsOutsideRoom caller address 4
+  IsAskDefined caller (unmap first count) =
+      AreOwn first count × IsOutsideRoom caller (first * page_bytes) (count * page_bytes)
+  IsAskDefined caller (forbid first count) =
+      AreOwn first count × IsOutsideRoom caller (first * page_bytes) (count * page_bytes)
+  IsAskDefined _ _ = Unit
+
+  abbrev IsServiceDefined : (caller : State) → Service → Type 0
+  IsServiceDefined caller (MacOS.Machine.Service.ask it _) = IsAskDefined caller it
+  IsServiceDefined _ undefined = ⊥
+  IsServiceDefined _ _ = Unit
+
+  -- `sp` is a multiple of 16, with room below it that the function may use.
+  abbrev pub IsCallDefined : State → Type 0
+  IsCallDefined s = (s.sp % 16 ≡ 0) × (room ≤ s.sp) × MayLend (s.sp - room) room
+
+  -- The thread's stack is unmapped when it ends, so no other thread's call may still use a byte of it.
+  abbrev pub IsStackFree : Type 0
+  IsStackFree =
+      (page : ℕ)
+      → elim (now.environment.pages page) [ some it ↦ is_of_thread id it.owner | none ↦ false ]
+        ≡ true
+      → IsUndisturbed true (page * page_bytes) page_bytes
+
+  -- The first thread's function doesn't return: that would run code of libSystem that the model lacks.
+  -- Any other returns with the registers that a function keeps.
+  abbrev pub IsNextDefined : State → Next → Type 0
+  IsNextDefined _ (instruction _) = Unit
+  IsNextDefined s (call _) = IsCallDefined s
+  IsNextDefined s finish = ¬ (id ≡ 0) × IsKept (now.environment.first_registers id) s × IsStackFree
+  IsNextDefined _ no_code = Unit
+  IsNextDefined _ unknown = ⊥
+
+  abbrev pub IsThreadDefined : Thread → Type 0
+  IsThreadDefined (ready s) = IsNextDefined s (next_at now.environment id s.pc)
+  IsThreadDefined (running _ rest) = IsProgramDefined rest
+  IsThreadDefined (calling _ caller _ rest) = IsServiceDefined caller rest
+  IsThreadDefined _ = Unit
+
+abbrev pub IsDefined : {M : MemoryModel} → Process M → Type 0
+IsDefined now =
+    is_some now.status ≡ false → (id : ThreadId) → IsThreadDefined now id (now.threads id)

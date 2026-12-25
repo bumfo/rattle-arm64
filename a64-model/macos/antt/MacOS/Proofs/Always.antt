@@ -1,0 +1,997 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every run of the tiny file, from any start: whatever the outside does, each state is one of a few, and
+-- a fair run that nobody kills ends with status 42.
+
+use A64.Encoding.Field
+use A64.Encoding.Instruction as Encoding
+from A64.Encoding.Instruction use decode
+use A64.Encoding.Layout
+use A64.Encoding.Part
+use A64.Machine.Program
+from A64.Machine.Program use Program as Code, Request, ask, load, ret
+from A64.Machine.State use State, change as set_register
+use A64.Meaning.Instruction as Meaning
+from A64.Meaning.Instruction use step
+use A64.Meaning.Integer
+use A64.Meaning.Memory
+from A64.Syntax.Instruction use Instruction, integer
+from A64.Syntax.Integer use address as address_kind, blr as blr_kind, jump, move_piece, zeroed
+from A64.Syntax.Memory use ldr_x, scaled
+from A64.Syntax.Operand use reg, reg_sp, x64
+from A64.Word use truncate
+from MacOS.Bytes use bytes_at, number_of, text
+from MacOS.Contracts.Contract use contract
+from MacOS.File.Plain use Layout, layout_of, read_execute, slots_of
+use MacOS.Function.{Function}
+from MacOS.Machine.Environment use
+    Environment, Rights, allows_byte, allows_first, change as change_at, file, is_some, may_write,
+    page_of, read_write
+from MacOS.Machine.Interface use Status, ThreadId, exited, killed
+from MacOS.Machine.Process use
+    IsNextDefined, IsThreadDefined, IsUndisturbed, Next, Process, Thread, Verdict, absent, allowed,
+    call, calling, disturbs_any, instruction, next_at, no_code, pins_of, ready, running, verdict
+from MacOS.Machine.Run use
+    IsAlwaysDefined, IsFair, IsNext, IsStepOf, Reachable, Run, at_start, later, may_wait
+from MacOS.Machine.Service use Service
+from MacOS.Machine.Step use
+    Label, RawStep, Step, access, add_event, background, commit, ends_with, enter, exit, fault,
+    fault_at_code, finish, illegal, kill, leave, lose_x18, memory, progress, serve, start, takes,
+    trap
+from MacOS.Numbers use room, tagged_from
+from MacOS.Proofs.Loading use above_in, below_in, to_in
+from MacOS.Proofs.Reading use number_back
+from MacOS.Proofs.Simple use loads, simple, stores, updates, waits
+from MacOS.Proofs.Tiny use tiny, tiny_file
+from MacOS.Start use Launch, Loaded
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One thread that only loads
+
+abbrev is_there : Thread → Bool
+is_there absent = false
+is_there _ = true
+
+abbrev called : Next → State → Thread
+called (instruction i) s = running s (step i s)
+called (call f) s =
+    calling f s [ record { address = s.sp - room; size = room; is_lent = true } ] (contract f 0 s)
+called _ _ = absent
+
+abbrev pub is_known : Next → Bool
+is_known (instruction _) = true
+is_known (call _) = true
+is_known _ = false
+
+mod _ (initial : Process simple) where
+  abbrev E : Environment
+  E = initial.environment
+
+  -- The thread after its next step, for those that `is_fine` lets through.
+  abbrev after_step : Thread → Thread
+  after_step (ready s) = called (next_at E 0 s.pc) s
+  after_step (running s (ret after)) = ready after
+  after_step (running s (ask (load _ address bytes) rest)) =
+      running s (rest (number_of (bytes_at initial.memory address bytes)))
+  after_step _ = absent
+
+  abbrev is_fine : Thread → Bool
+  is_fine (ready s) = is_known (next_at E 0 s.pc)
+  is_fine (running _ (ret _)) = true
+  is_fine (running _ (ask (load _ _ _) _)) = true
+  is_fine (calling _ _ _ (Service.exit _)) = true
+  is_fine _ = false
+
+  abbrev verdict_of : Thread → Verdict
+  verdict_of (running _ (ask asked _)) = verdict E 0 asked
+  verdict_of _ = allowed
+
+  abbrev status_after : Thread → ℕ
+  status_after (calling _ _ _ (Service.exit code)) = code
+  status_after _ = 0
+
+  abbrev is_leaving : Thread → Bool
+  is_leaving (calling _ _ _ (Service.exit _)) = true
+  is_leaving _ = false
+
+  abbrev with_x18 : ℕ → Thread → Thread
+  with_x18 value (ready s) = ready (record s { x = set_register s.x 18 value })
+  with_x18 _ t = t
+
+  abbrev is_ready : Thread → Bool
+  is_ready (ready _) = true
+  is_ready _ = false
+
+  pub record At (now : Process simple) (t : Thread) : Type 0 where
+    pub environment : now.environment ≡ E
+    pub memory : now.memory ≡ initial.memory
+    pub own : now.threads 0 ≡ t
+    pub others : (id : ℕ) → now.threads (suc id) ≡ absent
+    pub is_only : now.thread_count ≡ 1
+    pub is_silent : now.trace ≡ []
+
+  pub data After (now : Process simple) (t : Thread) : Label → Process simple → Type 0 where
+    goes_on : {after : Process simple}
+        → is_leaving t ≡ false
+        → after.status ≡ now.status
+        → At after (after_step t)
+        → After now t (record { activity = progress 0; event = none }) after
+    leaves :
+        is_leaving t ≡ true
+        → After now t
+            (record { activity = progress 0; event = none })
+            (ends_with now (exited (status_after t)))
+    loses_x18 : {after : Process simple} {value : ℕ}
+        → is_ready t ≡ true
+        → after.status ≡ now.status
+        → At after (with_x18 value t)
+        → After now t (record { activity = background; event = none }) after
+    dies : {signal : ℕ}
+        → After now t
+            (record { activity = background; event = none })
+            (ends_with now (killed signal))
+
+  nobody : {now : Process simple} {t u : Thread} (id : ℕ)
+      → At now t
+      → now.threads (suc id) ≡ u
+      → is_there u ≡ false
+  nobody id it found = ap is_there (sym found ∙ it.others id)
+
+  -- The process after a step of its only thread.
+  now_at : {now after : Process simple} {t u v : Thread}
+      → At now t
+      → after ≡ record now { threads = change_at now.threads 0 u }
+      → u ≡ v
+      → At after v
+  now_at {now} {u} {v} it is_after same =
+      subst (λ (p : Process simple). At p v) (sym is_after)
+        (record {
+          environment = it.environment;
+          memory = it.memory;
+          own = same;
+          others = λ id.
+              let other : eqb (suc id) 0 ≡ false = grind_qf in
+              ap (λ test. cond test u (now.threads (suc id))) other ∙ it.others id;
+          is_only = it.is_only;
+          is_silent = it.is_silent;
+        })
+
+  fine_as : {t u : Thread} → t ≡ u → is_fine t ≡ true → is_fine u ≡ true
+  fine_as same fine = ap is_fine (sym same) ∙ fine
+
+  one_step : {now after : Process simple} {t : Thread} {label : Label}
+      → At now t
+      → is_fine t ≡ true
+      → verdict_of t ≡ allowed
+      → RawStep now label after
+      → After now t label after
+  one_step it _ _ (start {id = suc id} found _) = absurd (false≢true (sym (nobody id it found)))
+  one_step it _ _ (start {id = zero} {s} {i} found next) =
+      let same = sym it.own ∙ found in
+      let known : next_at E 0 s.pc ≡ instruction i =
+        ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+      goes_on (ap is_leaving same) refl
+        (now_at it refl (sym (ap after_step same ∙ ap (λ n. called n s) known)))
+  one_step it _ _ (enter {id = suc id} found _) = absurd (false≢true (sym (nobody id it found)))
+  one_step it _ _ (enter {id = zero} {s} {function} found next) =
+      let same = sym it.own ∙ found in
+      let known : next_at E 0 s.pc ≡ call function =
+        ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+      goes_on (ap is_leaving same) refl
+        (now_at it refl (sym (ap after_step same ∙ ap (λ n. called n s) known)))
+  one_step it _ _ (commit {id = suc id} found) = absurd (false≢true (sym (nobody id it found)))
+  one_step it _ _ (commit {id = zero} found) =
+      let same = sym it.own ∙ found in
+      goes_on (ap is_leaving same) refl (now_at it refl (sym (ap after_step same)))
+  one_step it _ _ (access {id = suc id} found _ _) = absurd (false≢true (sym (nobody id it found)))
+  one_step it _ _ (access {id = zero} {s} {rest} found _ (loads {address} {bytes})) =
+      let same = sym it.own ∙ found in
+      goes_on (ap is_leaving same) refl (
+        now_at it refl (
+          ap (λ held. running s (rest (number_of (bytes_at held address bytes)))) it.memory
+          ∙ sym (ap after_step same)))
+  one_step it fine _ (access {id = zero} found _ stores) =
+      absurd (false≢true (fine_as (sym it.own ∙ found) fine))
+  one_step it fine _ (access {id = zero} found _ updates) =
+      absurd (false≢true (fine_as (sym it.own ∙ found) fine))
+  one_step it fine _ (access {id = zero} found _ waits) =
+      absurd (false≢true (fine_as (sym it.own ∙ found) fine))
+  one_step it _ _ (fault {id = suc id} found _ _) = absurd (false≢true (sym (nobody id it found)))
+  one_step it _ may (fault {id = zero} {asked} found never _) =
+      let same = sym it.own ∙ found in
+      let is_allowed : verdict E 0 asked ≡ allowed = ap verdict_of (sym same) ∙ may in
+      cc (is_allowed, ap (λ e. verdict e 0 asked) (sym it.environment) ∙ never)
+  one_step it _ _ (fault_at_code {id = suc id} found _ _) =
+      absurd (false≢true (sym (nobody id it found)))
+  one_step it fine _ (fault_at_code {id = zero} {s} found next _) =
+      let known : next_at E 0 s.pc ≡ no_code =
+        ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+      absurd (false≢true (sym (ap is_known known) ∙ fine_as (sym it.own ∙ found) fine))
+  one_step it _ _ (trap {id = suc id} found) = absurd (false≢true (sym (nobody id it found)))
+  one_step it fine _ (trap {id = zero} found) =
+      absurd (false≢true (fine_as (sym it.own ∙ found) fine))
+  one_step it _ _ (illegal {id = suc id} found) = absurd (false≢true (sym (nobody id it found)))
+  one_step it fine _ (illegal {id = zero} found) =
+      absurd (false≢true (fine_as (sym it.own ∙ found) fine))
+  one_step it _ _ (serve {id = suc id} found _) = absurd (false≢true (sym (nobody id it found)))
+  one_step it fine _ (serve {id = zero} found _) =
+      absurd (false≢true (fine_as (sym it.own ∙ found) fine))
+  one_step it _ _ (leave {id = suc id} found _ _ _ _) =
+      absurd (false≢true (sym (nobody id it found)))
+  one_step it fine _ (leave {id = zero} found _ _ _ _) =
+      absurd (false≢true (fine_as (sym it.own ∙ found) fine))
+  one_step it _ _ (finish {id = suc id} found _) = absurd (false≢true (sym (nobody id it found)))
+  one_step it fine _ (finish {id = zero} {s} found next) =
+      let known : next_at E 0 s.pc ≡ Next.finish =
+        ap (λ e. next_at e 0 s.pc) (sym it.environment) ∙ next in
+      absurd (false≢true (sym (ap is_known known) ∙ fine_as (sym it.own ∙ found) fine))
+  one_step it _ _ (exit {id = suc id} found) = absurd (false≢true (sym (nobody id it found)))
+  one_step {now} it _ _ (exit {id = zero} found) =
+      let same = sym it.own ∙ found in
+      subst (λ code. After _ _ _ (ends_with now (exited code))) (ap status_after same)
+        (leaves (ap is_leaving same))
+  one_step it _ _ (lose_x18 {id = suc id} found _) = absurd (false≢true (sym (nobody id it found)))
+  one_step it _ _ (lose_x18 {id = zero} {value} found _) =
+      let same = sym it.own ∙ found in
+      loses_x18 {value = value} (ap is_ready same) refl
+        (now_at it refl (sym (ap (with_x18 value) same)))
+  one_step _ _ _ (memory never) = absurd never
+  one_step _ _ _ (kill _) = dies
+
+-- ## The tiny file's instructions
+
+-- Bytes that memory has from a list.
+same_bytes : (byte : ℕ → ℕ) (content : List ℕ) (base offset size : ℕ)
+    → ((k : ℕ) → k < size → byte (base + (offset + k)) ≡ get_or content (offset + k) 0)
+    → bytes_at byte (base + offset) size ≡ bytes_at (λ k. get_or content k 0) offset size
+same_bytes _ _ _ _ zero _ = refl
+same_bytes byte content base offset (suc size) each = λ i.
+    (ap byte (let e : base + offset ≡ base + (offset + 0) = omega in e)
+        ∙ each 0 omega
+        ∙ ap (λ k. get_or content k 0) let e : offset + 0 ≡ offset = omega in e)
+      i
+    ∷ (ap (λ from. bytes_at byte from size)
+            (let e : suc (base + offset) ≡ base + suc offset = omega in e)
+          ∙ same_bytes byte content base (suc offset) size λ k small.
+            ap byte (let e : base + (suc offset + k) ≡ base + (offset + suc k) = omega in e)
+            ∙ each (suc k) omega
+            ∙ ap (λ k. get_or content k 0) let e : offset + suc k ≡ suc offset + k = omega in e)
+        i
+
+-- What `layout_of` gives, in numbers.
+abbrev pub shape : Layout
+shape = record {
+  head_size = 0x4000;
+  segments = [ record { size = 0x4000; rights = read_write } ];
+  zero_pages = 0;
+  imports = [ Function.exit ];
+  slots_in = 0;
+  entry = 0x3ff0;
+}
+
+pub has_shape : layout_of tiny ≡ shape
+unfolding text
+has_shape = refl
+
+abbrev at_mov : Next
+at_mov = instruction (integer (move_piece x64 zeroed (reg 0) 42 0))
+
+abbrev at_adrp : Next
+at_adrp = instruction (integer (address_kind true (reg 16) 1))
+
+abbrev at_ldr : Next
+at_ldr = instruction (Instruction.memory (scaled ldr_x (reg 16) (reg_sp 16) 0))
+
+abbrev at_blr : Next
+at_blr = instruction (integer (jump blr_kind (reg 16)))
+
+-- ## What others need of it
+
+-- `none` while it runs, `exited 42`, or `killed`.
+pub data IsStatus : Option Status → Type 0 where
+  runs : IsStatus none
+  ends : IsStatus (some (exited 42))
+  is_killed : {signal : ℕ} → IsStatus (some (killed signal))
+
+-- It neither sleeps nor waits for an answer.
+pub data IsBusy : Thread → Type 0 where
+  is_between : {s : State} → IsBusy (ready s)
+  is_inside : {s : State} {rest : Code State} → IsBusy (running s rest)
+  is_leaving_now : {function : Function} {s : State} {pins : _} {code : ℕ}
+      → IsBusy (calling function s pins (Service.exit code))
+
+mod _ {launch : Launch} {initial : Process simple}
+    (loaded : Loaded {M = simple} shape tiny_file launch initial) where
+  abbrev there : Environment
+  there = initial.environment
+
+  abbrev base : ℕ
+  base = loaded.at
+
+  abbrev registers : State
+  registers = loaded.has_first_thread.registers
+
+  -- ## Its pages
+
+  page_at : (which offset : ℕ)
+      → which * 0x4000 ≤ offset
+      → offset < which * 0x4000 + 0x4000
+      → page_of (base + offset) ≡ page_of base + which
+  page_at which offset low high = omega loaded.has_file.is_aligned
+
+  code_page : (offset : ℕ)
+      → offset < 0x4000
+      → there.pages (page_of (base + offset))
+        ≡ some (record { owner = file; rights = read_execute; opened_by = none })
+  code_page offset small =
+      ap there.pages (page_at 0 offset omega omega)
+      ∙ loaded.has_file.has_pages (page_of base + 0) _
+          (rw (to_in (page_of base) 1 (page_of base + 0) omega omega) refl)
+
+  data_page : (offset : ℕ)
+      → 0x4000 ≤ offset
+      → offset < 0x8000
+      → there.pages (page_of (base + offset))
+        ≡ some (record { owner = file; rights = read_write; opened_by = none })
+  data_page offset low small =
+      ap there.pages (page_at 1 offset omega omega)
+      ∙ loaded.has_file.has_pages (page_of base + 1) _ (
+          rw (above_in (page_of base) 1 (page_of base + 1) omega,
+              to_in (page_of base + 1) 1 (page_of base + 1) omega omega)
+            refl)
+
+  code_byte : (offset : ℕ)
+      → offset < 0x4000
+      → allows_byte there (λ it. it.executable) (base + offset) ≡ true
+  code_byte offset small = rw (code_page offset small) refl
+
+  data_byte : (offset : ℕ)
+      → 0x4000 ≤ offset
+      → offset < 0x8000
+      → allows_byte there (λ it. it.readable) (base + offset) ≡ true
+  data_byte offset low small = rw (data_page offset low small) refl
+
+  all_allowed : (wanted : Rights → Bool) (offset size : ℕ)
+      → ((k : ℕ) → k < size → allows_byte there wanted (base + (offset + k)) ≡ true)
+      → allows_first there wanted (base + offset) size ≡ true
+  all_allowed _ _ zero _ = refl
+  all_allowed wanted offset (suc size) each = λ i.
+      (ap (allows_byte there wanted)
+            (let e : base + offset + size ≡ base + (offset + size) = omega in e)
+          ∙ each size omega)
+        i
+      && all_allowed wanted offset size (λ k small. each k omega) i
+
+  -- ## Its instructions
+
+  no_function : (offset : ℕ) → offset < 0x4000 → there.entries (base + offset) ≡ none
+  no_function offset small = by_case (there.entries (base + offset)) refl
+    where
+      by_case : (found : Option Function) → there.entries (base + offset) ≡ found → found ≡ none
+      by_case none _ = refl
+      by_case (some function) e = absurd (
+          none-ne-some _
+            (sym (loaded.has_file.are_outside _ function e).1 ∙ code_page offset small))
+
+  is_no_return :
+      (offset : ℕ) → offset < 0x4000 → eqb (base + offset) ((there.first_registers 0).x 30) ≡ false
+  is_no_return offset small = by_test (eqb (base + offset) ((there.first_registers 0).x 30)) refl
+    where
+      by_test :
+          (test : Bool) → eqb (base + offset) ((there.first_registers 0).x 30) ≡ test → test ≡ false
+      by_test false _ = refl
+      by_test true e =
+          let same : base + offset ≡ (there.first_registers 0).x 30 = (eqb-eq-true_iff _ _).0 e in
+          let to_there = same ∙ ap (λ (s : State). s.x 30) loaded.has_first_thread.are_kept in
+          absurd (
+            none-ne-some _ (
+              sym loaded.has_first_thread.returns_outside.0
+              ∙ ap (λ address. there.pages (page_of address)) (sym to_there)
+              ∙ code_page offset small))
+
+  file_bytes : (offset size : ℕ)
+      → offset + size ≤ 0x4000
+      → bytes_at loaded.byte (base + offset) size ≡ bytes_at (λ k. get_or tiny_file k 0) offset size
+  file_bytes offset size small = same_bytes loaded.byte tiny_file base offset size λ k in_size.
+      loaded.has_file.has_bytes (offset + k) omega (below_in 0x4000 8 (offset + k) omega)
+
+  instruction_at : (offset : ℕ) (it : Instruction)
+      → offset < 0x3ffd
+      → offset % 4 ≡ 0
+      → decode (number_of (bytes_at (λ k. get_or tiny_file k 0) offset 4)) ≡ some it
+      → next_at there 0 (base + offset) ≡ instruction it
+  instruction_at offset it small is_whole is_it =
+      let may_run : allows_first there (λ r. r.executable) (base + offset) 4 ≡ true =
+        all_allowed (λ r. r.executable) offset 4 λ k in_size. code_byte (offset + k) omega in
+      let is_aligned : eqb ((base + offset) % 4) 0 ≡ true =
+        ap (λ rest. eqb rest 0)
+          let e : (base + offset) % 4 ≡ 0 = omega (loaded.has_file.is_aligned, is_whole) in e in
+      let decoded : decode (number_of (bytes_at there.code (base + offset) 4)) ≡ some it =
+        ap (λ (code : ℕ → ℕ). decode (number_of (bytes_at code (base + offset) 4))) loaded.code
+        ∙ ap (λ bytes. decode (number_of bytes)) (file_bytes offset 4 omega)
+        ∙ is_it in
+      rw (is_no_return offset omega, no_function offset omega, may_run, is_aligned, decoded) refl
+
+  -- ## Its slot
+
+  abbrev exit_at : ℕ
+  exit_at = loaded.has_file.function_at 0
+
+  exit_there : there.entries exit_at ≡ some Function.exit
+  exit_there = (loaded.has_file.has_slots 0 Function.exit refl).1
+
+  calls_exit : next_at there 0 exit_at ≡ call Function.exit
+  calls_exit = rw (is_no_x30, exit_there) refl
+    where
+      is_no_x30 : eqb exit_at ((there.first_registers 0).x 30) ≡ false
+      is_no_x30 = (eqb-eq-false_iff _ _).1 λ same. none-ne-some _ (
+          sym loaded.has_first_thread.returns_outside.1
+          ∙ ap (λ (s : State). there.entries (s.x 30)) (sym loaded.has_first_thread.are_kept)
+          ∙ ap there.entries (sym same)
+          ∙ exit_there)
+
+  slot_value : number_of (bytes_at loaded.byte (base + 0x4000) 8) ≡ exit_at
+  slot_value =
+      ap (λ address. number_of (bytes_at loaded.byte address 8))
+        (let e : base + 0x4000 ≡ loaded.at + slots_of shape + 8 * 0 = omega in e)
+      ∙ ap number_of (loaded.has_file.has_slots 0 Function.exit refl).0
+      ∙ number_back 8 exit_at
+          (omega (loaded.has_file.are_outside exit_at Function.exit exit_there).0)
+
+  finds :
+      (next_at there 0 (base + 0x3ff0) ≡ at_mov)
+      × (next_at there 0 (base + 0x3ff4) ≡ at_adrp)
+      × (next_at there 0 (base + 0x3ff8) ≡ at_ldr)
+      × (next_at there 0 (base + 0x3ffc) ≡ at_blr)
+  unfolding Encoding.decode Part.decode_among Layout.read Field.read_item
+  finds = (instruction_at 0x3ff0 _ omega refl refl, instruction_at 0x3ff4 _ omega refl refl,
+      instruction_at 0x3ff8 _ omega refl refl, instruction_at 0x3ffc _ omega refl refl)
+
+  -- ## Its thread
+
+  -- Where the thread is, and how many steps are left.
+  data Stage : (left : ℕ) → Thread → Type 0 where
+    mov : {s : State} → s.pc ≡ base + 0x3ff0 → s.sp ≡ registers.sp → Stage 10 (ready s)
+    adrp : {s : State} → s.pc ≡ base + 0x3ff4 → s.sp ≡ registers.sp → s.x 0 ≡ 42 → Stage 8 (ready s)
+    ldr : {s : State}
+        → s.pc ≡ base + 0x3ff8
+        → s.sp ≡ registers.sp
+        → s.x 0 ≡ 42
+        → s.x 16 ≡ base + 0x4000
+        → Stage 6 (ready s)
+    blr : {s : State}
+        → s.pc ≡ base + 0x3ffc
+        → s.sp ≡ registers.sp
+        → s.x 0 ≡ 42
+        → s.x 16 ≡ exit_at
+        → Stage 3 (ready s)
+    at_exit : {s : State} → s.pc ≡ exit_at → s.sp ≡ registers.sp → s.x 0 ≡ 42 → Stage 1 (ready s)
+    -- An instruction that is done, or that waits for its load.
+    done : {left : ℕ} {s after : State}
+        → Stage left (ready after)
+        → Stage (suc left) (running s (ret after))
+    waiting : {s : State} {kind : _} {at : ℕ} {rest : ℕ → Code State}
+        → at ≡ base + 0x4000
+        → Stage 4 (running s (rest exit_at))
+        → Stage 5 (running s (ask (load kind at 8) rest))
+    exiting : {s : State} {pins : _} {code : ℕ}
+        → code ≡ 42
+        → Stage 0 (calling Function.exit s pins (Service.exit code))
+
+  adds : {pc : ℕ} (offset : ℕ)
+      → pc ≡ base + offset
+      → offset < 0x4000
+      → truncate 64 (pc + 4) ≡ base + (offset + 4)
+  adds offset at small = omega (at, small, loaded.has_file.is_low)
+
+  exit_small : exit_at < 2 ^ 47
+  exit_small = (loaded.has_file.are_outside exit_at Function.exit exit_there).0
+
+  may_load : (kind : _) → verdict there 0 (load kind (base + 0x4000) 8) ≡ allowed
+  may_load _ =
+      let readable : allows_first there (λ it. it.readable) (base + 0x4000) 8 ≡ true =
+        all_allowed (λ it. it.readable) 0x4000 8 λ k small. data_byte (0x4000 + k) omega omega in
+      let is_low : leb (base + 0x4000 + 8) tagged_from ≡ true =
+        (leb-eq-true_iff _ _).1 (omega loaded.has_file.is_low) in
+      rw (is_low, readable) refl
+
+  next : {left : ℕ} {t : Thread}
+      → Stage (suc left) t
+      → (is_fine initial t ≡ true)
+        × (verdict_of initial t ≡ allowed)
+        × (is_leaving initial t ≡ false)
+        × Stage left (after_step initial t)
+  unfolding Meaning.step Integer.integer_step Integer.move_result Memory.memory_step Memory.move_one
+      Memory.with_base Program.bind
+  next (mov {s} at sp) =
+      let found = ap (next_at there 0) at ∙ finds.0 in
+      (ap is_known found, refl, refl,
+        subst (λ n. Stage 9 (called n s)) (sym found) (done (adrp (adds 0x3ff0 at omega) sp refl)))
+  next (adrp {s} at sp x0) =
+      let found = ap (next_at there 0) at ∙ finds.1 in
+      (ap is_known found, refl, refl,
+        subst (λ n. Stage 7 (called n s)) (sym found)
+          (done (
+            ldr (adds 0x3ff4 at omega) sp x0
+              (omega (at, loaded.has_file.is_aligned, loaded.has_file.is_low)))))
+  next (ldr {s} at sp x0 x16) =
+      let found = ap (next_at there 0) at ∙ finds.2 in
+      (ap is_known found, refl, refl,
+        subst (λ n. Stage 5 (called n s)) (sym found)
+          (waiting (omega (x16, loaded.has_file.is_low))
+            (done (blr (adds 0x3ff8 at omega) sp x0 (omega exit_small)))))
+  next (blr {s} at sp x0 x16) =
+      let found = ap (next_at there 0) at ∙ finds.3 in
+      (ap is_known found, refl, refl,
+        subst (λ n. Stage 2 (called n s)) (sym found)
+          (done (at_exit (omega (x16, exit_small)) sp x0)))
+  next (at_exit {s} at sp x0) =
+      let found = ap (next_at there 0) at ∙ calls_exit in
+      (ap is_known found, refl, refl,
+        subst (λ n. Stage 0 (called n s)) (sym found) (exiting (ap (λ x. x % 2 ^ 32 % 256) x0)))
+  next (done stage) = (refl, refl, refl, stage)
+  next (waiting {s} {kind} {rest} at stage) = (refl,
+      ap (λ address. verdict there 0 (load kind address 8)) at ∙ may_load kind, refl,
+      subst (λ value. Stage 4 (running s (rest value)))
+        (sym (
+          ap (λ (held : ℕ → ℕ). number_of (bytes_at held _ 8)) loaded.memory
+          ∙ ap (λ address. number_of (bytes_at loaded.byte address 8)) at
+          ∙ slot_value))
+        stage)
+
+  -- ## Its states
+
+  data Ended : (left : ℕ) → Option Status → Type 0 where
+    goes_on : {left : ℕ} → Ended left none
+    has_ended : Ended 0 (some (exited 42))
+    was_killed : {left signal : ℕ} → Ended left (some (killed signal))
+
+  record Known (now : Process simple) : Type 0 where
+    left : ℕ
+    thread : Thread
+    at : At initial now thread
+    stage : Stage left thread
+    status : Ended left now.status
+
+  at_first : Known initial
+  at_first = record {
+    left = 10;
+    thread = ready registers;
+    at = record {
+      environment = refl;
+      memory = refl;
+      own = λ i. loaded.has_first_thread.others_are_absent i 0;
+      others = λ id.
+          let other : eqb (suc id) 0 ≡ false = grind_qf in
+          (λ i. loaded.has_first_thread.others_are_absent i (suc id))
+          ∙ ap (λ test. cond test (ready registers) absent) other;
+      is_only = loaded.has_first_thread.is_only;
+      is_silent = loaded.no_events;
+    };
+    stage = mov loaded.has_first_thread.at_entry refl;
+    status = subst (Ended 10) (sym loaded.is_running) goes_on;
+  }
+
+  keeps_stage :
+      {left : ℕ} {t : Thread} (value : ℕ) → Stage left t → Stage left (with_x18 initial value t)
+  keeps_stage _ (mov at sp) = mov at sp
+  keeps_stage _ (adrp at sp x0) = adrp at sp x0
+  keeps_stage _ (ldr at sp x0 x16) = ldr at sp x0 x16
+  keeps_stage _ (blr at sp x0 x16) = blr at sp x0 x16
+  keeps_stage _ (at_exit at sp x0) = at_exit at sp x0
+  keeps_stage _ (done stage) = done stage
+  keeps_stage _ (waiting at stage) = waiting at stage
+  keeps_stage _ (exiting is) = exiting is
+
+  abbrev makes_progress : Label → Bool
+  makes_progress it = elim it.activity [ progress _ ↦ true | background ↦ false ]
+
+  -- Less is left after a step of the thread, and never more.
+  record Later (left : ℕ) (label : Label) (after : Process simple) : Type 0 where
+    known : Known after
+    is_less : known.left ≤ left
+    gets_on : (event : _)
+        → label ≡ record { activity = progress 0; event = event }
+        → (known.left < left) ⊎ (is_some after.status ≡ true)
+
+  is_known_stage : {left : ℕ} {t : Thread}
+      → Stage left t
+      → (is_fine initial t ≡ true) × (verdict_of initial t ≡ allowed)
+  is_known_stage {left = zero} (exiting _) = (refl, refl)
+  is_known_stage {left = suc _} stage = let it = next stage in (it.0, it.1)
+
+  -- The state's threads and trace stay as they are at its end.
+  at_end : {now : Process simple} {t : Thread} (status : Status)
+      → At initial now t
+      → At initial (ends_with now status) t
+  at_end _ it = record {
+    environment = it.environment;
+    memory = it.memory;
+    own = it.own;
+    others = it.others;
+    is_only = it.is_only;
+    is_silent = it.is_silent;
+  }
+
+  after_kind : {now : Process simple} {left : ℕ} {t : Thread}
+      → now.status ≡ none
+      → At initial now t
+      → Stage left t
+      → {label : Label} {after : Process simple} → After initial now t label after
+      → Later left label (add_event label.event after)
+  after_kind {left = zero} _ _ (exiting _) (goes_on never _ _) = absurd (false≢true (sym never))
+  after_kind {left = suc left} {t} is_running _ stage (goes_on _ same at) = record {
+    known = record {
+      left = left;
+      thread = after_step initial t;
+      at = at;
+      stage = (next stage).3;
+      status = subst (Ended left) (sym (same ∙ is_running)) goes_on;
+    };
+    is_less = omega;
+    gets_on = λ _ _. inl omega;
+  }
+  after_kind {left = zero} {t} _ at (exiting {code} is) (leaves _) = record {
+    known = record {
+      left = zero;
+      thread = t;
+      at = at_end (exited code) at;
+      stage = exiting is;
+      status = subst (λ code. Ended zero (some (exited code))) (sym is) has_ended;
+    };
+    is_less = omega;
+    gets_on = λ _ _. inr refl;
+  }
+  after_kind {left = suc left} _ _ stage (leaves never) =
+      absurd (false≢true (sym (next stage).2 ∙ never))
+  after_kind {left} {t} is_running _ stage (loses_x18 {value} _ same at) = record {
+    known = record {
+      left = left;
+      thread = with_x18 initial value t;
+      at = at;
+      stage = keeps_stage value stage;
+      status = subst (Ended left) (sym (same ∙ is_running)) goes_on;
+    };
+    is_less = omega;
+    gets_on = λ _ never. absurd (false≢true (ap makes_progress never));
+  }
+  after_kind {left} {t} _ at stage (dies {signal}) = record {
+    known = record {
+      left = left;
+      thread = t;
+      at = at_end (killed signal) at;
+      stage = stage;
+      status = was_killed;
+    };
+    is_less = omega;
+    gets_on = λ _ _. inr refl;
+  }
+
+  after_one : {now : Process simple} {label : Label} {after : Process simple} (it : Known now)
+      → Step now label after
+      → Later it.left label after
+  after_one it (takes is_running raw _) =
+      let fine = is_known_stage it.stage in
+      after_kind is_running it.at it.stage (one_step initial it.at fine.0 fine.1 raw)
+
+  always : {now : Process simple} → Reachable initial now → Known now
+  always at_start = at_first
+  always (later before step) = (after_one (always before) step).known
+
+  -- ## Nothing that the model lacks
+
+  stack_byte : (address : ℕ)
+      → there.stack_from 0 ≤ address
+      → address < registers.sp
+      → allows_byte there (λ it. it.writable) address ≡ true
+  stack_byte address low high =
+      let from_start : leb (there.stack_from 0) address ≡ true = (leb-eq-true_iff _ _).1 low in
+      let kept : (there.first_registers 0).sp ≡ registers.sp =
+        ap (λ (s : State). s.sp) loaded.has_first_thread.are_kept in
+      let to_end : ltb address (there.first_registers 0).sp ≡ true =
+        (ltb-eq-true_iff _ _).1 (omega (kept, high)) in
+      rw (loaded.has_first_thread.has_stack_pages address low high, from_start, to_end) refl
+
+  all_writable : (address size : ℕ)
+      → there.stack_from 0 ≤ address
+      → address + size ≤ registers.sp
+      → may_write there address size ≡ true
+  all_writable _ zero _ _ = refl
+  all_writable address (suc size) low high =
+      λ i. stack_byte (address + size) omega omega i && all_writable address size low omega i
+
+  sees : {now : Process simple} {t : Thread} {pc : ℕ} {found : Next}
+      → At initial now t
+      → next_at there 0 pc ≡ found
+      → next_at now.environment 0 pc ≡ found
+  sees {pc} at found = ap (λ e. next_at e 0 pc) at.environment ∙ found
+
+  sp_is_low : registers.sp ≤ 2 ^ 47
+  sp_is_low =
+      let it = loaded.are_low _ _ (
+        loaded.has_first_thread.has_stack_pages (registers.sp - 1)
+          (omega loaded.has_first_thread.has_stack) (omega loaded.has_first_thread.has_stack)) in
+      omega it
+
+  nobody_disturbs : {now : Process simple} {t : Thread} (writes : Bool) (address size : ℕ)
+      → At initial now t
+      → IsUndisturbed now 0 writes address size
+  nobody_disturbs _ _ _ it zero other = absurd (other refl)
+  nobody_disturbs writes address size it (suc id) _ =
+      ap (λ thread. disturbs_any writes address size (pins_of thread)) (it.others id)
+
+  thread_is_defined : {now : Process simple} {left : ℕ} {t : Thread}
+      → At initial now t
+      → Stage left t
+      → IsThreadDefined now 0 t
+  thread_is_defined {now} at (mov {s} pc _) =
+      subst (IsNextDefined now 0 s) (sym (sees at (ap (next_at there 0) pc ∙ finds.0))) tt
+  thread_is_defined {now} at (adrp {s} pc _ _) =
+      subst (IsNextDefined now 0 s) (sym (sees at (ap (next_at there 0) pc ∙ finds.1))) tt
+  thread_is_defined {now} at (ldr {s} pc _ _ _) =
+      subst (IsNextDefined now 0 s) (sym (sees at (ap (next_at there 0) pc ∙ finds.2))) tt
+  thread_is_defined {now} at (blr {s} pc _ _ _) =
+      subst (IsNextDefined now 0 s) (sym (sees at (ap (next_at there 0) pc ∙ finds.3))) tt
+  thread_is_defined {now} at (at_exit {s} pc sp _) =
+      let first = loaded.has_first_thread in
+      subst (IsNextDefined now 0 s) (sym (sees at (ap (next_at there 0) pc ∙ calls_exit)))
+        (omega (sp, first.is_aligned), omega (sp, first.has_stack),
+          inr (omega (sp, sp_is_low, first.has_stack),
+            ap (λ e. may_write e (s.sp - room) room) at.environment
+              ∙ all_writable (s.sp - room) room (omega (sp, first.has_stack))
+                  (omega (sp, first.has_stack)),
+            nobody_disturbs true (s.sp - room) room at))
+  thread_is_defined _ (done _) = tt
+  thread_is_defined {now} at (waiting {kind} {at = address} is _) =
+      let fine : verdict now.environment 0 (load kind address 8) ≡ allowed =
+        ap (λ e. verdict e 0 (load kind address 8)) at.environment
+        ∙ ap (λ address. verdict there 0 (load kind address 8)) is
+        ∙ may_load kind in
+      (λ never. cc (fine, never), nobody_disturbs false address 8 at)
+  thread_is_defined _ (exiting _) = tt
+
+  pub is_always_defined : IsAlwaysDefined initial
+  is_always_defined now before _ zero =
+      let it = always before in
+      subst (IsThreadDefined now 0) (sym it.at.own) (thread_is_defined it.at it.stage)
+  is_always_defined now before _ (suc id) =
+      subst (IsThreadDefined now (suc id)) (sym ((always before).at.others id)) tt
+
+  -- ## What each state is like
+
+  abbrev AsksSlot : Thread → Type 0
+  AsksSlot (running _ (ask asked _)) = (kind : _) × (asked ≡ load kind (base + 0x4000) 8)
+  AsksSlot _ = Unit
+
+  asks : {left : ℕ} {t : Thread} → Stage left t → AsksSlot t
+  asks (waiting {kind} is _) = (kind, ap (λ address. load kind address 8) is)
+  asks (mov _ _) = tt
+  asks (adrp _ _ _) = tt
+  asks (ldr _ _ _ _) = tt
+  asks (blr _ _ _ _) = tt
+  asks (at_exit _ _ _) = tt
+  asks (done _) = tt
+  asks (exiting _) = tt
+
+  status_of : {left : ℕ} {status : Option Status} → Ended left status → IsStatus status
+  status_of goes_on = runs
+  status_of has_ended = ends
+  status_of was_killed = is_killed
+
+  busy : {left : ℕ} {t : Thread} → Stage left t → IsBusy t
+  busy (mov _ _) = is_between
+  busy (adrp _ _ _) = is_between
+  busy (ldr _ _ _ _) = is_between
+  busy (blr _ _ _ _) = is_between
+  busy (at_exit _ _ _) = is_between
+  busy (done _) = is_inside
+  busy (waiting _ _) = is_inside
+  busy (exiting _) = is_leaving_now
+
+  mod _ {now : Process simple} (before : Reachable initial now) where
+    it : Known now
+    it = always before
+
+    only_first : (id : ThreadId) {t : Thread}
+        → now.threads id ≡ t
+        → is_there t ≡ true
+        → (id ≡ 0) × (it.thread ≡ t)
+    only_first zero found _ = (refl, sym it.at.own ∙ found)
+    only_first (suc id) found there =
+        absurd (false≢true (ap is_there (sym (it.at.others id) ∙ found) ∙ there))
+
+    pub is_silent : now.trace ≡ []
+    is_silent = it.at.is_silent
+
+    pub has_one_thread : now.thread_count ≡ 1
+    has_one_thread = it.at.is_only
+
+    pub is_busy : IsBusy (now.threads 0)
+    is_busy = subst IsBusy (sym it.at.own) (busy it.stage)
+
+    pub runs_known : (id : ThreadId) (s : State)
+        → now.threads id ≡ ready s
+        → is_known (next_at now.environment id s.pc) ≡ true
+    runs_known id s found =
+        let own = only_first id found refl in
+        (λ i. is_known (next_at (it.at.environment i) (own.0 i) s.pc))
+        ∙ ap (is_fine initial) (sym own.1)
+        ∙ (is_known_stage it.stage).0
+
+    pub has_verdict : (id : ThreadId) (s : State) (asked : Request) (rest : _)
+        → now.threads id ≡ running s (ask asked rest)
+        → verdict now.environment id asked ≡ allowed
+    has_verdict id s asked rest found =
+        let own = only_first id found refl in
+        (λ i. verdict (it.at.environment i) (own.0 i) asked)
+        ∙ ap (verdict_of initial) (sym own.1)
+        ∙ (is_known_stage it.stage).1
+
+    -- The only request is for the slot, which lies in a page of the file.
+    pub asks_for_slot : (id : ThreadId) (s : State) (asked : Request) (rest : _)
+        → now.threads id ≡ running s (ask asked rest)
+        → (kind : _) × (asked ≡ load kind (base + 0x4000) 8)
+    asks_for_slot id s asked rest found =
+        subst AsksSlot (only_first id found refl).1 (asks it.stage)
+
+    pub slot_page : (address : ℕ)
+        → base + 0x4000 ≤ address
+        → address < base + 0x4008
+        → now.environment.pages (page_of address)
+          ≡ some (record { owner = file; rights = read_write; opened_by = none })
+    slot_page address low high =
+        ap (λ (e : Environment). e.pages (page_of address)) it.at.environment
+        ∙ ap (λ at. there.pages (page_of at))
+            (let e : address ≡ base + (address - base) = omega low in e)
+        ∙ data_page (address - base) (omega low) (omega (low, high))
+
+    pub has_status : IsStatus now.status
+    has_status = status_of it.status
+
+  -- ## Its end
+
+  record LaterIn (left : ℕ) (label : Option Label) (after : Process simple) : Type 0 where
+    known : Known after
+    is_less : known.left ≤ left
+    gets_on : IsStepOf {M = simple} 0 label → (known.left < left) ⊎ (is_some after.status ≡ true)
+
+  after_label : {now after : Process simple} (label : Option Label) (it : Known now)
+      → IsNext now label after
+      → LaterIn it.left label after
+  after_label {now} {after} none it same =
+      subst (λ after. LaterIn it.left none after) (sym same)
+        (record {
+          known = it;
+          is_less = omega;
+          gets_on = λ (_, never). absurd (none-ne-some _ never);
+        })
+  after_label (some label) it step =
+      let next = after_one it step in
+      record {
+        known = next.known;
+        is_less = next.is_less;
+        gets_on = λ (event, is). next.gets_on event (some-injective _ _ is);
+      }
+
+  known_in : (run : Run initial) (time : ℕ) → Known (run.state time)
+  known_in run zero = subst Known (sym run.first) at_first
+  known_in run (suc time) =
+      (after_label (run.label time) (known_in run time) (run.steps time)).known
+
+  pub reached : (run : Run initial) (time : ℕ) → Reachable initial (run.state time)
+  reached run zero = subst (Reachable initial) (sym run.first) at_start
+  reached run (suc time) = by_label (run.label time) (reached run time) (run.steps time)
+    where
+      by_label : {now after : Process simple} (label : Option Label)
+          → Reachable initial now
+          → IsNext now label after
+          → Reachable initial after
+      by_label none before same = subst (Reachable initial) (sym same) before
+      by_label (some _) before step = later before step
+
+  was_running : {now : Process simple} {label : Label} {after : Process simple}
+      → Step now label after
+      → now.status ≡ none
+  was_running (takes is_running _ _) = is_running
+
+  label_after_end : {now after : Process simple} (label : Option Label)
+      → is_some now.status ≡ true
+      → IsNext now label after
+      → is_some after.status ≡ true
+  label_after_end none ended same = ap (λ (p : Process simple). is_some p.status) same ∙ ended
+  label_after_end (some _) ended step =
+      absurd (false≢true (ap is_some (sym (was_running step)) ∙ ended))
+
+  after_end : (run : Run initial) (first more time : ℕ)
+      → time ≡ first + more
+      → is_some (run.state first).status ≡ true
+      → is_some (run.state time).status ≡ true
+  after_end run first zero time same ended =
+      subst (λ t. is_some (run.state t).status ≡ true) (let e : first ≡ time = omega same in e)
+        ended
+  after_end _ _ (suc _) zero never _ = absurd omega
+  after_end run first (suc more) (suc time) same ended =
+      label_after_end (run.label time) (after_end run first more time (omega same) ended)
+        (run.steps time)
+
+  -- Once it has ended, it stays so.
+  pub stays_ended : (run : Run initial) (first time : ℕ)
+      → first ≤ time
+      → is_some (run.state first).status ≡ true
+      → is_some (run.state time).status ≡ true
+  stays_ended run first time late = after_end run first (time - first) time (omega late)
+
+  never_grows : (run : Run initial) (first more time : ℕ)
+      → time ≡ first + more
+      → (known_in run time).left ≤ (known_in run first).left
+  unfolding known_in
+  never_grows run first zero time same =
+      let e : time ≡ first = omega same in
+      subst (λ t. (known_in run time).left ≤ (known_in run t).left) e omega
+  never_grows _ _ (suc _) zero never = absurd omega
+  never_grows run first (suc more) (suc time) same =
+      omega (never_grows run first more time (omega same),
+        (after_label (run.label time) (known_in run time) (run.steps time)).is_less)
+
+  never_waits : {now : Process simple} {left : ℕ} {t : Thread} (may_hang : _)
+      → now.threads 0 ≡ t
+      → Stage left t
+      → may_wait may_hang now 0 ≡ false
+  never_waits may_hang own (mov _ _) = rw own refl
+  never_waits may_hang own (adrp _ _ _) = rw own refl
+  never_waits may_hang own (ldr _ _ _ _) = rw own refl
+  never_waits may_hang own (blr _ _ _ _) = rw own refl
+  never_waits may_hang own (at_exit _ _ _) = rw own refl
+  never_waits may_hang own (done _) = rw own refl
+  never_waits may_hang own (waiting _ _) = rw own refl
+  never_waits may_hang own (exiting _) = rw own refl
+
+  abbrev pub Ends : Run initial → Type 0
+  Ends run = (time : ℕ) × (is_some (run.state time).status ≡ true)
+
+  one_more : {may_hang : _} (run : Run initial)
+      → IsFair may_hang run
+      → (time : ℕ) → ((after : ℕ) → (known_in run after).left < (known_in run time).left → Ends run)
+      → Ends run
+  unfolding known_in
+  one_more {may_hang} run fair time then =
+      let (at, late, what) = fair.threads_go_on 0 time in
+      let less = never_grows run time (at - time) at (omega late) in by_what at (omega less) what
+    where
+      by_what : (at : ℕ)
+          → (known_in run at).left ≤ (known_in run time).left
+          → IsStepOf {M = simple} 0 (run.label at)
+            ⊎ (may_wait may_hang (run.state at) 0 ≡ true)
+            ⊎ (is_some (run.state at).status ≡ true)
+          → Ends run
+      by_what at less (inl steps) =
+          by_step ((after_label (run.label at) (known_in run at) (run.steps at)).gets_on steps)
+        where
+          by_step :
+              ((known_in run (suc at)).left < (known_in run at).left)
+                ⊎ (is_some (run.state (suc at)).status ≡ true)
+              → Ends run
+          by_step (inl fewer) = then (suc at) (omega (less, fewer))
+          by_step (inr ended) = (suc at, ended)
+      by_what at _ (inr (inl is_still)) =
+          let now = known_in run at in
+          absurd (false≢true
+            (sym (never_waits {now = run.state at} may_hang now.at.own now.stage) ∙ is_still))
+      by_what at _ (inr (inr ended)) = (at, ended)
+
+  pub comes_to_end : {may_hang : _} (run : Run initial) → IsFair may_hang run → Ends run
+  comes_to_end run fair = from (known_in run 0).left 0 omega
+    where
+      from : (most time : ℕ) → (known_in run time).left ≤ most → Ends run
+      from zero time few = one_more run fair time λ after less. absurd (omega (few, less))
+      from (suc most) time few =
+          one_more run fair time λ after less. from most after (omega (few, less))
