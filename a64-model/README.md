@@ -20,7 +20,10 @@ That is a test, not a proof. Nothing is proved about any program for the Mac yet
 
 Compiler, model and proofs are meant to share the one `Instruction`.
 
-`order/antt/A64Order` is a study of the order between threads, for a tiny language with one size of word: its model of Arm's order, and a theorem that a program without races shows nothing on it that a machine with store buffers, as in `x86-model`, doesn't show. [`Statement.antt`](order/antt/A64Order/Statement.antt) says it with its two premises. It isn't about real instructions yet. `order/tests/run.py` compares its model with Arm's axioms.
+`order` is about the order between threads, for two small languages. It isn't about the real instructions yet.
+
+- `order/antt/A64Order` has one size of word: a model of Arm's order, and a theorem that a program without races shows nothing on it that a machine with store buffers, as in `x86-model`, doesn't show. [`Statement.antt`](order/antt/A64Order/Statement.antt) says it with its two premises.
+- `order/bytes/ByteOrder` does the same with bytes, for the kinds of access and the barriers that the compiler emits. See [below](#the-order-of-memory-with-bytes).
 
 ## What the model doesn't say
 
@@ -52,6 +55,46 @@ FPCR is 0 in all of this. Then Arm says:
 - A result counts as an underflow if it is below the normal numbers before rounding, and inexact.
 
 `step` also sets the bits of FPSR for exceptions and saturation. Nothing that the model has reads them.
+
+## The order of memory with bytes
+
+[`Language.antt`](order/bytes/ByteOrder/Language.antt) has loads and stores of any number of bytes, plain or ordered (`ldr`, `ldar`, `ldapr`, `str`, `stlr`), atomic operations that acquire and release (`casal`, `swpal`, `ldaddal`), `dmb ish`, `ishld` and `ishst`, arithmetic, choices between two registers (`csel`, `cset`) and jumps. Registers hold numbers of any size.
+
+[`Promising.antt`](order/bytes/ByteOrder/Promising.antt) is Arm's order as a function that can be run. Memory is the list of all stores, and each thread keeps a view for each byte.
+
+- An access of 1, 2, 4 or 8 bytes at a multiple of its size is one store, or loads all its bytes as of one time. A load may still take single bytes from its own thread's stores that no other thread sees yet.
+- Any other plain access is one access for each byte, without an order between them.
+- `ldp`, `stp` and accesses of 16 bytes are two accesses, also without an order between them. Arm promises more only with FEAT_LSE2, which also makes some accesses whole that aren't aligned. The model doesn't use that, so it allows more than an Apple processor does.
+- What a `csel` chooses by isn't what its result is computed from. If the result is an address, a later load waits for the register that was chosen, but not for those that were compared. A store waits for both, and so does every store after an access to that address. `cset`, `csinc` and `fcsel` are the same, so they have to become `choose` and not `compute`: with `compute` the model would allow less than Arm.
+- `isb`, which the compiler emits for a pause, isn't in the language. Leaving it out allows more.
+- An atomic operation or an ordered access that isn't aligned isn't something that the compiler emits. The model takes it as whole.
+- A `casal` that fails is a load that acquires. The load of a `casal` waits for the address, but not for the register to compare with.
+
+[`Buffers.antt`](order/bytes/ByteOrder/Buffers.antt) is a small copy of the compiler's machine with store buffers. [`Statement.antt`](order/bytes/ByteOrder/Statement.antt) has the theorem, and [`Hiding.antt`](order/bytes/ByteOrder/Proofs/Hiding.antt) its proof. If a program has no race on the machine with store buffers (`IsRaceFree`), and each of its atomic operations waits for what decides whether it stores (`UpdatesWait`), then:
+
+- Whatever a finished run on Arm ends with, a run on that machine ends with, and its memory gets the same stores in the same order (`ShowsNoMore`).
+- The same holds for the stores that memory has had at any moment of a run (`ShowsNoMoreSoFar`).
+- Beside a run on Arm without an end there is one on that machine without an end (`ShowsNoMoreForEver`). It is one run: the steps from each moment to the next bring exactly Arm's next stores, in Arm's order. Memory gets each of Arm's stores, each thread executes as many instructions and is at the same places, and no store stays in a buffer for ever. The run on Arm has to meet `SeesAll`: from some time on, no thread loads anything older than a given store.
+
+`Examples/Allowed.antt` applies it to a flag and to a lock, `Examples/Fencing.antt` to two threads with `dmb ish`, and `Examples/Waiting.antt` to a loop that never ends. `Examples/Choosing.antt` has what waits for a `csel` and what doesn't. `Examples/Comparing.antt` and `Examples/Waiting.antt` show that it is false without `UpdatesWait`, without `SeesAll` and without two of the three parts of `IsRaceFree`. For the third, `StoresAlone`, no such program is known.
+
+The premises are meant to come from the invariants that the compiler's proof has for its machine with store buffers, in `rattle/compiler/backend/refinement`. Nothing of that is written yet:
+
+| Premise | From |
+|---|---|
+| `stores_alone` | `loose_alone` of `IsCoherent`, in `threads/src/Proofs/Landing/Invariant.antt` |
+| `unseen`, for plain loads | `shared_has_buffer`, in `threads/src/Proofs/Sharing/Rights.antt` |
+| `unseen`, for ordered loads and atomic operations | `guarded` of `IsCoherent` |
+| `loads_alone`, for MIR's memory | `shared_has_rights`, in `Rights.antt` |
+| `loads_alone`, for the cache of tables | `stays_fixed`, in `function/src/Cache.antt`: a byte that code may read at any time never changes |
+| `UpdatesWait` | the code: the address of each `casal` is computed from the register to compare with. `waits_by_code` proves the premise from that |
+| `SeesAll` | an assumption about the processor, as `to_stores` is for x86-64 |
+
+Between this and the real machine there is still more than the premises:
+
+- The threads are lists of instructions of the small language. The real ones are the trees of requests of `a64`, and one instruction can have several accesses.
+- The machine with store buffers is the small copy. In the compiler's, a compare-and-exchange that fails has to wait for an empty buffer, and here it is a load that doesn't. With that wait memory can't get the stores in Arm's order: one thread does `str x` and a `casal` on `y` that fails, the other does `stlr y`. On Arm the store to `y` can come first and the `casal` still load the old `y`. So the machine for the Mac should let a failing one go on. In random programs without races no end was lost with the wait.
+- An output is a request to the system. The theorem speaks of the stores that memory has had, so an output has to become a step in the order of memory.
 
 ## What is trusted
 
@@ -113,6 +156,20 @@ Check the proofs with `antt check --no-cache A64` in `a64/antt`. For the tests, 
 The cases of `hardware.py` ran on both processors, with the same results to the last bit. So did all 1,155,569 runs of `uses.py`. FPCR wasn't 0 in some, and there the model is silent. M5 Max has instructions and bits of FPCR that M1 Max hasn't. They make no difference with FPCR 0.
 
 `words.py` was run on the compiler that branch dev had on 2026-12-25, built at the baseline and with O3, and on 126 programs that it built: the ray tracer's demo and exprc, and 40 random programs with vectors, floats, loops and accesses to memory, each at the baseline, with dev and with O3. No linker's list says what is code there, so the script finds it: it follows the text from the starts of functions along branches and tables of jumps. Every word that it reaches is in the model, prints as `llvm-objdump` prints it, and is what clang makes of that text. The two compilers have 762,000 and 520,000 different ones. The rest is padding, constants and tables: in one program 8 words in a row of it are instructions, which are two constants for vectors, and in no other more than 4.
+
+| In `order/tests` | Compares | Result |
+|---|---|---|
+| `run.py` | the model for one size of word with Arm's axioms | No difference |
+| `bytes.py` | the model with bytes with Arm's axioms, by a copy of both in C++, and the axioms with what the theorem claims of finished runs | No difference in 10,290 programs, and none in 14,906 programs without races. All 29 changes to the copy are noticed, and so are two premises left out |
+| `bytes.py` | that copy with `execute`, as AnTT evaluates it | No difference in 2,400 cases, nor in those picked because one of the 29 changes shows there |
+| `herd.py` | the axioms, as `bytes.cpp` has them, with herd7: on random programs, on tests that herd7's own generator makes, and on herd7's own tests | No difference in 4,839 random programs with aligned accesses, 646 of them with accesses of 8 bytes and 1,828 made for `csel`, in 2,456 generated tests and in 146 of herd7's own. With misaligned accesses herd7 shows less in 192 of 928, as its variant for them doesn't let a load take its bytes from several such stores. 218 generated tests were too large, and 5 have something that the language hasn't |
+
+The axioms are those of herd7's `aarch64.cat`. They have two rules that the model leaves out, so the model allows more:
+
+- `Exp-haz-ob`, for bytes that are loaded together: once a load has read a byte, a later load that reads it too takes none of its other bytes from before what the first one needed. The model's source leaves it out too.
+- `pick-lob`: a load may take its value from a store of its own thread whose data a `csel` chose. What decided the choice then comes before each store that a barrier or a release puts after that load.
+
+`bytes.cpp` adds both to its copy of the model to compare the two for equality. Without them the model allows all that the axioms do. Nothing compares the machine with store buffers in that copy with `Buffers.antt` but reading, and the examples that `Buffers.antt` is evaluated in.
 
 To run the hardware tests:
 

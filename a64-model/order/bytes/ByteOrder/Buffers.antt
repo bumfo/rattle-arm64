@@ -1,0 +1,168 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory with a buffer of stores for each thread: a small copy of the compiler's machine in
+-- `rattle/compiler/backend/refinement/threads/src/Buffers.antt` and `Machine.antt`, for the language
+-- of `Language.antt`. Loads run in order. A plain store is `is_unordered`: it may reach memory before
+-- older ones to other bytes, as `flushes_early` lets it there.
+
+from ByteOrder.Language use
+    Instruction, Program, Thread, ThreadId, Write, all_of, choose, compute, covers, fence, full,
+    in_part, instruction_at, is_release, jump, load, number, parts, set, store, update, value_of,
+    written
+from Prim.Native.Nat use suc, ℕ
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Store : Type 0 where
+  pub write : Write
+  pub is_unordered : Bool
+
+pub record Buffered : Type 0 where
+  pub threads : ThreadId → Thread
+  pub ram : (address : ℕ) → ℕ
+  pub buffers : ThreadId → List Store  -- oldest first
+
+unfoldable pub through : List Store → (ram : ℕ → ℕ) (address : ℕ) → ℕ
+through [] ram = ram
+through (oldest ∷ rest) ram = through rest (written oldest.write ram)
+
+abbrev pub seen_by : Buffered → ThreadId → (address : ℕ) → ℕ
+seen_by now id = through (now.buffers id) now.ram
+
+-- The bytes that an instruction loads.
+abbrev pub reads : Instruction → Thread → (address : ℕ) → Bool
+reads (load _ _ bytes at) it = in_part (value_of at it.registers) bytes
+reads (update _ bytes at _ _) it = in_part (value_of at it.registers) bytes
+reads _ _ = λ _. false
+
+-- What it puts into the buffer.
+abbrev pub issues : Instruction → Thread → List Store
+issues (store kind bytes at value) it =
+    map (λ write. record { write = write; is_unordered = not (is_release kind) })
+      (parts kind (record {
+        at = value_of at it.registers;
+        bytes = bytes;
+        value = value_of value it.registers;
+      }))
+issues _ _ = []
+
+abbrev pub write_there : (at bytes : ℕ) → Option ℕ → Option Write
+write_there at bytes (some value) = some (record { at = at; bytes = bytes; value = value })
+write_there at bytes none = none
+
+-- What it changes in memory at once, if the thread sees these bytes. A CASAL that fails changes nothing.
+abbrev pub changes : Instruction → (seen : ℕ → ℕ) → Thread → Option Write
+changes (update _ bytes at uses new) seen it =
+    let address = value_of at it.registers in
+    write_there address bytes (new (number bytes address seen) (all_of uses it.registers))
+changes _ _ _ = none
+
+abbrev pub changed : Option Write → (ram : ℕ → ℕ) → ℕ → ℕ
+changed (some it) ram = written it ram
+changed none ram = ram
+
+abbrev pub stepped : Thread → (into value : ℕ) → Thread
+stepped it into value = record { pc = suc it.pc; registers = set it.registers into value }
+
+-- What it makes of its own thread.
+abbrev pub after : Instruction → (seen : ℕ → ℕ) → Thread → Thread
+after (load _ into bytes at) seen it =
+    stepped it into (number bytes (value_of at it.registers) seen)
+after (update into bytes at _ _) seen it =
+    stepped it into (number bytes (value_of at it.registers) seen)
+after (store _ _ _ _) _ it = record it { pc = suc it.pc }
+after (fence _) _ it = record it { pc = suc it.pc }
+after (compute into value) _ it = stepped it into (value_of value it.registers)
+after (choose into by from) _ it =
+    stepped it into (value_of (from (value_of by it.registers)) it.registers)
+after (jump to) _ it = record it { pc = value_of to it.registers }
+
+abbrev pub executed : Buffered → ThreadId → Instruction → Buffered
+executed now id instruction =
+    let it = now.threads id in
+    let seen = seen_by now id in
+    record {
+      threads = set now.threads id (after instruction seen it);
+      ram = changed (changes instruction seen it) now.ram;
+      buffers = set now.buffers id (now.buffers id ++ issues instruction it);
+    }
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some (some _) = true
+is_some none = false
+
+-- What changes memory at once needs an empty buffer, as x86-64's locked instructions do, and so does
+-- DMB ISH. The two other barriers do nothing here.
+abbrev pub drains : Instruction → (seen : ℕ → ℕ) → Thread → Bool
+drains (fence full) _ _ = true
+drains instruction seen it = is_some (changes instruction seen it)
+
+-- Whether one of these stores covers a byte, and whether an unordered one does.
+unfoldable pub holds : (address : ℕ) → List Store → Bool
+holds _ [] = false
+holds address (it ∷ rest) = covers it.write address || holds address rest
+
+unfoldable pub holds_unordered : (address : ℕ) → List Store → Bool
+holds_unordered _ [] = false
+holds_unordered address (it ∷ rest) =
+    it.is_unordered && covers it.write address || holds_unordered address rest
+
+-- The oldest store may land, and an unordered one if no older one is to one of its bytes.
+abbrev pub MayLand : (older : List Store) → Store → Type 0
+MayLand older it =
+    (older ≡ [])
+    ⊎ ((it.is_unordered ≡ true)
+        × ((address : ℕ) → covers it.write address ≡ true → holds address older ≡ false))
+
+abbrev pub landed : Buffered → ThreadId → (left : List Store) → Store → Buffered
+landed now id left it = record now {
+  ram = written it.write now.ram;
+  buffers = set now.buffers id left;
+}
+
+abbrev pub start : Program → Buffered
+start program = record {
+  threads = λ id. record { pc = 0; registers = program.registers id };
+  ram = program.memory;
+  buffers = λ _. [];
+}
+
+mod _ (program : Program) where
+  abbrev pub IsNext : Buffered → ThreadId → Instruction → Type 0
+  IsNext now id instruction = instruction_at program id (now.threads id).pc ≡ some instruction
+
+  pub data StepOf (id : ThreadId) (now : Buffered) : Buffered → Type 0 where
+    executes : {instruction : Instruction}
+        → IsNext now id instruction
+        → (drains instruction (seen_by now id) (now.threads id) ≡ true → now.buffers id ≡ [])
+        → StepOf id now (executed now id instruction)
+    lands : (older : List Store) (it : Store) (newer : List Store)
+        → now.buffers id ≡ older ++ it ∷ newer
+        → MayLand older it
+        → StepOf id now (landed now id (older ++ newer) it)
+
+  -- What the step stores in memory.
+  abbrev pub brings : {id : ThreadId} {now next : Buffered} → StepOf id now next → Option Write
+  brings {id} {now} (executes {instruction} _ _) =
+      changes instruction (seen_by now id) (now.threads id)
+  brings (lands _ it _ _ _) = some it.write
+
+  -- Whether the step is an instruction or brings a store out of the buffer, as numbers.
+  abbrev pub executions : {id : ThreadId} {now next : Buffered} → StepOf id now next → ℕ
+  executions (executes _ _) = 1
+  executions (lands _ _ _ _ _) = 0
+
+  abbrev pub landings : {id : ThreadId} {now next : Buffered} → StepOf id now next → ℕ
+  landings (executes _ _) = 0
+  landings (lands _ _ _ _ _) = 1
+
+  pub data Reaches : Buffered → Type 0 where
+    starts : Reaches (start program)
+    then_step : {id : ThreadId} {before after : Buffered}
+        → Reaches before
+        → StepOf id before after
+        → Reaches after

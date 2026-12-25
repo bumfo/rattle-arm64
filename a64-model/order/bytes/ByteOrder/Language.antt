@@ -1,0 +1,122 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A small language of accesses to memory, into which the instructions of A64 can be taken apart. It has
+-- their loads, stores, atomic operations and barriers, of any number of bytes, and what they depend on.
+-- A pair or a q register is two accesses, one after the other. Registers hold numbers of any size, and
+-- there are as many as one likes, so that some can stand for flags or for what an instruction keeps
+-- between its accesses. ISB isn't there: without it the model allows more.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none
+
+abbrev pub ThreadId : Type 0
+ThreadId = ℕ
+
+-- What is computed from some registers. It depends on all of them, whatever the function is.
+pub record Operand : Type 0 where
+  pub uses : List ℕ
+  pub gives : List ℕ → ℕ
+
+-- LDR, LDAR and LDAPR.
+pub data LoadKind : Type 0 where
+  plain acquires acquires_pc : LoadKind
+
+-- STR and STLR.
+pub data StoreKind : Type 0 where
+  plain releases : StoreKind
+
+-- DMB ISH, DMB ISHLD and DMB ISHST.
+pub data Fence : Type 0 where
+  full loads stores : Fence
+
+pub data Instruction : Type 0 where
+  load : (kind : LoadKind) (into bytes : ℕ) (at : Operand) → Instruction
+  store : (kind : StoreKind) (bytes : ℕ) (at value : Operand) → Instruction
+  -- CASAL, SWPAL, LDADDAL and the like: `into` gets what was there, and the place gets what `new` makes
+  -- of that and of the registers in `uses`, or stays for `none`.
+  update : (into bytes : ℕ) (at : Operand) (uses : List ℕ) (new : (found : ℕ) → List ℕ → Option ℕ)
+      → Instruction
+  fence : Fence → Instruction
+  compute : (into : ℕ) → Operand → Instruction
+  -- CSEL, CSET, CSINC and FCSEL after a comparison. `by` only decides which operand it is [a pick
+  -- dependency]. So a later load may take its address from `into` before the loads that `by` rests on
+  -- are done, and no later store that depends on `into` may.
+  choose : (into : ℕ) (by : Operand) (from : (decided : ℕ) → Operand) → Instruction
+  jump : (to : Operand) → Instruction  -- and so each branch
+
+pub record Program : Type 0 where
+  pub count : ℕ  -- of its threads
+  pub code : ThreadId → (pc : ℕ) → Option Instruction
+  pub memory : (address : ℕ) → ℕ  -- each byte at the start, and so the registers
+  pub registers : ThreadId → (register : ℕ) → ℕ
+
+abbrev pub instruction_at : Program → ThreadId → (pc : ℕ) → Option Instruction
+instruction_at program id pc = cond (ltb id program.count) (program.code id pc) none
+
+abbrev pub set : {A : Type 0} → (ℕ → A) → ℕ → A → ℕ → A
+set table n new m = cond (eqb m n) new (table m)
+
+unfoldable pub all_of : List ℕ → (registers : ℕ → ℕ) → List ℕ
+all_of [] _ = []
+all_of (register ∷ rest) registers = registers register ∷ all_of rest registers
+
+abbrev pub value_of : Operand → (registers : ℕ → ℕ) → ℕ
+value_of it registers = it.gives (all_of it.uses registers)
+
+-- What a thread is to its own instructions, on either machine.
+pub record Thread : Type 0 where
+  pub pc : ℕ
+  pub registers : ℕ → ℕ
+
+abbrev pub is_acquire : LoadKind → Bool
+is_acquire plain = false
+is_acquire acquires = true
+is_acquire acquires_pc = true
+
+abbrev pub is_release : StoreKind → Bool
+is_release plain = false
+is_release releases = true
+
+-- ## Bytes
+
+-- A store to the bytes from `at` on. Memory gets the lowest byte of the value first.
+pub record Write : Type 0 where
+  pub at : ℕ
+  pub bytes : ℕ
+  pub value : ℕ
+
+unfoldable pub in_part : (at bytes address : ℕ) → Bool
+in_part at bytes address = leb at address && ltb address (at + bytes)
+
+unfoldable pub covers : Write → (address : ℕ) → Bool
+covers it address = in_part it.at it.bytes address
+
+unfoldable pub byte : Write → (address : ℕ) → ℕ
+byte it address = it.value / 256 ^ (address - it.at) % 256
+
+abbrev pub written : Write → (memory : ℕ → ℕ) (address : ℕ) → ℕ
+written it memory address = cond (covers it address) (byte it address) (memory address)
+
+unfoldable pub number : (bytes at : ℕ) (memory : ℕ → ℕ) → ℕ
+number zero _ _ = 0
+number (suc bytes) at memory = memory at + 256 * number bytes (suc at) memory
+
+-- Other processors see an access as a whole if it has up to 8 bytes and its address is a multiple of its
+-- size, or if it is ordered, which needs such an address. Of any other they can see single bytes. An LDP
+-- or STP is two accesses.
+abbrev pub is_whole : (bytes at : ℕ) → Bool
+is_whole bytes at = leb bytes 8 && eqb (at % bytes) 0
+
+unfoldable pub each_byte : (bytes at value : ℕ) → List Write
+each_byte zero _ _ = []
+each_byte (suc bytes) at value =
+    record { at = at; bytes = 1; value = value % 256 } ∷ each_byte bytes (suc at) (value / 256)
+
+-- What others can see of a store.
+abbrev pub parts : StoreKind → Write → List Write
+parts plain it = cond (is_whole it.bytes it.at) [ it ] (each_byte it.bytes it.at it.value)
+parts releases it = [ it ]

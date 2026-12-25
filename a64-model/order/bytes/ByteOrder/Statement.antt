@@ -1,0 +1,268 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the theorem says: a program without races on the machine with store buffers shows nothing on Arm
+-- that it doesn't show there, if its atomic operations wait for what they compare with. That holds for
+-- the end of a run, for what memory goes through during a run, and for runs without an end.
+
+from ByteOrder.Buffers use
+    Buffered, IsNext, Reaches, StepOf, brings, executions, holds, holds_unordered, is_some,
+    landings, reads, start
+from ByteOrder.Language use
+    Instruction, Operand, Program, Thread, ThreadId, acquires, all_of, instruction_at, is_acquire,
+    is_whole, load, plain, set, update, value_of
+from ByteOrder.Promising use
+    Arm, ArmReaches, ArmStep, IsSettled, Memory, Views, arm_start, before_load, executes, promises,
+    seen, view_of
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use cond, false, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- While an unordered store waits, no other thread has a store to one of its bytes in its buffer.
+abbrev pub StoresAlone : Program → Buffered → Type 0
+StoresAlone program now =
+    (id other : ThreadId) (address : ℕ)
+    → eqb other id ≡ false
+    → holds_unordered address (now.buffers id) ≡ true
+    → holds address (now.buffers other) ≡ false
+
+-- And none is about to load one.
+abbrev pub Unseen : Program → Buffered → Type 0
+Unseen program now =
+    (id other : ThreadId) (address : ℕ) (instruction : Instruction)
+    → eqb other id ≡ false
+    → holds_unordered address (now.buffers id) ≡ true
+    → IsNext program now other instruction
+    → reads instruction (now.threads other) address ≡ false
+
+-- No other thread can take a step now that changes a byte which a thread is about to load plainly.
+abbrev pub LoadsAlone : Program → Buffered → Type 0
+LoadsAlone program now =
+    (id other : ThreadId) (address into bytes : ℕ) (at : Operand) (next : Buffered)
+    → eqb other id ≡ false
+    → IsNext program now id (load plain into bytes at)
+    → reads (load plain into bytes at) (now.threads id) address ≡ true
+    → StepOf program other now next
+    → next.ram address ≡ now.ram address
+
+-- No thread races now. Two threads may still meet at a byte if both load it, if none of their stores to
+-- it is plain and none of their loads, or if a load is plain and what the other does there changes
+-- nothing, such as a CASAL that fails.
+pub record IsCalm (program : Program) (now : Buffered) : Type 0 where
+  pub stores_alone : StoresAlone program now
+  pub unseen : Unseen program now
+  pub loads_alone : LoadsAlone program now
+
+-- No run of the program on the machine with store buffers comes to a race.
+abbrev pub IsRaceFree : Program → Type 0
+IsRaceFree program = (now : Buffered) → Reaches program now → IsCalm program now
+
+-- A CASAL may load on Arm before it knows what to compare with. If it fails then, later stores can come
+-- before the load that gives the compare register its value, and `Examples/Comparing.antt` shows what
+-- follows from that. So whatever that register rests on must be something that the CASAL's load waits
+-- for anyway: an address, an acquire or a release. A register that was never loaded, or was last loaded
+-- by an acquire, meets this, and for others the address can be computed from the compare register.
+-- Something that all later stores wait for will do too, such as an earlier branch on that register.
+-- `compares` are the registers that decide whether there is a store. The new value's isn't among them.
+-- SWPAL, LDADDAL and the like always store: there `compares` is empty.
+pub record DecidesInTime (s : Views) (at : Operand) (uses : List ℕ) (new : ℕ → List ℕ → Option ℕ)
+    : Type 0 where
+  pub compares : List ℕ
+  pub decide : (found : ℕ) (first second : ℕ → ℕ)
+      → all_of compares first ≡ all_of compares second
+      → is_some (new found (all_of uses first)) ≡ is_some (new found (all_of uses second))
+  pub in_time :
+      view_of compares s.rests
+      ≤ max s.control
+          (max (view_of at.uses s.rests) (before_load s acquires (view_of at.uses s.known)))
+
+abbrev pub UpdateWaits : Views → Instruction → Type 0
+UpdateWaits s (update _ _ at uses new) = DecidesInTime s at uses new
+UpdateWaits _ _ = Unit
+
+abbrev pub UpdatesWait : Program → Type 0
+UpdatesWait program =
+    (arm : Arm)
+    → ArmReaches program arm
+    → (id : ThreadId) (instruction : Instruction)
+    → instruction_at program id (arm.threads id).own.pc ≡ some instruction
+    → UpdateWaits (arm.threads id) instruction
+
+-- Each thread is at the same instruction with the same registers, no store is left in a buffer, and
+-- memory is what Arm's last stores made it.
+pub record SameEnd (arm : Arm) (now : Buffered) : Type 0 where
+  pub same_pc : (id : ThreadId) → (now.threads id).pc ≡ (arm.threads id).own.pc
+  pub same_registers : (id : ThreadId) (register : ℕ)
+      → (now.threads id).registers register ≡ (arm.threads id).own.registers register
+  pub no_buffers : (id : ThreadId) → now.buffers id ≡ []
+  pub same_memory : (address : ℕ) → now.ram address ≡ seen arm.memory arm.memory.length address
+
+-- What the thread is told to load, it is told to load as of time `n` or later.
+abbrev pub LoadsFrom : (n : ℕ) → Thread → Instruction → (choice : ℕ → ℕ) → Type 0
+LoadsFrom n own (load kind _ bytes at) choice =
+    (place : ℕ)
+    → place < bytes
+    → n ≤ choice (cond (is_acquire kind || is_whole bytes (value_of at own.registers)) 0 place)
+LoadsFrom n _ (update _ _ _ _ _) choice = n ≤ choice 0
+LoadsFrom _ _ _ _ = Unit
+
+-- Every byte that the step loads, it takes as of Arm's store `time` or later.
+abbrev pub SeesFrom :
+    {program : Program} {now after : Arm} (time : ℕ) → ArmStep program now after → Type 0
+SeesFrom _ (promises _) = Unit
+SeesFrom {now = now} time (executes who {instruction} choice _ _) =
+    LoadsFrom time (now.threads who).own instruction choice
+
+-- Whether the step is an instruction of that thread, as a number.
+abbrev pub arm_executed :
+    {program : Program} {now after : Arm} → ArmStep program now after → (id : ThreadId) → ℕ
+arm_executed (promises _) _ = 0
+arm_executed (executes who _ _ _) id = cond (eqb id who) 1 0
+
+unfoldable pub sum_before : (each : ℕ → ℕ) (time : ℕ) → ℕ
+sum_before _ zero = 0
+sum_before each (suc time) = each time + sum_before each time
+
+mod _ (program : Program) where
+  -- A run on the machine with store buffers in which memory gets Arm's first `n` stores and no others,
+  -- in Arm's order, each at once and from the thread that makes it on Arm.
+  pub data Shows (memory : Memory) : (n : ℕ) → Buffered → Type 0 where
+    nothing_yet : Shows memory 0 (start program)
+    silent : {n : ℕ} {id : ThreadId} {before after : Buffered}
+        → Shows memory n before
+        → (step : StepOf program id before after) → brings program step ≡ none
+        → Shows memory n after
+    stored : {n : ℕ} {before after : Buffered}
+        → Shows memory n before
+        → suc n ≤ memory.length
+        → (step : StepOf program (memory.message (suc n)).by before after)
+        → brings program step ≡ some (memory.message (suc n)).write
+        → Shows memory (suc n) after
+
+  -- The same from `first` on, where memory has had Arm's first `before` stores. For each thread it counts
+  -- the instructions, and the stores that come out of its buffer.
+  pub data ShowsOn (memory : Memory) (before : ℕ) (first : Buffered)
+      : (n : ℕ) (executed landed : ThreadId → ℕ) → Buffered → Type 0 where
+    stays : ShowsOn memory before first before (λ _. 0) (λ _. 0) first
+    silent_on : {n : ℕ} {executed landed : ThreadId → ℕ} {id : ThreadId} {now after : Buffered}
+        → ShowsOn memory before first n executed landed now
+        → (step : StepOf program id now after) → brings program step ≡ none
+        → ShowsOn memory before first n
+            (set executed id (executions program step + executed id))
+            (set landed id (landings program step + landed id))
+            after
+    stored_on : {n : ℕ} {executed landed : ThreadId → ℕ} {now after : Buffered}
+        → ShowsOn memory before first n executed landed now
+        → suc n ≤ memory.length
+        → (step : StepOf program (memory.message (suc n)).by now after)
+        → brings program step ≡ some (memory.message (suc n)).write
+        → ShowsOn memory before first
+            (suc n)
+            (set executed
+              (memory.message (suc n)).by
+              (executions program step + executed (memory.message (suc n)).by))
+            (set landed
+              (memory.message (suc n)).by
+              (landings program step + landed (memory.message (suc n)).by))
+            after
+
+  -- Whatever Arm can come to when each promise is kept, the machine with store buffers can come to.
+  abbrev pub ShowsNoMore : Type 0
+  ShowsNoMore =
+      (arm : Arm)
+      → ArmReaches program arm
+      → IsSettled arm
+      → (now : Buffered) × Shows arm.memory arm.memory.length now × SameEnd arm now
+
+  -- A run on Arm that need not end, as all that it comes to. It may stand still. Each promise is kept
+  -- at some time, since a store in it is one that its thread makes in the run.
+  pub record Endless : Type 0 where
+    pub now : (step : ℕ) → Arm
+    pub starts : now 0 ≡ arm_start program
+    pub goes :
+        (step : ℕ) → ArmStep program (now step) (now (suc step)) ⊎ (now (suc step) ≡ now step)
+    pub keeps : (step time : ℕ)
+        → 1 ≤ time
+        → time ≤ (now step).memory.length
+        → (later : ℕ) × (((now later).threads ((now step).memory.message time).by).made time ≡ true)
+
+  -- For a thread of the run: 1 at each step in which it executes an instruction.
+  abbrev pub arm_executes : Endless → ThreadId → (step : ℕ) → ℕ
+  arm_executes run id step = elim (run.goes step) [ inl goes ↦ arm_executed goes id | inr _ ↦ 0 ]
+
+  abbrev pub LoadsLater : Endless → (time step : ℕ) → Type 0
+  LoadsLater run time step = elim (run.goes step) [ inl goes ↦ SeesFrom time goes | inr _ ↦ Unit ]
+
+  -- For each store there is a time from which on no thread loads anything older. Without this premise a
+  -- thread could wait on Arm for ever for a store that has been made, and on the machine with store
+  -- buffers it couldn't, as `Examples/Waiting.antt` shows. The compiler's proof assumes the like of
+  -- x86-64: there each store leaves its buffer some time.
+  abbrev pub SeesAll : Endless → Type 0
+  SeesAll run =
+      (step time : ℕ)
+      → time ≤ (run.now step).memory.length
+      → (later : ℕ) × ((after : ℕ) → later ≤ after → LoadsLater run time after)
+
+  -- Whoever looks at memory from outside while the program runs sees no more either: whatever stores
+  -- Arm's memory has had so far, the machine with store buffers can have them in the same order.
+  abbrev pub ShowsNoMoreSoFar : Type 0
+  ShowsNoMoreSoFar =
+      (run : Endless) (step n : ℕ)
+      → n ≤ (run.now step).memory.length
+      → (now : Buffered) × Shows (run.now step).memory n now
+
+  -- A run on the machine with store buffers beside a run on Arm that need not end. It takes any number
+  -- of steps at each time.
+  pub record GoesBeside (run : Endless) : Type 0 where
+    pub now : (time : ℕ) → Buffered
+    pub executed : (time : ℕ) → ThreadId → ℕ
+    pub landed : (time : ℕ) → ThreadId → ℕ
+    pub starts : now 0 ≡ start program
+    -- Memory gets Arm's stores in Arm's order, one or none at a time, and each of them some time. Arm's
+    -- memory has them at `step`.
+    pub stores : (time : ℕ) → ℕ
+    pub none_first : stores 0 ≡ 0
+    pub step : (time : ℕ) → ℕ
+    pub goes : (time : ℕ)
+        → ShowsOn
+            (run.now (step (suc time))).memory
+            (stores time)
+            (now time)
+            (stores (suc time))
+            (executed time)
+            (landed time)
+            (now (suc time))
+    pub shows : (time : ℕ) → Shows (run.now (step time)).memory (stores time) (now time)
+    pub one_by_one :
+        (time : ℕ) → (stores (suc time) ≡ stores time) ⊎ (stores (suc time) ≡ suc (stores time))
+    pub all_stores : (on_arm : ℕ) → (time : ℕ) × ((run.now on_arm).memory.length ≤ stores time)
+    -- Each thread gets as far as on Arm. After as many instructions it is at the same place there. So
+    -- is each register that doesn't rest on a store which has still to come to memory.
+    pub all_instructions : (id : ThreadId) (on_arm : ℕ)
+        → (time : ℕ) × (sum_before (arm_executes run id) on_arm
+            ≤ sum_before (λ time. executed time id) time)
+    pub same_place : (id : ThreadId) (time : ℕ)
+        → (on_arm : ℕ) × (sum_before (arm_executes run id) on_arm
+            ≡ sum_before (λ time. executed time id) time)
+          × (((now time).threads id).pc ≡ ((run.now on_arm).threads id).own.pc)
+          × ((register : ℕ)
+              → ((run.now on_arm).threads id).rests register ≤ stores time
+              → ((now time).threads id).registers register
+                ≡ ((run.now on_arm).threads id).own.registers register)
+    -- No store waits in a buffer for ever.
+    pub to_stores : (id : ThreadId) (time : ℕ)
+        → (later : ℕ) × (time ≤ later) × ((1 ≤ landed later id) ⊎ ((now later).buffers id ≡ []))
+
+  -- What Arm does without an end the machine with store buffers can do without an end.
+  abbrev pub ShowsNoMoreForEver : Type 0
+  ShowsNoMoreForEver = (run : Endless) → SeesAll run → GoesBeside run
+
+abbrev pub HidesWeakOrder : Program → Type 0
+HidesWeakOrder program =
+    IsRaceFree program
+    → UpdatesWait program
+    → ShowsNoMore program × ShowsNoMoreSoFar program × ShowsNoMoreForEver program

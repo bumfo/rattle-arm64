@@ -1,0 +1,488 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two more runs of the machine with store buffers, kept once a plain load has missed a store that is
+-- still to come: `held`, where the thread stands before that load, and `delayed`, where it has gone on
+-- and all its new stores that have landed still wait. All other threads are alike in all runs, or they
+-- would race with one of those stores. When the missed store lands, it changes a byte that the thread
+-- in `held` is about to load, and so races.
+
+from ByteOrder.Buffers use
+    Buffered, IsNext, MayLand, Reaches, StepOf, Store, after, changed, drains, executed, executes,
+    holds, holds_unordered, issues, landed, lands, reads, seen_by, then_step, through
+from ByteOrder.Language use
+    Instruction, Operand, Program, ThreadId, covers, instruction_at, load, plain, set, written
+from ByteOrder.Proofs.Bytes use written_elsewhere
+from ByteOrder.Proofs.Mirroring use Mirrors, Touches, leaves, mirrors, others_stay
+from ByteOrder.Proofs.Stores use
+    SameEffect, Thinned, landing_unseen, no_changes, nothing, same_effect, thinned_add,
+    thinned_front, thinned_holds, thinned_lose, thinned_through, through_append, through_same,
+    unordered_append, unordered_there, unordered_without
+from ByteOrder.Statement use IsRaceFree
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (program : Program) (id : ThreadId) where
+  -- `old` are the stores from before the load, `new` those since then, both as far as they haven't
+  -- landed. `all` are all new ones.
+  pub record Fork (watched : ℕ) (now : Buffered) (old new : List Store) : Type 0 where
+    pub held : Buffered
+    pub delayed : Buffered
+    pub reached_held : Reaches program held
+    pub reached_delayed : Reaches program delayed
+    pub all : List Store
+    pub thinned : Thinned all new
+    pub own_now : now.buffers id ≡ old ++ new
+    pub own_held : held.buffers id ≡ old
+    pub own_delayed : delayed.buffers id ≡ old ++ all
+    pub own_thread : delayed.threads id ≡ now.threads id
+    pub held_threads : (who : ThreadId) → eqb who id ≡ false → held.threads who ≡ now.threads who
+    pub held_buffers : (who : ThreadId) → eqb who id ≡ false → held.buffers who ≡ now.buffers who
+    pub delayed_threads :
+        (who : ThreadId) → eqb who id ≡ false → delayed.threads who ≡ now.threads who
+    pub delayed_buffers :
+        (who : ThreadId) → eqb who id ≡ false → delayed.buffers who ≡ now.buffers who
+    pub same_ram : (address : ℕ)
+        → holds_unordered address (delayed.buffers id) ≡ false
+        → (held.ram address ≡ now.ram address) × (delayed.ram address ≡ now.ram address)
+    pub same_seen : (address : ℕ) → seen_by delayed id address ≡ seen_by now id address
+    pub into : ℕ
+    pub bytes : ℕ
+    pub at : Operand
+    pub will_load : IsNext program held id (load plain into bytes at)
+    pub is_watched : reads (load plain into bytes at) (held.threads id) watched ≡ true
+
+  pub forks : {now : Buffered} {into bytes : ℕ} {at : Operand} (watched : ℕ)
+      → Reaches program now
+      → IsNext program now id (load plain into bytes at)
+      → reads (load plain into bytes at) (now.threads id) watched ≡ true
+      → Fork watched (executed now id (load plain into bytes at)) (now.buffers id) []
+  forks {now} {into} {bytes} {at} watched reached here is_there = record {
+    held = now;
+    delayed = executed now id (load plain into bytes at);
+    reached_held = reached;
+    reached_delayed = then_step reached (executes here λ never. absurd grind_qf);
+    all = [];
+    thinned = nothing;
+    own_now = grind_qf;
+    own_held = refl;
+    own_delayed = grind_qf;
+    own_thread = refl;
+    held_threads = λ who other. grind_qf;
+    held_buffers = λ who other. grind_qf;
+    delayed_threads = λ _ _. refl;
+    delayed_buffers = λ _ _. refl;
+    same_ram = λ _ _. (refl, refl);
+    same_seen = λ _. refl;
+    into = into;
+    bytes = bytes;
+    at = at;
+    will_load = here;
+    is_watched = is_there;
+  }
+
+  mod _ (race_free : IsRaceFree program) {watched : ℕ} {now : Buffered} {old new : List Store}
+      (fork : Fork watched now old new) where
+    -- Nobody else touches a byte to which a new store waits in `delayed`.
+    untouched : (who : ThreadId) {next : Buffered} (step : StepOf program who now next)
+        → eqb who id ≡ false
+        → (address : ℕ) → Touches program who step address
+        → holds_unordered address (fork.delayed.buffers id) ≡ false
+    untouched who step other address touches =
+        go (holds_unordered address (fork.delayed.buffers id)) refl step touches
+      where
+        go : (held : Bool)
+            → holds_unordered address (fork.delayed.buffers id) ≡ held
+            → {next : Buffered} (step : StepOf program who now next)
+            → Touches program who step address
+            → holds_unordered address (fork.delayed.buffers id) ≡ false
+        go false free _ _ = free
+        go true waits (executes {instruction} here _) loads =
+            let calm = race_free fork.delayed fork.reached_delayed in
+            absurd (
+              grind_qf
+                (calm.unseen id who address instruction other waits (
+                    ap (λ it. instruction_at program who it.pc) (fork.delayed_threads who other)
+                    ∙ here),
+                  loads, ap (λ it. reads instruction it address) (fork.delayed_threads who other)))
+        go true waits (lands _ _ _ _ _) stores =
+            let calm = race_free fork.delayed fork.reached_delayed in
+            absurd (
+              grind_qf (calm.stores_alone id who address other waits, stores,
+                ap (holds address) (fork.delayed_buffers who other)))
+
+    -- Another thread takes a step.
+    pub other_steps : (who : ThreadId) {next : Buffered} (step : StepOf program who now next)
+        → eqb who id ≡ false
+        → Fork watched next old new × (next.ram watched ≡ now.ram watched)
+    other_steps who {next} step other =
+        (record {
+          held = beside_held.result;
+          delayed = beside_delayed.result;
+          reached_held = then_step fork.reached_held beside_held.step;
+          reached_delayed = then_step fork.reached_delayed beside_delayed.step;
+          all = fork.all;
+          thinned = fork.thinned;
+          own_now = own.1 ∙ fork.own_now;
+          own_held = own_held.1 ∙ fork.own_held;
+          own_delayed = own_delayed.1 ∙ fork.own_delayed;
+          own_thread = own_delayed.0 ∙ fork.own_thread ∙ sym own.0;
+          held_threads = λ x apart.
+              (elsewhere x beside_held fork.held (fork.held_threads x apart)
+                (fork.held_buffers x apart)).0;
+          held_buffers = λ x apart.
+              (elsewhere x beside_held fork.held (fork.held_threads x apart)
+                (fork.held_buffers x apart)).1;
+          delayed_threads = λ x apart.
+              (elsewhere x beside_delayed fork.delayed (fork.delayed_threads x apart)
+                (fork.delayed_buffers x apart)).0;
+          delayed_buffers = λ x apart.
+              (elsewhere x beside_delayed fork.delayed (fork.delayed_threads x apart)
+                (fork.delayed_buffers x apart)).1;
+          same_ram = λ address free.
+              let same =
+                fork.same_ram address (sym (ap (holds_unordered address) own_delayed.1) ∙ free) in
+              (beside_held.ram address same.0, beside_delayed.ram address same.1);
+          same_seen =
+              λ address. seen address (holds_unordered address (fork.delayed.buffers id)) refl;
+          into = fork.into;
+          bytes = fork.bytes;
+          at = fork.at;
+          will_load = ap (λ it. instruction_at program id it.pc) own_held.0 ∙ fork.will_load;
+          is_watched =
+              ap (λ it. reads (load plain fork.into fork.bytes fork.at) it watched) own_held.0
+              ∙ fork.is_watched;
+        },
+          at_watched (holds_unordered watched (fork.delayed.buffers id)) refl)
+      where
+        free_there : (address : ℕ)
+            → Touches program who step address
+            → holds_unordered address (fork.delayed.buffers id) ≡ false
+        free_there = untouched who step other
+
+        beside_held : Mirrors program who fork.held now next (Touches program who step)
+        beside_held =
+            mirrors program who fork.held step (fork.held_threads who other)
+              (fork.held_buffers who other)
+              λ address touches. (fork.same_ram address (free_there address touches)).0
+
+        beside_delayed : Mirrors program who fork.delayed now next (Touches program who step)
+        beside_delayed =
+            mirrors program who fork.delayed step (fork.delayed_threads who other)
+              (fork.delayed_buffers who other)
+              λ address touches. (fork.same_ram address (free_there address touches)).1
+
+        apart_too : eqb id who ≡ false
+        apart_too = grind_qf
+
+        own : (next.threads id ≡ now.threads id) × (next.buffers id ≡ now.buffers id)
+        own = others_stay program who step id apart_too
+
+        own_held :
+            (beside_held.result.threads id ≡ fork.held.threads id)
+            × (beside_held.result.buffers id ≡ fork.held.buffers id)
+        own_held = beside_held.others id apart_too
+
+        own_delayed :
+            (beside_delayed.result.threads id ≡ fork.delayed.threads id)
+            × (beside_delayed.result.buffers id ≡ fork.delayed.buffers id)
+        own_delayed = beside_delayed.others id apart_too
+
+        elsewhere :
+            (x : ThreadId) {was : Buffered}
+            (beside : Mirrors program who was now next (Touches program who step)) (same : Buffered)
+            → was.threads x ≡ now.threads x
+            → was.buffers x ≡ now.buffers x
+            → (beside.result.threads x ≡ next.threads x)
+              × (beside.result.buffers x ≡ next.buffers x)
+        elsewhere x {was} beside _ threads buffers = go (eqb x who) refl
+          where
+            go : (is_who : Bool)
+                → eqb x who ≡ is_who
+                → (beside.result.threads x ≡ next.threads x)
+                  × (beside.result.buffers x ≡ next.buffers x)
+            go true same =
+                let is_it : who ≡ x = grind_qf in
+                (subst (λ it. beside.result.threads it ≡ next.threads it) is_it beside.thread,
+                  subst (λ it. beside.result.buffers it ≡ next.buffers it) is_it beside.buffer)
+            go false apart =
+                let stays = others_stay program who step x apart in
+                let beside_stays = beside.others x apart in
+                (beside_stays.0 ∙ threads ∙ sym stays.0, beside_stays.1 ∙ buffers ∙ sym stays.1)
+
+        seen : (address : ℕ) (waits : Bool)
+            → holds_unordered address (fork.delayed.buffers id) ≡ waits
+            → seen_by beside_delayed.result id address ≡ seen_by next id address
+        seen address true waits =
+            let apart : Touches program who step address → ⊥ =
+              λ touches. absurd (grind_qf (free_there address touches)) in
+            ap (λ those. through those beside_delayed.result.ram address) own_delayed.1
+            ∙ through_same (fork.delayed.buffers id) beside_delayed.result.ram fork.delayed.ram
+                address (beside_delayed.stays address apart)
+            ∙ fork.same_seen address
+            ∙ through_same (now.buffers id) now.ram next.ram address
+                (sym (leaves program who step address apart))
+            ∙ ap (λ those. through those next.ram address) (sym own.1)
+        seen address false free =
+            ap (λ those. through those beside_delayed.result.ram address)
+              (own_delayed.1 ∙ fork.own_delayed)
+            ∙ thinned_through address beside_delayed.result.ram next.ram
+                (thinned_front old fork.thinned)
+                (ap (holds_unordered address) (sym fork.own_delayed) ∙ free)
+                (beside_delayed.ram address (fork.same_ram address free).1)
+            ∙ ap (λ those. through those next.ram address) (sym (own.1 ∙ fork.own_now))
+
+        at_watched : (waits : Bool)
+            → holds_unordered watched (fork.delayed.buffers id) ≡ waits
+            → next.ram watched ≡ now.ram watched
+        at_watched true waits =
+            leaves program who step watched
+              λ touches. absurd (grind_qf (free_there watched touches))
+        at_watched false free =
+            let same = (fork.same_ram watched free).0 in
+            sym (beside_held.ram watched same)
+            ∙ (race_free fork.held fork.reached_held).loads_alone id who watched fork.into
+                fork.bytes fork.at beside_held.result other fork.will_load fork.is_watched
+                beside_held.step
+            ∙ same
+
+    -- The thread itself goes on, without changing memory.
+    pub own_executes : (instruction : Instruction)
+        → IsNext program now id instruction
+        → drains instruction (seen_by now id) (now.threads id) ≡ false
+        → Fork watched
+            (executed now id instruction)
+            old
+            (new ++ issues instruction (now.threads id))
+    own_executes instruction here free = record {
+      held = fork.held;
+      delayed = executed fork.delayed id instruction;
+      reached_held = fork.reached_held;
+      reached_delayed = then_step fork.reached_delayed (
+          executes (ap (λ it. instruction_at program id it.pc) fork.own_thread ∙ here)
+            λ drained. absurd (grind_qf (same_drains, free, drained)));
+      all = fork.all ++ issues instruction (now.threads id);
+      thinned = thinned_add (issues instruction (now.threads id)) fork.thinned;
+      own_now = grind_qf (
+          ap (◌++ issues instruction (now.threads id)) fork.own_now
+          ∙ append_assoc old new (issues instruction (now.threads id)));
+      own_held = fork.own_held;
+      own_delayed = own_delayed;
+      own_thread = grind_qf same_after;
+      held_threads = λ who other. fork.held_threads who other ∙ grind_qf;
+      held_buffers = λ who other. fork.held_buffers who other ∙ grind_qf;
+      delayed_threads = λ who other. grind_qf (fork.delayed_threads who other);
+      delayed_buffers = λ who other. grind_qf (fork.delayed_buffers who other);
+      same_ram = λ address none_waits.
+          let same = fork.same_ram address (still_free address none_waits) in
+          (same.0 ∙ sym (unchanged address),
+            unchanged_delayed address ∙ same.1 ∙ sym (unchanged address));
+      same_seen = same_seen;
+      into = fork.into;
+      bytes = fork.bytes;
+      at = fork.at;
+      will_load = fork.will_load;
+      is_watched = fork.is_watched;
+    }
+      where
+        effect : SameEffect instruction (now.threads id) (seen_by fork.delayed id) (seen_by now id)
+        effect =
+            same_effect instruction (now.threads id) (seen_by fork.delayed id) (seen_by now id)
+              λ address _. fork.same_seen address
+
+        same_after :
+            after instruction (seen_by fork.delayed id) (fork.delayed.threads id)
+            ≡ after instruction (seen_by now id) (now.threads id)
+        same_after =
+            ap (after instruction (seen_by fork.delayed id)) fork.own_thread ∙ effect.same_after
+
+        same_drains :
+            drains instruction (seen_by fork.delayed id) (fork.delayed.threads id)
+            ≡ drains instruction (seen_by now id) (now.threads id)
+        same_drains =
+            ap (drains instruction (seen_by fork.delayed id)) fork.own_thread ∙ effect.same_drains
+
+        unchanged : (address : ℕ) → (executed now id instruction).ram address ≡ now.ram address
+        unchanged address =
+            ap (λ it. changed it now.ram address)
+              (no_changes instruction (seen_by now id) (now.threads id) free)
+
+        unchanged_delayed : (address : ℕ)
+            → (executed fork.delayed id instruction).ram address ≡ fork.delayed.ram address
+        unchanged_delayed address =
+            ap (λ it. changed it fork.delayed.ram address)
+              (no_changes instruction (seen_by fork.delayed id) (fork.delayed.threads id)
+                (same_drains ∙ free))
+
+        own_delayed :
+            (executed fork.delayed id instruction).buffers id
+            ≡ old ++ (fork.all ++ issues instruction (now.threads id))
+        own_delayed = grind_qf (
+            ap₂ (λ those it. those ++ issues instruction it) fork.own_delayed fork.own_thread
+            ∙ append_assoc old fork.all (issues instruction (now.threads id)))
+
+        seen_after : (one : Buffered) (address : ℕ)
+            → (executed one id instruction).ram address ≡ one.ram address
+            → seen_by (executed one id instruction) id address
+              ≡ through (issues instruction (one.threads id)) (seen_by one id) address
+        seen_after one address same =
+            let more = issues instruction (one.threads id) in
+            let ram = (executed one id instruction).ram in
+            let whole : (executed one id instruction).buffers id ≡ one.buffers id ++ more =
+              grind_qf in
+            ap (λ those. through those ram address) whole
+            ∙ ap (λ it. it address) (through_append (one.buffers id) more ram)
+            ∙ through_same more (through (one.buffers id) ram) (seen_by one id) address
+                (through_same (one.buffers id) ram one.ram address same)
+
+        still_free : (address : ℕ)
+            → holds_unordered address ((executed fork.delayed id instruction).buffers id) ≡ false
+            → holds_unordered address (fork.delayed.buffers id) ≡ false
+        still_free address none_waits =
+            grind_qf
+              (unordered_append address (fork.delayed.buffers id)
+                  (issues instruction (fork.delayed.threads id)),
+                none_waits)
+
+        same_seen : (address : ℕ)
+            → seen_by (executed fork.delayed id instruction) id address
+              ≡ seen_by (executed now id instruction) id address
+        same_seen address =
+            seen_after fork.delayed address (unchanged_delayed address)
+            ∙ through_same (issues instruction (fork.delayed.threads id)) (seen_by fork.delayed id)
+                (seen_by now id) address (fork.same_seen address)
+            ∙ ap (λ it. through (issues instruction it) (seen_by now id) address) fork.own_thread
+            ∙ sym (seen_after now address (unchanged address))
+
+    -- One of its stores lands.
+    pub own_lands_old : (older newer : List Store) (it : Store)
+        → old ≡ older ++ it ∷ newer
+        → MayLand older it
+        → Fork watched (landed now id ((older ++ newer) ++ new) it) (older ++ newer) new
+    own_lands_old older newer it whole may = record {
+      held = landed fork.held id (older ++ newer) it;
+      delayed = landed fork.delayed id (older ++ (newer ++ fork.all)) it;
+      reached_held = then_step fork.reached_held (lands older it newer (fork.own_held ∙ whole) may);
+      reached_delayed =
+          then_step fork.reached_delayed (lands older it (newer ++ fork.all) in_delayed may);
+      all = fork.all;
+      thinned = fork.thinned;
+      own_now = grind_qf;
+      own_held = grind_qf;
+      own_delayed = grind_qf (append_assoc older newer fork.all);
+      own_thread = fork.own_thread;
+      held_threads = fork.held_threads;
+      held_buffers = λ who other. grind_qf (fork.held_buffers who other);
+      delayed_threads = fork.delayed_threads;
+      delayed_buffers = λ who other. grind_qf (fork.delayed_buffers who other);
+      same_ram = λ address free. ram address free (covers it.write address) refl;
+      same_seen = λ address.
+          ap (λ those. through those (written it.write fork.delayed.ram) address)
+            (set_same fork.delayed)
+          ∙ landing_unseen older (newer ++ fork.all) it fork.delayed.ram address may
+          ∙ ap (λ those. through those fork.delayed.ram address) (sym in_delayed)
+          ∙ fork.same_seen address
+          ∙ ap (λ those. through those now.ram address) in_now
+          ∙ sym (landing_unseen older (newer ++ new) it now.ram address may)
+          ∙ ap (λ those. through those (written it.write now.ram) address)
+              (sym (append_assoc older newer new) ∙ sym (set_same now));
+      into = fork.into;
+      bytes = fork.bytes;
+      at = fork.at;
+      will_load = fork.will_load;
+      is_watched = fork.is_watched;
+    }
+      where
+        set_same : (one : Buffered) {those : List Store} → set one.buffers id those id ≡ those
+        set_same _ = grind_qf
+
+        in_now : now.buffers id ≡ older ++ it ∷ (newer ++ new)
+        in_now = fork.own_now ∙ ap (◌++ new) whole ∙ append_assoc older (it ∷ newer) new
+
+        in_delayed : fork.delayed.buffers id ≡ older ++ it ∷ (newer ++ fork.all)
+        in_delayed =
+            fork.own_delayed ∙ ap (◌++ fork.all) whole ∙ append_assoc older (it ∷ newer) fork.all
+
+        ram : (address : ℕ)
+            → holds_unordered address
+                ((landed fork.delayed id (older ++ (newer ++ fork.all)) it).buffers id)
+              ≡ false
+            → (there : Bool) → covers it.write address ≡ there
+            → (written it.write fork.held.ram address ≡ written it.write now.ram address)
+              × (written it.write fork.delayed.ram address ≡ written it.write now.ram address)
+        ram address free true there = (grind_qf, grind_qf)
+        ram address free false apart =
+            let same = fork.same_ram address (
+              ap (holds_unordered address) in_delayed
+              ∙ unordered_without address older (newer ++ fork.all) it apart
+              ∙ ap (holds_unordered address) (sym (set_same fork.delayed))
+              ∙ free) in
+            (written_elsewhere it.write fork.held.ram address apart
+                ∙ same.0
+                ∙ sym (written_elsewhere it.write now.ram address apart),
+              written_elsewhere it.write fork.delayed.ram address apart
+                ∙ same.1
+                ∙ sym (written_elsewhere it.write now.ram address apart))
+
+    pub own_lands_new : (older newer : List Store) (it : Store)
+        → new ≡ older ++ it ∷ newer
+        → MayLand (old ++ older) it
+        → it.is_unordered ≡ true
+        → Fork watched (landed now id (old ++ (older ++ newer)) it) old (older ++ newer)
+    own_lands_new older newer it whole may free = record {
+      held = fork.held;
+      delayed = fork.delayed;
+      reached_held = fork.reached_held;
+      reached_delayed = fork.reached_delayed;
+      all = fork.all;
+      thinned = thinned_lose older newer it free (subst (Thinned fork.all) whole fork.thinned);
+      own_now = grind_qf;
+      own_held = fork.own_held;
+      own_delayed = fork.own_delayed;
+      own_thread = fork.own_thread;
+      held_threads = fork.held_threads;
+      held_buffers = λ who other. grind_qf (fork.held_buffers who other);
+      delayed_threads = fork.delayed_threads;
+      delayed_buffers = λ who other. grind_qf (fork.delayed_buffers who other);
+      same_ram = λ address none_waits.
+          let same = fork.same_ram address none_waits in
+          let still : written it.write now.ram address ≡ now.ram address =
+            written_elsewhere it.write now.ram address (apart address none_waits) in
+          (same.0 ∙ sym still, same.1 ∙ sym still);
+      same_seen = λ address.
+          fork.same_seen address
+          ∙ ap (λ those. through those now.ram address) in_now
+          ∙ sym (landing_unseen (old ++ older) newer it now.ram address may)
+          ∙ ap (λ those. through those (written it.write now.ram) address)
+              (append_assoc old older newer ∙ sym (set_same now));
+      into = fork.into;
+      bytes = fork.bytes;
+      at = fork.at;
+      will_load = fork.will_load;
+      is_watched = fork.is_watched;
+    }
+      where
+        set_same : (one : Buffered) {those : List Store} → set one.buffers id those id ≡ those
+        set_same _ = grind_qf
+
+        in_now : now.buffers id ≡ (old ++ older) ++ it ∷ newer
+        in_now = fork.own_now ∙ ap (old ++◌) whole ∙ sym (append_assoc old older (it ∷ newer))
+
+        apart : (address : ℕ)
+            → holds_unordered address (fork.delayed.buffers id) ≡ false
+            → covers it.write address ≡ false
+        apart address none_waits = go (covers it.write address) refl
+          where
+            go : (there : Bool) → covers it.write address ≡ there → covers it.write address ≡ false
+            go false same = same
+            go true there =
+                let waits : holds_unordered address fork.all ≡ true =
+                  thinned_holds address fork.thinned (
+                    ap (holds_unordered address) whole
+                    ∙ unordered_there address older newer it free there) in
+                absurd (
+                  grind_qf (none_waits, ap (holds_unordered address) fork.own_delayed,
+                    unordered_append address old fork.all, waits))

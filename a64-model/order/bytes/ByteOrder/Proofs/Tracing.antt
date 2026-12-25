@@ -1,0 +1,293 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread does between two times of a run on Arm that need not end, against the memory of the
+-- later one.
+
+from ByteOrder.Language use Instruction, Program, ThreadId, instruction_at, set
+from ByteOrder.Promising use Arm, ArmStep, Memory, Views, executes, promises
+from ByteOrder.Proofs.Alone use Alone, Extends, alone, alone_past, done, first_past, next
+from ByteOrder.Proofs.Growing use comes_to, grown, same_start
+from ByteOrder.Proofs.Later use IsPast
+from ByteOrder.Proofs.Moving use moves
+from ByteOrder.Proofs.Past use which_comes
+from ByteOrder.Proofs.Reading use does_so
+from ByteOrder.Proofs.Together use AllLate, size
+from ByteOrder.Statement use
+    Endless, IsRaceFree, LoadsFrom, LoadsLater, SeesFrom, UpdateWaits, UpdatesWait, arm_executed,
+    arm_executes, sum_before
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+mod _ (program : Program) (race_free : IsRaceFree program) (memory : Memory)
+    (InTime : (count : ℕ) → Views → Type 0) where
+  abbrev TimelyAt : (total left : ℕ) → Views → Type 0
+  TimelyAt total left s = (count : ℕ) → count + left ≡ total → InTime count s
+
+  -- Before and after each step the views are in time for the number of instructions so far, of `total`
+  -- in all.
+  abbrev pub Timely :
+      {id : ThreadId} (total : ℕ) {s last : Views} → Alone program memory id s last → Type 0
+  Timely total {s} done = TimelyAt total 0 s
+  Timely total {s} (next _ _ _ _ rest) =
+      TimelyAt total (suc (size program race_free memory rest)) s × Timely total rest
+
+  pub record Road (id : ThreadId) (s last : Views) (total count : ℕ) (Late : ℕ → Type 0)
+      : Type 0 where
+    pub road : Alone program memory id s last
+    pub sized : count + size program race_free memory road ≡ total
+    pub timely : Timely total road
+    pub late : (n : ℕ) → Late n → AllLate program race_free memory n road
+
+  pub goes_first :
+      {before after : Arm} (goes : ArmStep program before after) (id : ThreadId) {last : Views}
+      {total count : ℕ} {Late : ℕ → Type 0}
+      → ((instruction : Instruction)
+          → instruction_at program id (before.threads id).own.pc ≡ some instruction
+          → UpdateWaits (before.threads id) instruction)
+      → IsPast before.memory.length (before.threads id)
+      → Extends before.memory memory
+      → InTime count (before.threads id)
+      → Road id (after.threads id) last total (arm_executed goes id + count) Late
+      → Road id (before.threads id) last total count λ n. SeesFrom n goes × Late n
+  unfolding size
+  goes_first (promises _) id waits past more in_time rest = record {
+    road = rest.road;
+    sized = omega rest.sized;
+    timely = rest.timely;
+    late = λ n late. rest.late n late.1;
+  }
+  goes_first {before} (executes who {instruction} choice {after} here step) id {last} {total}
+        {count} {Late} waits past more in_time rest =
+      go (eqb id who) refl waits past in_time rest
+    where
+      Goal : (id : ThreadId) (own : ℕ) → Type 0
+      Goal id own =
+          ((instruction : Instruction)
+            → instruction_at program id (before.threads id).own.pc ≡ some instruction
+            → UpdateWaits (before.threads id) instruction)
+          → IsPast before.memory.length (before.threads id)
+          → InTime count (before.threads id)
+          → Road id (set before.threads who after id) last total (own + count) Late
+          → Road id (before.threads id) last total count
+              λ n. LoadsFrom n (before.threads who).own instruction choice × Late n
+
+      own_step : set before.threads who after who ≡ after → Goal who 1
+      own_step equal waits past in_time rest =
+          let does = does_so before.memory who (before.threads who) instruction choice after step in
+          let it = moves more who past does.step in
+          let rest_after = subst (λ s. Road who s last total (1 + count) Late) equal rest in
+          record {
+            road = next instruction here (waits instruction here) it.again rest_after.road;
+            sized = omega rest_after.sized;
+            timely =
+                (λ other same.
+                    subst (λ count. InTime count (before.threads who))
+                      (omega (same, rest_after.sized)) in_time,
+                  rest_after.timely);
+            late = λ n late. (it.late n (does.late n late.0), rest_after.late n late.1);
+          }
+
+      go : (own : Bool) → eqb id who ≡ own → Goal id (cond (eqb id who) 1 0)
+      go true own =
+          subst (Goal id) {y = cond (eqb id who) 1 0} grind_qf
+            (subst (λ id. Goal id 1) {x = who} grind_qf (own_step grind_qf))
+      go false other = subst (Goal id) {y = cond (eqb id who) 1 0} grind_qf other_step
+        where
+          other_step : Goal id 0
+          other_step waits past in_time rest =
+              let rest =
+                subst (λ s. Road id s last total (0 + count) Late) {y = before.threads id} grind_qf
+                  rest in
+              record {
+                road = rest.road;
+                sized = omega rest.sized;
+                timely = rest.timely;
+                late = λ n late. rest.late n late.1;
+              }
+
+mod _ {program : Program} (race_free : IsRaceFree program) (wait : UpdatesWait program)
+    (run : Endless program) where
+  -- How many instructions the thread has executed before a time.
+  abbrev pub counted : (id : ThreadId) (time : ℕ) → ℕ
+  counted id = sum_before (arm_executes program run id)
+
+  abbrev pub TimeLate : (n time : ℕ) → Type 0
+  TimeLate = LoadsLater program run
+
+  -- The thread has these views after that many instructions, and this is the first time that it has.
+  pub record IsAt (id : ThreadId) (count : ℕ) (s : Views) : Type 0 where
+    pub time : ℕ
+    pub is_count : counted id time ≡ count
+    pub is_state : (run.now time).threads id ≡ s
+    pub is_first : (other : ℕ) → count ≤ counted id other → time ≤ other
+
+  pub counted_grows :
+      (id : ThreadId) (first last : ℕ) → first ≤ last → counted id first ≤ counted id last
+  unfolding sum_before
+  counted_grows id first zero before = grind before
+  counted_grows id first (suc last) before = elim (which_comes last first) [
+    | inl same ↦
+        subst (λ first. counted id first ≤ counted id (suc last)) {x = suc last} omega omega
+    | inr earlier ↦ omega (counted_grows id first last earlier)
+  ]
+
+  pub is_at : (id : ThreadId) (time : ℕ) → IsAt id (counted id time) ((run.now time).threads id)
+  unfolding sum_before
+  is_at id zero = record { time = 0; is_count = refl; is_state = refl; is_first = λ _ _. omega }
+  is_at id (suc time) = go (is_at id time) (run.goes time) refl
+    where
+      now : Arm
+      now = run.now time
+
+      Before : Type 0
+      Before = IsAt id (counted id time) (now.threads id)
+
+      keeps :
+          Before
+          → counted id (suc time) ≡ counted id time
+          → (run.now (suc time)).threads id ≡ now.threads id
+          → IsAt id (counted id (suc time)) ((run.now (suc time)).threads id)
+      keeps before same_count same_state = subst₂ (IsAt id) (sym same_count) (sym same_state) before
+
+      new :
+          counted id (suc time) ≡ suc (counted id time)
+          → IsAt id (counted id (suc time)) ((run.now (suc time)).threads id)
+      new more = record {
+        time = suc time;
+        is_count = refl;
+        is_state = refl;
+        is_first = λ other enough. elim (which_comes time other) [
+          | inl later ↦ later
+          | inr early ↦ absurd (omega (enough, more, counted_grows id other time early))
+        ];
+      }
+
+      by_step : {after : Arm}
+          → Before
+          → (run.now (suc time) ≡ after)
+          → (goes : ArmStep program now after)
+          → counted id (suc time) ≡ arm_executed goes id + counted id time
+          → IsAt id (counted id (suc time)) ((run.now (suc time)).threads id)
+      by_step before equal (promises _) same =
+          keeps before (omega same) (ap (λ arm. arm.threads id) equal)
+      by_step before equal (executes who _ {after} _ _) same = own (eqb id who) refl
+        where
+          own : (it : Bool)
+              → eqb id who ≡ it
+              → IsAt id (counted id (suc time)) ((run.now (suc time)).threads id)
+          own true mine = new (grind_qf (same, mine))
+          own false other =
+              keeps before (grind_qf (same, other))
+                (ap (λ arm. arm.threads id) equal ∙ grind_qf other)
+
+      go :
+          Before
+          → (goes : ArmStep program now (run.now (suc time)) ⊎ (run.now (suc time) ≡ now))
+          → run.goes time ≡ goes
+          → IsAt id (counted id (suc time)) ((run.now (suc time)).threads id)
+      go before (inl goes) is_it = by_step before refl goes (
+          ap (λ it. elim it [ inl goes ↦ arm_executed goes id | inr _ ↦ 0 ] + counted id time)
+            is_it)
+      go before (inr still) is_it =
+          keeps before
+            (omega (
+              ap (λ it. elim it [ inl goes ↦ arm_executed goes id | inr _ ↦ 0 ] + counted id time)
+                is_it))
+            (ap (λ arm. arm.threads id) still)
+
+  pub state_past :
+      (id : ThreadId) (time : ℕ) → IsPast (run.now time).memory.length ((run.now time).threads id)
+  state_past id time =
+      let reached = comes_to run time in
+      alone_past program (run.now time).memory id (alone reached wait id) (first_past program id _)
+
+  pub extends :
+      (first last : ℕ) → first ≤ last → Extends (run.now first).memory (run.now last).memory
+  extends first last before =
+      let more = grown run first last before in
+      record {
+        longer = more.longer;
+        same_message = more.same;
+        same_start =
+            same_start program (comes_to run last) ∙ sym (same_start program (comes_to run first));
+      }
+
+  abbrev pub RoadTo : (id : ThreadId) (from to : ℕ) → Type 0
+  RoadTo id from to =
+      Road program race_free (run.now to).memory (IsAt id) id ((run.now from).threads id)
+        ((run.now to).threads id) (counted id to) (counted id from)
+        λ n. (time : ℕ) → from ≤ time → TimeLate n time
+
+  pub road_to : (id : ThreadId) (more from to : ℕ) → from + more ≡ to → RoadTo id from to
+  unfolding size sum_before
+  road_to id zero from to is_to = subst (RoadTo id from) {x = from} (omega is_to) (record {
+    road = done;
+    sized = omega;
+    timely = λ count same. subst (λ count. IsAt id count _) (omega same) (is_at id from);
+    late = λ _ _. tt;
+  })
+  road_to id (suc more) from to is_to =
+      go (road_to id more (suc from) to (omega is_to)) (run.goes from) refl
+    where
+      Ahead : Arm → (count : ℕ) → (ℕ → Type 0) → Type 0
+      Ahead arm count Late =
+          Road program race_free (run.now to).memory (IsAt id) id (arm.threads id)
+            ((run.now to).threads id) (counted id to) count Late
+
+      Later : ℕ → Type 0
+      Later n = (time : ℕ) → suc from ≤ time → TimeLate n time
+
+      later : (Here : ℕ → Type 0)
+          → ((n : ℕ) → TimeLate n from → Here n)
+          → Ahead (run.now from) (counted id from) (λ n. Here n × Later n)
+          → RoadTo id from to
+      later Here here it = record {
+        road = it.road;
+        sized = it.sized;
+        timely = it.timely;
+        late =
+            λ n late. it.late n (here n (late from omega), λ time after. late time (omega after));
+      }
+
+      go :
+          (rest : RoadTo id (suc from) to)
+          (goes : ArmStep program (run.now from) (run.now (suc from))
+            ⊎ (run.now (suc from) ≡ run.now from))
+          → run.goes from ≡ goes
+          → RoadTo id from to
+      go rest (inl goes) is_it =
+          later (λ n. SeesFrom n goes)
+            (λ n. subst (λ it. elim it [ inl goes ↦ SeesFrom n goes | inr _ ↦ Unit ]) is_it)
+            (goes_first program race_free (run.now to).memory (IsAt id) goes id
+              (λ instruction. wait (run.now from) (comes_to run from) id instruction)
+              (state_past id from) (extends from to (omega is_to)) (is_at id from)
+              (subst (λ count. Ahead (run.now (suc from)) count Later) (same_count goes is_it)
+                rest))
+        where
+          same_count : (goes : ArmStep program (run.now from) (run.now (suc from)))
+              → run.goes from ≡ inl goes
+              → counted id (suc from) ≡ arm_executed goes id + counted id from
+          same_count goes is_it =
+              ap (λ it. elim it [ inl goes ↦ arm_executed goes id | inr _ ↦ 0 ] + counted id from)
+                is_it
+      go rest (inr still) is_it =
+          later (λ _. Unit) (λ _ _. tt)
+            let there : Ahead (run.now from) (counted id from) Later =
+                subst₂ (λ arm count. Ahead arm count Later) still
+                  (omega (
+                    ap
+                      (λ it.
+                        elim it [ inl goes ↦ arm_executed goes id | inr _ ↦ 0 ] + counted id from)
+                      is_it))
+                  rest in
+              record {
+                road = there.road;
+                sized = there.sized;
+                timely = there.timely;
+                late = λ n late. there.late n late.1;
+              }
