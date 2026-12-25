@@ -27,8 +27,8 @@ a = 'compiler/backend/x86/assembler'
 def put(o, a):
     for folder, _, files in os.walk(o):
         for f in files:
-            if f.endswith(('.antt', '.rt')):
-                src = os.path.join(folder, f); to = a + src[len(o):]
+            if f.endswith(('.antt', '.rt', '.a64')):
+                src = os.path.join(folder, f); to = (a + src[len(o):]).replace('BUILD.a64', 'BUILD.bazel')
                 os.makedirs(os.path.dirname(to), exist_ok=True)
                 shutil.copyfile(src, to)
 def edit(p, *pairs):
@@ -42,6 +42,18 @@ put('bootstrap/proof-a64/object', 'compiler/backend/object')
 put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
+# These crates are also about Linux, x86-64's features or O3. Only these files of theirs stay, beside those in `tree`.
+def only(crate, *kept):
+    crate = 'compiler/backend/' + crate
+    kept = {os.path.join(crate, it + '.antt') for it in kept} | {crate + '/proofs/Lib.antt'}
+    for folder, _, files in os.walk(crate):
+        for f in files:
+            it = os.path.join(folder, f)
+            if f.endswith('.antt') and it not in kept and not os.path.exists('bootstrap/proof-a64/tree/' + it): os.remove(it)
+only('runtime/theory', *('lemmas/Memory/' + it for it in ('Lists', 'Pointers', 'Statics', 'Locals')))
+only('codegen/common/interface', 'specs/Direct')
+only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills')),
+    *('lemmas/' + it for it in ('Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions')))
 # The crate with the theorem about compiled functions, and a program that uses it.
 for folder in ('', '/example'):
     folder = 'bootstrap/proof-a64/functions' + folder
