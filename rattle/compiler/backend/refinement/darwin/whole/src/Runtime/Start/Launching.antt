@@ -1,37 +1,45 @@
 -- Copyright 2026 The rattle-arm64 authors
 -- SPDX-License-Identifier: Apache-2.0
 
--- The start code up to where the statics' tables are made: it checks the size of pages, fills in the executable's
--- pointers, gets the main stack from macOS and goes there, and copies the program's inputs above that stack. It records
--- where they are, and the settings, and makes the attribute that every thread gets.
+-- The calls that the start code makes up to where the statics' tables are made: it checks the size of pages, gets the
+-- region of the main stack from macOS and protects its first page, and makes the attribute that every thread gets.
 
-from MacOS.Function use
-    attribute_init, attribute_set_detached, mmap, mprotect, sysconf
+from MacOS.Function use attribute_init, attribute_set_detached, mmap, mprotect, sysconf
 from MacOS.Numbers use attribute_bytes, page_bytes, room
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Aarch64.Chip use Registers
-from Rattle.assembler.specs.Assembler use Fragment, Label, label_address, ◌▹◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Label, RefersToLabel, label_address, ◌▹◌
 from Rattle.assembler.specs.Instructions use
-    NotEqual, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp
+    Alu, Cmp, Equal, Imm, JumpIf, NotEqual, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi,
+    Rdx, Rsi, Rsp
 from Rattle.assembler.specs.Machine use Core
 from Rattle.object.types use Settings, symbol-Symbol as Symbols
-from Rattle.runtime.specs.Mac use JumpsIfError, PreparesThreads, ProtectsFirstPage
+from Rattle.runtime.specs.Mac use JumpsIfError, Maps, PreparesThreads, ProtectsFirstPage
 from Rattle.runtime.specs.MacLaunch use ChecksPages
 from Rattle.runtime.types use macos-library-Function as Listed
 from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use negsuc
 from RattleLanguage.Bytes use Range, in_range, range
-from RattleWhole.Libsystem use Ghost, detached, in_code, low, made, of_first_thread, unmade
+from RattleThreads.Machine use with_bytes
+from RattleThreads.Start use AreFree
+from RattleWhole.Host use mac_host
+from RattleWhole.Libsystem use
+    Ghost, detached, in_code, low, made, none_yet, of_first_thread, refused, unmade
+from RattleWhole.Runtime.Placed use attribute_in
 from RattleWhole.Runtime.Start.Bridge use From
 from RattleWhole.Runtime.Start.Calls use
-    Setting, asks_for_page_size, detaches_threads, main_pages, makes_the_attribute, protects_page,
-    task_of
+    IsApart, Setting, asks_for_page_size, asks_for_region, detaches_threads, main_pages,
+    makes_the_attribute, protects_page, task_of
 from RattleWhole.Runtime.Start.Functions use
-    Came, CanCall, HasSlot, SameSaved, calls_function, came_back
+    Came, CanCall, HasSlot, SameButRoom, SameSaved, calls_function, came_back, came_twice, same_rsp,
+    saved_of, still_came
 from RattleWhole.Runtime.Start.Rules use
-    Goes, adds, branches_to, compares, cuts, moves, regroups, sets, takes_address, ◌◁◌
-from std.Bool use false, true
+    Goes, adds, branches_to, compares, cuts, moves, regroups, sets, symbol_is_low, takes_address,
+    ◌◁◌
+from std.Bool use false, true, true≢false
+from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
 
 mod _ (setting : Setting) (Then : Range → Cpu (Registers × Ghost) → Type 0) where
   -- Where the start code gives up, whatever has been done.
@@ -40,22 +48,222 @@ mod _ (setting : Setting) (Then : Range → Cpu (Registers × Ghost) → Type 0)
       (given : Option Range) (noted : Ghost) (s : Core)
       → From (task_of setting Then given) noted (label_address setting.at failed) s
 
+  mod _ {given : Option Range} {noted : Ghost} {Rest : Fragment} {failed : Label}
+      (gives_up : GivesUpAt failed) where
+    -- `int` 0 is no error.
+    jumps_if_error : {t : Core}
+        → low (t.register Rax) ≡ 0
+        → ((u : Core)
+            → SameSaved t.register u.register
+            → u.bytes ≡ t.bytes
+            → Goes (task_of setting Then given) noted Rest u)
+        → Goes (task_of setting Then given) noted (JumpsIfError failed ▹ Rest) t
+    jumps_if_error {t} is_zero next =
+        regroups
+        ◁ cuts
+        ◁ regroups
+        ◁ compares refl
+        ◁ branches_to refl (λ _. gives_up given noted _) λ _. next _ refl refl
+
+    jumps_somewhere : {t : Core}
+        → ((u : Core)
+            → low (t.register Rax) ≡ 0
+            → SameSaved t.register u.register
+            → u.bytes ≡ t.bytes
+            → Goes (task_of setting Then given) noted Rest u)
+        → Goes (task_of setting Then given) noted (JumpsIfError failed ▹ Rest) t
+    jumps_somewhere {t} next =
+        regroups
+        ◁ cuts
+        ◁ regroups
+        ◁ compares refl
+        ◁ branches_to refl (λ _. gives_up given noted _)
+            λ is_zero. next _ (grind only is_zero) refl refl
+
   mod _ {given : Option Range} {noted : Ghost} {Rest : Fragment} {s : Core} {failed : Label}
       (gives_up : GivesUpAt failed) (in_code_now : noted.doing ≡ in_code) where
     checks_pages :
         HasSlot setting Then given s.bytes Listed.Configuration sysconf
         → CanCall setting Then given (s.register Rsp)
-        → ((after : Core) → Came s after.register after.bytes → Goes (task_of setting Then given) noted Rest after)
+        → ((after : Core)
+            → Came s after.register after.bytes
+            → Goes (task_of setting Then given) noted Rest after)
         → Goes (task_of setting Then given) noted (ChecksPages failed ▹ Rest) s
     checks_pages has can next =
         regroups
         ◁ sets
         ◁ regroups
-        ◁ calls_function setting Then Listed.Configuration has can
-            λ target t call callable.
-              asks_for_page_size setting Then in_code_now callable (ap low call.first)
-                λ after returned.
-                  regroups
-                  ◁ compares refl
-                  ◁ branches_to refl (λ _. gives_up given noted _)
-                      λ _. next _ (came_back refl refl call returned)
+        ◁ calls_function setting Then Listed.Configuration has can λ target t call callable.
+          asks_for_page_size setting Then in_code_now callable (ap low call.first) λ after returned.
+            regroups
+            ◁ compares refl
+            ◁ branches_to refl (λ _. gives_up given noted _)
+                λ _. next _ (came_back refl refl call returned)
+
+    pub protects_first_page : {start : ℕ}
+        → HasSlot setting Then given s.bytes Listed.Protect mprotect
+        → CanCall setting Then given (s.register Rsp)
+        → noted.home ≡ of_first_thread start
+        → s.register Rax ≡ start
+        → IsApart setting Then s start page_bytes
+        → ((after : Core)
+            → Came s after.register after.bytes
+            → Goes (task_of setting Then given) noted Rest after)
+        → Goes (task_of setting Then given) noted (ProtectsFirstPage failed ▹ Rest) s
+    protects_first_page {start} has can at_home is_start is_apart next =
+        regroups
+        ◁ moves
+        ◁ regroups
+        ◁ sets
+        ◁ regroups
+        ◁ sets
+        ◁ regroups
+        ◁ calls_function setting Then Listed.Protect has can λ target t call callable.
+          protects_page setting Then in_code_now callable at_home (call.first ∙ is_start)
+            call.second (ap low call.third)
+            (subst⁻¹ (λ (sp : ℕ). (start + page_bytes ≤ sp - room) ⊎ (sp ≤ start))
+              (call.keeps Rsp refl) is_apart)
+            λ after returned.
+              jumps_somewhere gives_up
+                λ u _ same bytes. next u (still_came (came_back refl refl call returned) same bytes)
+
+  mod _ {noted : Ghost} {Rest : Fragment} {s : Core} {failed : Label} (gives_up : GivesUpAt failed)
+      (in_code_now : noted.doing ≡ in_code) where
+    pub maps_region :
+        HasSlot setting Then none s.bytes Listed.Map mmap
+        → CanCall setting Then none (s.register Rsp)
+        → noted.home ≡ none_yet
+        → s.register Rsi ≡ setting.loading.fixed.region_size
+        → 8 ≤ setting.loading.fixed.region_size
+        → ((fresh : ℕ → ℕ) (after : Core)
+            → AreFree
+                (mac_host setting.loading setting.abi setting.place)
+                (main_pages setting Then)
+                fresh
+            → SameSaved s.register after.register
+            → SameButRoom
+                (s.register Rsp)
+                (with_bytes (main_pages setting Then) fresh s.bytes)
+                after.bytes
+            → after.register Rax ≡ setting.place.start
+            → Goes
+                (task_of setting Then (some (main_pages setting Then)))
+                (record noted { home = of_first_thread setting.place.start })
+                Rest after)
+        → Goes
+            (task_of setting Then none)
+            noted
+            (Maps ▹ Is (Alu Cmp Rax (Imm (negsuc 0))) ▹ RefersToLabel (JumpIf Equal) failed ▹ Rest)
+            s
+    maps_region has can has_none is_size is_large next =
+        let pages = main_pages setting Then in
+        regroups
+        ◁ sets
+        ◁ regroups
+        ◁ sets
+        ◁ regroups
+        ◁ sets
+        ◁ regroups
+        ◁ sets
+        ◁ regroups
+        ◁ sets
+        ◁ calls_function setting Then Listed.Map has can λ target t call callable.
+          asks_for_region setting Then in_code_now has_none callable
+            (record {
+              allows = ap low call.third;
+              is_private = ap low call.fourth;
+              has_no_file = ap low call.fifth;
+              from_zero = call.sixth;
+              size = call.second ∙ is_size;
+            })
+            is_large
+            (λ after _ is_error.
+              compares refl
+              ◁ branches_to refl (λ _. gives_up none (record noted { home = refused }) _)
+                  λ never. absurd (grind only (never, is_error)))
+            λ fresh after are_free returned is_start.
+              compares refl
+              ◁ branches_to refl
+                  (λ never.
+                    let low = setting.place.is_low in absurd (grind only (never, is_start, low)))
+                  λ _.
+                    next fresh _ are_free (saved_of returned.keeps ∙ saved_of call.keeps)
+                      (λ address outside.
+                        returned.keeps_bytes address (
+                          ap (λ sp. in_range (range (sp - room) room) address) (call.keeps Rsp refl)
+                          ∙ outside)
+                        ∙ ap (λ (bytes : ℕ → ℕ). with_bytes pages fresh bytes address)
+                            call.keeps_bytes)
+                      is_start
+
+  -- ## The attribute of threads
+
+  mod _ {given : Option Range} {noted : Ghost} {Rest : Fragment} {s : Core} {failed : Label}
+      (gives_up : GivesUpAt failed) (in_code_now : noted.doing ≡ in_code) where
+    pub prepares_threads :
+        HasSlot setting Then given s.bytes Listed.PrepareAttributes attribute_init
+        → ((bytes : ℕ → ℕ)
+            → SameButRoom (s.register Rsp) s.bytes bytes
+            → HasSlot setting Then given bytes Listed.SetDetached attribute_set_detached)
+        → CanCall setting Then given (s.register Rsp)
+        → noted.attribute ≡ unmade
+        → attribute_in setting.at.image ≡ setting.loading.fixed.attribute_at
+        → IsApart setting Then s (attribute_in setting.at.image) attribute_bytes
+        → ((after : Core)
+            → Came s after.register after.bytes
+            → Goes (task_of setting Then given) (record noted { attribute = detached }) Rest after)
+        → Goes (task_of setting Then given) noted (PreparesThreads failed ▹ Rest) s
+    prepares_threads has_first has_second can is_unmade is_there is_apart next =
+        let is_low = symbol_is_low setting.at.image (Symbols.Runtime Settings) in
+        regroups
+        ◁ regroups
+        ◁ takes_address
+        ◁ adds (attribute_in setting.at.image) refl (omega only is_low) λ _.
+          regroups
+          ◁ calls_function setting Then Listed.PrepareAttributes has_first can
+              λ target t call callable.
+                makes_the_attribute setting Then in_code_now callable is_unmade
+                  (call.first ∙ is_there)
+                  (subst⁻¹ (λ (at : ℕ). IsApart setting Then t at attribute_bytes) call.first
+                    (subst⁻¹
+                      (λ (sp : ℕ).
+                        (attribute_in setting.at.image + attribute_bytes ≤ sp - room)
+                        ⊎ (sp ≤ attribute_in setting.at.image))
+                      (call.keeps Rsp refl) is_apart))
+                  (λ after returned is_zero.
+                    regroups
+                    ◁ jumps_somewhere {noted = record noted { attribute = made }} gives_up
+                        λ u _ same bytes.
+                          let came = still_came (came_back refl refl call returned) same bytes in
+                          let same_sp : u.register Rsp ≡ s.register Rsp =
+                            same_rsp {old = s.register} {new = u.register} came.saved in
+                          regroups
+                          ◁ regroups
+                          ◁ takes_address
+                          ◁ adds (attribute_in setting.at.image) refl (omega only is_low) λ _.
+                            regroups
+                            ◁ sets
+                            ◁ regroups
+                            ◁ calls_function setting Then Listed.SetDetached
+                                (has_second u.bytes came.keeps_bytes)
+                                (subst⁻¹ (CanCall setting Then given) same_sp can)
+                                λ other v call callable.
+                                  detaches_threads setting Then in_code_now callable refl
+                                    (call.first ∙ is_there) (ap low call.second)
+                                    (subst⁻¹ (λ (at : ℕ). IsApart setting Then v at attribute_bytes)
+                                      call.first
+                                      (subst⁻¹
+                                        (λ (sp : ℕ).
+                                          (attribute_in setting.at.image + attribute_bytes
+                                            ≤ sp - room)
+                                          ⊎ (sp ≤ attribute_in setting.at.image))
+                                        (call.keeps Rsp refl ∙ same_sp) is_apart))
+                                    λ last returned is_zero.
+                                      jumps_if_error {noted = record noted { attribute = detached }}
+                                        gives_up is_zero
+                                        λ w same bytes. next w (
+                                          came_twice {s = s} {u = u} came (
+                                            still_came (came_back {s = u} refl refl call returned)
+                                              same bytes)))
+                  λ after returned isnt_zero.
+                    regroups ◁ jumps_somewhere gives_up λ _ is_zero _ _. absurd (isnt_zero is_zero)
