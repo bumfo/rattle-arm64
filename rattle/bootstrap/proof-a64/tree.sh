@@ -50,10 +50,10 @@ def only(crate, *kept):
         for f in files:
             it = os.path.join(folder, f)
             if f.endswith('.antt') and it not in kept and not os.path.exists('bootstrap/proof-a64/tree/' + it): os.remove(it)
-only('runtime/theory', *('lemmas/Memory/' + it for it in ('Lists', 'Pointers', 'Statics', 'Locals')))
+only('runtime/theory', 'lemmas/Initial', *('lemmas/Memory/' + it for it in ('Lists', 'Pointers', 'Statics', 'Locals')))
 only('codegen/common/interface', 'specs/Direct')
 only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills')),
-    *('lemmas/' + it for it in ('Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions')))
+    *('lemmas/' + it for it in ('Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions', 'Holes', 'Values', 'CompiledStatics')))
 # The crate with the theorem about compiled functions, and a program that uses it.
 for folder in ('', '/example'):
     folder = 'bootstrap/proof-a64/functions' + folder
