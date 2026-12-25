@@ -40,7 +40,7 @@ It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The p
 What a snapshot shows differs in these points ([`specs/Observe.antt`](specs/Observe.antt)):
 
 - The runtime's own calls are left out of the trace, as on Linux: memory, threads, waiting, `sigaction` for SIGPIPE, the address of `errno`, and `sysconf` for the size of a page.
-- The ledger counts what `mmap` was asked for. It leaves out `mprotect`, and the stack that `pthread_create` maps for a thread by itself, whose size Apple doesn't promise.
+- The ledger counts what `mmap` was asked for. It leaves out the stack that `pthread_create` maps for a thread by itself, whose size Apple doesn't promise. Of `mprotect` it has only the refusals: each excuses one refused thread, since the runtime starts no thread whose stack has no page below it that no one may touch.
 - Before `main` begins, the start may map a region for the first thread: a stack of 4 GiB, the overhead of a thread, and a copy of the strings (`start_takes` in [`specs/Settings.antt`](specs/Settings.antt)). `without_start` takes these bytes off the ledger, so at any time a process may have asked for that much more than its MIR. On Linux the kernel makes the first stack, and upstream doesn't count it either.
 - `darwin_calls` ([`specs/Calls.antt`](specs/Calls.antt)) makes each call's meaning from the row of the model's table, so MIR expects no more than the model allows. `fcntl` has a name for each command. The size of each path follows the arguments, since MIR has no strings that end with a zero.
 
@@ -71,7 +71,7 @@ They rest on a lemma for each row. The plain ones share one (`Rows`), and lists 
 
 The same threads sleep at each address on both sides (`Agree` in `Kernel`), and a wake, a wait's start and its end keep that. It rests on `sleeps_once` in [`Sleepers`](lemmas/src/Sleepers.antt): in no state that a process can reach is a thread twice among the sleepers.
 
-A refused `munmap` isn't in the ledger, nor is `mprotect` or the stack that libpthread maps.
+A refused `munmap` isn't in the ledger, nor is the stack that libpthread maps.
 
 `munmap` is the other way round than `mmap`: the pages are gone at the model's `unmap`, and another thread may get them, before the unmapping shows in the ledger. So MIR has to unmap at the first of the two steps. Its ledger is one ahead until the second, which `MayAsk` allows.
 
@@ -183,4 +183,4 @@ ANTT=.../antt python3 tests/refused.py FOLDER
 
 The first checks the definitions, the lemmas and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call, and MIR allows all those that the model does. This tests the definitions that `Replies` is about.
 
-The third makes mistakes, one after another, and expects a proof to fail for each: 54 in the statement, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 17 in the statement or the model that would let the model give a reply, a step, a sleeper or a descriptor that MIR doesn't allow, which the lemmas find.
+The third makes mistakes, one after another, and expects a proof to fail for each: 56 in the statement, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 17 in the statement or the model that would let the model give a reply, a step, a sleeper or a descriptor that MIR doesn't allow, which the lemmas find.
