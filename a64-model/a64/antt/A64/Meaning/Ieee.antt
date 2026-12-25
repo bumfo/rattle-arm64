@@ -1,0 +1,307 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic on floats, for FPCR = 0: results are rounded to nearest with ties to even, subnormals stay, and nothing
+-- traps.
+--
+-- What IEEE 754 fixes is shared with x86-model: `X86.Arith.Ieee` has the values of the formats, exact results and their
+-- rounding. Its argument of the type `Mxcsr` is always `rounds_to_nearest` here. What the standard leaves open is below,
+-- after the functions FPProcessNaNs, FPMulAdd, FPMax, FPMaxNum, FPRoundInt, FPRoundIntN, FPToFixed, FPConvert and
+-- FPCompare of Arm's manual: which NaN comes out, that a result is tiny if it is so before rounding, zeros in a maximum,
+-- and what doesn't fit into an integer.
+
+from A64.Machine.State use Flags
+from A64.Meaning.Lanes use
+    Result, divided_by_zero, inexact, invalid, overflowed, raised_if, silent, underflowed
+from A64.Syntax.Operand use Precision, Sign, double, signed, single, unsigned
+from A64.Word use field, is_negative, magnitude, negate
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use X86.Arith.Ieee as Shared
+use X86.Arith.Ieee.{ExactResult, FloatFormat, FloatOrder, FloatValue}
+use X86.Arith.Ieee.ExactResult.{dividedByZero, infinite, invalid as undefined, ratio}
+use X86.Arith.Ieee.FloatOrder.{equal, greater, less, unordered}
+use X86.Arith.Ieee.FloatValue.{finite, infinity, nan}
+use X86.Base.Bits
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{FloatException, Mxcsr, RoundMode, eqFloatException}
+use X86.Std.List as Lists
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- ## Formats
+
+abbrev pub format : Precision → FloatFormat
+format single = Shared.single
+format double = Shared.double
+
+abbrev pub float_width : Precision → ℕ
+float_width single = 32
+float_width double = 64
+
+abbrev pub rounds_to_nearest : Mxcsr
+rounds_to_nearest = Mxcsr.initial
+
+-- A finite value is a number of units, where the unit is the smallest subnormal.
+unfoldable pub value_of : (p : Precision) (word : ℕ) → FloatValue
+value_of p word = Shared.unpack (format p) rounds_to_nearest (Bits.ofNat _ word)
+
+-- The number one, in units.
+abbrev pub one : Precision → ℕ
+one p = Shared.one (format p)
+
+abbrev pub sign_bit : Precision → ℕ
+sign_bit p = 2 ^ (float_width p - 1)
+
+abbrev pub infinity_word : (p : Precision) (negative : Bool) → ℕ
+infinity_word p negative = cond negative (sign_bit p) 0 + Shared.infinityCode (format p)
+
+abbrev pub flip_sign : (p : Precision) (word : ℕ) → ℕ
+flip_sign p word = bit_xor word (sign_bit p)
+
+abbrev pub clear_sign : (p : Precision) (word : ℕ) → ℕ
+clear_sign p word = word % sign_bit p
+
+-- ## NaNs
+
+abbrev pub quiet_bit : Precision → ℕ
+quiet_bit p = 2 ^ ((format p).fraction - 1)
+
+abbrev pub is_nan : (p : Precision) (word : ℕ) → Bool
+is_nan p word = ltb (Shared.infinityCode (format p)) (clear_sign p word)
+
+abbrev pub is_quiet : (p : Precision) (word : ℕ) → Bool
+is_quiet p word = leb (Shared.infinityCode (format p) + quiet_bit p) (clear_sign p word)
+
+abbrev pub is_signalling : (p : Precision) (word : ℕ) → Bool
+is_signalling p word = is_nan p word && not (is_quiet p word)
+
+-- The result of an invalid operation without a NaN among its operands. It is positive, unlike on x86-64.
+abbrev pub default_nan : Precision → ℕ
+default_nan p = Shared.infinityCode (format p) + quiet_bit p
+
+-- The first word that passes the test, or else `other`.
+unfoldable pub first : (ℕ → Bool) → List ℕ → (other : Result) → (ℕ → Result) → Result
+first test [] other k = other
+first test (word ∷ rest) other k = cond (test word) (k word) (first test rest other k)
+
+-- The first signalling NaN among the operands comes out, made quiet. If there is none, it is the first quiet NaN, and
+-- `result` if there is none either. x86-64 takes the first NaN of both kinds.
+unfoldable pub with_nans : (p : Precision) (operands : List ℕ) (result : Result) → Result
+with_nans p operands result =
+    first (is_signalling p) operands (first (is_nan p) operands result silent)
+      λ word. record { value = bit_or word (quiet_bit p); raised = invalid }
+
+-- ## Rounding
+
+-- A result underflows if it is inexact and below the smallest normal number before it is rounded. `Shared.round` says
+-- so of the rounded one, as x86-64 does. So only OFC and IXC are taken from it.
+unfoldable pub rounded : (p : Precision) → ExactResult → Result
+rounded p (ratio negative a b) =
+    let r = Shared.round (format p) rounds_to_nearest negative a b in
+    let is_inexact = Lists.contains r.raised FloatException.inexact in
+    record {
+      value = Bits.toNat r.value;
+      raised =
+          raised_if (Lists.contains r.raised FloatException.overflow) overflowed
+          + raised_if (is_inexact && ltb a (b * Shared.smallestNormal (format p))) underflowed
+          + raised_if is_inexact inexact;
+    }
+rounded p (infinite negative) = silent (infinity_word p negative)
+rounded p (dividedByZero negative) = record {
+  value = infinity_word p negative;
+  raised = divided_by_zero;
+}
+rounded p undefined = record { value = default_nan p; raised = invalid }
+
+-- ## Arithmetic
+
+abbrev pub add : (p : Precision) (a b : ℕ) → Result
+add p a b =
+    with_nans p [ a, b ] (rounded p (Shared.add RoundMode.nearest (value_of p a) (value_of p b)))
+
+abbrev pub subtract : (p : Precision) (a b : ℕ) → Result
+subtract p a b =
+    with_nans p [ a, b ] (rounded p (Shared.sub RoundMode.nearest (value_of p a) (value_of p b)))
+
+abbrev pub multiply : (p : Precision) (a b : ℕ) → Result
+multiply p a b =
+    with_nans p [ a, b ] (rounded p (Shared.mul (format p) (value_of p a) (value_of p b)))
+
+abbrev pub divide : (p : Precision) (a b : ℕ) → Result
+divide p a b =
+    with_nans p [ a, b ] (rounded p (Shared.div (format p) (value_of p a) (value_of p b)))
+
+abbrev pub square_root : (p : Precision) (a : ℕ) → Result
+square_root p a = with_nans p [ a ] (rounded p (Shared.sqrt (format p) (value_of p a)))
+
+abbrev pub is_undefined : ExactResult → Bool
+is_undefined undefined = true
+is_undefined (ratio _ _ _) = false
+is_undefined (infinite _) = false
+is_undefined (dividedByZero _) = false
+
+-- a + n * m, rounded once. Among the NaNs, `a` counts as the first operand. If it is quiet and the product is that of
+-- an infinity and a zero, the default NaN comes out.
+unfoldable pub multiply_add : (p : Precision) (a n m : ℕ) → Result
+multiply_add p a n m =
+    let x = value_of p n in
+    let y = value_of p m in
+    cond
+      (is_quiet p a
+        && not (is_nan p n)
+        && not (is_nan p m)
+        && is_undefined (Shared.mul (format p) x y))
+      (rounded p undefined)
+      (with_nans p [ a, n, m ]
+        (rounded p (Shared.mulAdd (format p) RoundMode.nearest x y (value_of p a))))
+
+-- ## Order
+
+abbrev pub order_of : (p : Precision) (a b : ℕ) → FloatOrder
+order_of p a b = Shared.compare (value_of p a) (value_of p b)
+
+-- +0 is above -0 here. Equal numbers with different words are zeros, so AND gives the maximum of the two and OR the
+-- minimum.
+unfoldable pub maximum : (p : Precision) (a b : ℕ) → Result
+maximum p a b =
+    with_nans p [ a, b ] (silent (elim (order_of p a b) [ less ↦ b | equal ↦ bit_and a b | _ ↦ a ]))
+
+unfoldable pub minimum : (p : Precision) (a b : ℕ) → Result
+minimum p a b =
+    with_nans p [ a, b ]
+      (silent (elim (order_of p a b) [ greater ↦ b | equal ↦ bit_or a b | _ ↦ a ]))
+
+-- If only one operand is a quiet NaN, the other comes out, unless that is a signalling one: the NaN is replaced by the
+-- infinity that never wins.
+abbrev pub unless_quiet : (p : Precision) (loser a b : ℕ) → ℕ
+unless_quiet p loser a b = cond (is_quiet p a && not (is_quiet p b)) loser a
+
+unfoldable pub maximum_number : (p : Precision) (a b : ℕ) → Result
+maximum_number p a b =
+    let loser = infinity_word p true in
+    maximum p (unless_quiet p loser a b) (unless_quiet p loser b a)
+
+unfoldable pub minimum_number : (p : Precision) (a b : ℕ) → Result
+minimum_number p a b =
+    let loser = infinity_word p false in
+    minimum p (unless_quiet p loser a b) (unless_quiet p loser b a)
+
+-- FCMP and FCCMP. They are invalid only for a signalling NaN.
+abbrev pub order_flags : FloatOrder → Flags
+order_flags less = record { n = true; z = false; c = false; v = false }
+order_flags equal = record { n = false; z = true; c = true; v = false }
+order_flags greater = record { n = false; z = false; c = true; v = false }
+order_flags unordered = record { n = false; z = false; c = true; v = true }
+
+abbrev pub any_signalling : (p : Precision) (a b : ℕ) → ℕ
+any_signalling p a b = raised_if (is_signalling p a || is_signalling p b) invalid
+
+abbrev pub any_nan : (p : Precision) (a b : ℕ) → ℕ
+any_nan p a b = raised_if (is_nan p a || is_nan p b) invalid
+
+-- ## Whole numbers
+
+-- `ties_away` isn't among the modes of x86-64.
+pub data Rounding : Type 0 where
+  by_mode : RoundMode → Rounding
+  ties_away : Rounding
+
+-- a / b as a whole number, for the magnitude of a number with this sign.
+unfoldable pub whole : Rounding → (negative : Bool) (a b : ℕ) → ℕ
+whole (by_mode mode) negative a b = Shared.roundDiv mode negative a b
+whole ties_away negative a b = (2 * a + b) / (2 * b)
+
+abbrev pub whole_value : Rounding → (p : Precision) → FloatValue → ExactResult
+whole_value rounding p (finite negative units) =
+    ratio negative (whole rounding negative units (one p) * one p) 1
+whole_value rounding p (infinity negative) = infinite negative
+whole_value rounding p (nan _) = undefined
+
+-- FRINTN, FRINTP, FRINTM, FRINTZ and FRINTA. They don't say that the result is inexact.
+unfoldable pub round_to_whole : Rounding → (p : Precision) (a : ℕ) → Result
+round_to_whole rounding p a = with_nans p [ a ] (rounded p (whole_value rounding p (value_of p a)))
+
+-- The magnitude that numbers of `width` bits with this sign reach.
+abbrev pub reach : Sign → (width : ℕ) (negative : Bool) → ℕ
+reach signed width negative = cond negative (2 ^ (width - 1)) (2 ^ (width - 1) - 1)
+reach unsigned width negative = cond negative 0 (2 ^ width - 1)
+
+-- FRINT32Z and FRINT64Z, towards zero. What no signed integer of `bits` bits is, NaNs and infinities too, gives the
+-- lowest of these integers.
+unfoldable pub round_to_size : (bits : ℕ) (p : Precision) (a : ℕ) → Result
+round_to_size bits p a = fit (value_of p a)
+  where
+    lowest : Result
+    lowest = record {
+      value = (rounded p (ratio true (2 ^ (bits - 1) * one p) 1)).value;
+      raised = invalid;
+    }
+
+    fit : FloatValue → Result
+    fit (finite negative units) =
+        cond (ltb (reach signed bits negative) (units / one p)) lowest (record {
+          value = (rounded p (ratio negative (units / one p * one p) 1)).value;
+          raised = raised_if (not (eqb (units % one p) 0)) inexact;
+        })
+    fit (infinity _) = lowest
+    fit (nan _) = lowest
+
+-- FCVTZS and FCVTZU: towards zero, to the nearest integer that there is, and 0 for a NaN.
+unfoldable pub to_integer : Sign → (width : ℕ) (p : Precision) (a : ℕ) → Result
+to_integer sign width p a = fit (value_of p a)
+  where
+    word : (negative : Bool) (size : ℕ) → ℕ
+    word negative size = cond negative (negate width size) size
+
+    fit : FloatValue → Result
+    fit (finite negative units) =
+        cond (ltb (reach sign width negative) (units / one p))
+          (record { value = word negative (reach sign width negative); raised = invalid })
+          (record {
+            value = word negative (units / one p);
+            raised = raised_if (not (eqb (units % one p) 0)) inexact;
+          })
+    fit (infinity negative) = record {
+      value = word negative (reach sign width negative);
+      raised = invalid;
+    }
+    fit (nan _) = record { value = 0; raised = invalid }
+
+-- SCVTF and UCVTF: the integer divided by 2 ^ power.
+unfoldable pub from_integer : Sign → (width : ℕ) (p : Precision) (power word : ℕ) → Result
+from_integer unsigned width p power word = rounded p (ratio false (word * one p) (2 ^ power))
+from_integer signed width p power word =
+    rounded p (ratio (is_negative width word) (magnitude width word * one p) (2 ^ power))
+
+-- ## Between the formats
+
+abbrev pub other : Precision → Precision
+other single = double
+other double = single
+
+-- FCVT, FCVTL and FCVTN. A NaN keeps its sign and the high bits of its fraction, and becomes quiet.
+unfoldable pub convert : (to : Precision) (a : ℕ) → Result
+convert to a =
+    let from_ = other to in
+    cond (is_nan from_ a)
+      (record {
+        value =
+            Bits.toNat
+              (Shared.convert (format from_) (format to) rounds_to_nearest (Bits.ofNat _ a)).value;
+        raised = raised_if (is_signalling from_ a) invalid;
+      })
+      (rounded to (Shared.inUnitsOf (format from_) (format to) (Shared.exactly (value_of from_ a))))
+
+-- ## The floats that a byte stands for, in FMOV and in the vector's FMOV
+
+-- The bits abcdefgh are the sign a, the exponent's field NOT(b), b, ..., b, c, d, and the fraction efgh0...0.
+unfoldable pub expand : (p : Precision) (byte : ℕ) → ℕ
+expand p byte =
+    let e = (format p).exponent in
+    let f = (format p).fraction in
+    let b = field 6 1 byte in
+    field 7 1 byte * sign_bit p
+    + (1 - b) * 2 ^ (e + f - 1)
+    + b * (2 ^ (e - 3) - 1) * 2 ^ (f + 2)
+    + field 0 6 byte * 2 ^ (f - 4)

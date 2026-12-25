@@ -1,0 +1,522 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the instructions in A64.Syntax.Vector do. `old` is what the destination, or its lane, had before.
+
+from A64.Machine.Program use Program, ret
+from A64.Machine.State use State, get, get_vector, next, set, set_vector
+use A64.Meaning.Ieee
+from A64.Meaning.Lanes use
+    Result, join, join_results, lane, number, put, saturate, saturated, silent, with_fpcr, word_of
+from A64.Syntax.Operand use
+    Lane, Precision, Sign, VReg, double, lane_log, signed, single, unsigned, vec, x64
+from A64.Syntax.Vector use
+    Across, Bitwise, BitwiseFour, FloatByLane, FloatOne, FloatThree, Long, Narrow, OneSame, Permute,
+    ShiftLeft, ShiftRight, Table, ThreeSame, Vector, abs, across, add, add_across_low, add_two,
+    addp, addv, and, bcax, bic, bif, bit, bitwise, bitwise_four, bsl, cmeq, cmeq_zero, cmge, cmgt,
+    cmgt_zero, cmhi, cmhs, cmlt_zero, cmtst, cnt, count_low, dot, eor, eor3, extract, fabs, fadd,
+    faddp, fcmeq, fcmge, fcmgt, fcvtzs, fcvtzu, fdiv, fill_bytes, fill_float, fill_halves,
+    fill_mask, fill_words, fill_words_ones, float_by_lane, float_long, float_narrow, float_one,
+    float_three, fmax, fmaxnm, fmin, fminnm, fmla, fmls, fmul, fneg, frint32z, frint64z, frinta,
+    frintm, frintn, frintp, frintz, fsqrt, fsub, insert_lane, insert_word, long, mla, mls, mul, mvn,
+    narrow, neg, one_lane, one_same, orn, orr, permute, repeat_lane, repeat_word, rev32, rev64,
+    sadalp, saddl, saddlp, saddlv, saddw, scvtf, shift_left, shift_long, shift_narrow, shift_right,
+    shl, shl_low, signed_word, sli, smax, smaxv, smin, sminv, smlal, smull, sqadd, sqdmulh, sqsub,
+    sqxtn, sqxtun, sri, sshl, sshr, ssra, ssubl, sub, table, tbl, tbl2, tbx, three_same, trn1, trn2,
+    uaba, uabal, uabd, uabdl, uadalp, uaddl, uaddlp, uaddlv, uaddw, ucvtf, umax, umaxp, umaxv, umin,
+    uminp, uminv, umlal, umull, unsigned_word, uqadd, uqshl, uqshl_low, uqsub, uqxtn, ushl, ushr,
+    ushr_low, usra, usubl, uzp1, uzp2, xtn, zip1, zip2
+from A64.Word use
+    complement, field, is_less_signed, is_negative, magnitude, negate, ones, repeat, replace,
+    shift_left as shifted_left, shift_right as shifted_right, shift_right_signed, sign_extend,
+    truncate
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from X86.Arith.Ieee.FloatOrder use equal, greater, less, unordered
+from X86.State.Mxcsr use RoundMode
+from X86.Std.Int use add as plus, addInt, neg as minus, ofNat
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+
+-- ## Lanes
+
+-- The bits of a lane.
+abbrev pub lane_width : Lane → ℕ
+lane_width l = 8 * 2 ^ lane_log l
+
+abbrev pub of_precision : Precision → ℕ
+of_precision = Ieee.float_width
+
+-- `f` for each of the lanes that fill `bits` bits.
+abbrev pub each : (bits width : ℕ) → (ℕ → ℕ) → ℕ
+each bits width f = join (bits / width) width f
+
+abbrev pub each_result : (bits width : ℕ) → (ℕ → Result) → Result
+each_result bits width f = join_results (bits / width) width f
+
+-- All ones for `true`.
+abbrev pub mask : (width : ℕ) → Bool → ℕ
+mask width b = cond b (2 ^ width - 1) 0
+
+-- The lanes 0 to `count` of `word`, taken together by `f` from the lowest on.
+unfoldable pub fold : (f : ℕ → ℕ → ℕ) (width count word : ℕ) → ℕ
+fold f width zero word = lane width 0 word
+fold f width (suc count) word = f (fold f width count word) (lane width (suc count) word)
+
+-- ## Integers
+
+abbrev pub difference : (width a b : ℕ) → ℕ
+difference width a b = truncate width (a + (2 ^ width - b))
+
+abbrev pub distance : (a b : ℕ) → ℕ
+distance a b = cond (leb a b) (b - a) (a - b)
+
+abbrev pub smaller : (width a b : ℕ) → ℕ
+smaller width a b = cond (is_less_signed width a b) a b
+
+abbrev pub larger : (width a b : ℕ) → ℕ
+larger width a b = cond (is_less_signed width a b) b a
+
+-- The product in `2 * width` bits.
+abbrev pub product : Sign → (width a b : ℕ) → ℕ
+product unsigned width a b = a * b
+product signed width a b =
+    truncate (2 * width) (sign_extend width (2 * width) a * sign_extend width (2 * width) b)
+
+-- SSHL and USHL: by the signed number in the low byte of `b`, where a negative one shifts to the right. It may be more
+-- than the lane has bits.
+unfoldable pub shift_by : Sign → (width a b : ℕ) → ℕ
+shift_by sign width a b =
+    let count = magnitude 8 (truncate 8 b) in
+    cond (is_negative 8 (truncate 8 b)) (right sign count) (shifted_left width a count)
+  where
+    right : Sign → ℕ → ℕ
+    right unsigned count = shifted_right a count
+    right signed count = shift_right_signed width a (min count (width - 1))
+
+unfoldable pub three_same_lane : ThreeSame → (width old a b : ℕ) → Result
+three_same_lane add w old a b = silent (truncate w (a + b))
+three_same_lane sub w old a b = silent (difference w a b)
+three_same_lane mul w old a b = silent (truncate w (a * b))
+three_same_lane mla w old a b = silent (truncate w (old + a * b))
+three_same_lane mls w old a b = silent (difference w old (truncate w (a * b)))
+three_same_lane addp w old a b = silent (truncate w (a + b))
+-- The high half of twice the product, which doesn't fit only for the lowest number by itself.
+three_same_lane sqdmulh w old a b =
+    cond (eqb a (2 ^ (w - 1)) && eqb b (2 ^ (w - 1)))
+      (record { value = 2 ^ (w - 1) - 1; raised = saturated })
+      (silent (field (w - 1) w (product signed w a b)))
+three_same_lane uabd w old a b = silent (distance a b)
+three_same_lane uaba w old a b = silent (truncate w (old + distance a b))
+three_same_lane cmeq w old a b = silent (mask w (eqb a b))
+three_same_lane cmgt w old a b = silent (mask w (is_less_signed w b a))
+three_same_lane cmge w old a b = silent (mask w (not (is_less_signed w a b)))
+three_same_lane cmhi w old a b = silent (mask w (ltb b a))
+three_same_lane cmhs w old a b = silent (mask w (leb b a))
+three_same_lane cmtst w old a b = silent (mask w (not (eqb (bit_and a b) 0)))
+three_same_lane smax w old a b = silent (larger w a b)
+three_same_lane umax w old a b = silent (cond (ltb a b) b a)
+three_same_lane smin w old a b = silent (smaller w a b)
+three_same_lane umin w old a b = silent (cond (ltb a b) a b)
+three_same_lane uminp w old a b = silent (cond (ltb a b) a b)
+three_same_lane umaxp w old a b = silent (cond (ltb a b) b a)
+three_same_lane sqadd w old a b = saturate signed w (plus (number signed w a) (number signed w b))
+three_same_lane uqadd w old a b = saturate unsigned w (ofNat (a + b))
+three_same_lane sqsub w old a b =
+    saturate signed w (plus (number signed w a) (minus (number signed w b)))
+three_same_lane uqsub w old a b = saturate unsigned w (plus (ofNat a) (minus (ofNat b)))
+three_same_lane sshl w old a b = silent (shift_by signed w a b)
+three_same_lane ushl w old a b = silent (shift_by unsigned w a b)
+
+-- These take neighbours: the lanes of `n` and then those of `m`, two by two.
+abbrev pub is_pairwise : ThreeSame → Bool
+is_pairwise addp = true
+is_pairwise uminp = true
+is_pairwise umaxp = true
+is_pairwise _ = false
+
+-- Two registers behind one another, with `n` at the bottom.
+abbrev pub both : (n m : ℕ) → ℕ
+both n m = m * 2 ^ 128 + n
+
+unfoldable pub three_same_result : ThreeSame → (width old n m : ℕ) → Result
+three_same_result op w old n m = each_result 128 w λ i.
+    cond (is_pairwise op)
+      (three_same_lane op w (lane w i old) (lane w (2 * i) (both n m))
+        (lane w (2 * i + 1) (both n m)))
+      (three_same_lane op w (lane w i old) (lane w i n) (lane w i m))
+
+-- The bits of `a` where `mask` has a 1, and those of `b` elsewhere.
+abbrev pub choose : (mask a b : ℕ) → ℕ
+choose mask a b = bit_or (bit_and a mask) (bit_and b (complement 128 mask))
+
+unfoldable pub bitwise_result : Bitwise → (old n m : ℕ) → ℕ
+bitwise_result and old n m = bit_and n m
+bitwise_result bic old n m = bit_and n (complement 128 m)
+bitwise_result orr old n m = bit_or n m
+bitwise_result orn old n m = bit_or n (complement 128 m)
+bitwise_result eor old n m = bit_xor n m
+bitwise_result bsl old n m = choose old n m
+bitwise_result bit old n m = choose m n old
+bitwise_result bif old n m = choose m old n
+
+unfoldable pub bitwise_four_result : BitwiseFour → (n m a : ℕ) → ℕ
+bitwise_four_result eor3 n m a = bit_xor (bit_xor n m) a
+bitwise_four_result bcax n m a = bit_xor n (bit_and m (complement 128 a))
+
+-- The lanes of each `container` bits in the opposite order.
+abbrev pub reverse_lanes : (container width word : ℕ) → ℕ
+reverse_lanes container w word =
+    let count = container / w in
+    each 128 w λ i. lane w (i / count * count + (count - 1 - i % count)) word
+
+-- Sums of neighbours in lanes of twice the size.
+abbrev pub add_neighbours : Sign → (width old n : ℕ) → ℕ
+add_neighbours sign w old n = each 128 (2 * w) λ i. word_of (2 * w) (
+    plus (ofNat (lane (2 * w) i old))
+      (plus (number sign w (lane w (2 * i) n)) (number sign w (lane w (2 * i + 1) n))))
+
+unfoldable pub one_same_result : OneSame → (width old n : ℕ) → ℕ
+one_same_result rev64 w old n = reverse_lanes 64 w n
+one_same_result rev32 w old n = reverse_lanes 32 w n
+one_same_result saddlp w old n = add_neighbours signed w 0 n
+one_same_result uaddlp w old n = add_neighbours unsigned w 0 n
+one_same_result cnt w old n = each 128 w λ i. ones w (lane w i n)
+one_same_result mvn w old n = complement 128 n
+one_same_result sadalp w old n = add_neighbours signed w old n
+one_same_result uadalp w old n = add_neighbours unsigned w old n
+one_same_result cmgt_zero w old n =
+    each 128 w λ i. mask w (not (is_negative w (lane w i n)) && not (eqb (lane w i n) 0))
+one_same_result cmeq_zero w old n = each 128 w λ i. mask w (eqb (lane w i n) 0)
+one_same_result cmlt_zero w old n = each 128 w λ i. mask w (is_negative w (lane w i n))
+one_same_result abs w old n = each 128 w λ i. magnitude w (lane w i n)
+one_same_result neg w old n = each 128 w λ i. negate w (lane w i n)
+
+-- From `2 * width` bits.
+unfoldable pub narrow_lane : Narrow → (width a : ℕ) → Result
+narrow_lane xtn w a = silent (truncate w a)
+narrow_lane sqxtn w a = saturate signed w (number signed (2 * w) a)
+narrow_lane sqxtun w a = saturate unsigned w (number signed (2 * w) a)
+narrow_lane uqxtn w a = saturate unsigned w (ofNat a)
+
+-- 64 bits go to the low half of a register, which clears the high half, or to the high half, which keeps the low one.
+abbrev pub in_half : (is_high : Bool) (old half : ℕ) → ℕ
+in_half is_high old half = cond is_high (half * 2 ^ 64 + truncate 64 old) half
+
+abbrev pub result_in_half : (is_high : Bool) (old : ℕ) → Result → Result
+result_in_half is_high old r = record { value = in_half is_high old r.value; raised = r.raised }
+
+-- `last` is the number of lanes less one.
+unfoldable pub across_result : Across → (width last n : ℕ) → ℕ
+across_result addv w last n = fold (λ a b. truncate w (a + b)) w last n
+across_result umaxv w last n = fold (λ a b. cond (ltb a b) b a) w last n
+across_result uminv w last n = fold (λ a b. cond (ltb a b) a b) w last n
+across_result smaxv w last n = fold (larger w) w last n
+across_result sminv w last n = fold (smaller w) w last n
+across_result uaddlv w last n = fold (λ a b. a + b) w last n
+across_result saddlv w last n = truncate (2 * w) (
+    fold (λ a b. a + b) (2 * w) last
+      (join (suc last) (2 * w) λ i. sign_extend w (2 * w) (lane w i n)))
+
+-- `a` and `b` have `width` bits, and `old` and the result have twice as many. For SADDW and UADDW `wide` is used in
+-- place of `a`.
+unfoldable pub long_lane : Long → (width old wide a b : ℕ) → ℕ
+long_lane smull w old wide a b = product signed w a b
+long_lane umull w old wide a b = product unsigned w a b
+long_lane smlal w old wide a b = truncate (2 * w) (old + product signed w a b)
+long_lane umlal w old wide a b = truncate (2 * w) (old + product unsigned w a b)
+long_lane saddl w old wide a b =
+    truncate (2 * w) (sign_extend w (2 * w) a + sign_extend w (2 * w) b)
+long_lane uaddl w old wide a b = a + b
+long_lane saddw w old wide a b = truncate (2 * w) (wide + sign_extend w (2 * w) b)
+long_lane uaddw w old wide a b = truncate (2 * w) (wide + b)
+long_lane ssubl w old wide a b =
+    difference (2 * w) (sign_extend w (2 * w) a) (sign_extend w (2 * w) b)
+long_lane usubl w old wide a b = difference (2 * w) a b
+long_lane uabdl w old wide a b = distance a b
+long_lane uabal w old wide a b = truncate (2 * w) (old + distance a b)
+
+-- The number of the first of the narrow lanes that are used.
+abbrev pub first_lane : (is_high : Bool) (width : ℕ) → ℕ
+first_lane is_high width = cond is_high (64 / width) 0
+
+unfoldable pub long_result : Long → (is_high : Bool) (width old n m : ℕ) → ℕ
+long_result op is_high w old n m = each 128 (2 * w) λ i.
+    let at = first_lane is_high w + i in
+    long_lane op w (lane (2 * w) i old) (lane (2 * w) i n) (lane w at n) (lane w at m)
+
+-- Each lane of 32 bits gets the products of its four bytes added.
+unfoldable pub dot_result : Sign → (old n m : ℕ) → ℕ
+dot_result sign old n m = each 128 32 λ i. truncate 32 (
+    lane 32 i old
+    + at sign (4 * i)
+    + at sign (4 * i + 1)
+    + at sign (4 * i + 2)
+    + at sign (4 * i + 3))
+  where
+    at : Sign → (byte : ℕ) → ℕ
+    at unsigned byte = product unsigned 8 (lane 8 byte n) (lane 8 byte m)
+    at signed byte = sign_extend 16 32 (product signed 8 (lane 8 byte n) (lane 8 byte m))
+
+-- ## Shifts
+
+unfoldable pub shift_left_lane : ShiftLeft → (width old a count : ℕ) → Result
+shift_left_lane shl w old a count = silent (shifted_left w a count)
+-- Keeps the bits of `old` below.
+shift_left_lane sli w old a count = silent (shifted_left w a count + truncate count old)
+shift_left_lane uqshl w old a count = saturate unsigned w (ofNat (a * 2 ^ count))
+
+-- The count can be all bits of the lane.
+unfoldable pub shift_right_lane : ShiftRight → (width old a count : ℕ) → ℕ
+shift_right_lane sshr w old a count = shift_right_signed w a (min count (w - 1))
+shift_right_lane ushr w old a count = shifted_right a count
+shift_right_lane ssra w old a count = truncate w (old + shift_right_signed w a (min count (w - 1)))
+shift_right_lane usra w old a count = truncate w (old + shifted_right a count)
+-- Keeps the bits of `old` above.
+shift_right_lane sri w old a count = old / 2 ^ (w - count) * 2 ^ (w - count) + shifted_right a count
+
+unfoldable pub shift_long_result : Sign → (is_high : Bool) (width n count : ℕ) → ℕ
+shift_long_result sign is_high w n count =
+    each 128 (2 * w)
+      λ i. shifted_left (2 * w) (extend sign (lane w (first_lane is_high w + i) n)) count
+  where
+    extend : Sign → ℕ → ℕ
+    extend unsigned word = word
+    extend signed word = sign_extend w (2 * w) word
+
+-- ## Moves of lanes
+
+-- Lane `i` of the result, where a register has `count` lanes.
+unfoldable pub permuted : Permute → (width count n m i : ℕ) → ℕ
+permuted uzp1 w count n m i = lane w (2 * i) (both n m)
+permuted uzp2 w count n m i = lane w (2 * i + 1) (both n m)
+permuted trn1 w count n m i = cond (eqb (i % 2) 0) (lane w i n) (lane w (i - 1) m)
+permuted trn2 w count n m i = cond (eqb (i % 2) 0) (lane w (i + 1) n) (lane w i m)
+permuted zip1 w count n m i = lane w (i / 2) (cond (eqb (i % 2) 0) n m)
+permuted zip2 w count n m i = lane w (count / 2 + i / 2) (cond (eqb (i % 2) 0) n m)
+
+-- The byte of a table that each byte of `m` names. If the table of `size` bytes has none, it is 0, or the old one.
+abbrev pub looked_up : (size bytes other m : ℕ) → ℕ
+looked_up size bytes other m =
+    each 128 8 λ i. let at = lane 8 i m in cond (ltb at size) (lane 8 at bytes) (lane 8 i other)
+
+abbrev pub register_after : VReg → VReg
+register_after (vec n) = vec ((n + 1) % 32)
+
+unfoldable pub table_result : Table → (old n after m : ℕ) → ℕ
+table_result tbl old n after m = looked_up 16 n 0 m
+table_result tbl2 old n after m = looked_up 32 (both n after) 0 m
+table_result tbx old n after m = looked_up 16 n old m
+
+-- ## Numbers made of a byte
+
+abbrev pub inverted_if : Bool → (word : ℕ) → ℕ
+inverted_if b word = cond b (complement 128 word) word
+
+unfoldable pub mask_bytes : (byte : ℕ) → ℕ
+mask_bytes byte = each 64 8 λ i. mask 8 (eqb (field i 1 byte) 1)
+
+-- ## Floats
+
+unfoldable pub float_three_lane : FloatThree → (p : Precision) (old a b : ℕ) → Result
+float_three_lane fadd p old a b = Ieee.add p a b
+float_three_lane fsub p old a b = Ieee.subtract p a b
+float_three_lane fmul p old a b = Ieee.multiply p a b
+float_three_lane fdiv p old a b = Ieee.divide p a b
+float_three_lane fmla p old a b = Ieee.multiply_add p old a b
+float_three_lane fmls p old a b = Ieee.multiply_add p old (Ieee.flip_sign p a) b
+float_three_lane faddp p old a b = Ieee.add p a b
+float_three_lane fmax p old a b = Ieee.maximum p a b
+float_three_lane fmin p old a b = Ieee.minimum p a b
+float_three_lane fmaxnm p old a b = Ieee.maximum_number p a b
+float_three_lane fminnm p old a b = Ieee.minimum_number p a b
+-- Only FCMEQ takes a quiet NaN without setting IOC.
+float_three_lane fcmeq p old a b = record {
+  value = mask (of_precision p) (elim (Ieee.order_of p a b) [
+    | equal ↦ true
+    | less ↦ false
+    | greater ↦ false
+    | unordered ↦ false
+  ]);
+  raised = Ieee.any_signalling p a b;
+}
+float_three_lane fcmge p old a b = record {
+  value = mask (of_precision p) (elim (Ieee.order_of p a b) [
+    | equal ↦ true
+    | less ↦ false
+    | greater ↦ true
+    | unordered ↦ false
+  ]);
+  raised = Ieee.any_nan p a b;
+}
+float_three_lane fcmgt p old a b = record {
+  value = mask (of_precision p) (elim (Ieee.order_of p a b) [
+    | equal ↦ false
+    | less ↦ false
+    | greater ↦ true
+    | unordered ↦ false
+  ]);
+  raised = Ieee.any_nan p a b;
+}
+
+abbrev pub takes_neighbours : FloatThree → Bool
+takes_neighbours faddp = true
+takes_neighbours _ = false
+
+unfoldable pub float_three_result : FloatThree → (p : Precision) (old n m : ℕ) → Result
+float_three_result op p old n m =
+    let w = of_precision p in
+    each_result 128 w λ i.
+      cond (takes_neighbours op)
+        (float_three_lane op p (lane w i old) (lane w (2 * i) (both n m))
+          (lane w (2 * i + 1) (both n m)))
+        (float_three_lane op p (lane w i old) (lane w i n) (lane w i m))
+
+unfoldable pub float_one_lane : FloatOne → (p : Precision) (a : ℕ) → Result
+float_one_lane fsqrt p a = Ieee.square_root p a
+float_one_lane fabs p a = silent (Ieee.clear_sign p a)
+float_one_lane fneg p a = silent (Ieee.flip_sign p a)
+float_one_lane frintn p a = Ieee.round_to_whole (Ieee.by_mode RoundMode.nearest) p a
+float_one_lane frintp p a = Ieee.round_to_whole (Ieee.by_mode RoundMode.up) p a
+float_one_lane frintm p a = Ieee.round_to_whole (Ieee.by_mode RoundMode.down) p a
+float_one_lane frintz p a = Ieee.round_to_whole (Ieee.by_mode RoundMode.towardZero) p a
+float_one_lane frinta p a = Ieee.round_to_whole Ieee.ties_away p a
+float_one_lane frint32z p a = Ieee.round_to_size 32 p a
+float_one_lane frint64z p a = Ieee.round_to_size 64 p a
+float_one_lane scvtf p a = Ieee.from_integer signed (of_precision p) p 0 a
+float_one_lane ucvtf p a = Ieee.from_integer unsigned (of_precision p) p 0 a
+float_one_lane fcvtzs p a = Ieee.to_integer signed (of_precision p) p a
+float_one_lane fcvtzu p a = Ieee.to_integer unsigned (of_precision p) p a
+
+unfoldable pub float_by_lane_result : FloatByLane → (p : Precision) (old n b : ℕ) → Result
+float_by_lane_result fmul p old n b =
+    each_result 128 (of_precision p) λ i. Ieee.multiply p (lane (of_precision p) i n) b
+float_by_lane_result fmla p old n b =
+    each_result 128 (of_precision p)
+      λ i. Ieee.multiply_add p (lane (of_precision p) i old) (lane (of_precision p) i n) b
+float_by_lane_result fmls p old n b = each_result 128 (of_precision p) λ i.
+    Ieee.multiply_add p (lane (of_precision p) i old) (Ieee.flip_sign p (lane (of_precision p) i n))
+      b
+
+-- ## The instructions
+
+unfoldable pub vector_step : Vector → State → Program State
+vector_step (three_same op l d n m) s = ret (next (
+      put d (three_same_result op (lane_width l) (get_vector s d) (get_vector s n) (get_vector s m))
+        s))
+vector_step (bitwise op d n m) s = ret (next
+      (set_vector d (bitwise_result op (get_vector s d) (get_vector s n) (get_vector s m)) s))
+vector_step (bitwise_four op d n m a) s = ret (next
+      (set_vector d (bitwise_four_result op (get_vector s n) (get_vector s m) (get_vector s a)) s))
+vector_step (one_same op l d n) s = ret (next
+      (set_vector d (one_same_result op (lane_width l) (get_vector s d) (get_vector s n)) s))
+vector_step (count_low d n) s =
+    ret (next (set_vector d (each 64 8 λ i. ones 8 (lane 8 i (get_vector s n))) s))
+vector_step (narrow op is_high l d n) s =
+    let w = lane_width l in
+    let half = each_result 64 w λ i. narrow_lane op w (lane (2 * w) i (get_vector s n)) in
+    ret (next (put d (result_in_half is_high (get_vector s d) half) s))
+vector_step (across op l d n) s =
+    let w = lane_width l in
+    ret (next (set_vector d (across_result op w (128 / w - 1) (get_vector s n)) s))
+vector_step (add_across_low d n) s =
+    ret (next (set_vector d (across_result addv 8 7 (get_vector s n)) s))
+vector_step (add_two d n) s = ret (next (set_vector d (across_result addv 64 1 (get_vector s n)) s))
+vector_step (long op is_high l d n m) s = ret (next (
+      set_vector d
+        (long_result op is_high (lane_width l) (get_vector s d) (get_vector s n) (get_vector s m))
+        s))
+vector_step (dot sign d n m) s =
+    ret (next (set_vector d (dot_result sign (get_vector s d) (get_vector s n) (get_vector s m)) s))
+vector_step (shift_left op l d n count) s =
+    let w = lane_width l in
+    ret (next (
+      put d
+        (each_result 128 w
+          λ i. shift_left_lane op w (lane w i (get_vector s d)) (lane w i (get_vector s n)) count)
+        s))
+vector_step (shift_right op l d n count) s =
+    let w = lane_width l in
+    ret (next (
+      set_vector d
+        (each 128 w
+          λ i. shift_right_lane op w (lane w i (get_vector s d)) (lane w i (get_vector s n)) count)
+        s))
+vector_step (shl_low d n count) s =
+    ret (next (set_vector d (shifted_left 64 (lane 64 0 (get_vector s n)) count) s))
+vector_step (uqshl_low d n count) s =
+    ret (next (put d (shift_left_lane uqshl 64 0 (lane 64 0 (get_vector s n)) count) s))
+vector_step (ushr_low d n count) s =
+    ret (next (set_vector d (shifted_right (lane 64 0 (get_vector s n)) count) s))
+vector_step (shift_narrow l d n count) s =
+    let w = lane_width l in
+    ret (next (
+      set_vector d
+        (each 64 w λ i. truncate w (shifted_right (lane (2 * w) i (get_vector s n)) count)) s))
+vector_step (shift_long sign is_high l d n count) s = ret (next
+      (set_vector d (shift_long_result sign is_high (lane_width l) (get_vector s n) count) s))
+vector_step (permute op l d n m) s =
+    let w = lane_width l in
+    ret (next (
+      set_vector d (each 128 w λ i. permuted op w (128 / w) (get_vector s n) (get_vector s m) i) s))
+vector_step (extract d n m skip) s =
+    ret (next (set_vector d (field (8 * skip) 128 (both (get_vector s n) (get_vector s m))) s))
+vector_step (table op d n m) s = ret (next (
+      set_vector d
+        (table_result op (get_vector s d) (get_vector s n) (get_vector s (register_after n))
+          (get_vector s m))
+        s))
+vector_step (repeat_lane l d n index) s =
+    let w = lane_width l in
+    ret (next (set_vector d (repeat w 128 (lane w index (get_vector s n))) s))
+vector_step (one_lane l d n index) s =
+    ret (next (set_vector d (lane (lane_width l) index (get_vector s n)) s))
+vector_step (repeat_word l d n) s =
+    let w = lane_width l in ret (next (set_vector d (repeat w 128 (truncate w (get s x64 n))) s))
+vector_step (insert_lane l d index n from_index) s =
+    let w = lane_width l in
+    ret (next (
+      set_vector d (replace (w * index) w (lane w from_index (get_vector s n)) (get_vector s d)) s))
+vector_step (insert_word l d index n) s =
+    let w = lane_width l in
+    ret (next (set_vector d (replace (w * index) w (truncate w (get s x64 n)) (get_vector s d)) s))
+vector_step (unsigned_word l d n index) s =
+    ret (next (set x64 d (lane (lane_width l) index (get_vector s n)) s))
+vector_step (signed_word size l d n index) s =
+    let w = lane_width l in
+    ret (next (set size d (sign_extend w 64 (lane w index (get_vector s n))) s))
+vector_step (fill_bytes d byte) s = ret (next (set_vector d (repeat 8 128 byte) s))
+vector_step (fill_halves inverts d byte step) s =
+    ret (next (set_vector d (inverted_if inverts (repeat 16 128 (byte * 2 ^ (8 * step)))) s))
+vector_step (fill_words inverts d byte step) s =
+    ret (next (set_vector d (inverted_if inverts (repeat 32 128 (byte * 2 ^ (8 * step)))) s))
+vector_step (fill_words_ones inverts d byte step) s =
+    let below = 2 ^ (8 * (step + 1)) in
+    ret (next (set_vector d (inverted_if inverts (repeat 32 128 (byte * below + (below - 1)))) s))
+vector_step (fill_mask is_whole d byte) s =
+    ret (next (set_vector d (repeat 64 (cond is_whole 128 64) (mask_bytes byte)) s))
+vector_step (fill_float p d byte) s =
+    ret (next (set_vector d (repeat (of_precision p) 128 (Ieee.expand p byte)) s))
+vector_step (float_three op p d n m) s = with_fpcr s (
+    ret (next
+      (put d (float_three_result op p (get_vector s d) (get_vector s n) (get_vector s m)) s)))
+vector_step (float_one op p d n) s =
+    with_fpcr s
+      let w = of_precision p in
+        ret (next
+          (put d (each_result 128 w λ i. float_one_lane op p (lane w i (get_vector s n))) s))
+vector_step (float_long is_high d n) s = with_fpcr s (
+    ret (next (
+      put d
+        (each_result 128 64
+          λ i. Ieee.convert double (lane 32 (first_lane is_high 32 + i) (get_vector s n)))
+        s)))
+vector_step (float_narrow is_high d n) s =
+    with_fpcr s
+      let half = each_result 64 32 λ i. Ieee.convert single (lane 64 i (get_vector s n)) in
+        ret (next (put d (result_in_half is_high (get_vector s d) half) s))
+vector_step (float_by_lane op p d n m index) s = with_fpcr s (
+    ret (next (
+      put d
+        (float_by_lane_result op p (get_vector s d) (get_vector s n)
+          (lane (of_precision p) index (get_vector s m)))
+        s)))
