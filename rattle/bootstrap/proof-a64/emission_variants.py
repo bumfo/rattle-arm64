@@ -2,10 +2,10 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""emission_variants.py OUT [words | linker] [BATCH..]: checks that the contracts of the emission functions refuse wrong code. OUT is
-a folder that tree.sh made, and RATTLE and ANTT are set as for prove.py. A batch changes each of several functions of
-a64.rt in one place, and exactly those must be refused. `words` changes the crate aarch64 instead: all its functions at
-once, each in the same way, and `linker` the crate object."""
+"""emission_variants.py OUT [floats | words | linker] [BATCH..]: checks that the contracts of the emission functions
+refuse wrong code. OUT is a folder that tree.sh made, and RATTLE and ANTT are set as for prove.py. A batch changes each of
+several functions of a64.rt in one place, and exactly those must be refused. `floats` does this with a64/floats.rt and
+`linker` with the crate object. `words` changes the crate aarch64: all its functions at once, each in the same way."""
 
 import os
 import re
@@ -89,6 +89,29 @@ VARIANTS = [
     ],
 ]
 
+FLOATS = [
+    [('write', 'a::fcmp(is_double(precision), vec(x), vec(y))', 'a::fcmp(is_double(precision), vec(y), vec(x))'),
+     ('is_double', 'Precision::Single => false', 'Precision::Single => true'),
+     ('count_ones', '    word(out, a::addv_8b(V16, V16));\n', ''),
+     ('float', 'a::fsub(p, d, d, m)', 'a::fsub(p, d, m, d)'),
+     ('float_to_int', '    word(out, a::frint64z(p, V16, vec(x)));\n    word(out, a::fcvtzs(p, plain(r), V16));', '    word(out, a::fcvtzs(p, plain(r), vec(x)));'),
+     ('signs', 'a::ushr_2d(V29, V31, 63)', 'a::ushr_2d(V29, V31, 62)'),
+    ],
+    [('write', 'a::fmadd(is_double(precision), s, vec(x), vec(y), s)', 'a::fmadd(is_double(precision), s, vec(x), s, vec(y))'),
+     ('count_ones', 'a::fmov_to_d(V16, plain(s))', 'a::fmov_to_d(V16, plain(d))'),
+     ('float', 'Rounding::TowardNegative => 1', 'Rounding::TowardNegative => 2'),
+     ('float_to_int', 'a::frint64z(p, V16, vec(x))', 'a::frint(p, 3, V16, vec(x))'),
+     ('signs', 'a::umov_d(X17, V28, 1)', 'a::umov_d(X17, V28, 0)'),
+    ],
+    [('write', 'a::cmeq_2d(V31, V31, V29)', 'a::cmeq_2d(V31, V31, V28)'),
+     ('float', 'a::fsqrt(p, d, m)', 'a::fsqrt(p, d, d)'),
+     ('float_to_int', 'a::fcvtzs(p, plain(r), V16)', 'a::fcvtzs(true, plain(r), V16)'),
+     ('signs', 'a::add_shifted(d, X16, X17, 3)', 'a::add_shifted(d, X17, X16, 3)'),
+    ],
+    [('write', 'a::fcvt(is_double(to), vec(x), vec(y))', 'a::fcvt(!is_double(to), vec(x), vec(y))')],
+    [('write', 'word(out, a::fmov_from_s(plain(r), vec(x)))', 'word(out, a::fmov_from_d(plain(r), vec(x)))')],
+]
+
 # The same for the crate object, which fills in the words when it links.
 LINKER = [
     [('gets_there', 'distance(place, target) % 4 == 0 && ', ''),
@@ -117,7 +140,7 @@ def refused(crate, answers):
     path = BACKEND + crate + "/proofs/" + answers
     lines = open(path).read().split("\n")
     for number in re.findall(re.escape(answers) + r":(\d+):", text):
-        above = [m for m in (re.match(r"pub ((?:a64-|relocation-)?\w+)-", it) for it in lines[: int(number)]) if m]
+        above = [m for m in (re.match(r"pub ((?:a64-(?:floats-)?|relocation-)?\w+)-", it) for it in lines[: int(number)]) if m]
         names.add(above[-1].group(1))
     return names
 
@@ -194,6 +217,9 @@ rest = sys.argv[2:]
 if rest == ["words"]:
     results = [words("bit 23 of the opcode", flip(23)), words("bit 29 of the opcode", flip(29)),
                words("a field one bit too high", shift), words("the first two registers exchanged", exchange)]
+elif rest[:1] == ["floats"]:
+    results = [batch(int(it), FLOATS[int(it)], "x86/assembler", "/src/a64/floats.rt", "Answers/Floats.antt", "a64-floats-")
+               for it in rest[1:] or range(len(FLOATS))]
 elif rest == ["linker"]:
     results = [batch(number, it, "object", "/src/relocation.rt", "Answers/Relocation.antt", "relocation-")
                for number, it in enumerate(LINKER)]

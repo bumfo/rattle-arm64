@@ -151,11 +151,9 @@ cases = [
  ("asm.emit(IntToFloat(Precision::Double, Xmm0, Rax));", "scvtf d0, x0"),
  ("asm.emit(IntToFloat(Precision::Single, Xmm0, Rax));", "scvtf s0, x0"),
  ("asm.emit(FloatToInt(Precision::Double, Rax, Xmm0));",
-  "fcvtzs x0, d0\n adds x16, x0, #1\n csel x0, x16, x0, vs\n fcmp d0, d0\n mov x16, #0x8000000000000000\n"
-  " csel x0, x16, x0, vs"),
+  "frint64z d16, d0\n fcvtzs x0, d16"),
  ("asm.emit(FloatToInt(Precision::Single, Rax, Xmm0));",
-  "fcvtzs x0, s0\n adds x16, x0, #1\n csel x0, x16, x0, vs\n fcmp s0, s0\n mov x16, #0x8000000000000000\n"
-  " csel x0, x16, x0, vs"),
+  "frint64z s16, s0\n fcvtzs x0, s16"),
  ("asm.emit(FloatToFloat(Precision::Single, Xmm0, Xmm1));", "fcvt s0, d1"),
  ("asm.emit(FloatToFloat(Precision::Double, Xmm0, Xmm1));", "fcvt d0, s1"),
  ("asm.emit(LoadWide(at(Rsi, 32)));", "ldp q30, q31, [x3, #32]"),

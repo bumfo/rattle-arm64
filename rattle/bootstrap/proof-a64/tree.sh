@@ -7,9 +7,10 @@
 #
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
-# The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt is
-# the one that Mac builds use. The answers about x86-64's encoder are left out. The crates aarch64, object and
-# assembler are proved in full there; the crates that use the assembler haven't been brought to this tree yet.
+# The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt and
+# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. The crates aarch64,
+# object and assembler are proved in full there; the crates that use the assembler haven't been brought to this tree
+# yet.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd) out=$1
@@ -36,7 +37,7 @@ def edit(p, *pairs):
     open(p, 'w').write(s)
 put('bootstrap/proof-a64/assembler', a)
 put('bootstrap/proof-a64/object', 'compiler/backend/object')
-shutil.copyfile('bootstrap/darwin/overlay/' + a + '/src/a64.rt', a + '/src/a64.rt')
+put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
 # The words of A64 may be refused, and then the compiler doesn't end.
@@ -52,7 +53,10 @@ for top in ('lemmas', 'specs/Lemmas'):
         if f.endswith('.antt') and f[:-5] not in listed: os.remove(a + '/' + top + '/' + f)
 s = open(a + '/specs/Aarch64.antt').read()
 if 'Emission' not in s: open(a + '/specs/Aarch64.antt', 'w').write(s.rstrip('\n') + '\npub mod Emission\n')
-edit('compiler/BUILD.bazel', ('        "//compiler/lemmas": "RattleLemmas",\n', '        "//compiler/lemmas": "RattleLemmas",\n        "//a64-model": "A64",\n'))
+# The meaning of A64's floats is that of x86-64's model. A library may use those before it.
+model = '        "//compiler/backend/refinement/model/%s": "%s",\n'
+edit('compiler/BUILD.bazel', ('        "//compiler/lemmas": "RattleLemmas",\n', '        "//compiler/lemmas": "RattleLemmas",\n'
+    + model % ('source:x86', 'X86') + model % ('words', 'RattleX86Words') + model % ('arithmetic', 'RattleX86Arithmetic') + model % ('floats', 'RattleX86Floats') + '        "//a64-model": "A64",\n'))
 edit('bootstrap/darwin/prove.py', ("def folder_of(label, package):\n", "def folder_of(label, package):\n    if label == '//a64-model': return '../a64-model/a64/antt/A64'\n"))
 P
 mkdir -p "$out/rattle/build"
