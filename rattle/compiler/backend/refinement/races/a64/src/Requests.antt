@@ -1,0 +1,415 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For a thread in an A64 instruction, whatever it asks memory next: the thread machine has steps that give the
+-- same answer, do the same to memory and leave the same part of the instruction. Only an exchange that stores
+-- needs an empty buffer.
+
+from A64.Machine.Program use
+    Answer, Program, Request, acquires, acquires_pc, ask, barrier, load, plain, releases, ret,
+    store, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Aarch64.Chip use Permits, Registers, a64_chip, answer, instruction_at
+use Rattle.assembler.specs.Machine as M
+from Rattle.assembler.specs.Running use Abi
+use RattleFunction.Processor as P
+from RattleFunction.Processor use Rights, atomic
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Loads use Leaves, begun, has_passed, has_stored, pushed
+from RattleRacesA64.Patches use put, taken
+from RattleRacesA64.Shapes use
+    Ends, IsPlainRequest, IsPlainly, IsUsual, at_once, each_is_usual, plainly
+from RattleRacesA64.Steps use
+    EndsNext, IsInside, acquires_so, ends_so, fails_so, loads_so, passes_so, permitted, releases_so,
+    still_usual, updates_so
+use RattleThreads.Buffers as B
+from RattleThreads.Buffers use
+    Buffered, IsPlain, IsWithin, Log, Store, assigned, lets_write, patched, replayed, seen_by,
+    stores, through
+from RattleThreads.Machine use
+    Host, Label, MayBeAlone, Process, ProcessStep, Task, acts, advancing, begins, by_user,
+    executing, other_step, ready, with_action, with_task
+from RattleThreads.Proofs.Landing.Facts use assigned_again, joined_twice
+from RattleThreads.Proofs.Steps.Moves use assigned_here
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A plain store, in pieces
+
+abbrev pub IsPiece : (at bytes : ℕ) → Store → Type 0
+IsPiece at bytes it =
+    IsWithin it.patch (in_range (range at bytes))
+    × ((address n : ℕ) → it.patch address ≡ some n → n < 256)
+
+abbrev pub AllOf : (Store → Type 0) → List Store → Type 0
+AllOf _ [] = Unit
+AllOf Holds (it ∷ rest) = Holds it × AllOf Holds rest
+
+-- A machine may choose the pieces, the first first, if together they store the number.
+pub record IsSplit (at bytes value : ℕ) (pieces : List Store) : Type 0 where
+  pub same : (memory : ℕ → ℕ) → through pieces memory ≡ M.stored bytes at value memory
+  pub each : AllOf (IsPiece at bytes) pieces
+
+twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (one two : A)
+    → assigned (assigned table id one) id two ≡ assigned table id two
+twice table id one two = fun_ext λ other. grind_qf
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) (id : ThreadId) (start : Registers) where
+  unfoldable issued : List Store → Log → Process (a64 abi) → Process (a64 abi)
+  issued [] _ now = now
+  issued (it ∷ rest) log now =
+      issued rest (stores it ∷ log)
+        (with_task (with_action now id (stores it)) id (executing start (stores it ∷ log)))
+
+  abbrev all_issued : List Store → Log → Process (a64 abi) → Process (a64 abi)
+  all_issued pieces log now = record now {
+    tasks = assigned now.tasks id (executing start (pushed pieces log));
+    memory = record now.memory {
+      buffers = assigned now.memory.buffers id (now.memory.buffers id ++ pieces);
+    };
+  }
+
+  abbrev labels_of : List Store → List Label
+  labels_of [] = []
+  labels_of (_ ∷ rest) = other_step ∷ labels_of rest
+
+  abbrev MayStore : (stable : ℕ → Bool) (at bytes : ℕ) → Log → Type 0
+  MayStore stable at bytes log =
+      (rights : Rights) (memory : ℕ → ℕ)
+      → MayBeAlone host stable start log rights memory
+      → IsPlain rights
+        × ((address : ℕ)
+            → in_range (range at bytes) address ≡ true
+            → lets_write rights address ≡ true)
+
+  same_or_grown : (pieces : List Store) (log : Log) (now : Process (a64 abi))
+      → now.tasks id ≡ executing start log
+      → issued pieces log now ≡ all_issued pieces log now
+  unfolding issued
+  same_or_grown [] log now is_task =
+      let same_tasks : now.tasks ≡ assigned now.tasks id (executing start log) =
+        fun_ext (assigned_again now.tasks id) ∙ ap (λ task. assigned now.tasks id task) is_task in
+      let same_buffers : now.memory.buffers ≡ assigned now.memory.buffers id
+            (now.memory.buffers id ++ []) =
+        fun_ext (assigned_again now.memory.buffers id)
+        ∙ ap (λ buffer. assigned now.memory.buffers id buffer)
+            (sym (no_more (now.memory.buffers id))) in
+      ap₂
+        (λ tasks buffers. record now {
+          tasks = tasks;
+          memory = record now.memory { buffers = buffers };
+        })
+        same_tasks same_buffers
+    where
+      no_more : (list : List Store) → list ++ [] ≡ list
+      no_more [] = refl
+      no_more (first ∷ rest) = ap (first ∷◌) (no_more rest)
+  same_or_grown (it ∷ rest) log now is_task =
+      let next =
+        with_task (with_action now id (stores it)) id (executing start (stores it ∷ log)) in
+      let last = executing start (pushed rest (stores it ∷ log)) in
+      let buffers = now.memory.buffers in
+      let one = buffers id ++ [ it ] in
+      let same_buffer : assigned buffers id one id ++ rest ≡ buffers id ++ it ∷ rest =
+        ap (◌++ rest) (assigned_here buffers id one) ∙ joined_twice (buffers id) [ it ] rest in
+      same_or_grown rest (stores it ∷ log) next (assigned_here now.tasks id _)
+      ∙ ap₂
+          (λ tasks buffers. record now {
+            tasks = tasks;
+            memory = record now.memory { buffers = buffers };
+          })
+          (twice now.tasks id (executing start (stores it ∷ log)) last)
+          (twice buffers id one (assigned buffers id one id ++ rest)
+            ∙ ap (λ buffer. assigned buffers id buffer) same_buffer)
+
+  issue : (at bytes : ℕ) (pieces : List Store) (log : Log) (now : Process (a64 abi))
+      → now.ended ≡ none
+      → now.tasks id ≡ executing start log
+      → MayStore (now.stable id) at bytes log
+      → AllOf (IsPiece at bytes) pieces
+      → ProcessSteps host now (labels_of pieces) (issued pieces log now)
+  unfolding issued
+  issue _ _ [] _ _ _ _ _ _ = stays
+  issue at bytes (it ∷ rest) log now runs is_task may_store (is_piece, are_pieces) =
+      then_steps id runs
+        (by_user is_task (
+          acts (stores it)
+            (record {
+              finds = λ _ _ never. absurd (cc only never);
+              writes_bytes = is_piece.1;
+              is_drained = λ never. absurd never;
+            })
+            λ rights memory alone.
+              let (is_plain, may) = may_store rights memory alone in
+              (is_plain, lets_store rights is_plain may)))
+        (issue at bytes rest (stores it ∷ log) _ runs (assigned_here now.tasks id _)
+          (λ rights memory alone. may_store rights memory (without rights memory alone)) are_pieces)
+    where
+      lets_store : (rights : Rights)
+          → IsPlain rights
+          → ((address : ℕ)
+              → in_range (range at bytes) address ≡ true
+              → lets_write rights address ≡ true)
+          → B.Permits rights (stores it)
+      lets_store (P.plain _ _) _ may = (λ _ never. absurd (cc only never),
+          λ address inside. may address (is_piece.0 address inside))
+      lets_store (atomic _) never _ = absurd never
+
+      without : (rights : Rights) (memory : ℕ → ℕ)
+          → MayBeAlone host (now.stable id) start (stores it ∷ log) rights memory
+          → MayBeAlone host (now.stable id) start log rights memory
+      without rights memory alone = record {
+        may_run = alone.may_run;
+        can_read = alone.can_read;
+        can_write = alone.can_write;
+        reads_enough = alone.reads_enough;
+        has_bytes = alone.has_bytes;
+        has_image = alone.has_image;
+        replays = alone.replays.1;
+      }
+
+plain_stores :
+    {rest : Unit {0} → Program State} (at bytes value : ℕ) (rights : Rights) (memory : ℕ → ℕ)
+    → Permits rights memory (ask (store plain at bytes value) rest)
+    → IsPlain rights
+      × ((address : ℕ)
+          → in_range (range at bytes) address ≡ true
+          → lets_write rights address ≡ true)
+unfolding Permits
+plain_stores _ _ _ (P.plain _ _) _ permits =
+    (tt, λ address inside. permits.0.each address (grind_qf only inside) (grind_qf only inside))
+plain_stores _ _ _ (atomic _) _ never = absurd never.0
+
+-- ## Whatever it asks
+
+-- What a request does to memory. `pieces` are those of a plain store.
+abbrev pub memory_after : Request → (pieces : List Store) → Buffered → ThreadId → Buffered
+memory_after (load _ _ _) _ memory _ = memory
+memory_after (barrier _) _ memory _ = memory
+memory_after (store plain _ _ _) pieces memory id = record memory {
+  buffers = assigned memory.buffers id (memory.buffers id ++ pieces);
+}
+memory_after (store releases at bytes value) _ memory id = record memory {
+  buffers =
+      assigned memory.buffers id
+        (memory.buffers id ++ [ record { patch = put at bytes value; is_unordered = false } ]);
+}
+memory_after (update at bytes new) _ memory id = elim (new (M.load bytes at (seen_by memory id))) [
+  | some value ↦ record memory { ram = patched (put at bytes value) memory.ram }
+  | none ↦ memory
+]
+
+abbrev pub HasSplit : Request → List Store → Type 0
+HasSplit (store plain at bytes value) pieces = IsSplit at bytes value pieces
+HasSplit _ _ = Unit
+
+-- An exchange that stores.
+abbrev pub drains : Request → (seen : ℕ → ℕ) → Type 0
+drains (update at bytes new) seen = is_some (new (M.load bytes at seen)) ≡ true
+drains _ _ = ⊥
+
+usual_end : {after : State} → IsUsual (ret after) → after.fpcr ≡ 0
+unfolding IsPlainly
+usual_end (plainly it) = it
+usual_end (at_once _ _ never _) = absurd (cc only never)
+
+state_of : {one two : State} → ret one ≡ ret two → one ≡ two
+state_of same = cc only same
+
+first_of :
+    {q : Request} {rest : Answer q → Program State} → IsPlainly (ask q rest) → IsPlainRequest q
+unfolding IsPlainly
+first_of it = it.0
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
+  -- With an ordered request the thread machine ends the instruction at once.
+  pub data IsAt (now : Process (a64 abi)) (id : ThreadId) (start : Registers)
+      : (rest : Program State) → Type 0 where
+    is_inside : {rest : Program State} (log : Log)
+        → IsInside host now id start log rest
+        → IsAt now id start rest
+    is_over : (after : Registers) → now.tasks id ≡ ready after → IsAt now id start (ret after.state)
+
+  abbrev pub changed_so :
+      Process (a64 abi) → ThreadId → (task : Task (a64 abi)) → Buffered → Process (a64 abi)
+  changed_so now id task memory = record now { tasks = assigned now.tasks id task; memory = memory }
+
+  pub record Makes (now : Process (a64 abi)) (id : ThreadId) (start : Registers) (memory : Buffered)
+      (rest : Program State) : Type 0 where
+    pub task : Task (a64 abi)
+    pub labels : List Label
+    pub steps : ProcessSteps host now labels (changed_so now id task memory)
+    pub is_at : IsAt (changed_so now id task memory) id start rest
+
+  mod _ {now : Process (a64 abi)} {id : ThreadId} {start : Registers}
+      (runs : now.ended ≡ none) where
+    one_step : {task : Task (a64 abi)} {memory : Buffered} {label : Label}
+        → ProcessStep host now id label (changed_so now id task memory)
+        → ProcessSteps host now [ label ] (changed_so now id task memory)
+    one_step made = then_steps id runs made stays
+
+    after_last : {q : Request} {rest : Answer q → Program State} {log : Log}
+        → IsInside host now id start log (ask q rest)
+        → ¬ IsPlainRequest q
+        → (answer : Answer q) → Ends (rest answer)
+    after_last inside is_ordered answer =
+        elim (still_usual (each_is_usual inside.instruction start.state start.is_usual)
+          inside.leaves) [
+            | plainly it ↦ absurd (is_ordered (first_of it))
+            | at_once _ _ same ends ↦ subst EndsNext (sym same) ends answer
+          ]
+
+    over : {rest : Program State} {after : State} {memory : Buffered} {label : Label}
+        → rest ≡ ret after
+        → (is_usual : after.fpcr ≡ 0)
+        → ProcessStep host now id label
+            (changed_so now id (ready (record { state = after; is_usual = is_usual })) memory)
+        → Makes now id start memory rest
+    over {after} {memory} {label} is_last is_usual made =
+        let registers : Registers = record { state = after; is_usual = is_usual } in
+        record {
+          task = ready registers;
+          labels = [ label ];
+          steps = one_step made;
+          is_at =
+              subst (IsAt (changed_so now id (ready registers) memory) id start) (sym is_last)
+                (is_over registers (assigned_here now.tasks id (ready registers)));
+        }
+
+    updated :
+        {at bytes : ℕ} {new : ℕ → Option ℕ} {rest : ℕ → Program State} {log : Log}
+        (found : Option ℕ)
+        → new (M.load bytes at (seen_by now.memory id)) ≡ found
+        → IsInside host now id start log (ask (update at bytes new) rest)
+        → (is_some found ≡ true → now.memory.buffers id ≡ [])
+        → Makes now id start
+            (elim found [
+              | some value ↦ record now.memory { ram = patched (put at bytes value) now.memory.ram }
+              | none ↦ now.memory
+            ])
+            (rest (M.load bytes at (seen_by now.memory id)))
+    updated (some value) is_new inside is_drained =
+        let (after, is_last, is_usual) = after_last inside (λ never. never) _ in
+        let registers : Registers = record { state = after; is_usual = is_usual } in
+        over is_last is_usual (updates_so host registers inside is_last is_new (is_drained refl))
+    updated none is_none inside _ =
+        let (after, is_last, is_usual) = after_last inside (λ never. never) _ in
+        let registers : Registers = record { state = after; is_usual = is_usual } in
+        over is_last is_usual (fails_so host registers inside is_last is_none)
+
+    pub request_is_made : (q : Request) (rest : Answer q → Program State) (pieces : List Store)
+        → IsAt now id start (ask q rest)
+        → HasSplit q pieces
+        → (drains q (seen_by now.memory id) → now.memory.buffers id ≡ [])
+        → Makes now id start
+            (memory_after q pieces now.memory id)
+            (rest (answer q (seen_by now.memory id)))
+    request_is_made (load plain at bytes) rest _ (is_inside log inside) _ _ =
+        let (made, still_inside) = loads_so host inside in
+        record { task = _; labels = _; steps = one_step made; is_at = is_inside _ still_inside }
+    request_is_made (load acquires at bytes) rest _ (is_inside log inside) _ _ =
+        let (after, is_last, is_usual) = after_last inside (λ never. never) _ in
+        let registers : Registers = record { state = after; is_usual = is_usual } in
+        over is_last is_usual (acquires_so host registers inside is_last)
+    request_is_made (load acquires_pc at bytes) rest _ (is_inside log inside) _ _ =
+        let (after, is_last, is_usual) = after_last inside (λ never. never) _ in
+        let registers : Registers = record { state = after; is_usual = is_usual } in
+        over is_last is_usual (acquires_so host registers inside is_last)
+    request_is_made (store releases at bytes value) rest _ (is_inside log inside) _ _ =
+        let (after, is_last, is_usual) = after_last inside (λ never. never) tt in
+        let registers : Registers = record { state = after; is_usual = is_usual } in
+        over is_last is_usual (releases_so host registers inside is_last)
+    request_is_made (update at bytes new) rest _ (is_inside log inside) _ is_drained =
+        updated (new (M.load bytes at (seen_by now.memory id))) refl inside is_drained
+    request_is_made (store plain at bytes value) rest pieces (is_inside log inside) split _ =
+        let task = executing start (pushed pieces log) in
+        let same = same_or_grown host id start pieces log now inside.is_task in
+        record {
+          task = task;
+          labels = _;
+          steps = subst (ProcessSteps host now (labels_of host id start pieces)) same (
+              issue host id start at bytes pieces log now runs inside.is_task
+                (λ rights memory alone.
+                  plain_stores at bytes value rights (replayed log memory)
+                    (permitted host inside _ rights memory alone))
+                split.each);
+          is_at = is_inside (pushed pieces log) (record {
+            is_task = assigned_here now.tasks id task;
+            instruction = inside.instruction;
+            is_there = inside.is_there;
+            leaves = has_stored pieces inside.leaves split.same;
+          });
+        }
+    request_is_made (barrier it) rest _ (is_inside log inside) _ _ =
+        let task = executing start log in
+        let same : now ≡ changed_so now id task now.memory =
+          ap (λ tasks. record now { tasks = tasks })
+            (fun_ext (assigned_again now.tasks id)
+              ∙ ap (λ task. assigned now.tasks id task) inside.is_task) in
+        record {
+          task = task;
+          labels = [];
+          steps = subst (ProcessSteps host now []) same stays;
+          is_at = is_inside log (record {
+            is_task = assigned_here now.tasks id task;
+            instruction = inside.instruction;
+            is_there = inside.is_there;
+            leaves = has_passed inside.leaves;
+          });
+        }
+
+    -- The end of an instruction. After an ordered request there is nothing left to do.
+    pub end_is_made : (after : State)
+        → IsAt now id start (ret after)
+        → (registers : Registers) × (registers.state ≡ after)
+          × (labels : List Label) × ProcessSteps host now labels
+              (changed_so now id (ready registers) now.memory)
+    end_is_made after at = ends_at at refl
+      where
+        ends_at : {rest : Program State}
+            → IsAt now id start rest
+            → rest ≡ ret after
+            → (registers : Registers) × (registers.state ≡ after)
+              × (labels : List Label) × ProcessSteps host now labels
+                  (changed_so now id (ready registers) now.memory)
+        ends_at (is_inside {rest} log inside) same =
+            let usual =
+              still_usual (each_is_usual inside.instruction start.state start.is_usual)
+                inside.leaves in
+            let is_usual = usual_end (subst IsUsual same usual) in
+            let registers : Registers = record { state = after; is_usual = is_usual } in
+            (registers, refl, [ advancing id ],
+              one_step
+                (ends_so host registers (subst (IsInside host now id start log) same inside)))
+        ends_at (is_over registers is_task) same =
+            let same_now : now ≡ changed_so now id (ready registers) now.memory =
+              ap (λ tasks. record now { tasks = tasks })
+                (fun_ext (assigned_again now.tasks id)
+                  ∙ ap (λ task. assigned now.tasks id task) is_task) in
+            (registers, state_of same, [], subst (ProcessSteps host now []) same_now stays)
+
+  pub begins_so : {now : Process (a64 abi)} {id : ThreadId} {start : Registers} {instruction : _}
+      → now.tasks id ≡ ready start
+      → host.kernel.service_at start ≡ none
+      → instruction_at host.image start.state.pc ≡ some instruction
+      → let next = record (changed_so now id (executing start []) now.memory) {
+        stable = assigned now.stable id now.mapped;
+      } in
+        ProcessStep host now id other_step next × IsAt next id start (step instruction start.state)
+  begins_so {now} {id} {start} {instruction} is_task isnt_call is_there =
+      (by_user is_task (begins isnt_call),
+        is_inside [] (record {
+          is_task = assigned_here now.tasks id (executing start []);
+          instruction = instruction;
+          is_there = is_there;
+          leaves = begun;
+        }))
