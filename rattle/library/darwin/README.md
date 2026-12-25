@@ -6,7 +6,7 @@ To change std for macOS, run `make-std.sh`, edit `build/library/darwin/std`, and
 
 ## What its contracts say
 
-[`prove.py`](../../bootstrap/darwin/prove.py)` --target aarch64-darwin //library/std` proves them for pages of 16 KiB and the functions that [`RattleDarwinCalls`](../../logic/darwin/calls) describes. That description is taken from the [model of macOS](../../../a64-model/macos), and is an assumption about Apple's code. The crates below std have the same sources on both systems, and `prove.py` proves them for the Mac too.
+[`prove.py`](../../bootstrap/darwin/prove.py)` --target aarch64-darwin //library/std` proves them for pages of 16 KiB and the functions that [`RattleDarwinCalls`](../../logic/darwin/calls) describes. That description is taken from the [model of macOS](../../../a64-model/macos), and is an assumption about Apple's code. The [statement about executables](../../compiler/backend/refinement/darwin) has the same table, and its `verdicts/check.py` compares the two. The crates below std have the same sources on both systems, and `prove.py` proves them for the Mac too.
 
 A contract has the words of upstream's, such as `specs.linux.Made (specs.linux.request "openat" ..)`. The name and the numbers are those of a function of libSystem, called with macOS's flags, and an error's number is macOS's. A program that claims something in Linux's numbers, such as the flags of an `openat`, needs others for the Mac.
 
