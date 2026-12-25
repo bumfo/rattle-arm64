@@ -33,11 +33,25 @@ VARIANTS = [
     ('macos.rt', 'wait', 'Imm(CLOCK)', 'Imm(0)'),
     ('macos.rt', 'wake', 'Function::WakeAll', 'Function::WakeOne'),
     ('macos.rt', 'report', 'MovAbs(Rdi, REPORT_DESCRIPTOR)', 'MovAbs(Rdi, 2)'),
+    ('inputs.rt', 'pass_list', 'Alu(Add, Rsi, Imm(1))', 'Alu(Add, Rsi, Imm(2))'),
+    ('macos/threads.rt', 'prepare', 'Function::SetDetached', 'Function::PrepareAttributes'),
+    ('macos/threads.rt', 'load_attributes', 'Alu(Add, register', 'Alu(Sub, register'),
+    ('macos/threads.rt', 'jump_if_error', 'Condition::NotEqual', 'Condition::Equal'),
+    ('macos/threads.rt', 'protect_first_page', 'Mov(Rdi, Reg(Rax))', 'Mov(Rdi, Reg(Rcx))'),
+    ('macos/threads.rt', 'leave_record', '8 - RECORD_BYTES', '-RECORD_BYTES'),
+    ('macos/threads.rt', 'spawn', 'asm.bind(refused);', 'asm.bind(refused);\n    asm.emit(Mov(Rax, Imm(0)));'),
+    ('macos/threads.rt', 'run_child', 'asm.emit_a64(a::wait_for(C_STACK));', ''),
+    ('macos/threads.rt', 'save_c', '19 + 2 * i, 20 + 2 * i', '20 + 2 * i, 19 + 2 * i'),
+    ('macos/threads.rt', 'restore_c', 'a::wait_for(30)', 'a::wait_for(29)'),
+    ('macos/start.rt', 'start', 'thread::fill_in_pointers(&mut asm);', ''),
+    ('macos/start.rt', 'enter_region', 'Mov(R12, Reg(R11))', 'Mov(R11, Reg(R12))'),
+    ('macos/start.rt', 'copy_strings', 'Mov(R10, Reg(R11))', 'Mov(R10, Reg(Rsi))'),
+    ('macos/start.rt', 'ignore_broken_pipes', 'a::DMB_ISH', 'a::DMB_ISHST'),
 ]
 
 def changed(text, function, old, new):
     """The text with the first `old` in the body of `function` replaced."""
-    start = re.search(r'^(?:pub )?fn %s\(' % function, text, flags=re.M).start()
+    start = re.search(r'^(?:pub(?:.crate.)? )?fn %s\(' % function, text, flags=re.M).start()
     end = text.index('\n}\n', start)
     assert old in text[start:end], (function, old)
     return text[:start] + text[start:end].replace(old, new, 1) + text[end:]
