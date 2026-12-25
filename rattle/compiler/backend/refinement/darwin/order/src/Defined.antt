@@ -13,8 +13,8 @@ from MacOS.Machine.Interface use ThreadId
 from MacOS.Machine.Process use
     AreOwn, IsAskDefined, IsKept, IsNextDefined, IsOutsideRoom, IsStackFree, IsString,
     IsThreadDefined, IsUndisturbed, MayLend, MayTake, Next, Pin, Process, Thread, call, calling,
-    disturbs_any, ended, finish, instruction, next_at, no_code, pins_of, ready, running, unclear,
-    unknown, verdict
+    disturbs_any, ended, finish, instruction, leaves_same, next_at, no_code, pins_of, ready,
+    running, unclear, unknown, verdict
 from MacOS.Machine.Service use Ask, Service, ask
 from MacOS.Machine.Service.Ask use read_string
 from MacOS.Numbers use room
@@ -30,7 +30,7 @@ from RattleDarwin.Rights use HasRights, IsOurs, KeepsToSubset, NeedsByte, WaitsF
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 near_itself : (s : State) → Near s s
@@ -60,6 +60,18 @@ calls_there {s = s} same is_it = (s, near_itself s, is_it)
 calls_there {s = s} (same_call {caller' = caller'} near) is_it = (caller',
     subst (λ caller. Near caller caller') (ap (caller_of s) is_it) near,
     ap (with_caller caller') is_it)
+
+-- An update that changes the bytes on Arm could find the same with store buffers.
+abbrev pub UpdatesAlike :
+    (now : Process arm) (there : Process buffers) (id : ThreadId) (address bytes : ℕ)
+    (new : ℕ → Option ℕ)
+    → Type 0
+UpdatesAlike now there id address bytes new =
+    (given : ℕ) (memory : arm.Memory) (view : View)
+    → arm.Serves id now.memory (now.views id) (update address bytes new) given memory view
+    → leaves_same bytes given (new given) ≡ false
+    → (memory' : buffers.Memory) × (view' : Buffer) × buffers.Serves id there.memory
+        (there.views id) (update address bytes new) given memory' view'
 
 mod _ {now : Process arm} {there : Process buffers} (alike : SameAs now there) where
   same_environment : there.environment ≡ now.environment
@@ -174,20 +186,29 @@ mod _ {now : Process arm} {there : Process buffers} (alike : SameAs now there) w
         clear (ap (λ environment. verdict environment id asked) same_environment ∙ is_unclear)
 
     in_instruction : (s : State) (rest : Program State)
+        -- Whether an update stores anything depends on what it finds.
+        → ((address bytes : ℕ) (new : ℕ → Option ℕ) (after : ℕ → Program State)
+            → rest ≡ A64.Machine.Program.ask (update address bytes new) after
+            → UpdatesAlike now there id address bytes new)
         → IsThreadDefined there id (running s rest)
         → IsThreadDefined now id (running s rest)
-    in_instruction _ (A64.Machine.Program.ask (load kind address bytes) _) (clear, free) =
+    in_instruction _ (A64.Machine.Program.ask (load kind address bytes) _) _ (clear, free) =
         (known (load kind address bytes) clear, undisturbed false free)
-    in_instruction _ (A64.Machine.Program.ask (store kind address bytes value) _) (clear, free) =
+    in_instruction _ (A64.Machine.Program.ask (store kind address bytes value) _) _ (clear, free) =
         (known (store kind address bytes value) clear, undisturbed true free)
-    in_instruction _ (A64.Machine.Program.ask (update address bytes new) _) (clear, free) =
-        (known (update address bytes new) clear, undisturbed true free)
-    in_instruction _ (A64.Machine.Program.ask (barrier kind) _) (clear, _) =
+    in_instruction _ (A64.Machine.Program.ask (update address bytes new) after) finds
+          (clear, (free, free_if_stores)) =
+        (known (update address bytes new) clear, (undisturbed false free,
+          λ given memory view serves changes.
+            let (memory', view', there_too) =
+              finds address bytes new after refl given memory view serves changes in
+            undisturbed true (free_if_stores given memory' view' there_too changes)))
+    in_instruction _ (A64.Machine.Program.ask (barrier kind) _) _ (clear, _) =
         (known (barrier kind) clear, tt)
-    in_instruction _ (A64.Machine.Program.exit (stuck _)) nope = absurd nope
-    in_instruction _ (A64.Machine.Program.exit (trap _)) _ = tt
-    in_instruction _ (A64.Machine.Program.exit (undefined _)) _ = tt
-    in_instruction _ (A64.Machine.Program.ret _) _ = tt
+    in_instruction _ (A64.Machine.Program.exit (stuck _)) _ nope = absurd nope
+    in_instruction _ (A64.Machine.Program.exit (trap _)) _ _ = tt
+    in_instruction _ (A64.Machine.Program.exit (undefined _)) _ _ = tt
+    in_instruction _ (A64.Machine.Program.ret _) _ _ = tt
 
     -- ### A thread in a function
 
@@ -262,9 +283,12 @@ mod _ {now : Process arm} {there : Process buffers} (alike : SameAs now there) w
             (after : List ℕ → Service)
           → now.threads id ≡ calling function s pins (ask (read_string address) after)
           → IsAskDefined now id s (read_string address))
+        → ((s : State) (address bytes : ℕ) (new : ℕ → Option ℕ) (after : ℕ → Program State)
+            → now.threads id ≡ running s (A64.Machine.Program.ask (update address bytes new) after)
+            → UpdatesAlike now there id address bytes new)
         → IsThreadDefined there id (there.threads id)
         → IsThreadDefined now id (now.threads id)
-    thread_defined reads = go (alike.threads id) refl
+    thread_defined reads finds = go (alike.threads id) refl
       where
         go : {one two : Thread}
             → Alike one two
@@ -272,7 +296,11 @@ mod _ {now : Process arm} {there : Process buffers} (alike : SameAs now there) w
             → IsThreadDefined there id two
             → IsThreadDefined now id one
         go (same {thread = ready s}) _ defined = between s defined
-        go (same {thread = running s rest}) _ defined = in_instruction s rest defined
+        go (same {thread = running s rest}) is_it defined =
+            in_instruction s rest
+              (λ address bytes new after is_rest.
+                finds s address bytes new after (is_it ∙ ap (running s) is_rest))
+              defined
         go (same {thread = calling function s pins rest}) is_it defined =
             in_function function pins rest (near_itself s)
               (λ address after is_ask.
