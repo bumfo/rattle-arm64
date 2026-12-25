@@ -33,8 +33,8 @@ STORES = {"STR": 0, "STLR": 1}
 UPDATES = {"CASAL": 0, "SWPAL": 1, "LDADDAL": 2}
 # DMB SY and DMB ISH differ only for processors that share no memory in the way of the inner domain.
 FENCES = {"SY": 0, "ISH": 0, "LD": 1, "ISHLD": 1, "ST": 2, "ISHST": 2}
-LOAD, STORE, UPDATE, FENCE, COMPUTE, CBNZ = range(6)
-FIRST, SUM, ZERO = 0, 2, 4
+LOAD, STORE, UPDATE, FENCE, COMPUTE, CBNZ, CHOOSE = range(7)
+FIRST, SUM, DIFFER, ZERO = 0, 2, 3, 4
 
 # Cycles of herd7's edges. diy7 makes a test from each cycle that it can find.
 FAMILIES = {
@@ -48,6 +48,9 @@ FAMILIES = {
               "Rfe Fre Coe Rfi PodRR PodWW PosRR DpAddrdR w0 h0 h2 [A.h0,Amo.Swp,L.h0]"],
     "bytes": ["-nprocs", "2", "-size", "5", "-safe",
               "Rfe Fre Coe Rfi PodRR PodWW PosRR PosWW DMB.ISHdWW w0 b0 b1 L.w0 A.w0 Q.b1"],
+    "choices": ["-nprocs", "2", "-size", "5", "-safe",
+                "Rfe Fre Coe Rfi Fri PodRR PodRW PodWW DpAddrCseldR DpAddrCseldW DpDataCseldW DpDataCselsW "
+                "DpCtrlCseldW DMB.ISHd** A L"],
     "threads": ["-nprocs", "3", "-size", "5", "-safe",
                 "Rfe Fre Coe PodRR PodRW PodWW DpAddrdR DpDatadW L A"],
 }
@@ -66,6 +69,7 @@ class Thread:
         self.start = [0] * REGISTERS
         self.next = 1  # Register 0 stays 0.
         self.code = []
+        self.differ = None  # what holds whether the last CMP found a difference
 
     def fresh(self, value=0):
         if self.next == REGISTERS:
@@ -132,6 +136,16 @@ class Thread:
                       else self.register(given[2]))
             self.add(COMPUTE, into=self.register(given[0]), first=self.register(given[1]),
                      second=second, f=SUM)
+        elif name == "CMP" and len(given) == 2 and given[0][0] == "W":
+            second = (self.fresh(int(given[1][1:], 0)) if given[1][0] == "#"
+                      else self.register(given[1]))
+            self.differ = self.fresh()
+            self.add(COMPUTE, into=self.differ, first=self.register(given[0]), second=second, f=DIFFER)
+        elif name in ("CSEL", "CSET") and self.differ and given[-1] in ("EQ", "NE"):
+            both = [self.register(it) for it in given[1:3]] if name == "CSEL" else [self.fresh(1), 0]
+            if given[-1] == "EQ":
+                both.reverse()
+            self.add(CHOOSE, into=self.register(given[0]), first=self.differ, second=both[0], base=both[1])
         elif name == "CBNZ" and len(given) == 2:
             self.add(CBNZ, first=self.register(given[0]), target=labels[given[1]])
         else:
@@ -242,8 +256,9 @@ def by_herd(herd, path, options, shown=None):
     for line in done.stdout.splitlines():
         if re.match(r"(\d+:X\d+|\[\w+\])=", line):
             state = [it.strip().split("=") for it in line.split(";") if it.strip()]
-            states.add(tuple(sorted((name.strip("[]"), int(value, 0) % 2 ** 64 if name == "[x]" and not shown
-                                     else int(value, 0) % 2 ** 32) for name, value in state)))
+            # Tests by `bytes litmus` have registers and an `x` of 8 bytes.
+            states.add(tuple(sorted((name.strip("[]"), int(value, 0) % 2 ** (32 if shown else 64))
+                                    for name, value in state)))
     return states
 
 
@@ -339,6 +354,12 @@ class Comparison:
     def all(self):
         self.random("aligned", "misaligned=0")
         self.random("shaped", "shaped=1 misaligned=0 fenced=40 paired=40")
+        # Here no address depends on the register that a CASAL compares with.
+        self.random("compares", "waits=0 casal=8 loaded=70 misaligned=0")
+        self.random("choices", "chosen=60 waits=0 misaligned=0")
+        self.random("shaped_choices", "shaped=1 chosen=70 fenced=40 misaligned=0")
+        self.random("chains", "shaped=2")
+        self.random("eight", "shaped=1 eight=1 misaligned=0 fenced=40")
         self.random("misaligned", "shaped=1 misaligned=60 paired=40", True)
         for name, settings in FAMILIES.items():
             self.made(name, settings)

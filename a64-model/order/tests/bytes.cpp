@@ -1,7 +1,7 @@
 // Copyright 2026 The rattle-arm64 authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Small programs of the language of `bytes/ByteOrder/Language.antt`, with accesses of 1, 2 and 4 bytes
+// Small programs of the language of `bytes/ByteOrder/Language.antt`, with accesses of 1, 2, 4 and 8 bytes
 // that overlap, to test the model and the theorem:
 //
 // - `Promising`: what a program can end with by `Promising.antt`, read line by line. All promises come
@@ -14,7 +14,8 @@
 // - Random programs.
 //
 // Usage: bytes MODE [name=value ...]
-//   axioms   compares Promising with Axioms: equal, or with hazard=0 or lse2=1 no fewer ends by Promising
+//   axioms   compares Promising with Axioms: equal, or no fewer ends by Promising with hazard=0, picks=0
+//            or lse2=1
 //   theorem  compares Axioms with Buffers for programs without races whose exchanges wait
 //   cases    writes programs, memories and the ends of each thread for bytes.py
 //   litmus   writes programs for herd7 and their ends by Axioms into the folder of the last argument
@@ -22,6 +23,7 @@
 // See `main` for the names. `change=K` makes the K-th change to Promising, which a test has to notice.
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,20 +39,22 @@
 #include <vector>
 using namespace std;
 
-enum Kind { LOAD, STORE, UPDATE, FENCE, COMPUTE, CBNZ };
+enum Kind { LOAD, STORE, UPDATE, FENCE, COMPUTE, CBNZ, CHOOSE };
 enum { PLAIN, ACQUIRES, ACQUIRES_PC };  // of a load
 enum { RELEASES = 1 };                  // of a store
 enum { CAS, SWP, ADD };                 // of an update
 enum { FULL, LOADS, STORES };           // of a fence
-const char* kind_names[] = {"load", "store", "update", "fence", "compute", "cbnz"};
+const char* kind_names[] = {"load", "store", "update", "fence", "compute", "cbnz", "choose"};
 const char* how_names[][3] = {{"plain", "acquires", "acquires_pc"}, {"plain", "releases", ""},
-                              {"cas", "swp", "add"}, {"full", "loads", "stores"}, {"", "", ""}, {"", "", ""}};
+                              {"cas", "swp", "add"}, {"full", "loads", "stores"}, {"", "", ""}, {"", "", ""},
+                              {"", "", ""}};
 
 // load: `into` = the bytes at register `base` + `offset`
 // store: the low bytes of `first` go there
 // update: `into` gets what was there. CAS compares with `first` and stores `second`, SWP and ADD use `first`
 // compute: `into` = f(first, second)
 // cbnz: to `target` if `first` isn't 0
+// choose: `into` = `second` if `first` isn't 0, else `base`. A CSEL after a comparison of `first` with 0
 // `joined`: the second access of a pair, whose first access is the instruction before.
 struct Instruction {
   int kind = 0, how = 0, into = 0, bytes = 0, base = 0, offset = 0, first = 0, second = 0, f = 0, target = 0;
@@ -60,7 +64,7 @@ struct Instruction {
 #define MEMORY_SIZE 8
 #endif
 const int REGISTERS = 14, MEMORY = MEMORY_SIZE, MOST_THREADS = 4;
-typedef uint32_t Number;
+typedef uint64_t Number;
 typedef vector<Instruction> Code;
 typedef vector<Number> Numbers;
 struct Program { vector<Code> threads; Number registers[MOST_THREADS][REGISTERS]; };
@@ -68,14 +72,14 @@ struct Program { vector<Code> threads; Number registers[MOST_THREADS][REGISTERS]
 typedef set<Numbers> Ends;
 
 Number byte_of(Number value, int place) { return value >> 8 * place & 255; }
-Number low(Number value, int bytes) { return bytes == 4 ? value : value & ((1u << 8 * bytes) - 1); }
+Number low(Number value, int bytes) { return bytes == 8 ? value : value & ((1ull << 8 * bytes) - 1); }
 
 const char* functions[] = {"first", "equal", "sum", "differ", "zero", "second", "first_after_second"};
 Number computed(int f, Number x, Number y) {
   switch (f) {
     case 0: return x;
     case 1: return x == y;
-    case 2: return x + y;
+    case 2: return low(x + y, 4);
     case 3: return x != y;
     case 4: return 0;  // but it depends on x and y
     case 5: return y;
@@ -112,22 +116,26 @@ void print(const Program& program) {
           break;
         case FENCE: printf("dmb %s;", how_names[FENCE][i.how]); break;
         case COMPUTE: printf("r%d = %s(r%d, r%d);", i.into, functions[i.f], i.first, i.second); break;
-        case CBNZ: printf("cbnz r%d %d;", i.first, i.target);
+        case CBNZ: printf("cbnz r%d %d;", i.first, i.target); break;
+        case CHOOSE: printf("r%d = r%d ? r%d : r%d;", i.into, i.first, i.second, i.base);
       }
     }
     puts("");
   }
   printf("  registers of each thread at the start:");
-  for (int r = 0; r < REGISTERS; r++) if (program.registers[0][r]) printf(" r%d=%x", r, program.registers[0][r]);
+  for (int r = 0; r < REGISTERS; r++) if (program.registers[0][r]) printf(" r%d=%" PRIx64, r, program.registers[0][r]);
   puts("");
 }
 
 // ---------------------------------------------------------------------------------- Promising.antt
 
-// The axioms have one rule that the model leaves out (`Exp-haz-ob` with `sca-class`): once a load has read a
-// byte, a later load that reads it too takes none of its other bytes from before what the first one needed.
-// The model lets it, as its source does, and so allows more. With `hazard`, the rule is added here.
-int hazard = 1;
+// The axioms have two rules that the model leaves out, and so it allows more. With `hazard` and `picks` they
+// are added here.
+// `hazard` (`Exp-haz-ob` with `sca-class`): once a load has read a byte, a later load that reads it too takes
+// none of its other bytes from before what the first one needed. The model's source leaves it out too.
+// `picks` (`pick-lob`): a load may take its value from a store of its own thread, whose data a CSEL chose. What
+// decided the choice then comes before each store that a barrier or a release puts after that load.
+int hazard = 1, picks = 1;
 
 int change = 0;
 bool changed(int which) { return change == which; }
@@ -152,10 +160,11 @@ vector<Write> parts(bool whole, Write it) {
 }
 
 struct Views {
-  int pc; Number registers[REGISTERS]; int known[REGISTERS], coherent[MEMORY];
+  int pc; Number registers[REGISTERS]; int known[REGISTERS], rests[REGISTERS], coherent[MEMORY];
   int read, written, control, acquired, released, stored;
-  int forward_time[MEMORY], forward_view[MEMORY];
+  int forward_time[MEMORY], forward_view[MEMORY], forward_rests[MEMORY];
   int loaded[MEMORY];  // for `hazard`: what the loads of a byte needed
+  int rested;          // for `picks`: what the values of all loads rest on, so no less than `read`
   unsigned made;
 };
 
@@ -176,8 +185,9 @@ struct Promising {
     return max({needs, changed(1) ? 0 : s.acquired,
                 (changed(20) ? how != PLAIN : how == ACQUIRES) && !changed(2) ? s.released : 0});
   }
-  int before_store(const Views& s, bool release, int needs) const {
-    int all = max({needs, changed(3) ? 0 : s.control, changed(4) ? 0 : s.acquired, changed(16) ? 0 : s.stored});
+  int before_store(const Views& s, bool release, int rests) const {
+    int all = max({rests, release && picks && !changed(5) ? s.rested : 0, changed(3) ? 0 : s.control,
+                   changed(4) ? 0 : s.acquired, changed(16) ? 0 : s.stored});
     return release ? max({all, changed(5) ? 0 : s.read, changed(6) ? 0 : s.written}) : all;
   }
   // Each way to read the bytes: the stamps of all, and the time if they have one.
@@ -214,13 +224,16 @@ struct Promising {
     for (size_t k = 0; k < stamps.size(); k++) value |= seen(stamps[k], at + k) << 8 * k;
     return value;
   }
-  Views after_read(Views s, bool whole, bool acquire, int into, int at, int needs, int before,
+  Views after_read(Views s, bool whole, bool acquire, int into, int at, int address_rests, int before,
                    const vector<int>& stamps) const {
-    int view = before;
+    int view = before, rests = address_rests;
     for (size_t k = 0; k < stamps.size(); k++) {
       int address = at + k;
-      view = max(view, stamps[k] == s.forward_time[address] && !changed(13) ? s.forward_view[address] : stamps[k]);
+      bool is_own = stamps[k] == s.forward_time[address];
+      view = max(view, is_own && !changed(13) ? s.forward_view[address] : stamps[k]);
+      if (is_own && !changed(25)) rests = max(rests, s.forward_rests[address]);
     }
+    rests = max(rests, view);
     int needed = before;
     auto forwards = [&](int k) { return stamps[k] == s.forward_time[at + k]; };
     for (size_t k = 0; k < stamps.size() && whole; k++) if (!forwards(k)) needed = max(needed, stamps[k]);
@@ -228,11 +241,14 @@ struct Promising {
       s.loaded[at + k] = max({s.loaded[at + k], needed, forwards(k) ? s.forward_view[at + k] : stamps[k]});
     s.registers[into] = found(stamps, at);
     s.known[into] = view;
+    s.rests[into] = rests;
+    s.rested = max(rests, s.rested);
     for (size_t k = 0; k < stamps.size(); k++)
       if (!changed(7)) s.coherent[at + k] = max(stamps[k], s.coherent[at + k]);
     s.read = max(view, s.read);
-    s.control = max(needs, s.control);
+    s.control = max(address_rests, s.control);
     if (acquire) s.acquired = max(view, s.acquired);
+    if (acquire && !changed(26)) s.control = max(rests, s.control);
     return s;
   }
   bool may_write(const Views& s, int before, const Write& it, int time) const {
@@ -242,23 +258,25 @@ struct Promising {
     for (int k = 0; k < it.bytes; k++) if (s.coherent[it.at + k] >= time && !changed(8)) return false;
     return true;
   }
-  Views after_write(Views s, bool release, const Write& it, int needs, int time) const {
+  Views after_write(Views s, bool release, const Write& it, int needs, int rests, int time) const {
     for (int k = 0; k < it.bytes; k++) {
       s.coherent[it.at + k] = time;
       s.forward_time[it.at + k] = time;
       s.forward_view[it.at + k] = needs;
+      s.forward_rests[it.at + k] = rests;
     }
     s.written = max(time, s.written);
     if (release) s.released = max(time, s.released);
     s.made |= 1u << time;
     return s;
   }
-  void make_all(const vector<Write>& writes, size_t k, bool release, int before, int needs, const Views& s,
-                function<void(const Views&)> then) const {
+  void make_all(const vector<Write>& writes, size_t k, bool release, int before, int needs, int rests,
+                const Views& s, function<void(const Views&)> then) const {
     if (k == writes.size()) return then(s);
     for (int time = 1; time <= length(); time++)
       if (may_write(s, before, writes[k], time))
-        make_all(writes, k + 1, release, before, needs, after_write(s, release, writes[k], needs, time), then);
+        make_all(writes, k + 1, release, before, needs, rests,
+                 after_write(s, release, writes[k], needs, rests, time), then);
   }
 
   void go(const Views& s) {
@@ -275,37 +293,41 @@ struct Promising {
     Views next = s;
     next.pc++;
     int at = s.registers[i.base] + i.offset, address_needs = s.known[i.base];
+    int address_rests = s.rests[i.base];
     if (i.kind == LOAD) {
       int before = before_load(s, i.how, address_needs);
       reads(s, is_whole(i, at), i.bytes, at, before, [&](const vector<int>& stamps) {
-        go(after_read(next, is_whole(i, at), i.how != PLAIN, i.into, at, address_needs, before, stamps));
+        go(after_read(next, is_whole(i, at), i.how != PLAIN, i.into, at, address_rests, before, stamps));
       });
     } else if (i.kind == STORE) {
       bool release = i.how == RELEASES;
       int needs = max(address_needs, changed(10) ? 0 : s.known[i.first]);
+      int rests = max({needs, address_rests, changed(10) || changed(27) ? 0 : s.rests[i.first]});
       auto writes = parts(is_whole(i, at), {at, i.bytes, low(s.registers[i.first], i.bytes)});
-      make_all(writes, 0, release, before_store(s, release, needs), needs, next, [&](Views after) {
-        if (!changed(14)) after.control = max(address_needs, s.control);
+      make_all(writes, 0, release, before_store(s, release, rests), needs, rests, next, [&](Views after) {
+        if (!changed(14)) after.control = max(address_rests, s.control);
         go(after);
       });
     } else if (i.kind == UPDATE) {
       int uses = max(s.known[i.first], uses_second(i) ? s.known[i.second] : 0);
+      int uses_rest = max(s.rests[i.first], uses_second(i) ? s.rests[i.second] : 0);
       int needs = max(address_needs, changed(15) ? uses : 0);
       int before = before_load(s, ACQUIRES, needs);
       reads(s, true, i.bytes, at, before, [&](const vector<int>& stamps) {
-        Views middle = after_read(next, true, !changed(11), i.into, at, needs, before, stamps);
+        Views middle = after_read(next, true, !changed(11), i.into, at, address_rests, before, stamps);
         Number value;
         if (!updates(i, middle.registers[i.into], s.registers, value)) return go(middle);
         int all = max({uses, address_needs, middle.known[i.into]});
+        int all_rest = max({uses_rest, address_rests, middle.rests[i.into]});
         Write write = {at, i.bytes, value};
         for (int time = 1; time <= length(); time++) {
-          if (!may_write(middle, before_store(middle, true, all), write, time)) continue;
+          if (!may_write(middle, before_store(middle, true, all_rest), write, time)) continue;
           bool quiet = true;
           for (int k = 0; k < i.bytes; k++)
             for (int other = stamps[k] + 1; other < time; other++)
               quiet &= messages[other - 1].by == id || !messages[other - 1].write.covers(at + k);
           if (!quiet && !changed(12)) continue;
-          Views after = after_write(middle, true, write, all, time);
+          Views after = after_write(middle, true, write, all, all_rest, time);
           if (!changed(19)) after.acquired = max(time, after.acquired);
           go(after);
         }
@@ -314,13 +336,21 @@ struct Promising {
       if (i.how == FULL) next.acquired = max({s.acquired, changed(21) ? 0 : s.read, changed(22) ? 0 : s.written});
       else if (i.how == LOADS) next.acquired = max(s.acquired, changed(23) ? 0 : s.read);
       else next.stored = max(s.stored, changed(24) ? 0 : s.written);
+      if (i.how != STORES && picks && !changed(i.how == FULL ? 21 : 23)) next.control = max(s.control, s.rested);
       go(next);
     } else if (i.kind == COMPUTE) {
       next.registers[i.into] = computed(i.f, s.registers[i.first], s.registers[i.second]);
       next.known[i.into] = max(s.known[i.first], s.known[i.second]);
+      next.rests[i.into] = max(s.rests[i.first], s.rests[i.second]);
+      go(next);
+    } else if (i.kind == CHOOSE) {
+      int chosen = s.registers[i.first] ? i.second : i.base;
+      next.registers[i.into] = s.registers[chosen];
+      next.known[i.into] = max(s.known[chosen], changed(28) ? s.known[i.first] : 0);
+      next.rests[i.into] = max(s.rests[chosen], changed(29) ? 0 : s.rests[i.first]);
       go(next);
     } else {
-      next.control = max(s.known[i.first], s.control);
+      next.control = max(s.rests[i.first], s.control);
       if (s.registers[i.first]) next.pc = i.target;
       go(next);
     }
@@ -340,7 +370,11 @@ struct Event {
   int thread, access, line, unit, at;  // `line` is the instruction, `unit` the `sca-class`
   Number value;
   bool is_store, acquires, acquires_pc, releases;
-  unsigned address, data, control, picked;  // [picked: the compare register of a CAS that succeeds]
+  // The loads that it depends on: through its address and its data. Then the same with loads that only decided
+  // what a CSEL chose [pick dependencies]: through its address, through all that its value comes from, and, of a
+  // store, through what decided that it is made, too: branches and the compare register of a CAS.
+  unsigned address, data;
+  unsigned address_picks, picks, waits;
   int load_of;                              // the access of the load of its atomic operation, or -1
   int full, loads, stores;                  // how many barriers of each kind stand before it in its thread
 };
@@ -349,6 +383,8 @@ struct Event {
 int lse2 = 0;
 
 struct Path { vector<Event> events; vector<Write> writes; Numbers end; };
+
+const size_t MOST_PATHS = 3000;  // of one thread
 
 // Every path through a thread, for every value that a load might find.
 struct Paths {
@@ -360,14 +396,15 @@ struct Paths {
   struct State {
     int pc = 0, line = 0, accesses = 0, full = 0, loads = 0, stores = 0;
     Numbers registers;
-    vector<unsigned> from;
-    unsigned control = 0;
+    vector<unsigned> from, picks;
+    unsigned control = 0;  // [ctrl and pick-ctrl-dep]
     vector<Event> events;
     vector<Write> writes;
   };
   void add(State& s, bool store, bool whole, int bytes, int at, Number value, Event like) const {
     like.thread = thread; like.access = s.accesses++; like.is_store = store; like.line = s.line;
-    like.control = s.control; like.full = s.full; like.loads = s.loads; like.stores = s.stores;
+    if (store) like.waits |= like.picks | s.control;
+    like.full = s.full; like.loads = s.loads; like.stores = s.stores;
     for (int k = 0; k < bytes; k++) {
       like.unit = like.access * 8 + (whole || lse2 ? 0 : k);
       like.at = at + k;
@@ -387,11 +424,20 @@ struct Paths {
     if (i.kind == COMPUTE) {
       unsigned both = s.from[i.first] | s.from[i.second];
       s.registers[i.into] = computed(i.f, s.registers[i.first], s.registers[i.second]);
+      s.picks[i.into] = s.picks[i.first] | s.picks[i.second];
       s.from[i.into] = both;
       return go(s);
     }
+    if (i.kind == CHOOSE) {
+      int chosen = s.registers[i.first] ? i.second : i.base;
+      unsigned all = s.picks[chosen] | s.picks[i.first];
+      s.from[i.into] = s.from[chosen];
+      s.registers[i.into] = s.registers[chosen];
+      s.picks[i.into] = all;
+      return go(s);
+    }
     if (i.kind == CBNZ) {
-      s.control |= s.from[i.first];
+      s.control |= s.picks[i.first];
       if (s.registers[i.first]) s.pc = i.target;
       return go(s);
     }
@@ -404,22 +450,26 @@ struct Paths {
     bool whole = is_whole(i, at);
     Event like{};
     like.address = s.from[i.base];
+    like.address_picks = like.picks = s.picks[i.base];
     like.load_of = -1;
     if (i.kind == STORE) {
       like.releases = i.how == RELEASES;
       like.data = s.from[i.first];
+      like.picks |= s.picks[i.first];
       add(s, true, whole, i.bytes, at, low(s.registers[i.first], i.bytes), like);
       return go(s);
     }
     // Dependencies go through memory too, from the thread's last store there.
-    unsigned through = 0;
+    unsigned through = 0, through_picks = 0;
     for (int k = 0; k < i.bytes; k++)
       for (int e = (int)s.events.size() - 1; e >= 0; e--)
         if (s.events[e].is_store && s.events[e].at == at + k && s.events[e].line < s.line) {
           through |= s.events[e].address | s.events[e].data;
+          through_picks |= s.events[e].picks;
           break;
         }
     function<void(int, Number)> guess = [&](int k, Number value) {
+      if (all.size() > MOST_PATHS) return;
       if (k < i.bytes) {
         for (Number it : values[at + k]) guess(k + 1, value | it << 8 * k);
         return;
@@ -428,6 +478,7 @@ struct Paths {
       Event load = like;
       load.acquires = i.kind == UPDATE || i.how == ACQUIRES;
       load.acquires_pc = i.kind == LOAD && i.how == ACQUIRES_PC;
+      load.picks |= through_picks;
       int access = next.accesses;
       add(next, false, whole, i.bytes, at, value, load);
       Number stored;
@@ -435,12 +486,14 @@ struct Paths {
         Event store = like;
         store.releases = true;
         store.data = i.how == CAS ? s.from[i.second] : s.from[i.first];
-        store.picked = i.how == CAS ? s.from[i.first] : 0;
+        store.picks |= i.how == CAS ? s.picks[i.second] : s.picks[i.first];
+        store.waits = i.how == CAS ? s.picks[i.first] : 0;
         store.load_of = access;
         add(next, true, true, i.bytes, at, stored, store);
       }
       next.registers[i.into] = value;
       next.from[i.into] = 1u << access | through;
+      next.picks[i.into] = 1u << access | load.picks;
       go(next);
     };
     guess(0, 0);
@@ -487,33 +540,29 @@ bool is_consistent(const vector<Event>& e, const vector<int>& source, const vect
   auto depends = [&](unsigned loads, int thread, int load) {
     return !e[load].is_store && e[load].thread == thread && (loads >> e[load].access & 1);
   };
-  vector<uint64_t> before(n, 0);  // ob
+  vector<uint64_t> before(n, 0);  // lob, and then ob
   auto add = [&](int i, int j) { before[i] |= 1ull << j; };
   auto add_unit = [&](int i, int j) { for (int k = 0; k < n; k++) if (same_unit(k, j)) add(i, k); };
+  auto close = [&] {
+    for (int k = 0; k < n; k++)
+      for (int i = 0; i < n; i++)
+        if (before[i] >> k & 1) before[i] |= before[k];
+  };
   for (int i = 0; i < n; i++)
     for (int j = 0; j < n; j++) {
-      if (i == j) continue;
-      if (external(i, j)) {                                                          // Exp-obs; sca-class?
-        if (source[j] == i || coherence_after(i, j)) add_unit(i, j);
-        continue;
-      }
+      if (i == j || external(i, j)) continue;
       int t = e[i].thread;
       if (e[j].load_of >= 0 && e[j].load_of == e[i].access) add(i, j);               // rmw
       if (depends(e[j].address | e[j].data, t, i)) add(i, j);                        // addr | data
-      if (e[j].is_store && depends(e[j].control | e[j].picked, t, i)) add(i, j);     // ctrl; [W] | pob
+      if (e[j].is_store && depends(e[j].waits, t, i)) add(i, j);                     // ctrl; [W] | pob
       for (int k = 0; k < n; k++) {
         if (e[k].thread != t) continue;
-        if (e[j].is_store && po(k, j) && depends(e[k].address, t, i)) add(i, j);     // addr; [M]; po; [W]
+        if (e[j].is_store && po(k, j) && depends(e[k].address_picks, t, i)) add(i, j);  // addr; [M]; po; [W]
         if (local_successor(k, j)) {
           if (depends(e[k].address | e[k].data, t, i)) add(i, j);                    // (addr | data); [M]; lmrs
           if (e[k].load_of >= 0 && e[k].load_of == e[i].access && !e[i].is_store
               && (e[j].acquires || e[j].acquires_pc)) add(i, j);                     // rmw; lmrs; [A | Q]
         }
-        if (!e[i].is_store && !e[k].is_store && po(i, k) && e[i].at == e[k].at)      // Exp-haz-ob
-          for (int l = 0; l < n; l++)
-            if (same_unit(k, l) && !e[l].is_store)
-              for (int m = 0; m < n; m++)
-                if (external(l, m) && coherence_after(l, m)) add_unit(i, m);
       }
       if (!po(i, j)) continue;
       if (e[i].full < e[j].full) add(i, j);                                          // po; [dmb.full]; po
@@ -524,9 +573,26 @@ bool is_consistent(const vector<Event>& e, const vector<int>& source, const vect
       if (e[i].acquires || e[i].acquires_pc || e[j].releases) add(i, j);             // [A | Q]; po | po; [L]
       if (e[i].at == e[j].at && e[j].is_store) add_unit(i, j);                       // lmws; sca-class?
     }
-  for (int k = 0; k < n; k++)
-    for (int i = 0; i < n; i++)
-      if (before[i] >> k & 1) before[i] |= before[k];
+  close();
+  auto lob = before;
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++) {
+      if (i == j) continue;
+      if (external(i, j)) {                                                          // Exp-obs; sca-class?
+        if (source[j] == i || coherence_after(i, j)) add_unit(i, j);
+        continue;
+      }
+      for (int k = 0; k < n; k++) {
+        if (e[k].thread != e[i].thread) continue;
+        if (e[j].is_store && lob[k] >> j & 1 && depends(e[k].picks, e[i].thread, i)) add(i, j);  // pick-lob
+        if (!e[i].is_store && !e[k].is_store && po(i, k) && e[i].at == e[k].at)      // Exp-haz-ob
+          for (int l = 0; l < n; l++)
+            if (same_unit(k, l) && !e[l].is_store)
+              for (int m = 0; m < n; m++)
+                if (external(l, m) && coherence_after(l, m)) add_unit(i, m);
+      }
+    }
+  close();
   for (int i = 0; i < n; i++)
     if (before[i] >> i & 1) return false;  // external
   return true;
@@ -611,11 +677,11 @@ struct Search {
       for (size_t t = 0; t < n; t++) {
         Paths::State first;
         first.registers = Numbers(program.registers[t], program.registers[t] + REGISTERS);
-        first.from = vector<unsigned>(REGISTERS, 0);
+        first.from = first.picks = vector<unsigned>(REGISTERS, 0);
         Paths{program.threads[t], (int)t, values, all[t]}.go(first);
         for (auto& path : all[t])
           for (auto& it : path.events) if (it.is_store) more[it.at].insert(it.value);
-        if (all[t].size() > 3000) { is_too_large = true; return all; }
+        if (all[t].size() > MOST_PATHS) { is_too_large = true; return all; }
       }
       if (more == values) return all;
       values = more;
@@ -662,7 +728,7 @@ struct Search {
 int no_stores_alone = 0, no_unseen = 0, no_loads_alone = 0, failing_exchange_drains = 0, in_order = 0;
 
 struct Buffers {
-  struct Store { int8_t at, bytes, is_unordered, unused; Number value; };
+  struct Store { int8_t at, bytes, is_unordered, unused[5]; Number value; };
   struct Thread { int32_t pc, count; Number registers[REGISTERS]; Store buffer[8]; };
   struct State { uint8_t ram[MEMORY]; Thread threads[MOST_THREADS]; };
   const Program& program;
@@ -727,7 +793,7 @@ struct Buffers {
         State next = now;
         Thread& own = next.threads[t];
         for (int m = k; m + 1 < it.count; m++) own.buffer[m] = it.buffer[m + 1];
-        own.buffer[--own.count] = {0, 0, 0, 0, 0};
+        own.buffer[--own.count] = {};
         land(next.ram, it.buffer[k]);
         step(now, t, next);
       }
@@ -761,15 +827,17 @@ struct Buffers {
         Number value;
         bool stores = updates(i, found, it.registers, value);
         if ((stores || failing_exchange_drains) && it.count) return;
-        if (stores) land(next.ram, {(int8_t)at, (int8_t)i.bytes, 0, 0, value});
+        if (stores) land(next.ram, {(int8_t)at, (int8_t)i.bytes, 0, {}, value});
       }
     } else if (i.kind == STORE) {
       for (auto& part : parts(is_whole(i, at), {at, i.bytes, low(it.registers[i.first], i.bytes)})) {
         if (own.count == 8) { is_too_large = true; return; }
-        own.buffer[own.count++] = {(int8_t)part.at, (int8_t)part.bytes, i.how == PLAIN, 0, part.value};
+        own.buffer[own.count++] = {(int8_t)part.at, (int8_t)part.bytes, i.how == PLAIN, {}, part.value};
       }
     } else if (i.kind == FENCE) {
       if (i.how == FULL && it.count) return;
+    } else if (i.kind == CHOOSE) {
+      own.registers[i.into] = it.registers[it.registers[i.first] ? i.second : i.base];
     } else if (i.kind == COMPUTE) {
       own.registers[i.into] = computed(i.f, it.registers[i.first], it.registers[i.second]);
     } else if (it.registers[i.first]) {
@@ -796,7 +864,8 @@ int threads = 2, accesses = 5, most = 4;    // threads, accesses in all, accesse
 int guarded = 40, loaded = 30, waits = 1;   // chances of a branch before an access and of a loaded
                                             // register as value or for the address; whether exchanges wait
 int fenced = 15, misaligned = 15, paired = 10, words = 4;  // chances; bytes of memory in use
-int sizes[] = {3, 4, 2};                    // how often 1, 2 and 4 bytes
+int chosen = 0;                             // chance of a CSEL that a loaded register decides
+int sizes[] = {3, 4, 2, 0};                 // how often 1, 2, 4 and 8 bytes
 int weights[] = {5, 2, 1, 5, 2, 2, 1, 1};   // ldr ldar ldapr str stlr casal swpal ldaddal
 
 template <int N> int pick(int (&from)[N]) {
@@ -806,16 +875,20 @@ template <int N> int pick(int (&from)[N]) {
   return k;
 }
 
-// Register 0 is 0, 1 to 3 hold constants with two different bytes and are never changed. Some accesses are
-// skipped by a branch on what was loaded, alone or with all that follows.
+// Register 0 is 0, 1 to 3 hold constants with two different bytes and are never changed.
+void set_constants(Program& program, int t) {
+  const Number constants[] = {0, 0x0101010101010101, 0x0202020202020202, 0x0201020102010201};
+  for (int k = 0; k < 4; k++) program.registers[t][k] = low(constants[k], sizes[3] ? 8 : 4);
+}
+
+// Some accesses are skipped by a branch on what was loaded, alone or with all that follows.
 Program random_program() {
   Program program;
   program.threads.resize(threads);
   int left = accesses;
   memset(program.registers, 0, sizeof program.registers);
-  const Number constants[] = {0, 0x01010101, 0x02020202, 0x02010201};
   for (int t = 0; t < threads; t++) {
-    copy_n(constants, 4, program.registers[t]);
+    set_constants(program, t);
     Code& code = program.threads[t];
     vector<int> from_memory, to_end;
     int fresh = 4;
@@ -832,7 +905,8 @@ Program random_program() {
       it.kind = CBNZ; it.first = test; it.target = target;
       code.push_back(it);
     };
-    for (int count = 1 + below(most); count > 0 && left > 0 && fresh + 4 < REGISTERS; count--, left--) {
+    int most_new = chosen ? 5 : 4;  // registers that one round of this loop may set
+    for (int count = 1 + below(most); count > 0 && left > 0 && fresh + most_new < REGISTERS; count--, left--) {
       Instruction it;
       int which = pick(weights);
       it.kind = which < 3 ? LOAD : which < 5 ? STORE : UPDATE;
@@ -845,6 +919,14 @@ Program random_program() {
         Instruction fence;
         fence.kind = FENCE; fence.how = below(3);
         code.push_back(fence);
+      }
+      if (chosen && use_loaded(chosen)) {
+        Instruction choice;
+        choice.kind = CHOOSE; choice.first = some(); choice.into = fresh;
+        choice.second = use_loaded(40) ? some() : below(4);
+        choice.base = use_loaded(40) ? some() : below(4);
+        code.push_back(choice);
+        from_memory.push_back(fresh++);
       }
       int guard = -1;
       if (use_loaded(guarded)) {
@@ -906,11 +988,10 @@ int shape = 0;
 Program shaped_program() {
   Program program;
   memset(program.registers, 0, sizeof program.registers);
-  const Number constants[] = {0, 0x01010101, 0x02020202, 0x02010201};
   int kinds[][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
   int count = shape ? shape : 2;
   for (int t = 0; t < count; t++) {
-    copy_n(constants, 4, program.registers[t]);
+    set_constants(program, t);
     Code code;
     int fresh = 4, loaded_into = -1;
     auto kind = kinds[below(4)];
@@ -920,13 +1001,21 @@ Program shaped_program() {
       bool stores = k < 2 ? kind[k] : below(2);
       int update = below(6);
       it.kind = update == 0 ? UPDATE : stores ? STORE : LOAD;
-      it.bytes = 1 << below(3);
+      int with_eight = sizes[3] > 0;
+      it.bytes = 1 << (with_eight + below(3));
       it.how = it.kind == UPDATE ? below(3) : in_hundred(60) ? PLAIN : 1 + (it.kind == LOAD ? below(2) : 0);
-      it.offset = it.bytes * below(4 / it.bytes);
+      it.offset = it.bytes * below((4 << with_eight) / it.bytes);
       if (it.bytes == 2 && it.how == PLAIN && it.kind != UPDATE && in_hundred(misaligned)) it.offset = 1;
       if (k > 0) {
-        int link = below(6);
         Instruction between;
+        if (chosen && loaded_into >= 0 && in_hundred(chosen)) {
+          between.kind = CHOOSE; between.into = fresh; between.first = loaded_into;
+          between.second = below(4); between.base = below(4);
+          code.push_back(between);
+          loaded_into = fresh++;
+          between = Instruction();
+        }
+        int link = below(6);
         if (link == 1) {
           between.kind = FENCE; between.how = below(3);
           code.push_back(between);
@@ -967,6 +1056,46 @@ Program shaped_program() {
   return program;
 }
 
+// A thread loads, a CSEL chooses by that what it stores, it loads its own store, and stores again. The other
+// thread answers the last store by a store to the first place, after a barrier or by its data. That is where a
+// dependency through a choice and through the thread's own store shows.
+Program chained_program() {
+  Program program;
+  memset(program.registers, 0, sizeof program.registers);
+  for (int t = 0; t < 2; t++) set_constants(program, t);
+  Code first, second;
+  auto access = [&](Code& code, Kind kind, int how, int place, int reg) {
+    Instruction it;
+    it.kind = kind; it.how = how; it.bytes = 1; it.offset = place;
+    if (kind == LOAD) it.into = reg; else it.first = reg;
+    code.push_back(it);
+  };
+  auto choose = [&](int into, int by) {
+    Instruction it;
+    it.kind = CHOOSE; it.into = into; it.first = by; it.second = 1 + below(3); it.base = below(4);
+    first.push_back(it);
+  };
+  access(first, LOAD, below(3), 0, 4);
+  choose(5, 4);
+  access(first, STORE, in_hundred(15), 1, 5);
+  access(first, LOAD, below(3), 1, 6);
+  int link = below(4), last = 1;
+  if (link == 1) last = 6;
+  if (link == 2) choose(7, 6), last = 7;
+  if (link == 3) access(first, LOAD, below(3), 3, 7);
+  access(first, STORE, 0, 2, last);
+  access(second, LOAD, below(3), 2, 4);
+  int answer = below(3);
+  if (answer == 0) {
+    Instruction fence;
+    fence.kind = FENCE; fence.how = below(2);
+    second.push_back(fence);
+  }
+  access(second, STORE, answer == 2, 0, answer == 1 ? 4 : 1);
+  program.threads = {first, second};
+  return program;
+}
+
 // ------------------------------------------------------------------------------------------- main
 
 // With `change=K` only the cases in which that change shows, each with the ends without the change.
@@ -984,16 +1113,16 @@ void write_case(const Program& program, const Messages& messages, int id) {
   } else if (ends.empty() && below(4)) return;
   written_cases++;
   printf("%d |", id);
-  for (Number it : program.registers[id]) printf(" %u", it);
+  for (Number it : program.registers[id]) printf(" %" PRIu64, it);
   printf(" |");
-  for (auto& it : messages) printf(" %d,%d,%d,%u", it.by, it.write.at, it.write.bytes, it.write.value);
+  for (auto& it : messages) printf(" %d,%d,%d,%" PRIu64, it.by, it.write.at, it.write.bytes, it.write.value);
   printf(" |");
   for (auto& i : program.threads[id])
     printf(" %d,%d,%d,%d,%d,%d,%d,%d,%d,%d", i.kind, i.how, i.into, i.bytes, i.base, i.offset, i.first, i.second,
            i.f, i.target);
   printf(" |");
   for (auto& end : ends)
-    for (size_t k = 0; k < end.size(); k++) printf("%s%u", k ? "," : " ", end[k]);
+    for (size_t k = 0; k < end.size(); k++) printf("%s%" PRIu64, k ? "," : " ", end[k]);
   puts("");
 }
 
@@ -1004,10 +1133,19 @@ bool write_litmus(const Program& program, const string& folder, int number, cons
   FILE* out = fopen((folder + "/" + name + ".litmus").c_str(), "w");
   if (!out) return false;
   auto refuse = [&] { fclose(out); remove((folder + "/" + name + ".litmus").c_str()); return false; };
-  fprintf(out, "AArch64 %s\n{ uint64_t x = 0;\n", name.c_str());
+  // All registers that some instruction loads. herd7 shows only 32 bits of one without a type.
+  vector<pair<int, int>> shown;
+  for (size_t t = 0; t < program.threads.size(); t++) {
+    set<int> those;
+    for (auto& i : program.threads[t]) if (i.kind == LOAD || i.kind == UPDATE) those.insert(i.into);
+    for (int r : those) shown.push_back({(int)t, r});
+  }
+  fprintf(out, "AArch64 %s\n{ uint64_t x = 0;", name.c_str());
+  for (auto& it : shown) fprintf(out, " uint64_t %d:X%d;", it.first, it.second);
+  fprintf(out, "\n");
   for (size_t t = 0; t < program.threads.size(); t++) {
     fprintf(out, "%zu:X20=x;", t);
-    for (int r = 1; r < 4; r++) fprintf(out, " %zu:X%d=%u;", t, r, program.registers[t][r]);
+    for (int r = 1; r < 4; r++) fprintf(out, " %zu:X%d=%" PRIu64 ";", t, r, program.registers[t][r]);
     fprintf(out, "\n");
   }
   fprintf(out, "}\n");
@@ -1030,6 +1168,7 @@ bool write_litmus(const Program& program, const string& folder, int number, cons
         to.push_back(text);
       };
       const char* size = i.bytes == 1 ? "B" : i.bytes == 2 ? "H" : "";
+      char data = i.bytes == 8 ? 'X' : 'W', all = sizes[3] ? 'X' : 'W';
       int address = 20;
       if (i.kind <= UPDATE) {
         bool is_pair = pc + 1 < (int)code.size() && code[pc + 1].joined;
@@ -1050,30 +1189,34 @@ bool write_litmus(const Program& program, const string& folder, int number, cons
           else line("STP W%d,W%d,[X%d]", i.first, other.first, address);
         } else if (i.kind == LOAD) {
           const char* names[] = {"LDR", "LDAR", "LDAPR"};
-          if (offset) line("%s%s W%d,[X%d,#%d]", names[i.how], size, i.into, address, offset);
-          else line("%s%s W%d,[X%d]", names[i.how], size, i.into, address);
+          if (offset) line("%s%s %c%d,[X%d,#%d]", names[i.how], size, data, i.into, address, offset);
+          else line("%s%s %c%d,[X%d]", names[i.how], size, data, i.into, address);
         } else if (i.kind == STORE) {
           const char* names[] = {"STR", "STLR"};
-          if (offset) line("%s%s W%d,[X%d,#%d]", names[i.how], size, i.first, address, offset);
-          else line("%s%s W%d,[X%d]", names[i.how], size, i.first, address);
+          if (offset) line("%s%s %c%d,[X%d,#%d]", names[i.how], size, data, i.first, address, offset);
+          else line("%s%s %c%d,[X%d]", names[i.how], size, data, i.first, address);
         } else if (i.how == CAS) {
-          line("CASAL%s W%d,W%d,[X%d]", size, i.first, i.second, address);
+          line("CASAL%s %c%d,%c%d,[X%d]", size, data, i.first, data, i.second, address);
         } else {
-          line("%s%s W%d,W%d,[X%d]", i.how == SWP ? "SWPAL" : "LDADDAL", size, i.first, i.into, address);
+          line("%s%s %c%d,%c%d,[X%d]", i.how == SWP ? "SWPAL" : "LDADDAL", size, data, i.first, data, i.into,
+               address);
         }
       } else if (i.kind == FENCE) {
         const char* names[] = {"DMB ISH", "DMB ISHLD", "DMB ISHST"};
         line("%s", names[i.how]);
       } else if (i.kind == CBNZ) {
-        line("CBNZ W%d,L%zu%d", i.first, t, i.target);
+        line("CBNZ %c%d,L%zu%d", all, i.first, t, i.target);
+      } else if (i.kind == CHOOSE) {
+        line("CMP %c%d,#0", all, i.first);
+        line("CSEL %c%d,%c%d,%c%d,NE", all, i.into, all, i.second, all, i.base);
       } else if (i.f == 0) {
-        line("MOV W%d,W%d", i.into, i.first);
+        line("MOV %c%d,%c%d", all, i.into, all, i.first);
       } else if (i.f == 4) {
-        line("EOR W%d,W%d,W%d", i.into, i.first, i.first);
+        line("EOR %c%d,%c%d,%c%d", all, i.into, all, i.first, all, i.first);
         if (i.second) return refuse();
       } else if (i.f == 6) {
-        line("EOR W19,W%d,W%d", i.second, i.second);
-        line("ADD W%d,W%d,W19", i.into, i.first);
+        line("EOR %c19,%c%d,%c%d", all, all, i.second, all, i.second);
+        line("ADD %c%d,%c%d,%c19", all, i.into, all, i.first, all);
       } else {
         return refuse();
       }
@@ -1084,13 +1227,6 @@ bool write_litmus(const Program& program, const string& folder, int number, cons
   for (size_t k = 0; k < longest; k++)
     for (size_t t = 0; t < lines.size(); t++)
       fprintf(out, " %-25s%s", k < lines[t].size() ? lines[t][k].c_str() : "", t + 1 < lines.size() ? "|" : ";\n");
-  // All registers that some instruction sets.
-  vector<pair<int, int>> shown;
-  for (size_t t = 0; t < program.threads.size(); t++) {
-    set<int> those;
-    for (auto& i : program.threads[t]) if (i.kind == LOAD || i.kind == UPDATE) those.insert(i.into);
-    for (int r : those) shown.push_back({(int)t, r});
-  }
   fprintf(out, "locations [x;");
   for (auto& it : shown) fprintf(out, "%d:X%d;", it.first, it.second);
   fprintf(out, "]\nexists (true)\n");
@@ -1135,7 +1271,7 @@ void answer(const string& line) {
   if (arm.is_too_large) printf(" too large");
   else
     for (auto& end : arm.by_axioms)
-      for (size_t k = 0; k < end.size(); k++) printf("%s%u", k ? "," : " ", end[k]);
+      for (size_t k = 0; k < end.size(); k++) printf("%s%" PRIu64, k ? "," : " ", end[k]);
   puts("");
 }
 
@@ -1143,10 +1279,10 @@ void show_only(const char* what, const Ends& these, const Ends& those) {
   for (auto& end : these) {
     if (those.count(end)) continue;
     printf("  %s: memory", what);
-    for (int a = 0; a < MEMORY; a++) printf(" %x", end[a]);
+    for (int a = 0; a < MEMORY; a++) printf(" %" PRIx64, end[a]);
     for (size_t k = MEMORY; k < end.size(); k += REGISTERS + 1) {
       printf(" |");
-      for (int r = 4; r < REGISTERS; r++) if (end[k + r]) printf(" r%d=%x", r, end[k + r]);
+      for (int r = 4; r < REGISTERS; r++) if (end[k + r]) printf(" r%d=%" PRIx64, r, end[k + r]);
     }
     puts("");
   }
@@ -1159,7 +1295,8 @@ int main(int count, char** arguments) {
       {"programs", &programs}, {"seed", &seed}, {"threads", &threads}, {"accesses", &accesses},
       {"most", &most}, {"guarded", &guarded}, {"loaded", &loaded}, {"waits", &waits}, {"fenced", &fenced},
       {"misaligned", &misaligned}, {"paired", &paired}, {"words", &words}, {"shaped", &shaped}, {"shape", &shape},
-      {"one", sizes}, {"two", sizes + 1}, {"four", sizes + 2},
+      {"chosen", &chosen}, {"picks", &picks},
+      {"one", sizes}, {"two", sizes + 1}, {"four", sizes + 2}, {"eight", sizes + 3},
       {"most_paths", &most_paths}, {"most_candidates", &most_candidates}, {"change", &change}, {"most_cases", &most_cases}, {"hazard", &hazard}, {"lse2", &lse2}, {"ldr", weights}, {"ldar", weights + 1}, {"ldapr", weights + 2}, {"str", weights + 3},
       {"stlr", weights + 4}, {"casal", weights + 5}, {"swpal", weights + 6}, {"ldaddal", weights + 7},
       {"no_stores_alone", &no_stores_alone}, {"no_unseen", &no_unseen}, {"no_loads_alone", &no_loads_alone},
@@ -1188,7 +1325,7 @@ int main(int count, char** arguments) {
   if (mode == "cases") tell_apart = change, change = 0;
   int met = 0, several = 0, wrong = 0, large = 0;
   for (int k = 0; k < programs; k++) {
-    Program program = shaped ? shaped_program() : random_program();
+    Program program = shaped == 2 ? chained_program() : shaped ? shaped_program() : random_program();
     Search arm{program, {}, {}, {}};
     if (mode == "cases") {
       if (written_cases >= most_cases) break;
@@ -1211,7 +1348,7 @@ int main(int count, char** arguments) {
     met++;
     several += arm.by_axioms.size() > 1;
     bool good = mode == "axioms"
-        ? (hazard && !lse2 ? arm.by_axioms == arm.by_promises
+        ? (hazard && picks && !lse2 ? arm.by_axioms == arm.by_promises
            : includes(arm.by_promises.begin(), arm.by_promises.end(), arm.by_axioms.begin(), arm.by_axioms.end()))
         : includes(buffers.ends.begin(), buffers.ends.end(), arm.by_axioms.begin(), arm.by_axioms.end());
     if (!good && wrong++ == 0) {

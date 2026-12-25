@@ -39,15 +39,20 @@ REGISTERS = 14
 THREE = "threads=3 accesses=6 most=3"
 SHAPED = "shaped=1"
 PARTS = "shaped=1 misaligned=60 paired=40 fenced=40"
+CHOICES = "shaped=1 chosen=70 fenced=40"
+CHAINS = "shaped=2"
+EIGHT = "shaped=1 eight=1"
 PLAIN = ("words=2 loaded=70 guarded=0 ldr=2 ldar=0 ldapr=0 str=3 stlr=0 casal=0 swpal=0 ldaddal=0 "
          "accesses=5 most=3 fenced=0 paired=0 misaligned=0 one=1 two=0 four=0")
 # Where a change to the copy shows, if not in `PARTS`.
-NOTICED = {3: "", 5: "casal=6 swpal=2 ldaddal=2", 14: PLAIN, 15: "shaped=1 waits=0 casal=6",
-           20: "shaped=1 ldapr=6", 23: "ldapr=6 ldar=4 stlr=4 swpal=3 fenced=60"}
+NOTICED = {14: PLAIN, 15: "shaped=1 waits=0 casal=6",
+           20: "shaped=1 ldapr=6", 23: "ldapr=6 ldar=4 stlr=4 swpal=3 fenced=60",
+           25: CHAINS, 26: CHAINS, 27: CHAINS, 28: CHOICES, 29: CHOICES}
+CHANGES = range(1, 30)
 
 HEAD = """from ByteOrder.Examples.Listing use ends
 from ByteOrder.Language use
-    Instruction, Operand, Program, Write, acquires, acquires_pc, compute, fence, full, jump, load,
+    Instruction, Operand, Program, Write, acquires, acquires_pc, choose, compute, fence, full, jump, load,
     loads, plain, releases, store, stores, update
 from ByteOrder.Promising use Memory, Message, Views, first_views
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
@@ -135,6 +140,9 @@ def instruction(pc, text):
         return f"fence {FENCES[how]}"
     if kind == 4:
         return f"compute {into} (two {first} {second} λ a b. {FUNCTIONS[f]})"
+    if kind == 6:
+        return (f"choose {into} (one {first} λ a. a) "
+                f"λ by. one (cond (eqb by 0) {base} {second}) λ a. a")
     return f"jump (one {first} λ a. cond (eqb a 0) {pc + 1} {target})"
 
 
@@ -202,8 +210,8 @@ class Tests:
         return [{tuple(end) for end in ends} for ends in found]
 
     def evaluate(self, settings, cases, programs):
-        # The model leaves out the rule that `hazard` adds to the copy.
-        done = run([self.bytes, "cases", "hazard=0", f"programs={programs}", f"most_cases={cases}",
+        # The model leaves out the rules that `hazard` and `picks` add to the copy.
+        done = run([self.bytes, "cases", "hazard=0", "picks=0", f"programs={programs}", f"most_cases={cases}",
                     f"seed={self.seed}"] + settings.split(), check=True)
         lines = done.stdout.splitlines()[:cases]
         expected = [{tuple(numbers(it)) for it in line.split("|")[-1].split()} for line in lines]
@@ -216,18 +224,20 @@ class Tests:
                    f"{several} with several)", differ if lines else 1, False)
 
     def test_copy(self):
-        for settings in ["", THREE, SHAPED, PARTS, "words=2 " + THREE]:
+        for settings in ["", THREE, SHAPED, PARTS, "words=2 " + THREE, "chosen=60", CHOICES, CHAINS,
+                         EIGHT]:
             self.compare("axioms", settings)
-        # With the rule that the model leaves out, and for a processor that does more at once than the
+        # Without a rule that the model leaves out, and for a processor that does more at once than the
         # model asks for, the model has to allow no less.
-        for settings in ["hazard=0 " + SHAPED, "lse2=1 " + PARTS]:
+        for settings in ["hazard=0 " + SHAPED, "lse2=1 " + PARTS, "picks=0 " + CHOICES,
+                         "picks=0 " + CHAINS]:
             self.compare("axioms", settings)
-        for change in range(1, 25):
+        for change in CHANGES:
             settings = NOTICED.get(change, PARTS)
             self.compare("axioms", f"change={change} {settings}", True, 200000 if change == 14 else None)
 
     def test_theorem(self):
-        for settings in ["", THREE, SHAPED, PARTS]:
+        for settings in ["", THREE, SHAPED, PARTS, "chosen=60", CHOICES, EIGHT]:
             self.compare("theorem", settings, programs=self.programs * 10)
         # No program is known that needs the third premise on races. `Examples/Comparing.antt` has one for
         # each other premise, also for the one on exchanges, which random programs hardly find.
@@ -235,10 +245,10 @@ class Tests:
             self.compare("theorem", variant, True, self.programs * 20)
 
     def test_model(self):
-        for settings in ["", THREE, SHAPED, PARTS]:
+        for settings in ["", THREE, SHAPED, PARTS, "chosen=60", CHOICES, CHAINS, EIGHT]:
             self.evaluate(settings, self.cases, self.cases * 4)
         # Cases in which the copy with the change has other ends than without it.
-        for change in range(1, 25):
+        for change in CHANGES:
             self.evaluate(f"change={change} {NOTICED.get(change, PARTS)}", self.cases // 50,
                           200000 if change == 14 else 20000)
 
