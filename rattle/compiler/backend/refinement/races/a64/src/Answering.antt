@@ -1,0 +1,193 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call as steps of the thread machine: the thread enters the system, which takes some steps to answer, and
+-- resumes. Those steps may change memory and the thread's buffer.
+
+from A64.Machine.Program use ret
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Running use Abi
+from RattleIntegers.Integer use ℤ
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Proofs.Landing use Cleans, StepsBy, joined, stays, then_step
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Requests use is_over
+from RattleRacesA64.Together use
+    AreTogether, GoesOn, Outside, SaysNothingOf, Stands, Whole, bare, everywhere, is_in, stands_on,
+    stays_put, with_phase, within
+from RattleThreads.Buffers use Buffered, Store, assigned, seen_by
+from RattleThreads.Kernel use Service, found_in
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Process, Task, advancing, answered, by_kernel, by_user, entered,
+    enters, in_kernel, other_step, ready, resumes, with_task
+from RattleThreads.Proofs.Landing.Facts use assigned_again, same_or_not
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
+  others_stay :
+      {id : ThreadId} {now last : Process (a64 abi)} {labels : List Label} (other : ThreadId)
+      → ¬ (other ≡ id)
+      → StepsBy host id now labels last
+      → last.tasks other ≡ now.tasks other
+  others_stay _ _ stays = refl
+  others_stay other differs (then_step _ _ others rest) =
+      others_stay other differs rest ∙ others other differs
+
+  -- The thread has entered the system for this service.
+  abbrev pub inside_so :
+      (now : Process (a64 abi)) → ThreadId → (before : Registers) → Service → Process (a64 abi)
+  inside_so now id before service =
+      with_task now id (in_kernel before (found_in (seen_by now.memory id) service) entered)
+
+  -- The system answers after some steps, which leave this memory, and these stores in the thread's buffer but
+  -- for empty ones.
+  pub record DoesSo (now : Process (a64 abi)) (id : ThreadId) (before after : Registers)
+      (ram : ℕ → ℕ) (clean : List Store) : Type 0 where
+    pub service : Service
+    pub is_service : host.kernel.service_at before ≡ some service
+    pub result : ℤ
+    pub resumes_so : host.kernel.Resumes before result after
+    pub next : Process (a64 abi)
+    pub labels : List Label
+    pub steps : StepsBy host id (inside_so now id before service) labels next
+    pub is_answered :
+        next.tasks id
+        ≡ in_kernel before (found_in (seen_by now.memory id) service) (answered result)
+    pub same_ram : next.memory.ram ≡ ram
+    pub cleans : Cleans (next.memory.buffers id) clean
+    pub same_buffers :
+        (other : ThreadId) → ¬ (other ≡ id) → next.memory.buffers other ≡ now.memory.buffers other
+    pub still_runs : next.ended ≡ none
+
+  -- The system answers in one step, which changes neither memory nor what a thread does.
+  pub record AnswersSo (now : Process (a64 abi)) (id : ThreadId) (before after : Registers)
+      : Type 0 where
+    pub service : Service
+    pub is_service : host.kernel.service_at before ≡ some service
+    pub result : ℤ
+    pub resumes_so : host.kernel.Resumes before result after
+    pub next : Process (a64 abi)
+    pub step :
+        KernelStep host
+          (inside_so now id before service)
+          id before
+          (found_in (seen_by now.memory id) service)
+          entered
+          (answered result)
+          next
+    pub same_memory : next.memory ≡ now.memory
+    pub same_tasks : next.tasks ≡ (inside_so now id before service).tasks
+    pub still_runs : next.ended ≡ none
+
+  mod _ (outside : Outside abi) where
+    pub does_on :
+        {now : Process (a64 abi)} {there : Whole outside.Trace} {id : ThreadId}
+        {before after : Registers} {ram : ℕ → ℕ} {clean : List Store} {trace : outside.Trace}
+        → AreTogether host outside now there
+        → now.ended ≡ none
+        → now.tasks id ≡ ready before
+        → (does : DoesSo now id before after ram clean) → outside.Agrees (bare does.next) trace
+        → outside.HasBegun trace id
+        → ((other : ThreadId) → ¬ (other ≡ id) → SaysNothingOf host outside other there.trace trace)
+        → GoesOn host outside now id
+            (record (with_phase there id (within before.state (ret after.state))) {
+              ram = ram;
+              buffers = assigned there.buffers id clean;
+              trace = trace;
+            })
+    does_on {now} {there} {id} {before} {after} {clean} {trace} together runs is_task does agrees
+          begun says_nothing =
+        let inside : Task (a64 abi) =
+          in_kernel before (found_in (seen_by now.memory id) does.service) entered in
+        let last = with_task does.next id (ready after) in
+        let steps =
+          then_step runs (by_user is_task (enters does.is_service))
+            (assigned_elsewhere now.tasks id inside)
+            (joined does.steps (
+              then_step does.still_runs (by_user does.is_answered (resumes does.resumes_so))
+                (assigned_elsewhere does.next.tasks id (ready after)) stays)) in
+        record {
+          later = last;
+          labels = _;
+          steps = steps;
+          still_runs = does.still_runs;
+          together = record {
+            same_ram = does.same_ram;
+            same_buffers = λ who. elim (same_or_not who id) [
+              | inl same ↦
+                  subst₂ Cleans (sym (ap does.next.memory.buffers same))
+                    (sym (
+                      ap (assigned there.buffers id clean) same
+                      ∙ assigned_here there.buffers id clean))
+                    does.cleans
+              | inr differs ↦
+                  subst₂ Cleans (sym (does.same_buffers who differs))
+                    (sym (assigned_elsewhere there.buffers id clean who differs))
+                    (together.same_buffers who)
+            ];
+            stands =
+                everywhere (Stands host outside last trace) there.phases id
+                  (within before.state (ret after.state))
+                  (is_in {start = before} begun
+                    (is_over after (assigned_here does.next.tasks id (ready after))))
+                  λ other differs. stands_on host outside (says_nothing other differs) (
+                    stays_put host outside (others_stay other differs steps)
+                      (together.stands other));
+            agrees = agrees;
+          };
+        }
+
+    pub answers_on :
+        {now : Process (a64 abi)} {there : Whole outside.Trace} {id : ThreadId}
+        {before after : Registers} {trace : outside.Trace}
+        → AreTogether host outside now there
+        → now.ended ≡ none
+        → now.tasks id ≡ ready before
+        → (answers : AnswersSo now id before after) → outside.Agrees (bare answers.next) trace
+        → outside.HasBegun trace id
+        → ((other : ThreadId) → ¬ (other ≡ id) → SaysNothingOf host outside other there.trace trace)
+        → GoesOn host outside now id
+            (record (with_phase there id (within before.state (ret after.state))) { trace = trace })
+    answers_on {now} {there} {id} {before} {after} {trace} together runs is_task answers agrees
+          begun says_nothing =
+        let service = found_in (seen_by now.memory id) answers.service in
+        let task : Task (a64 abi) = in_kernel before service (answered answers.result) in
+        subst
+          (λ buffers.
+            GoesOn host outside now id
+              (record (with_phase there id (within before.state (ret after.state))) {
+                buffers = buffers;
+                trace = trace;
+              }))
+          (sym (fun_ext (assigned_again there.buffers id)))
+          (does_on {ram = there.ram} {clean = there.buffers id} together runs is_task
+            (record {
+              service = answers.service;
+              is_service = answers.is_service;
+              result = answers.result;
+              resumes_so = answers.resumes_so;
+              next = with_task answers.next id task;
+              labels = _;
+              steps =
+                  then_step runs
+                    (by_kernel (assigned_here now.tasks id (in_kernel before service entered))
+                      answers.step)
+                    (λ other differs.
+                      assigned_elsewhere answers.next.tasks id task other differs
+                      ∙ ap (λ (tasks : ThreadId → Task (a64 abi)). tasks other) answers.same_tasks)
+                    stays;
+              is_answered = assigned_here answers.next.tasks id task;
+              same_ram = ap (λ (it : Buffered). it.ram) answers.same_memory ∙ together.same_ram;
+              cleans =
+                  subst (λ (it : Buffered). Cleans (it.buffers id) (there.buffers id))
+                    (sym answers.same_memory) (together.same_buffers id);
+              same_buffers =
+                  λ other _. ap (λ (it : Buffered). it.buffers other) answers.same_memory;
+              still_runs = answers.still_runs;
+            })
+            agrees begun says_nothing)
