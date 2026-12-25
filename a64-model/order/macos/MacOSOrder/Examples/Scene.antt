@@ -1,0 +1,327 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For a run that is written down step by step: what each thread does is known, and memory is whatever the laws
+-- of the model give [`Machine/Laws`]. In each state all promised stores are made.
+from MacOSOrder.Runs.Parting use shares
+from MacOS.Machine.Environment use page_of, IsFree, map_pages, of_thread, read_write
+from MacOS.Machine.Process use ended
+from A64.Meaning.Instruction use step
+from MacOSOrder.Proofs.Usable use IsSound
+from native.List use length
+from MacOS.Proofs.Reading use length_repeat
+from MacOS.Bytes use repeat
+from MacOS.Machine.Service use Service, ask, Ask, Gives, give, Errno
+from std.List use List, [], ◌∷◌
+from MacOSOrder.Proofs.Calling use can_call, calls_within
+from MacOS.Contracts.Contract use contract
+from MacOS.Numbers use room, page_bytes
+from MacOS.Function use Function
+from MacOSOrder.Proofs.Usable use answers_there, first_within, fills_there, reads_there, fills_keep
+from A64.Machine.Program use ret, Request, Answer, Program
+from A64.Syntax.Instruction use Instruction
+from A64.Machine.State use State
+from MacOSOrder.Settling.Reaching use sound_there
+from native.Bool use eqb
+from std.Bool use cond, true, Bool, false
+from MacOSOrder.Settling.Next use settled_goes_on, reached_sound
+from MacOS.Machine.Step use Step, progress, RawStep, add_event, Birth, with_thread, pins_after, IsReturn, SetsErrno
+from std.Option use none, Option, some
+from std.Path use ◌≡◌, ap, ◌∙◌, subst, sym, refl, ap₂
+from MacOS.Machine.Run use Reachable, HasSettled
+from MacOS.Machine.Environment use Environment, change, free_thread
+from Prim.Native.Nat use ℕ, ◌-◌, suc, ◌*◌
+from MacOS.Machine.Interface use ThreadId, Event
+from MacOSOrder.Runs.Covered use Starts
+from MacOSOrder.Model use arm, first_view
+from MacOS.Machine.Process use Process, Thread, ready, next_at, instruction, running, verdict, allowed, call, calling, arguments, finish, Pin
+from MacOSOrder.Runs.Parting use silent, Silent, Shares
+from ByteOrder.Proofs.Within use Within
+use MacOSOrder.Model as Model
+use MacOS.Machine.Step as Mac
+
+-- A birth in an equal environment.
+abbrev birth_at : {environment environment' : Environment} {start argument : ℕ}
+    → environment' ≡ environment
+    → Birth environment start argument
+    → Birth environment' start argument
+birth_at same birth = record {
+  registers = birth.registers;
+  first_page = birth.first_page;
+  page_count = birth.page_count;
+  errno_at = birth.errno_at;
+  at_start = birth.at_start;
+  has_argument = birth.has_argument;
+  is_aligned = birth.is_aligned;
+  fpcr = birth.fpcr;
+  are_words = birth.are_words;
+  has_no_others = birth.has_no_others;
+  is_free =
+      subst (λ (environment : Environment). IsFree environment birth.first_page birth.page_count)
+        (sym same) birth.is_free;
+  has_stack = birth.has_stack;
+  has_errno = birth.has_errno;
+  is_errno_aligned = birth.is_errno_aligned;
+  returns_outside =
+      subst
+        (λ (environment : Environment).
+          (environment.pages (page_of (birth.registers.x 30)) ≡ none)
+          × (environment.entries (birth.registers.x 30) ≡ none))
+        (sym same) birth.returns_outside;
+}
+
+-- `with_thread`, written with what it uses of the birth.
+abbrev born_in : (registers : State) (first_page page_count errno_at id : ℕ) → Environment → Environment
+born_in registers first_page page_count errno_at id now =
+    map_pages first_page page_count
+      (record { owner = of_thread id; rights = read_write; opened_by = none })
+      (record now {
+        first_registers = change now.first_registers id registers;
+        stack_from = change now.stack_from id (first_page * page_bytes);
+        errno_at = change now.errno_at id errno_at;
+      })
+
+mod _ {start : Process arm} (it : Starts start) where
+  -- What is known of a state on the way.
+  pub record Scene (now : Process arm) (threads : ThreadId → Thread) (count : ℕ)
+      (environment : Environment) : Type 0 where
+    pub reached : Reachable start now
+    pub settled : HasSettled now
+    pub is_on : now.status ≡ none
+    pub same_threads : (id : ThreadId) → now.threads id ≡ threads id
+    pub same_count : now.thread_count ≡ count
+    pub same_environment : now.environment ≡ environment
+
+  pub record Goes_on (now : Process arm) (threads : ThreadId → Thread) (count : ℕ)
+      (environment : Environment) : Type 0 where
+    pub u : ThreadId
+    pub event : Option Event
+    pub after : Process arm
+    pub step : Step now (record { activity = progress u; event = event }) after
+    pub scene : Scene after threads count environment
+
+  goes :
+      {now : Process arm} {threads threads' : ThreadId → Thread} {count count' : ℕ}
+      {environment environment' : Environment} {u : ThreadId} {event : Option Event}
+      {after : Process arm}
+      → Scene now threads count environment
+      → RawStep now (record { activity = progress u; event = event }) after
+      → after.status ≡ none
+      → ((id : ThreadId) → after.threads id ≡ threads' id)
+      → after.thread_count ≡ count'
+      → after.environment ≡ environment'
+      → Goes_on now threads' count' environment'
+  goes {threads' = threads'} {count' = count'} {environment' = environment'} {u} {event} {after} scene
+        raw is_on threads counts environments =
+      let (step, settled) = settled_goes_on it scene.reached scene.settled scene.is_on raw in
+      record {
+        u = u;
+        event = event;
+        after = add_event event after;
+        step = step;
+        scene = by_event event (Reachable.later scene.reached step) settled;
+      }
+    where
+      by_event : (event : Option Event)
+          → Reachable start (add_event event after)
+          → HasSettled (add_event event after)
+          → Scene (add_event event after) threads' count' environment'
+      by_event (some _) reached settled = record {
+        reached = reached;
+        settled = settled;
+        is_on = is_on;
+        same_threads = threads;
+        same_count = counts;
+        same_environment = environments;
+      }
+      by_event none reached settled = record {
+        reached = reached;
+        settled = settled;
+        is_on = is_on;
+        same_threads = threads;
+        same_count = counts;
+        same_environment = environments;
+      }
+
+  changed_too : {before known : ThreadId → Thread} (u : ThreadId) (thread : Thread)
+      → ((id : ThreadId) → before id ≡ known id)
+      → (id : ThreadId) → change before u thread id ≡ change known u thread id
+  changed_too u thread same id = ap (λ rest. cond (eqb id u) thread rest) (same id)
+
+  mod _ {now : Process arm} {threads : ThreadId → Thread} {count : ℕ} {environment : Environment}
+      (scene : Scene now threads count environment) (u : ThreadId) where
+    sound : IsSound now.memory now.views
+    sound id = (sound_there (reached_sound it scene.reached) id).within
+
+    abbrev Next : Thread → Type 0
+    Next thread = Goes_on now (change threads u thread) count environment
+
+    -- ## The program's own steps
+
+    pub starts : {s : State} {i : Instruction}
+        → threads u ≡ ready s
+        → next_at environment u s.pc ≡ instruction i
+        → Next (running s (step i s))
+    starts {s} is_it next_so =
+        goes scene
+          (RawStep.start (scene.same_threads u ∙ is_it)
+            (ap (λ (environment : Environment). next_at environment u s.pc) scene.same_environment
+              ∙ next_so))
+          scene.is_on (changed_too u _ scene.same_threads) scene.same_count scene.same_environment
+
+    pub commits : {s after : State} → threads u ≡ running s (ret after) → Next (ready after)
+    commits is_it =
+        goes scene (RawStep.commit (scene.same_threads u ∙ is_it)) scene.is_on
+          (changed_too u _ scene.same_threads) scene.same_count scene.same_environment
+
+    pub accesses : {s : State} {asked : Request} {rest : Answer asked → Program State}
+        → threads u ≡ running s (A64.Machine.Program.ask asked rest)
+        → verdict environment u asked ≡ allowed
+        → (given : Answer asked) × Next (running s (rest given))
+    accesses {asked = asked} is_it may =
+        let (given, _, _, step) = answers_there {memory = now.memory} {views = now.views} sound u asked in
+        (given, goes scene
+            (RawStep.access (scene.same_threads u ∙ is_it)
+              (ap (λ (environment : Environment). verdict environment u asked)
+                  scene.same_environment
+                ∙ may)
+              step)
+            scene.is_on (changed_too u _ scene.same_threads) scene.same_count
+            scene.same_environment)
+
+    -- ## Calls
+
+    pub enters : {s : State} {function : Function}
+        → threads u ≡ ready s
+        → next_at environment u s.pc ≡ call function
+        → Next
+            (calling function s
+              [ record { address = s.sp - room; size = room; is_lent = true } ]
+              (contract function u (arguments s)))
+    enters {s} is_it next_so =
+        goes scene
+          (RawStep.enter (scene.same_threads u ∙ is_it)
+            (ap (λ (environment : Environment). next_at environment u s.pc) scene.same_environment
+              ∙ next_so))
+          scene.is_on (changed_too u _ scene.same_threads) scene.same_count scene.same_environment
+
+    mod _ {function : Function} {s : State} {pins : List Pin} where
+      abbrev Then : (asked : Ask) → (Gives asked → Service) → Gives asked → Environment → Type 0
+      Then asked rest given environment =
+          Goes_on now
+            (change threads u (calling function s (pins_after asked given pins) (rest given))) count
+            environment
+
+      served :
+          {asked : Ask} {rest : Gives asked → Service} {given : Gives asked} {event : Option Event}
+          {after : Process arm} {environment' : Environment}
+          → threads u ≡ calling function s pins (ask asked rest)
+          → Mac.Serves now u asked given event after
+          → after.status ≡ now.status
+          → ((id : ThreadId) → after.threads id ≡ now.threads id)
+          → after.thread_count ≡ now.thread_count
+          → after.environment ≡ environment'
+          → Then asked rest given environment'
+      served is_it step statuses same counts environments =
+          goes scene (RawStep.serve (scene.same_threads u ∙ is_it) step) (statuses ∙ scene.is_on)
+            (changed_too u _ λ id. same id ∙ scene.same_threads id) (counts ∙ scene.same_count)
+            environments
+
+      pub quietly : {asked : Ask} {rest : Gives asked → Service} {given : Gives asked}
+          → threads u ≡ calling function s pins (ask asked rest)
+          → Silent asked given
+          → Then asked rest given environment
+      quietly is_it says = served is_it (silent now u says) refl (λ _. refl) refl scene.same_environment
+
+      pub reads : {address size : ℕ} {rest : List ℕ → Service}
+          → threads u ≡ calling function s pins (ask (Ask.read address size) rest)
+          → (bytes : List ℕ) × (length bytes ≡ size)
+            × Then (Ask.read address size) rest bytes environment
+      reads {address} {size} is_it =
+          let (bytes, _, _, size_so, step) = reads_there {memory = now.memory} {views = now.views} sound u address size in
+          (bytes, size_so,
+            served is_it (Mac.Serves.read size_so step) refl (λ _. refl) refl scene.same_environment)
+
+      pub fills : {address : ℕ} {bytes : List ℕ} {rest : Unit → Service}
+          → threads u ≡ calling function s pins (ask (Ask.fill address bytes) rest)
+          → Then (Ask.fill address bytes) rest tt environment
+      fills {address} {bytes} is_it =
+          let (_, _, step) = fills_there {memory = now.memory} {views = now.views} sound u address bytes in
+          served is_it (Mac.Serves.fill step) refl (λ _. refl) refl scene.same_environment
+
+      pub shares_it :
+          {asked : Ask} {rest : Gives asked → Service} {given : Gives asked} {is_drained : Bool}
+          {event : Option Event} {after : Environment}
+          → threads u ≡ calling function s pins (ask asked rest)
+          → Shares environment u asked given is_drained event after
+          → Then asked rest given after
+      shares_it {asked} {given = given} {is_drained} {event} {after} is_it for_it =
+          let (_, _, step) = can_call {v = now.views u} is_drained u (sound u) in
+          served is_it
+            (shares now u
+              (subst (λ environment. Shares environment u asked given is_drained event after)
+                (sym scene.same_environment) for_it)
+              step)
+            refl (λ _. refl) refl refl
+
+      pub leaves : {after : State} {is_int : Bool} {result : ℕ}
+          → threads u ≡ calling function s pins (give is_int result Errno.anything)
+          → IsReturn s is_int result after
+          → Next (ready after)
+      leaves is_it returns =
+          let (between, seen, first) = fills_there {memory = now.memory} {views = now.views} sound u (s.sp - room) (repeat room 0) in
+          let (_, _, second) =
+            fills_there {memory = between} {views = λ _. seen} (λ _. (fills_keep (sound u) first).0) u (now.environment.errno_at u) (repeat 4 0) in
+          goes scene
+            (RawStep.leave (scene.same_threads u ∙ is_it) returns refl first
+              (SetsErrno.anything refl second))
+            scene.is_on (changed_too u _ scene.same_threads) scene.same_count scene.same_environment
+
+    -- ## Its end
+
+    pub finishes : {s : State}
+        → threads u ≡ ready s
+        → next_at environment u s.pc ≡ finish
+        → Goes_on now (change threads u ended) count (free_thread u environment)
+    finishes {s} is_it at_end =
+        let (_, _, step) = can_call {v = now.views u} true u (sound u) in
+        goes scene
+          (RawStep.finish (scene.same_threads u ∙ is_it)
+            (ap (λ (environment : Environment). next_at environment u s.pc) scene.same_environment
+              ∙ at_end)
+            step)
+          scene.is_on (changed_too u _ scene.same_threads) scene.same_count
+          (ap (free_thread u) scene.same_environment)
+
+    -- ## Another thread
+
+    pub spawns :
+        {function : Function} {s : State} {pins : List Pin} {start_at argument : ℕ}
+        {rest : Bool → Service}
+        → threads u ≡ calling function s pins (ask (Ask.spawn start_at argument) rest)
+        → (birth : Birth environment start_at argument)
+        → Goes_on now
+            (change (change threads count (ready birth.registers)) u
+              (calling function s pins (rest true)))
+            (suc count) (with_thread count birth)
+    spawns {function} {s} {pins} {rest = rest} is_it birth =
+        let (between, view, first) = can_call {v = now.views u} true u (sound u) in
+        let (begun, seen, second) =
+          can_call {memory = between} {v = first_view} false now.thread_count
+            (first_within between.length) in
+        let (_, _, third) =
+          fills_there {memory = begun} {views = λ _. seen}
+            (λ _. (calls_within (first_within between.length) second).0) now.thread_count
+            (birth.first_page * page_bytes) (repeat (birth.page_count * page_bytes) 0) in
+        goes scene
+          (RawStep.serve (scene.same_threads u ∙ is_it)
+            (Mac.Serves.spawn (birth_at scene.same_environment birth) first second (length_repeat _ 0) third))
+          scene.is_on
+          (λ id.
+            ap
+              (λ other. cond (eqb id u) (calling function s pins (rest true)) other)
+              (ap₂ (λ count rest. cond (eqb id count) (ready birth.registers) rest) scene.same_count
+                (scene.same_threads id)))
+          (ap suc scene.same_count)
+          (ap₂ (born_in birth.registers birth.first_page birth.page_count birth.errno_at)
+            scene.same_count scene.same_environment)
