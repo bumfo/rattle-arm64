@@ -1,0 +1,556 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Our instructions on floats.
+
+from A64.Encoding.Instruction use IsValid
+from A64.Machine.Program use ret
+from A64.Machine.State use State, get, get_vector, next, raise, set, set_vector
+from A64.Meaning.Float use compare_with, float_step, get_float, one_result, three_result, two_result
+use A64.Meaning.Ieee as Model
+from A64.Meaning.Instruction use step
+from A64.Meaning.Lanes use Result, put as put_result, with_fpcr
+from A64.Syntax.Float use
+    fadd, fdiv, fmadd, fmul, frint64z, frintm, frintn, frintp, frintz, from_word, fsqrt, fsub,
+    to_word
+from A64.Syntax.Instruction use Instruction as Word, float
+from A64.Syntax.Operand use Precision as FloatSize, double, reg, signed, single, vec, x64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use Agrees
+from Rattle.assembler.specs.Aarch64.Registers use
+    Spot, at_spot, is_sp, is_spare_vector, named, spare, x_number, xmm_number
+from Rattle.assembler.specs.Aarch64.Sequences use bits_size, float_word, precision, reading, v
+from Rattle.assembler.specs.Instructions use
+    Double, Float, FloatOp, FloatToFloat, FloatToInt, FromXmm, Instruction, IntToFloat, MulAdd,
+    Precision, Register, Rsp, Single, TiesEven, ToXmm, TowardNegative, TowardPositive, TowardZero,
+    Ucomis, Xmm
+from Rattle.assembler.specs.Lemmas.Aarch64.Acting use AreWords, with_spares
+from Rattle.assembler.specs.Lemmas.Aarch64.Floats use
+    Has, add_has, convert_has, div_has, int_has, mul_add_has, mul_has, size_of, sqrt_has, sub_has,
+    tells_floats, truncated_is, whole_has, width
+from Rattle.assembler.specs.Lemmas.Aarch64.Goes use
+    Goes, fits_plain, goes_on, goes_set, goes_set_low, goes_word
+from Rattle.assembler.specs.Lemmas.Aarch64.Moves use Does, Leads, copy_any_goes, gives_there, is_rsp
+from Rattle.assembler.specs.Lemmas.Aarch64.Reaching use either, not_rsp
+from Rattle.assembler.specs.Lemmas.Aarch64.World use
+    IsPlain, Shown, World, get_is_read, put, put_flags, read, shown_flags, shown_raise, shown_set,
+    shown_vector, shown_xmm, xmm_number-lt
+from Rattle.assembler.specs.Machine use
+    Core, HasFloat, compared_floats, direction, execute, float_in, float_operation, float_part,
+    format_of, other_precision, set_xmm, truncated_word
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use nan_bits, of_bits, to_bits
+use RattleIeee.Convert
+from RattleIeee.Float use Float as Value, Format, binary32, binary64, is_nan
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Syntax use i64
+use RattleLanguage.Value as Integers
+from RattleLanguage.Value use from_bits
+from RattleLemmas.Proofs.Floats use nan_bits_by_magnitude
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use to_ℤ, w64
+from RattleLists.Cases use by_test
+from RattleSep.Proofs.Ieee.Bits use to_bits-lt
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use
+    add-fits, div-fits, mul-fits, mul_add-fits, of_int-fits, rounded-fits, sqrt-fits, sub-fits,
+    to_whole-fits
+use X86.State.Mxcsr
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub put_xmm : Xmm → ℕ → World → World
+put_xmm x value w = record w { core = set_xmm x value w.core }
+
+-- ## Words that write a vector register
+
+mod _ {i : Word} {w : World} (valid : IsValid i) (value : ℕ) where
+  pub goes_xmm : (x : Xmm) (computed : State → Result)
+      → ((t : State) → t.fpcr ≡ 0 → step i t ≡ ret (next (put_result (v x) (computed t) t)))
+      → ((t : State) (pc : ℕ) → Shown t pc w → (computed t).value % 2 ^ 64 ≡ value)
+      → Goes [ i ] w (put_xmm x value w)
+  goes_xmm x computed steps_to is_value = goes_word valid λ t pc shown.
+      (put_result (v x) (computed t) t, steps_to t shown.is_usual,
+        shown_raise
+          (subst (λ it. Shown _ pc (put_xmm x it w)) (is_value t pc shown)
+            (shown_xmm shown x (computed t).value))
+          (computed t).raised)
+
+  pub goes_spare : (n : ℕ) (computed : State → Result)
+      → is_spare_vector n ≡ true
+      → ((t : State) → t.fpcr ≡ 0 → step i t ≡ ret (next (put_result (vec n) (computed t) t)))
+      → ((t : State) (pc : ℕ) → Shown t pc w → (computed t).value % 2 ^ 128 ≡ value)
+      → Goes [ i ] w (put (spare (32 + n)) value w)
+  goes_spare n computed exists steps_to is_value = goes_word valid λ t pc shown.
+      (put_result (vec n) (computed t) t, steps_to t shown.is_usual,
+        shown_raise
+          (subst (λ it. Shown _ pc (put (spare (32 + n)) it w)) (is_value t pc shown)
+            (shown_vector shown n (computed t).value exists))
+          (computed t).raised)
+
+  -- The same for words that raise nothing.
+  pub sets_xmm : (x : Xmm) (computed : State → ℕ)
+      → ((t : State) → step i t ≡ ret (next (set_vector (v x) (computed t) t)))
+      → ((t : State) (pc : ℕ) → Shown t pc w → computed t % 2 ^ 64 ≡ value)
+      → Goes [ i ] w (put_xmm x value w)
+  sets_xmm x computed steps_to is_value = goes_word valid λ t pc shown.
+      (set_vector (v x) (computed t) t, steps_to t,
+        subst (λ it. Shown _ pc (put_xmm x it w)) (is_value t pc shown)
+          (shown_xmm shown x (computed t)))
+
+  pub sets_spare : (n : ℕ) (computed : State → ℕ)
+      → is_spare_vector n ≡ true
+      → ((t : State) → step i t ≡ ret (next (set_vector (vec n) (computed t) t)))
+      → ((t : State) (pc : ℕ) → Shown t pc w → computed t % 2 ^ 128 ≡ value)
+      → Goes [ i ] w (put (spare (32 + n)) value w)
+  sets_spare n computed exists steps_to is_value = goes_word valid λ t pc shown.
+      (set_vector (vec n) (computed t) t, steps_to t,
+        subst (λ it. Shown _ pc (put (spare (32 + n)) it w)) (is_value t pc shown)
+          (shown_vector shown n (computed t) exists))
+
+-- ## Floats in registers
+
+abbrev pub AreHalves : Core → Type 0
+AreHalves s = (x : Xmm) → s.xmm x < 2 ^ 64
+
+pub same_size : (p : Precision) → size_of (format_of p) ≡ precision p
+same_size Single = refl
+same_size Double = refl
+
+pub part_fits :
+    (p : Precision) (word : ℕ) → word < 2 ^ 64 → float_part p word < 2 ^ width (format_of p)
+part_fits Single word _ = omega
+part_fits Double word fits = fits
+
+pub float_is : {t : State} {pc : ℕ} {w : World}
+    → Shown t pc w
+    → (p : Precision) (x : Xmm) → get_float t (precision p) (v x) ≡ float_part p (w.core.xmm x)
+float_is {t} shown Single x = omega (shown.xmm x)
+float_is {t} shown Double x = shown.xmm x
+
+-- What a register keeps of a pattern.
+kept_nan : (p : Precision) (value : ℕ)
+    → nan_bits (format_of p) value ≡ true
+    → nan_bits (format_of p) (float_part p (value % 2 ^ 64)) ≡ true
+kept_nan Single value is_one =
+    nan_bits_by_magnitude binary32 (value % 2 ^ 64 % 2 ^ 32)
+    ∙ grind_qf only (nan_bits_by_magnitude binary32 value, is_one)
+kept_nan Double value is_one =
+    nan_bits_by_magnitude binary64 (value % 2 ^ 64)
+    ∙ grind_qf only (nan_bits_by_magnitude binary64 value, is_one)
+
+kept_number : (p : Precision) (x : Value)
+    → Passes (fits (format_of p) x)
+    → float_part p (to_bits (format_of p) x % 2 ^ 64) ≡ to_bits (format_of p) x
+kept_number Single x held = omega only (to_bits-lt binary32 x held)
+kept_number Double x held = omega only (to_bits-lt binary64 x held)
+
+pub has_float : (p : Precision) (value : ℕ) (x : Value)
+    → Passes (fits (format_of p) x)
+    → Has (format_of p) value x
+    → HasFloat p (value % 2 ^ 64) x
+has_float p value x fitting =
+    by_test (is_nan x) (λ yes. rw yes (kept_nan p value))
+      λ no. rw no λ same. rw same (kept_number p x fitting)
+
+-- ## Our instructions
+
+float_result : FloatOp → FloatSize → (a b : ℕ) → Result
+float_result FloatOp.Add p a b = two_result fadd p a b
+float_result FloatOp.Sub p a b = two_result fsub p a b
+float_result FloatOp.Mul p a b = two_result fmul p a b
+float_result FloatOp.Div p a b = two_result fdiv p a b
+float_result FloatOp.Sqrt p _ b = one_result fsqrt p b
+float_result (FloatOp.Round TiesEven) p _ b = one_result frintn p b
+float_result (FloatOp.Round TowardNegative) p _ b = one_result frintm p b
+float_result (FloatOp.Round TowardPositive) p _ b = one_result frintp p b
+float_result (FloatOp.Round TowardZero) p _ b = one_result frintz p b
+
+operation_steps : (op : FloatOp) (p : FloatSize) (d m : Xmm) (t : State)
+    → t.fpcr ≡ 0
+    → step (float_word op p (v d) (v m)) t
+      ≡ ret (next
+          (put_result (v d) (float_result op p (get_float t p (v d)) (get_float t p (v m))) t))
+unfolding step float_step with_fpcr float_result
+operation_steps FloatOp.Add p d m t usual = rw usual refl
+operation_steps FloatOp.Sub p d m t usual = rw usual refl
+operation_steps FloatOp.Mul p d m t usual = rw usual refl
+operation_steps FloatOp.Div p d m t usual = rw usual refl
+operation_steps FloatOp.Sqrt p d m t usual = rw usual refl
+operation_steps (FloatOp.Round TiesEven) p d m t usual = rw usual refl
+operation_steps (FloatOp.Round TowardNegative) p d m t usual = rw usual refl
+operation_steps (FloatOp.Round TowardPositive) p d m t usual = rw usual refl
+operation_steps (FloatOp.Round TowardZero) p d m t usual = rw usual refl
+
+pub v_fits : (x : Xmm) → xmm_number x < 32
+v_fits x = omega only (xmm_number-lt x)
+
+operation_is_valid :
+    (op : FloatOp) (p : FloatSize) (d m : Xmm) → IsValid (float_word op p (v d) (v m))
+operation_is_valid FloatOp.Add p d m = (refl, (v_fits m, (v_fits d, (v_fits d, tt))), tt)
+operation_is_valid FloatOp.Sub p d m = (refl, (v_fits m, (v_fits d, (v_fits d, tt))), tt)
+operation_is_valid FloatOp.Mul p d m = (refl, (v_fits m, (v_fits d, (v_fits d, tt))), tt)
+operation_is_valid FloatOp.Div p d m = (refl, (v_fits m, (v_fits d, (v_fits d, tt))), tt)
+operation_is_valid FloatOp.Sqrt p d m = (refl, (v_fits m, (v_fits d, tt)), tt)
+operation_is_valid (FloatOp.Round TiesEven) p d m = (refl, (v_fits m, (v_fits d, tt)), tt)
+operation_is_valid (FloatOp.Round TowardNegative) p d m = (refl, (v_fits m, (v_fits d, tt)), tt)
+operation_is_valid (FloatOp.Round TowardPositive) p d m = (refl, (v_fits m, (v_fits d, tt)), tt)
+operation_is_valid (FloatOp.Round TowardZero) p d m = (refl, (v_fits m, (v_fits d, tt)), tt)
+
+operation_has : (op : FloatOp) (f : Format) (a b : ℕ)
+    → a < 2 ^ width f
+    → b < 2 ^ width f
+    → Has f
+        (float_result op (size_of f) a b).value
+        (float_operation op f (of_bits f a) (of_bits f b))
+unfolding float_result two_result one_result
+operation_has FloatOp.Add f a b a_fits b_fits = add_has f a b a_fits b_fits
+operation_has FloatOp.Sub f a b a_fits b_fits = sub_has f a b a_fits b_fits
+operation_has FloatOp.Mul f a b a_fits b_fits = mul_has f a b a_fits b_fits
+operation_has FloatOp.Div f a b a_fits b_fits = div_has f a b a_fits b_fits
+operation_has FloatOp.Sqrt f a b _ b_fits = sqrt_has f b b_fits
+operation_has (FloatOp.Round TiesEven) f a b _ b_fits =
+    whole_has f b b_fits Mxcsr.RoundMode.nearest λ _ _ _. refl
+operation_has (FloatOp.Round TowardNegative) f a b _ b_fits =
+    whole_has f b b_fits Mxcsr.RoundMode.down λ _ _ _. refl
+operation_has (FloatOp.Round TowardPositive) f a b _ b_fits =
+    whole_has f b b_fits Mxcsr.RoundMode.up λ _ _ _. refl
+operation_has (FloatOp.Round TowardZero) f a b _ b_fits =
+    whole_has f b b_fits Mxcsr.RoundMode.towardZero λ _ _ _. refl
+
+operation_fits :
+    (op : FloatOp) (f : Format) (x y : Value) → Passes (fits f (float_operation op f x y))
+operation_fits FloatOp.Add f x y = add-fits f x y
+operation_fits FloatOp.Sub f x y = sub-fits f x y
+operation_fits FloatOp.Mul f x y = mul-fits f x y
+operation_fits FloatOp.Div f x y = div-fits f x y
+operation_fits FloatOp.Sqrt f _ y = sqrt-fits f y
+operation_fits (FloatOp.Round way) f _ y = to_whole-fits (direction way) f y
+
+mul_add_is : (p : Precision) (sum a b : ℕ)
+    → sum < 2 ^ width (format_of p)
+    → a < 2 ^ width (format_of p)
+    → b < 2 ^ width (format_of p)
+    → let of_word = of_bits (format_of p) in
+      Has
+        (format_of p)
+        (three_result fmadd (precision p) a b sum).value
+        (Arithmetic.mul_add (format_of p) (of_word a) (of_word b) (of_word sum))
+unfolding three_result
+mul_add_is Single = mul_add_has binary32
+mul_add_is Double = mul_add_has binary64
+
+same_integer : (word : ℕ) → word < 2 ^ 64 → to_ℤ w64 word ≡ from_bits i64 word
+same_integer word fits = grind_qf
+
+integer_is : (p : Precision) (word : ℕ)
+    → word < 2 ^ 64
+    → Has
+        (format_of p)
+        (Model.from_integer signed 64 (precision p) 0 word).value
+        (Convert.of_int (format_of p) (from_bits i64 word))
+integer_is Single word fits =
+    subst
+      (λ it.
+        Has binary32 (Model.from_integer signed 64 single 0 word).value
+          (Convert.of_int binary32 it))
+      (same_integer word fits) (int_has binary32 word fits)
+integer_is Double word fits =
+    subst
+      (λ it.
+        Has binary64 (Model.from_integer signed 64 double 0 word).value
+          (Convert.of_int binary64 it))
+      (same_integer word fits) (int_has binary64 word fits)
+
+same_other : (p : Precision) → Model.other (precision p) ≡ precision (other_precision p)
+same_other Single = refl
+same_other Double = refl
+
+converted_is : (p : Precision) (word : ℕ)
+    → word < 2 ^ 64
+    → Has
+        (format_of p)
+        (Model.convert (precision p) (float_part (other_precision p) word)).value
+        (Convert.rounded (format_of p) (float_in (other_precision p) word))
+converted_is Single word fits = convert_has binary32 word fits
+converted_is Double word _ = convert_has binary64 (word % 2 ^ 32) omega
+
+compares_as : (p : Precision) (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → Agrees
+        (Model.order_flags (Model.order_of (precision p) (float_part p a) (float_part p b)))
+        (compared_floats (float_in p a) (float_in p b))
+compares_as Single a b _ _ = tells_floats binary32 (a % 2 ^ 32) (b % 2 ^ 32) omega omega
+compares_as Double a b a_fits b_fits = tells_floats binary64 a b a_fits b_fits
+
+-- FRINT64Z and FCVTZS.
+abbrev whole_part : (p : Precision) (word : ℕ) → ℕ
+whole_part p word = (one_result frint64z (precision p) (float_part p word)).value
+
+abbrev whole_word : (p : Precision) (whole : ℕ) → ℕ
+whole_word p whole = (Model.to_integer signed 64 (precision p) whole).value
+
+whole_part_is : (p : Precision) (word : ℕ)
+    → word < 2 ^ 64
+    → (whole_part p word < 2 ^ width (format_of p))
+      × (whole_word p (whole_part p word) ≡ truncated_word (float_in p word))
+unfolding one_result
+whole_part_is Single word _ = truncated_is binary32 (word % 2 ^ 32) omega
+whole_part_is Double word fits = truncated_is binary64 word fits
+
+truncated_is_word : (x : Value) → truncated_word x % 2 ^ 64 ≡ truncated_word x
+truncated_is_word x =
+    either (λ it. it % 2 ^ 64 ≡ it) (not (is_nan x) && Integers.fits i64 (Convert.to_signed 65 x))
+      (λ _. mod-eq_of_lt (modulo-lt (2 ^ 64) omega (Convert.to_signed 65 x))) λ _. refl
+
+wide_enough : (p : Precision) (n : ℕ) → n < 2 ^ width (format_of p) → n < 2 ^ 128
+wide_enough Single n small = omega only small
+wide_enough Double n small = omega only small
+
+part_of_spare : (p : Precision) (n : ℕ) {t : State} {pc : ℕ} {w : World}
+    → Shown t pc w
+    → is_spare_vector n ≡ true
+    → w.spare (32 + n) < 2 ^ width (format_of p)
+    → get_float t (precision p) (vec n) ≡ w.spare (32 + n)
+part_of_spare Single n shown exists small = omega (shown.vectors n exists, small)
+part_of_spare Double n shown exists small = omega (shown.vectors n exists, small)
+
+reads_some : (r : Register) (rest : Spot → List Word)
+    → ((n : Spot) → 0 < length (rest n))
+    → 0 < length (reading r 16 rest)
+reads_some r rest some_words =
+    either (λ code. 0 < length code) (is_sp r) (λ _. omega only) λ _. some_words (named r)
+
+mod _ (readable writable : (address : ℕ) → Bool) (s : Core) (to : ℕ) (words : AreWords s)
+    (halves : AreHalves s) where
+  abbrev Gets : Instruction → Type 0
+  Gets = Does readable writable s to
+
+  pub float_does : (op : FloatOp) (p : Precision) (d m : Xmm) → Gets (Float op p d m)
+  float_does op p d m _ =
+      let a = float_part p (s.xmm d) in
+      let b = float_part p (s.xmm m) in
+      let r = float_result op (precision p) a b in
+      let y = float_operation op (format_of p) (float_in p (s.xmm d)) (float_in p (s.xmm m)) in
+      gives_there readable writable s to (Float op p d m) (r.value % 2 ^ 64) _
+        (λ _. has_float p r.value y (operation_fits op (format_of p) _ _) (
+          subst (λ size. Has (format_of p) (float_result op size a b).value y) (same_size p)
+            (operation_has op (format_of p) a b (part_fits p (s.xmm d) (halves d))
+              (part_fits p (s.xmm m) (halves m)))))
+        (λ _. refl) (λ _. refl) (λ _. refl) (omega only)
+        λ extra _ bytes _. record {
+          after = put_xmm d (r.value % 2 ^ 64) (with_spares (record s { bytes = bytes }) extra);
+          goes =
+              goes_xmm (operation_is_valid op (precision p) d m) (r.value % 2 ^ 64) d
+                (λ t.
+                  float_result op (precision p) (get_float t (precision p) (v d))
+                    (get_float t (precision p) (v m)))
+                (operation_steps op (precision p) d m)
+                λ t pc shown. rw (float_is shown p d, float_is shown p m) refl;
+          same_core = refl;
+        }
+
+  pub mul_add_does : (p : Precision) (sum n m : Xmm) → Gets (MulAdd p sum n m)
+  unfolding step float_step with_fpcr
+  mul_add_does p sum n m _ =
+      let of_sum = float_part p (s.xmm sum) in
+      let of_n = float_part p (s.xmm n) in
+      let of_m = float_part p (s.xmm m) in
+      let r = three_result fmadd (precision p) of_n of_m of_sum in
+      let y =
+        Arithmetic.mul_add (format_of p) (float_in p (s.xmm n)) (float_in p (s.xmm m))
+          (float_in p (s.xmm sum)) in
+      gives_there readable writable s to (MulAdd p sum n m) (r.value % 2 ^ 64) _
+        (λ _.
+          has_float p r.value y
+            (mul_add-fits (format_of p) (float_in p (s.xmm n)) (float_in p (s.xmm m))
+              (float_in p (s.xmm sum)))
+            (mul_add_is p of_sum of_n of_m (part_fits p (s.xmm sum) (halves sum))
+              (part_fits p (s.xmm n) (halves n)) (part_fits p (s.xmm m) (halves m))))
+        (λ _. refl) (λ _. refl) (λ _. refl) (omega only)
+        λ extra _ bytes _. record {
+          after = put_xmm sum (r.value % 2 ^ 64) (with_spares (record s { bytes = bytes }) extra);
+          goes =
+              goes_xmm (refl, (v_fits m, (v_fits sum, (v_fits n, (v_fits sum, tt)))), tt)
+                (r.value % 2 ^ 64) sum
+                (λ t.
+                  three_result fmadd (precision p) (get_float t (precision p) (v n))
+                    (get_float t (precision p) (v m)) (get_float t (precision p) (v sum)))
+                (λ t usual. rw usual refl)
+                λ t pc shown.
+                  rw (float_is shown p sum, float_is shown p n, float_is shown p m) refl;
+          same_core = refl;
+        }
+
+  pub integer_does : (p : Precision) (d : Xmm) (r : Register) → Gets (IntToFloat p d r)
+  unfolding step float_step with_fpcr
+  integer_does p d r is_plain =
+      let result = Model.from_integer signed 64 (precision p) 0 (s.register r) in
+      let y = Convert.of_int (format_of p) (from_bits i64 (s.register r)) in
+      gives_there readable writable s to (IntToFloat p d r) (result.value % 2 ^ 64) _
+        (λ _.
+          has_float p result.value y (of_int-fits (format_of p) _)
+            (integer_is p (s.register r) (words r)))
+        (λ _. refl) (λ _. refl) (λ _. refl) (omega only)
+        λ extra _ bytes _. record {
+          after =
+              put_xmm d (result.value % 2 ^ 64) (with_spares (record s { bytes = bytes }) extra);
+          goes =
+              goes_xmm (refl, (is_plain, (v_fits d, tt)), tt) (result.value % 2 ^ 64) d
+                (λ t. Model.from_integer signed 64 (precision p) 0 (get t x64 (reg (x_number r))))
+                (λ t usual. rw usual refl)
+                λ t pc shown. rw (get_is_read shown (named r) is_plain) refl;
+          same_core = refl;
+        }
+
+  pub convert_does : (p : Precision) (d n : Xmm) → Gets (FloatToFloat p d n)
+  unfolding step float_step with_fpcr
+  convert_does p d n _ =
+      let other = other_precision p in
+      let r = Model.convert (precision p) (float_part other (s.xmm n)) in
+      let y = Convert.rounded (format_of p) (float_in other (s.xmm n)) in
+      gives_there readable writable s to (FloatToFloat p d n) (r.value % 2 ^ 64) _
+        (λ _.
+          has_float p r.value y (rounded-fits (format_of p) _)
+            (converted_is p (s.xmm n) (halves n)))
+        (λ _. refl) (λ _. refl) (λ _. refl) (omega only)
+        λ extra _ bytes _. record {
+          after = put_xmm d (r.value % 2 ^ 64) (with_spares (record s { bytes = bytes }) extra);
+          goes =
+              goes_xmm (refl, (v_fits n, (v_fits d, tt)), tt) (r.value % 2 ^ 64) d
+                (λ t. Model.convert (precision p) (get_float t (Model.other (precision p)) (v n)))
+                (λ t usual. rw usual refl)
+                λ t pc shown. rw (same_other p, float_is shown other n) refl;
+          same_core = refl;
+        }
+
+  pub compare_does : (p : Precision) (n m : Xmm) → Gets (Ucomis p n m)
+  unfolding step float_step with_fpcr
+  compare_does p n m _ =
+      gives_there readable writable s to (Ucomis p n m) 0 _ (λ _. tt) (λ _. refl) (λ _. refl)
+        (λ _. refl) (omega only)
+        λ extra _ bytes _. record {
+          after =
+              put_flags (compared_floats (float_in p (s.xmm n)) (float_in p (s.xmm m)))
+                (with_spares (record s { bytes = bytes }) extra);
+          goes =
+              goes_word (refl, (v_fits m, (v_fits n, tt)), tt)
+                λ t pc shown.
+                  (compare_with (precision p) (get_float t (precision p) (v n))
+                      (get_float t (precision p) (v m)) t,
+                    rw shown.is_usual refl,
+                    shown_raise
+                      (shown_flags shown _ _ (
+                        rw (float_is shown p n, float_is shown p m)
+                          (compares_as p (s.xmm n) (s.xmm m) (halves n) (halves m))))
+                      _);
+          same_core = refl;
+        }
+
+  pub truncate_does : (p : Precision) (r : Register) (n : Xmm) → Gets (FloatToInt p r n)
+  unfolding step float_step with_fpcr
+  truncate_does p r n is_plain =
+      let word = s.xmm n in
+      let whole = whole_part p word in
+      let (small, is_word) = whole_part_is p word (halves n) in
+      gives_there readable writable s to (FloatToInt p r n) 0 _ (λ _. tt) (λ _. refl) (λ _. refl)
+        (λ _. refl) (omega only)
+        λ extra _ bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let between = put (spare 48) whole now in
+          record {
+            after = put (named r) (truncated_word (float_in p word)) between;
+            goes =
+                goes_on
+                  (goes_spare (refl, (v_fits n, (omega only, tt)), tt) whole 16
+                    (λ t. one_result frint64z (precision p) (get_float t (precision p) (v n))) refl
+                    (λ t usual. rw usual refl)
+                    λ t pc shown.
+                      ap (λ a. (one_result frint64z (precision p) a).value % 2 ^ 128)
+                        (float_is shown p n)
+                      ∙ mod-eq_of_lt (wide_enough p whole small))
+                  (goes_word (refl, (omega only, (is_plain, tt)), tt)
+                    λ t pc shown.
+                      let r_is =
+                        Model.to_integer signed 64 (precision p)
+                          (get_float t (precision p) (vec 16)) in
+                      let value_is : r_is.value % 2 ^ 64 ≡ truncated_word (float_in p word) =
+                        ap (λ a. whole_word p a % 2 ^ 64) (part_of_spare p 16 shown refl small)
+                        ∙ ap (◌% 2 ^ 64) is_word
+                        ∙ truncated_is_word (float_in p word) in
+                      (raise r_is.raised (set x64 (reg (x_number r)) r_is.value t),
+                        rw shown.is_usual refl,
+                        shown_raise
+                          (subst
+                            (λ it.
+                              Shown (set x64 (reg (x_number r)) r_is.value t) pc
+                                (put (named r) it between))
+                            value_is (shown_set shown (named r) r_is.value is_plain))
+                          r_is.raised));
+            same_core = refl;
+          }
+
+  pub to_xmm_does : (d : Xmm) (r : Register) → Gets (ToXmm d r)
+  unfolding step float_step
+  to_xmm_does d r _ =
+      gives_there readable writable s to (ToXmm d r) 0 _ (λ _. tt) (λ _. refl) (λ _. refl)
+        (λ _. refl)
+        (reads_some r (λ n. [ float (from_word x64 (v d) (at_spot n)) ]) λ _. omega only)
+        λ extra _ bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          either (λ code. Leads code now (execute (ToXmm d r) to 0 (record s { bytes = bytes })))
+            (is_sp r)
+            (λ yes. record {
+              after = put_xmm d (s.register r) (put (spare 16) (s.register Rsp) now);
+              goes = goes_on (copy_any_goes (spare 16) (named Rsp) now refl tt (words Rsp)) (
+                  moves (spare 16) (put (spare 16) (s.register Rsp) now) refl
+                    (ap s.register (sym (is_rsp r yes))));
+              same_core = refl;
+            })
+            λ no. record {
+              after = put_xmm d (s.register r) now;
+              goes = moves (named r) now (not_rsp r no) refl;
+              same_core = refl;
+            }
+    where
+      moves : (n : Spot) (w : World)
+          → IsPlain n
+          → read w n ≡ s.register r
+          → Goes [ float (from_word x64 (v d) (at_spot n)) ] w (put_xmm d (s.register r) w)
+      moves n w n_plain is_value =
+          sets_xmm (refl, (fits_plain n n_plain, (v_fits d, tt)), tt) (s.register r) d
+            (λ t. get t x64 (at_spot n)) (λ _. refl)
+            λ t pc shown.
+              ap (◌% 2 ^ 64) (get_is_read shown n n_plain ∙ is_value) ∙ mod-eq_of_lt (words r)
+
+  pub from_xmm_does : (p : Precision) (r : Register) (n : Xmm) → Gets (FromXmm p r n)
+  unfolding step float_step
+  from_xmm_does p r n is_plain =
+      gives_there readable writable s to (FromXmm p r n) 0 _ (λ _. tt) (λ _. refl) (λ _. refl)
+        (λ _. refl) (omega only)
+        λ extra _ bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          record {
+            after = put (named r) (float_part p (s.xmm n)) now;
+            goes = moves p now refl;
+            same_core = refl;
+          }
+    where
+      moves : (p : Precision) (w : World)
+          → w.core.xmm n ≡ s.xmm n
+          → Goes
+              [ float (to_word (bits_size p) (reg (x_number r)) (v n)) ]
+              w
+              (put (named r) (float_part p (s.xmm n)) w)
+      moves Single w same =
+          goes_set_low (refl, (v_fits n, (is_plain, tt)), tt) (named r) _
+            (λ t. get_vector t (v n) % 2 ^ 32) is_plain (λ _. refl)
+            λ t pc shown. omega (shown.xmm n, same)
+      moves Double w same =
+          goes_set (refl, (v_fits n, (is_plain, tt)), tt) (named r) _
+            (λ t. get_vector t (v n) % 2 ^ 64) is_plain (λ _. refl)
+            λ t pc shown. omega (shown.xmm n, same)
