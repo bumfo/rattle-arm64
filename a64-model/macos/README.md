@@ -47,7 +47,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Moves` | how memory changes by itself |
 | `changes` | that the system changed x18 |
 | `enters`, `Reads`, `Fills`, `returns` | what a function of libSystem does to its thread, and to the bytes of a call |
-| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores are made before it |
+| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores have to be made before it. With `arm` of `../order/macos` they always are, which macOS doesn't keep to in functions that don't enter the kernel: see `barriers.c` below |
 | `Compares` | the load with which a thread that falls asleep compares the word |
 | `IsReal`, `IsSettled` | for models with stores that are promised: that each promise can still be kept, and that each is |
 | `IsFair` | what a run without an end must do, such as that stores arrive |
@@ -86,6 +86,7 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 |---|---|---|
 | `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
 | `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello`, `Maps` or `Threaded` without AnTT, for `NAME` in small letters | The bytes are those of the proofs. When run they end with 42, with 4 after `hi!`, with 42, and with 42, on both chips. `Threaded` did so in 556 runs on the M1 Max and 300 on the M5 Max. `hello` ends with 255 if descriptor 1 is closed |
+| `barriers.c` | lets two threads store and load around a call, for 21 functions, and counts how often a load passed an earlier store or load | Seven functions let it pass, the same on both chips: `clock_gettime` for the real time, `getpid`, `sysconf`, `_NSGetExecutablePath`, `__error`, `pthread_attr_init`, `pthread_attr_setdetachstate`. The others were never seen to: the 14 that enter the kernel, and `clock_gettime` for the monotonic time. That loads pass loads was seen on the M1 Max only |
 | `late.c` | closes a terminal whose output nobody reads, so that `close` hangs, and calls `dup` in another thread meanwhile | It gets the number that is being closed, on both chips |
 | `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42, and 45 with 40 random ones on 26C91. 3 with one changed byte are killed. All on both chips |
 | `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 101 mistakes are found, 55 of them by a proof that fails |

@@ -144,7 +144,9 @@ The examples apply the theorem to a CASAL, to a jump, and to a thread that calls
 What instructions don't do is assumed of macOS and libSystem, in both:
 
 - What the system reads for a call are plain loads of the calling thread, one for each byte, and what it fills are plain stores. A function loads and stores its bytes after all that the thread has loaded before.
-- Each step on what the threads share (`Calls`) has a place in the order of memory: showing a request, its answer and its reply, new pages and lost ones, a new thread, falling asleep, a wait's end, a wake, and the end of a thread. It comes after all earlier loads of its thread, and everything after it comes later. Before new or lost pages, a new thread, a wake and a thread's end the thread's earlier stores are made too (`is_drained`).
+- Each step on what the threads share (`Calls`) has a place in the order of memory: showing a request, its answer and its reply, new pages and lost ones, a new thread, falling asleep, a wait's end, a wake, and the end of a thread. It comes after all earlier loads of its thread, and everything after it comes later. Before new or lost pages, a new thread, a wake and a thread's end the thread's earlier stores are made too (`is_drained`). With Arm's memory each such step comes after all earlier stores, drained or not, so it is a full barrier (`is_drained_anyway` in [`Examples/Barriers.antt`](order/macos/MacOSOrder/Examples/Barriers.antt)). With store buffers one that isn't drained leaves them in the buffer.
+
+  **macOS doesn't do this in every function.** Seven that don't enter the kernel are no barriers on an M1 Max and an M5 Max: `clock_gettime` for the real time, `getpid`, `sysconf`, `_NSGetExecutablePath`, `__error`, `pthread_attr_init` and `pthread_attr_setdetachstate` ([`barriers.c`](macos/tests/barriers.c)). Each lets a later load pass an earlier store, and on the M1 Max each was seen to let two loads pass each other. So `arm` doesn't describe a program that calls one of the seven, unless there is a `dmb ish` before the call and one after it. (`__error` takes no such step in the model, so for it nothing is assumed.) No function that enters the kernel was seen to do this, which is no proof that none does.
 - A new thread begins with a step of this kind, so it sees what the one that started it had done. A thread that falls asleep compares the word between two of them, so it sees what those had done that woke threads there before.
 - What x19 to x29 and v8 to v15 rest on is the same after a function as before. The other registers rest on nothing (`returns`). `Examples/Returning.antt` has a store that waits for a number which was loaded before the call. If those registers rested on nothing too, a value that no thread has computed could go round there.
 - The system may change x18 between any two instructions. It then rests on nothing (`changes`).
@@ -179,6 +181,7 @@ The proof writes the run on Arm down as code of `A64Order` without an environmen
 | `Once`, `Forever` | A fair run on Arm of that program, which never ends. So all premises of `runs_beside` hold together |
 | `Racing` | The same program with another line has a race |
 | `Tiny` | A run on Arm of the file of `a64-model/macos/antt/MacOS/Proofs/Tiny.antt`, up to its end with status 42 |
+| `Barriers` | What `arm` assumes of a step on what the threads share: that it is a full barrier |
 | `Overtaking` | Why fairness of the store buffers speaks of the oldest store of each: with "some store" one store could wait for ever |
 
 ## What is trusted
