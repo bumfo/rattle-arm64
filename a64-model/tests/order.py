@@ -325,9 +325,9 @@ def tests_of(word):
     """Pairs of accesses with what is between them. For each: the first access, the second, the source, the result."""
     requests, kinds = range(len(word.requests)), [axioms.KINDS[kind] for kind, _ in word.requests]
     sources, results = word.sources, [None, *word.results]
-    if word.term[0] == "pair_vector" and len(requests) == 4:
-        # herd7 ends with a fault if something reads the base that these write back.
-        results = [x for x in results if x is None or x[0] == "vector"]
+    if word.term[0] in ("near_vector", "pair_vector"):
+        # herd7 7.59 loses an SP that these write back, and the base of a pair of Q registers: then no execution is left.
+        results = [x for x in results if x is None or x[0] == "vector" or x[0] == "general" and len(requests) < 4]
     for j in requests:
         for source in (None, *sources):
             yield (False, None), ("own", j), source, None
