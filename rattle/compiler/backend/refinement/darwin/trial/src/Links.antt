@@ -1,0 +1,218 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The links between the claim about a file and what the machine of the thread library does, and the claim out of
+-- them. Each link is a record: what one piece proves is what the next one takes.
+
+from MacOS.File.Plain use IsPlainMachO, layout_of
+from MacOS.Host use Host, IsMacHost
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use Process
+from MacOS.Machine.Run use IsFair, Reachable, Run
+from MacOS.Start use Launch, Loaded
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Ledger, MayAsk, Shows, Snapshot, deadlocked, is_deadlocked, is_running, running
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Locals use LocalsNeed
+from RattleBehavior.Proofs.Locals use HasNoMoreLocals
+from RattleBehavior.TheTarget use lp64
+from RattleDarwin.Calls use darwin_calls
+from RattleDarwin.Executable use
+    IsCompiledForMac, IsExecutableOf, IsNeverKilled, MayShow, RunsAs, may_wait as may_wait_for, without_start
+from RattleDarwin.Observe use snapshot
+from RattleDarwin.Settings use launched
+from RattleDarwinLemmas.Replies use follows_table
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleInstances.Behavior use Allows, Explains, Explanation, IsSafe, Source
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use allows, was_safe
+from RattleLanguage.Syntax use AbortKind, Function, FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleMachine.Machine use Deadlocked, State, halted, running, trace_of
+from RattleMachine.World use World
+from RattleDenotation.Platform use calls_in
+from RattleThreads.Build use Build
+use RattleThreads.Machine as Middle
+from RattleThreads.Proofs.Endless.Extend use goes_on
+from RattleThreads.Runs use FollowsSource, IsShown
+from RattleThreads.Start use IsStart, Layouts
+from RattleThreads.Theorem use IsLinked
+from RattleTrial.Follows use RunsSafely, runs_safely
+from RattleTrial.Sides use IsSafeState, Relation, Sides
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, []
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The second link: from Arm's order of memory to store buffers
+
+-- Every state that a start can reach is one that the claim lets it be in.
+abbrev pub AllSafe : {M : MemoryModel} → Process M → Type 0
+AllSafe {M} start = (now : Process M) → Reachable start now → IsSafeState now
+
+-- What the outside sees of one process, it may see of the other. A process in which all threads wait may
+-- also be taken for one that still runs: MIR allows it.
+pub record Covers (shown seen : Snapshot) : Type 0 where
+  pub status : (shown.status ≡ seen.status) ⊎ ((shown.status ≡ deadlocked) × (seen.status ≡ running))
+  pub trace : shown.trace ≡ seen.trace
+  pub ledger : shown.ledger ≡ seen.ledger
+
+mod _ {A B : MemoryModel} (may_hang : HangingCalls) where
+  -- A run with store buffers beside one on Arm. It may be behind or ahead, as its clock says.
+  pub record GoesBeside {start : Process A} (beside : Process B) (run : Run start) : Type 0 where
+    pub other : Run beside
+    pub is_fair : IsFair (may_wait_for may_hang) other
+    pub is_never_killed : IsNeverKilled other.state
+    pub clock : (time : ℕ) → ℕ
+    pub never_goes_back : (time : ℕ) → clock time ≤ clock (suc time)
+    pub never_stops : (target : ℕ) → (time : ℕ) × target ≤ clock time
+    pub shows : (time : ℕ) → Covers (snapshot (other.state (clock time))) (snapshot (run.state time))
+
+  -- What the theorem about memory order is to say of a process on macOS.
+  pub record IsCarried (start : Process A) (beside : Process B) : Type 0 where
+    pub is_safe : AllSafe beside → AllSafe start
+    pub shows : AllSafe beside
+        → (now : Process A)
+        → Reachable start now
+        → ∥ ((other : Process B) × Reachable beside other × Covers (snapshot other) (snapshot now)) ∥₁
+    pub runs : AllSafe beside
+        → (run : Run start)
+        → IsFair (may_wait_for may_hang) run
+        → IsNeverKilled run.state
+        → ∥ (GoesBeside beside run) ∥₁
+
+still_covers : {shown seen : Snapshot} (config : RuntimeConfig)
+    → Covers shown seen
+    → Covers (without_start config shown) (without_start config seen)
+still_covers config it = record {
+  status = it.status;
+  trace = it.trace;
+  ledger = ap (λ ledger. (without_start config (record { status = running; trace = []; ledger = ledger })).ledger) it.ledger;
+}
+
+abbrev is_dead : Given.Status → Bool
+is_dead deadlocked = true
+is_dead _ = false
+
+runs_on : {state : State} {status : Given.Status} {trace : _}
+    → Shows state status trace
+    → status ≡ deadlocked
+    → Shows state running trace
+runs_on is_running _ = is_running
+runs_on (is_deadlocked {state} stuck) _ = by_state state stuck
+  where
+    by_state : (state : State) → Deadlocked state → Shows state running (calls_in (trace_of state))
+    by_state (running _ _) _ = is_running
+    by_state (halted _ _) never = absurd never
+runs_on (Given.has_aborted {kind}) never = absurd (by_kind kind (ap is_dead never))
+  where
+    by_kind : (kind : AbortKind) → is_dead (Given.status_for kind) ≡ true → ⊥
+    by_kind AbortKind.user_abort is = false≢true is
+    by_kind AbortKind.stack_overflow is = false≢true is
+    by_kind AbortKind.heap_overflow is = false≢true is
+    by_kind AbortKind.type_overflow is = false≢true is
+    by_kind AbortKind.table_overflow is = false≢true is
+runs_on Given.has_returned never = absurd (false≢true (ap is_dead never))
+runs_on (Given.has_exited _ _ _ _) never = absurd (false≢true (ap is_dead never))
+
+mod _ {source : Source} where
+  explains_less : {run : _} {time : ℕ} {shown seen : Snapshot}
+      → Covers shown seen
+      → Explains source run time shown
+      → Explains source run time seen
+  explains_less {run} {time} {shown} {seen} covers (shows, asks, maps, spawns) =
+      (subst (Shows (run.state time) seen.status) covers.trace (elim covers.status [
+          | inl same ↦ subst (λ status. Shows (run.state time) status shown.trace) same shows
+          | inr (is_dead, runs) ↦
+              subst (λ status. Shows (run.state time) status shown.trace) (sym runs)
+                (runs_on shows is_dead)
+        ]),
+        subst (λ (ledger : Ledger). MayAsk source.config (run.state time) _ ledger.asked) covers.ledger asks,
+        λ has_size. subst (λ (ledger : Ledger). _ ≤ ledger.refused_maps has_size) covers.ledger (maps has_size),
+        λ most. subst (λ (ledger : Ledger). _ ≤ ledger.refused_maps (Given.at_most most) + ledger.refused_threads)
+          covers.ledger (spawns most))
+
+  goes_up : (clock : ℕ → ℕ)
+      → ((time : ℕ) → clock time ≤ clock (suc time))
+      → (from more : ℕ) → clock from ≤ clock (from + more)
+  goes_up clock up from zero =
+      let same : from ≡ from + 0 = omega in subst (λ it. clock from ≤ clock it) same omega
+  goes_up clock up from (suc more) =
+      let same : suc (from + more) ≡ from + suc more = omega in
+      subst (λ it. clock from ≤ clock it) same (omega (goes_up clock up from more, up (from + more)))
+
+  allows_beside : {A B : MemoryModel} {may_hang : HangingCalls} {start : Process A} {beside : Process B}
+      {run : Run start} (it : GoesBeside {A = A} {B = B} may_hang beside run)
+      → Allows source may_hang (λ time. without_start source.config (snapshot (it.other.state time)))
+      → Allows source may_hang (λ time. without_start source.config (snapshot (run.state time)))
+  allows_beside {may_hang} {run} it allowed = ∥∥₁_map allowed λ why. record {
+    run = why.run;
+    starts = why.starts;
+    is_fair = why.is_fair;
+    clock = λ time. why.clock (it.clock time);
+    never_goes_back = λ time.
+        let same : it.clock time + (it.clock (suc time) - it.clock time) ≡ it.clock (suc time) =
+          omega (it.never_goes_back time) in
+        subst (λ then. why.clock (it.clock time) ≤ why.clock then) same
+          (goes_up why.clock why.never_goes_back (it.clock time) (it.clock (suc time) - it.clock time));
+    never_stops = λ target.
+        let (then, late) = why.never_stops target in
+        let (time, later) = it.never_stops then in
+        let same : then + (it.clock time - then) ≡ it.clock time = omega later in
+        (time,
+          omega (late, subst (λ other. why.clock then ≤ why.clock other) same
+            (goes_up why.clock why.never_goes_back then (it.clock time - then))));
+    explains = λ time.
+        explains_less {run = why.run} {time = why.clock (it.clock time)} (still_covers source.config (it.shows time))
+          (why.explains (it.clock time));
+  }
+
+  -- What holds with store buffers holds with Arm's order.
+  pub carried : {A B : MemoryModel} {may_hang : HangingCalls} {start : Process A} {beside : Process B}
+      → IsCarried may_hang start beside
+      → RunsSafely source may_hang beside
+      → RunsSafely source may_hang start
+  carried it runs = record {
+    is_safe = it.is_safe runs.is_safe;
+    is_explained = λ now reached.
+        ∥∥₁_elim (it.shows runs.is_safe now reached) ∥∥₁_prop λ (other, reached, covers).
+          ∥∥₁_map (runs.is_explained other reached) λ (run, time, starts, explains).
+            (run, time, starts,
+              explains_less {run = run} {time = time} (still_covers source.config covers) explains);
+    is_allowed = λ run fair unkilled.
+        ∥∥₁_elim (it.runs runs.is_safe run fair unkilled) ∥∥₁_prop λ beside.
+          allows_beside beside (runs.is_allowed beside.other beside.is_fair beside.is_never_killed);
+  }
+
+-- ## To programs without instances
+
+shows_first : (source : Given.Source) {may_hang : HangingCalls} (behavior : Given.Behavior) (seen : Snapshot)
+    → behavior 0 ≡ seen
+    → Given.Allows source may_hang behavior
+    → ∥ ((run : _) × (time : ℕ) × Given.StartsIn source (run.state 0) × Given.Explains source run time seen) ∥₁
+shows_first source _ _ same allowed = ∥∥₁_map allowed λ it. (it.run, it.clock 0, it.starts,
+    subst (Given.Explains source it.run (it.clock 0)) same (it.explains 0))
+
+pub runs_as : {M : MemoryModel} {source : Given.Source} {may_hang : HangingCalls} {start : Process M}
+    → Given.IsSafe source
+    → ((now : Process M) → Reachable start now → IsRunFrom start.environment.is_open (snapshot now).trace)
+    → RunsSafely (plain_source source) may_hang start
+    → RunsAs source may_hang start
+runs_as {source} safe follows it = record {
+  is_defined = λ now reached. (it.is_safe now reached).is_defined;
+  keeps_to_subset = λ now reached. (it.is_safe now reached).keeps_to_subset;
+  has_rights = λ now reached. (it.is_safe now reached).has_rights;
+  waits_for_return = λ now reached. (it.is_safe now reached).waits_for_return;
+  follows_table = follows;
+  is_explained = λ now reached.
+      ∥∥₁_elim (it.is_explained now reached) ∥∥₁_prop λ (run, time, starts, explains).
+        let (behavior, why, same) =
+          goes_on {source = plain_source source} (was_safe source safe) (λ _ _. true) run time _ starts
+            explains in
+        shows_first source behavior _ same (allows source ∣ why ∣₁);
+  is_allowed = λ run fair unkilled. allows source (it.is_allowed run fair unkilled);
+}
