@@ -102,7 +102,7 @@ FOR_LEMMAS = {
     "a thread stays among the sleepers": ("MacOS/Machine/Step", "sleepers = change_sleepers (is_sleeper id) gone now.environment.sleepers;", "sleepers = now.environment.sleepers;"),
     "a sleeper returns without its wait": ("MacOS/Contracts/Contract", "(ask (wait has_limit) λ was_woken. cond was_woken done (", "(ask (choose λ _. true) λ number. cond (eqb number 0) done ("),
     "a wake wakes nobody": ("MacOS/Machine/Environment", "woken it = [ record it { is_woken = true } ]", "woken it = [ it ]"),
-    "a wake of one thread wakes all": ("MacOS/Machine/Step", "                  (λ it. is_asleep_at address it && is_sleeper other it)\n                  woken", "                  (is_asleep_at address)\n                  woken"),
+    "a wake of one thread wakes all": ("MacOS/Machine/Step", "                    (λ it. is_asleep_at address it && is_sleeper other it)\n                    woken", "                    (is_asleep_at address)\n                    woken"),
 }
 
 
