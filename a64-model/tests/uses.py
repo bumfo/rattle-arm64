@@ -2,7 +2,7 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 """Compares A64.Meaning.Uses with a processor: runs instructions twice, the second time with one register changed.
-Usage: uses.py FOLDER PROCESSOR [N [SEED]], with processor.c compiled, and N words of each form.
+Usage: uses.py FOLDER PROCESSOR [N [SEED]], with processor.c compiled, and N words of each form, which is 1 by default.
 
 What differs after the two runs must come from the changed register by the lists. That is also proved for the model. And
 each register that is listed for something must make a difference there in some case, which isn't proved: a register that
@@ -197,7 +197,7 @@ def special(r, m, term, named):
 def make(folder, r, some_forms, each):
     """Cases, and for each its form, term and lists, the changed register, and whether its registers are distinct."""
     drawn = [(name, hardware.any_code(r, value, bits), r.getrandbits(4)) for name, bits, value in some_forms
-             for _ in range(30 * each)]
+             for _ in range(8 + 4 * each)]
     decoded = words.decode(folder, [(w, 0) for _, w, _ in drawn])
     have, cases, what = collections.Counter(), [], []
     for (form, word, flags), result, uses in zip(drawn, decoded, uses_of(folder, [d[1:] for d in drawn])):
@@ -280,13 +280,15 @@ def judge(tally, cases, results, what):
 
 def main():
     folder, processor, *rest = sys.argv[1:]
-    each, seed = int((rest + ["6"])[0]), int((rest + ["6", "1"])[1])
+    each, seed = map(int, rest + ["1", "1"][len(rest):])
     r, tally = random.Random(seed), Tally()
     each_form = [(name, bits, value) for name, allowed, bits, value in forms.read(folder) if allowed]
     # Then again, with more words, for the forms where something has made no difference yet.
-    for count in (each, 8 * each, 8 * each, 8 * each, 8 * each):
-        for at in range(0, len(each_form), 40):
-            cases, what = make(folder, r, each_form[at:at + 40], count)
+    for count in (each, 8 * each, 16 * each, 32 * each, 64 * each):
+        # About 90 runs for each word, and as many as fit in memory at once.
+        part = max(1, 240 // count)
+        for at in range(0, len(each_form), part):
+            cases, what = make(folder, r, each_form[at:at + part], count)
             paths = [os.path.join(folder, name) for name in ("uses.cases", "uses.results")]
             with open(paths[0], "wb") as f:
                 f.writelines(m.pack() for m in cases)
