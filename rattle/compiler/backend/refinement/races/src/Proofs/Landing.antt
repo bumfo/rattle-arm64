@@ -1,0 +1,209 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The theorem about A64's order of memory has a machine whose buffers lose each store that reaches memory.
+-- In this one a store that does so early leaves an empty one behind. The buffers are the same but for empty
+-- stores, and what one machine can land, the other can.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, IsWithin, Store, assigned, no_patch, patched, through
+from RattleThreads.Machine use Host, Label, Process, ProcessStep, flushes, flushes_early
+from RattleThreads.Proofs.Landing.Facts use assigned_again
+from RattleThreads.Proofs.Steps.Moves use assigned_here
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsEmpty : Store → Type 0
+IsEmpty it = (address : ℕ) → it.patch address ≡ none
+
+-- `real` without some empty stores is `clean`.
+pub data Cleans : (real clean : List Store) → Type 0 where
+  nothing : Cleans [] []
+  leaves_out : {it : Store} {real clean : List Store}
+      → IsEmpty it
+      → Cleans real clean
+      → Cleans (it ∷ real) clean
+  keeps :
+      {it : Store} {real clean : List Store} → Cleans real clean → Cleans (it ∷ real) (it ∷ clean)
+
+pub same_seen : {real clean : List Store} (ram : ℕ → ℕ)
+    → Cleans real clean
+    → through real ram ≡ through clean ram
+same_seen ram nothing = refl
+same_seen ram (leaves_out {it} {real} is_empty rest) =
+    let same : patched it.patch ram ≡ ram = fun_ext λ address. grind_qf only (is_empty address) in
+    ap (through real) same ∙ same_seen ram rest
+same_seen ram (keeps {it} rest) = same_seen (patched it.patch ram) rest
+
+pub grown : {real clean : List Store} (more : List Store)
+    → Cleans real clean
+    → Cleans (real ++ more) (clean ++ more)
+grown more nothing = all_kept more
+  where
+    all_kept : (list : List Store) → Cleans list list
+    all_kept [] = nothing
+    all_kept (_ ∷ rest) = keeps (all_kept rest)
+grown more (leaves_out is_empty rest) = leaves_out is_empty (grown more rest)
+grown more (keeps rest) = keeps (grown more rest)
+
+-- Where the store is in the other buffer.
+split_at : {real clean : List Store} (older : List Store) (it : Store) (newer : List Store)
+    → Cleans real clean
+    → clean ≡ older ++ it ∷ newer
+    → (front back : List Store) × (real ≡ front ++ it ∷ back)
+      × Cleans front older
+      × Cleans back newer
+split_at [] _ _ nothing never = absurd (cc only never)
+split_at (_ ∷ _) _ _ nothing never = absurd (cc only never)
+split_at older it newer (leaves_out {it = empty} is_empty rest) same =
+    let (front, back, is_real, before, after) = split_at older it newer rest same in
+    (empty ∷ front, back, ap (empty ∷◌) is_real, leaves_out is_empty before, after)
+split_at [] it newer (keeps {it = first} {real} rest) same =
+    let (is_it, is_rest) = parts same in
+    ([], real, ap (◌∷ real) is_it, nothing, subst (Cleans real) is_rest rest)
+  where
+    parts : {a b : Store} {one two : List Store} → a ∷ one ≡ b ∷ two → (a ≡ b) × (one ≡ two)
+    parts same = (cc only same, cc only same)
+split_at (oldest ∷ older) it newer (keeps {it = first} rest) same =
+    let (front, back, is_real, before, after) = split_at older it newer rest (cc only same) in
+    let is_first : first ≡ oldest = cc only same in
+    (first ∷ front, back, ap (first ∷◌) is_real,
+      subst (λ it. Cleans (first ∷ front) (it ∷ older)) is_first (keeps before), after)
+
+any_as_clean : {real clean : List Store} (address : ℕ)
+    → Cleans real clean
+    → any (λ (it : Store). is_some (it.patch address)) real
+      ≡ any (λ (it : Store). is_some (it.patch address)) clean
+any_as_clean _ nothing = refl
+any_as_clean address (leaves_out is_empty rest) =
+    grind_qf only (is_empty address, any_as_clean address rest)
+any_as_clean address (keeps {it} rest) =
+    ap (is_some (it.patch address) ||◌) (any_as_clean address rest)
+
+without : {front back older newer : List Store} {empty : Store}
+    → IsEmpty empty
+    → Cleans front older
+    → Cleans back newer
+    → Cleans (front ++ empty ∷ back) (older ++ newer)
+without is_empty nothing after = leaves_out is_empty after
+without is_empty (leaves_out it before) after = leaves_out it (without is_empty before after)
+without is_empty (keeps before) after = keeps (without is_empty before after)
+
+pub joined :
+    {processor : Processor} (host : Host processor) {first middle last : Process processor}
+    {before after : List Label}
+    → ProcessSteps host first before middle
+    → ProcessSteps host middle after last
+    → ProcessSteps host first (before ++ after) last
+joined _ stays more = more
+joined host (then_steps id runs step rest) more = then_steps id runs step (joined host rest more)
+
+mod _ {processor : Processor} (host : Host processor) (id : ThreadId) where
+  abbrev pub with_memory : Process processor → (ram : ℕ → ℕ) → List Store → Process processor
+  with_memory now ram buffer = record now {
+    memory = record { ram = ram; buffers = assigned now.memory.buffers id buffer };
+  }
+
+  unchanged : (now : Process processor) {buffer : List Store}
+      → now.memory.buffers id ≡ buffer
+      → now ≡ with_memory now now.memory.ram buffer
+  unchanged now same =
+      ap (λ buffers. record now { memory = record now.memory { buffers = buffers } })
+        (fun_ext (assigned_again now.memory.buffers id)
+          ∙ ap (λ buffer. assigned now.memory.buffers id buffer) same)
+
+  then_so : {now : Process processor} {ram last : ℕ → ℕ} {buffer left : List Store}
+      → (labels : List Label) × ProcessSteps host
+          (with_memory now ram buffer)
+          labels
+          (with_memory (with_memory now ram buffer) last left)
+      → (labels : List Label) × ProcessSteps host
+          (with_memory now ram buffer)
+          labels
+          (with_memory now last left)
+  then_so {now} {ram} {last} {buffer} {left} (labels, steps) =
+      let same : assigned (assigned now.memory.buffers id buffer) id left
+          ≡ assigned now.memory.buffers id left =
+        fun_ext λ other. grind_qf in
+      (labels,
+        subst (ProcessSteps host (with_memory now ram buffer) labels)
+          (ap (λ buffers. record now { memory = record { ram = last; buffers = buffers } }) same)
+          steps)
+
+  -- Empty stores at the front can go to memory, which changes nothing.
+  pub lets_empty_go : {front : List Store} (now : Process processor) (back : List Store)
+      → now.ended ≡ none
+      → now.memory.buffers id ≡ front ++ back
+      → Cleans front []
+      → (labels : List Label) × ProcessSteps host now labels (with_memory now now.memory.ram back)
+  lets_empty_go now back runs is_buffer nothing =
+      ([], subst (ProcessSteps host now []) (unchanged now is_buffer) stays)
+  lets_empty_go {front = empty ∷ rest} now back runs is_buffer (leaves_out is_empty cleans) =
+      let same : patched empty.patch now.memory.ram ≡ now.memory.ram =
+        fun_ext λ address. grind_qf only (is_empty address) in
+      let step =
+        subst
+          (λ ram. ProcessStep host now id (Label.landing id) (with_memory now ram (rest ++ back)))
+          same (flushes empty (rest ++ back) is_buffer) in
+      let next = with_memory now now.memory.ram (rest ++ back) in
+      let (labels, steps) = then_so {now = now} {ram = now.memory.ram} (
+        lets_empty_go next back runs (assigned_here now.memory.buffers id (rest ++ back)) cleans) in
+      (Label.landing id ∷ labels, then_steps id runs step steps)
+
+  -- An exchange that stores needs an empty buffer.
+  pub drains : (now : Process processor)
+      → now.ended ≡ none
+      → Cleans (now.memory.buffers id) []
+      → (labels : List Label) × ProcessSteps host now labels (with_memory now now.memory.ram [])
+  drains now runs cleans = lets_empty_go now [] runs (sym (no_more (now.memory.buffers id))) cleans
+    where
+      no_more : (list : List Store) → list ++ [] ≡ list
+      no_more [] = refl
+      no_more (first ∷ rest) = ap (first ∷◌) (no_more rest)
+
+  -- The oldest store can land, and an unordered one if no older one is to one of its bytes.
+  abbrev pub MayLand : (older : List Store) → Store → Type 0
+  MayLand older it =
+      (older ≡ [])
+      ⊎ ((it.is_unordered ≡ true)
+          × IsWithin it.patch
+              λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+
+  pub lands : (now : Process processor) (older : List Store) (it : Store) (newer : List Store)
+      → now.ended ≡ none
+      → Cleans (now.memory.buffers id) (older ++ it ∷ newer)
+      → MayLand older it
+      → (labels : List Label) × (left : List Store) × ProcessSteps host now labels
+          (with_memory now (patched it.patch now.memory.ram) left)
+        × Cleans left (older ++ newer)
+  lands now older it newer runs cleans (inl is_oldest) =
+      let (front, back, is_real, before, after) = split_at older it newer cleans refl in
+      let (labels, steps) =
+        lets_empty_go now (it ∷ back) runs is_real (subst (Cleans front) is_oldest before) in
+      let ram = now.memory.ram in
+      let next = with_memory now ram (it ∷ back) in
+      let step : ProcessStep host next id (Label.landing id)
+          (with_memory next (patched it.patch ram) back) =
+        flushes it back (assigned_here now.memory.buffers id (it ∷ back)) in
+      let (last_labels, last_step) =
+        then_so {now = now} {ram = ram} ([ Label.landing id ], then_steps id runs step stays) in
+      (labels ++ last_labels, back, joined host steps last_step,
+        subst (λ list. Cleans back (list ++ newer)) (sym is_oldest) after)
+  lands now older it newer runs cleans (inr (is_unordered, apart)) =
+      let (front, back, is_real, before, after) = split_at older it newer cleans refl in
+      let left = front ++ record { patch = no_patch; is_unordered = true } ∷ back in
+      let same_it : it ≡ record { patch = it.patch; is_unordered = true } =
+        ap (λ b. record { patch = it.patch; is_unordered = b }) is_unordered in
+      let step : ProcessStep host now id Label.other_step
+          (with_memory now (patched it.patch now.memory.ram) left) =
+        flushes_early front it.patch back false (is_real ∙ ap (λ it. front ++ it ∷ back) same_it)
+          λ address stores. ap not (any_as_clean address before) ∙ apart address stores in
+      ([ Label.other_step ], left, then_steps id runs step stays, without (λ _. refl) before after)
