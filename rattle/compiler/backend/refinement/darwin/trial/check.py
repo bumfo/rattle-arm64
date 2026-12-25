@@ -115,6 +115,11 @@ def main():
         files = [f for f in files if f.endswith(".antt") and not f.startswith(TRIAL)]
         archive = subprocess.run(["git", "archive", commit, *files], cwd=ROOT, check=True, capture_output=True)
         subprocess.run(["tar", "-x", "-C", tree], input=archive.stdout, check=True)
+        # As races/a64/order/check.sh does.
+        shutil.rmtree(os.path.join(tree, "rattle/build/a64-order"))
+        shutil.copytree(
+            os.path.join(tree, "a64-model/order/instructions/A64Order"),
+            os.path.join(tree, "rattle/build/a64-order"))
         for name in sorted(os.listdir(os.path.join(HERE, "next"))):
             subprocess.run(["patch", "-p1", "-s", "-i", os.path.join(HERE, "next", name)], cwd=tree, check=True)
     # The Mac's target, and the examples that the trial uses.
