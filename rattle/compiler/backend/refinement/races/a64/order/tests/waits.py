@@ -4,9 +4,13 @@
 
 """waits.py PROGRAM.. looks at each word that the compiler has written into a program for the Mac, and says where one
 stands that Aarch64/Waiting.antt of the assembler doesn't let run there: behind another word than the one that it
-needs, or as the target of a branch. No word may read x18 either, which macOS may change. It is written from Arm's encodings and shares nothing with the proof. A place that
-only a register gives is not seen. The section has constants too. A place with a word near it that Arm gives to no
-instruction is taken for one of them, and only counted."""
+needs, or as the target of a branch. No word may read x18 either, which macOS may change. Each call of a function of
+libSystem has to have `dmb ish` directly before the branch and at the return address, since such a function may order
+nothing.
+
+It is written from Arm's encodings and shares nothing with the proof. A place that only a register gives is not seen.
+The code has constants too. A place with a word near it that Arm gives to no instruction is taken for one of them, and
+only counted, unless it is a call of libSystem."""
 
 import array
 import struct
@@ -14,28 +18,42 @@ import sys
 
 ANYTHING, NOTHING, KNOWS, ZEROES, ADDS, COPIES = range(6)
 LINK_WAIT = 0xB400003E  # cbz x30, +4
+DMB_ISH = 0xD5033BBF
+SLOTS = 0x4000  # where a file that dyld starts has the functions' addresses, from its start
 
 
 def code_of(path):
-    """The words of the section __RATTLE1,__text, and its address."""
+    """The address of the compiler's code, its words, and where the slots for dyld are. Clang's linker puts the code in
+    the section __RATTLE1,__text. The compiler puts it in the segment __CODE when it links by itself, and the file has
+    slots."""
     data = open(path, "rb").read()
     magic, _, _, _, count = struct.unpack_from("<5I", data)
     if magic != 0xFEEDFACF:
         sys.exit(f"{path}: no Mach-O file of 64 bits")
     at = 32
+    slots, code = range(0), None
     for _ in range(count):
         command, size = struct.unpack_from("<2I", data, at)
         if command == 0x19:
+            segment, start, length, *place = struct.unpack_from("<16s4Q", data, at + 8)
+            segment = segment.rstrip(b"\0")
+            if segment == b"__TEXT":
+                image = start
+            if segment == b"__DATA_CONST" and start == image + SLOTS:
+                slots = range(start, start + length)
+            if segment == b"__CODE":
+                code = start, *place
             sections = struct.unpack_from("<I", data, at + 64)[0]
             for i in range(sections):
                 here = at + 72 + 80 * i
                 name, segment, address, length, offset = struct.unpack_from("<16s16sQQI", data, here)
                 if segment.rstrip(b"\0") == b"__RATTLE1" and name.rstrip(b"\0") == b"__text":
-                    words = array.array("I")
-                    words.frombytes(data[offset : offset + length // 4 * 4])
-                    return address, words
+                    code = address, offset, length
         at += size
-    sys.exit(f"{path}: it has no code of the compiler")
+    if code is None:
+        sys.exit(f"{path}: it has no code of the compiler")
+    address, offset, length = code
+    return address, array.array("I", data[offset : offset + length // 4 * 4]), slots
 
 
 def keeps_off(w):
@@ -170,12 +188,36 @@ def reads(w):
     return ()
 
 
+def calls_of_system(start, words, slots):
+    """The places where an address is loaded from a slot, and what is wrong with the call after it. The runtime makes
+    the slot's address in the register that the function's address comes to, and no other code calls that way."""
+    for i in range(2, len(words) - 4):
+        w = words[i]
+        n = w & 31
+        if w & 0xFFC00000 != 0xF9400000 or w >> 5 & 31 != n:  # ldr xn, [xn, ..]
+            continue
+        page, low = words[i - 2], words[i - 1]
+        if page & 0x9F00001F != 0x90000000 | n or low & 0xFFC003FF != 0x91000000 | n << 5 | n:  # adrp xn, add xn, xn
+            continue
+        far = (page >> 5 & 0x7FFFF) << 2 | page >> 29 & 3
+        far -= (far >> 20) << 21
+        address = ((start + 4 * (i - 2) >> 12) + far << 12) + (low >> 10 & 0xFFF) + (w >> 10 & 0xFFF) * 8
+        call = 0xD63F0000 | n << 5  # blr xn
+        if address not in slots and call not in words[i + 1 : i + 5]:
+            continue
+        # cbz xn, +4 orders the branch and reads no memory.
+        if list(words[i + 1 : i + 5]) != [DMB_ISH, 0xB4000020 | n, call, DMB_ISH]:
+            yield i, "calls libSystem without dmb ish on both sides"
+        else:
+            yield i, None
+
+
 def is_data(words, i):
     return any(w >> 25 & 15 < 4 for w in words[max(i - 8, 0) : i + 9])
 
 
 def check(path, show=10):
-    start, words = code_of(path)
+    start, words, slots = code_of(path)
     counts = {}
     memo = {}
     wrong = []
@@ -201,12 +243,16 @@ def check(path, show=10):
             wrong.append((i, "branches to a word that needs the one before it"))
     found = len(wrong)
     wrong = [(i, why) for i, why in wrong if not is_data(words, i)]
+    among = found - len(wrong)
+    calls = list(calls_of_system(start, words, slots))
+    wrong += [(i, why) for i, why in calls if why]
     names = {NOTHING: "no word of ours", KNOWS: "a known register", ZEROES: "casal's sum",
              ADDS: "casal's copy", COPIES: "casal"}
     print(f"{path}: {len(words)} words,", ", ".join(f"{names[k]} {counts[k]}" for k in sorted(counts)))
+    print(f"  {len(calls)} calls of libSystem")
     for i, why in wrong[:show]:
         print(f"  {start + 4 * i:#x}: {words[i]:08x} {why}")
-    print(f"  {len(wrong)} wrong, {found - len(wrong)} places among constants")
+    print(f"  {len(wrong)} wrong, {among} places among constants")
     return not wrong
 
 
