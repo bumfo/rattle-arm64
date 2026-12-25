@@ -1,0 +1,1156 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for `RunsWith`, one for each kind of step that both threads take.
+
+use A64.Encoding.Instruction as Encoding
+from A64.Encoding.Instruction use decode
+use A64.Machine.Program as Code
+from A64.Machine.State use State, change as set_register
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from MacOS.Bytes use bytes_at, bytes_of, number_of
+from MacOS.Contracts.Contract use contract, with_attribute
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, change as changed, may_write, page_of
+from MacOS.Machine.Interface use thread_refused
+from MacOS.Machine.Process use
+    IsKept, Next, Pin, Process, Thread, allowed, call, calling, instruction, next_at, pins_of,
+    ready, running, verdict
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Ask, Errno, Gives, Service
+from MacOS.Machine.Step use IsReturn
+from MacOS.Numbers use room, tagged_from
+from MacOS.Proofs.Placed use
+    IsAway, all_allowed, apart_from_stack, base, first_is_away, has_room, instruction_of,
+    may_read_buffer, may_store_by, may_write_data, outside_room, registers, shape
+from MacOS.Proofs.Simple use Bytes, simple, written
+from MacOS.Start use Launch, Loaded
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use RattleBehavior.Behavior as Mir
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDarwinLemmas.Bools use no_way
+from RattleDarwinLemmas.Simulates use Moves, Point, stays
+from RattleDarwinTests.Crew use
+    ArePinned, Body, Clear, Ends, Fills, Forks, IsOutsideRoom, IsThere, Leaves, May, NextClear,
+    Onward, Pinned, Role, RunsWith, ServiceClear, Steps, Within, as_first, as_second, first, id_of,
+    point_of, second
+from RattleDarwinTests.Fine use lose
+from RattleDarwinTests.OneThread use with_x18
+from RattleDarwinTests.Pair use
+    Born, Fits, IsBorn, Mine, Other, Progress, SameFile, Share, after_filling, after_leaving,
+    after_memory, after_noting, after_opening, after_refusal, after_sleeping, after_start,
+    after_storing, after_waking, after_waking_all, alive, asleep, attribute_at, born_from, early,
+    events_of, filled, fresh, has_attribute, has_stored, idle, in_range, is_file's, made, name_at,
+    over, refused, same_after_first, same_after_second, same_beside, stored, unborn, woke, word_at
+from RattleDarwinTests.Room use IsRoom
+from RattleDarwinTests.Rules use Has, after_step, leaves, room_below, still_has
+from RattleDarwinTests.Threads use
+    KeepsBut, Shared, after_access, after_ask, after_next, sleeps_from
+from RattleDarwinTests.Waiting use
+    EndsAs, at_begin, refused_at, started_at, this, to_refused, to_started
+from RattleMemory.Memory use Memory
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launch}
+    {initial : Process simple}
+    (loaded : Loaded {M = simple} (shape imports entry) bytes launch initial) (before : Memory)
+    (address : ℕ) (room_there : IsRoom 4 before address) (config : RuntimeConfig)
+    (may_hang : HangingCalls) (Newborn : Born → Thread → Type 0) where
+  abbrev pub Runs : ℕ → Role → Thread → Type 0
+  Runs = RunsWith loaded before address room_there config may_hang Newborn
+
+  -- ## What is known of a thread between its instructions
+
+  abbrev pub sp_of : Role → ℕ
+  sp_of (first _) = (registers loaded).sp
+  sp_of (second born _) = born.registers.sp
+
+  -- The second thread returns, so it has to keep what a function keeps.
+  abbrev pub Kept : Role → State → Type 0
+  Kept (first _) _ = Unit
+  Kept (second born _) s = IsKept born.registers s × (s.x 30 ≡ born.registers.x 30)
+
+  abbrev pub At : Role → (pc : ℕ) → List (ℕ × ℕ) → State → Type 0
+  At role pc known s = (s.pc ≡ pc) × (s.sp ≡ sp_of role) × Has known s.x × Kept role s
+
+  abbrev pub leaves_x18 : List (ℕ × ℕ) → Bool
+  leaves_x18 = leaves 18
+
+  -- Setting one of the registers that a function needn't keep.
+  pub kept_setting : (role : Role) (s : State) (register value : ℕ) {after : State}
+      → register < 19
+      → after.x ≡ set_register s.x register value
+      → after.sp ≡ s.sp
+      → after.v ≡ s.v
+      → after.fpcr ≡ s.fpcr
+      → Kept role s
+      → Kept role after
+  kept_setting (first _) _ _ _ _ _ _ _ _ _ = tt
+  kept_setting (second born _) s register value {after} small same_x same_sp same_v same_fpcr
+        (kept, back) =
+      (record {
+        registers = λ n low high. other n omega ∙ kept.registers n low high;
+        stack = same_sp ∙ kept.stack;
+        vectors = λ n low high. ap (λ v. v n % 2 ^ 64) same_v ∙ kept.vectors n low high;
+        fpcr = same_fpcr ∙ kept.fpcr;
+      },
+        other 30 omega ∙ back)
+    where
+      other : (n : ℕ) → register < n → after.x n ≡ s.x n
+      other n less =
+          let isnt : eqb n register ≡ false = grind_qf only less in
+          ap (λ x. x n) same_x ∙ ap (λ test. cond test value (s.x n)) isnt
+
+  pub at_without_x18 : (role : Role) {pc : ℕ} (known : List (ℕ × ℕ)) (s : State) (value : ℕ)
+      → leaves_x18 known ≡ true
+      → At role pc known s
+      → At role pc known (record s { x = set_register s.x 18 value })
+  at_without_x18 role known s value fine (at, at_sp, has, kept) = (at, at_sp,
+      still_has 18 known s.x value fine has,
+      kept_setting role s 18 value omega refl refl refl refl kept)
+
+  -- ## Nothing shared changes
+
+  pub same_role :
+      {left : ℕ} {role : Role} {other : Other} {mine : Mine} {here after : Shared} {thread : Thread}
+      → Fills role other mine
+      → Share loaded other mine after
+      → Runs left role thread
+      → Onward loaded before address room_there config may_hang Newborn
+          (Runs left)
+          role other mine here after thread
+  same_role as_first share later = record {
+    now_at = _;
+    share = share;
+    moved = stays;
+    later = later;
+  }
+  same_role as_second share later = record {
+    now_at = _;
+    share = share;
+    moved = stays;
+    later = later;
+  }
+
+  abbrev Steps_ : ℕ → (role : Role) → Other → Mine → Shared → Thread → Type 0
+  Steps_ left = Steps loaded before address room_there config may_hang Newborn (Runs left)
+
+  -- A thread that the loss of x18 doesn't change.
+  pub settled : {left : ℕ} {role : Role} (thread : Thread)
+      → ((value : ℕ) → with_x18 value thread ≡ thread)
+      → ArePinned (Pinned loaded before address room_there config may_hang role) (pins_of thread)
+      → ((other : Other) (mine : Mine) (here : Shared)
+          → Fills role other mine
+          → Share loaded other mine here
+          → Steps_ left role other mine here thread)
+      → Runs (suc left) role thread
+  settled {left} {role} thread same pins steps = λ value. by_value value
+    where
+      body : Body loaded before address room_there config may_hang Newborn (Runs left) role thread
+      body = record { pins = pins; steps = λ here fills share. steps _ _ here fills share }
+
+      by_value : (value : Option ℕ)
+          → Body loaded before address room_there config may_hang Newborn
+              (Runs left)
+              role
+              (lose (this before address room_there config may_hang) may_hang value thread)
+      by_value none = body
+      by_value (some value) =
+          subst (Body loaded before address room_there config may_hang Newborn (Runs left) role)
+            (sym (same value)) body
+
+  -- ## Instructions
+
+  -- What the file has at an offset.
+  abbrev pub IsCode : (offset : ℕ) → Instruction → Type 0
+  IsCode offset i =
+      (offset < 0x3ffd)
+      × (offset % 4 ≡ 0)
+      × (decode (number_of (bytes_at (λ k. get_or bytes k 0) offset 4)) ≡ some i)
+
+  pub away : {role : Role} {other : Other} {mine : Mine} {here : Shared}
+      → Fills role other mine
+      → (share : Share loaded other mine here) → IsAway loaded share.stays (id_of role)
+  away as_first share = first_is_away loaded share.stays
+  away as_second share =
+      let has = share.on_other in
+      record {
+        no_page =
+            ap (λ (s : State). initial.environment.pages (page_of (s.x 30))) has.first_registers
+            ∙ has.is_born.no_page;
+        no_function =
+            ap (λ (s : State). initial.environment.entries (s.x 30)) has.first_registers
+            ∙ has.is_born.no_function;
+      }
+
+  -- What holds after the thread's next step from the state `s`, if that step is `next`.
+  abbrev pub AfterNext : ℕ → (role : Role) → Other → Mine → (here : Shared) → State → Next → Type 0
+  AfterNext left role other mine here =
+      after_next here
+        (Onward loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (Forks loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (Leaves loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (Ends loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (id_of role)
+
+  -- At a place whose next step is known, with no call going on.
+  begins : {left : ℕ} {role : Role} {s : State}
+      → ((other : Other) (mine : Mine) (here : Shared)
+          → Fills role other mine
+          → Share loaded other mine here
+          → (next : Next) × (next_at here.environment (id_of role) s.pc ≡ next)
+            × NextClear loaded before address room_there config may_hang role here.environment s
+                next
+            × AfterNext left role other mine here s next)
+      → Body loaded before address room_there config may_hang Newborn (Runs left) role (ready s)
+  begins {left} {role} {s} steps = record {
+    pins = tt;
+    steps = λ here fills share.
+        let (next, found, clear, after) = steps _ _ here fills share in
+        record {
+          clear =
+              subst
+                (NextClear loaded before address room_there config may_hang role here.environment s)
+                (sym found) clear;
+          after = subst (AfterNext left role _ _ here s) (sym found) after;
+        };
+  }
+
+  -- An instruction starts.
+  pub starts : {left : ℕ} {role : Role} (known : List (ℕ × ℕ)) (offset : ℕ) {i : Instruction}
+      → leaves_x18 known ≡ true
+      → IsCode offset i
+      → ((s : State)
+          → At role (base loaded + offset) known s
+          → Runs left role (running s (step i s)))
+      → (s : State) → At role (base loaded + offset) known s
+      → Runs (suc left) role (ready s)
+  starts {left} {role} known offset {i} fine (small, is_whole, is_it) later s it =
+      λ value. by_value value
+    where
+      from_here : (s : State)
+          → At role (base loaded + offset) known s
+          → Body loaded before address room_there config may_hang Newborn (Runs left) role (ready s)
+      from_here s it = begins λ other mine here fills share. (instruction i,
+          ap (next_at here.environment (id_of role)) it.0
+            ∙ instruction_of loaded share.stays (away fills share) offset i small is_whole is_it,
+          tt, same_role fills share (later s it))
+
+      by_value : (value : Option ℕ)
+          → Body loaded before address room_there config may_hang Newborn
+              (Runs left)
+              role
+              (lose (this before address room_there config may_hang) may_hang value (ready s))
+      by_value none = from_here s it
+      by_value (some value) =
+          from_here (record s { x = set_register s.x 18 value })
+            (at_without_x18 role known s value fine it)
+
+  pub is_done : {left : ℕ} {role : Role} {s after : State}
+      → Runs left role (ready after)
+      → Runs (suc left) role (running s (Code.ret after))
+  is_done later =
+      settled _ (λ _. refl) tt
+        λ _ _ here fills share. record { clear = tt; after = same_role fills share later }
+
+  -- One that asks nothing of memory. The premise about `step` is `λ _. refl`.
+  pub steps :
+      {left : ℕ} {role : Role} (known : List (ℕ × ℕ)) (offset : ℕ) {i : Instruction} (pc' : ℕ)
+      (known' : List (ℕ × ℕ))
+      → leaves_x18 known ≡ true
+      → IsCode offset i
+      → ((s : State) → step i s ≡ Code.ret (after_step (step i s) s))
+      → ((s : State)
+          → At role (base loaded + offset) known s
+          → At role pc' known' (after_step (step i s) s))
+      → ((s : State) → At role pc' known' s → Runs left role (ready s))
+      → (s : State) → At role (base loaded + offset) known s
+      → Runs (suc (suc left)) role (ready s)
+  steps {left} {role} known offset _ _ fine is_code is_ret moves later =
+      starts {left = suc left} known offset fine is_code λ s it.
+        subst (λ rest. Runs (suc left) role (running s rest)) (sym (is_ret s))
+          (is_done {left = left} (later _ (moves s it)))
+
+  -- ## Memory
+
+  pub accesses :
+      {left : ℕ} {role : Role} {s : State} {asked : Code.Request}
+      {rest : Code.Answer asked → Code.Program State}
+      → ((other : Other) (mine : Mine) (here : Shared)
+          → Fills role other mine
+          → Share loaded other mine here
+          → Clear loaded before address room_there config may_hang role here.environment
+              (running s (Code.ask asked rest))
+            × (verdict here.environment (id_of role) asked ≡ allowed)
+            × after_access here
+                (Onward loaded before address room_there config may_hang Newborn
+                  (Runs left)
+                  role other mine here)
+                (Forks loaded before address room_there config may_hang Newborn
+                  (Runs left)
+                  role other mine here)
+                (Leaves loaded before address room_there config may_hang Newborn
+                  (Runs left)
+                  role other mine here)
+                (Ends loaded before address room_there config may_hang Newborn
+                  (Runs left)
+                  role other mine here)
+                (id_of role)
+                s asked rest)
+      → Runs (suc left) role (running s (Code.ask asked rest))
+  accesses each =
+      settled _ (λ _. refl) tt
+        λ other mine here fills share.
+          let (clear, may, after) = each other mine here fills share in
+          record { clear = clear; after = (may, after) }
+
+  -- ## Calls
+
+  -- The room below `sp` is on the thread's own pages.
+  room_of_first : (mine : Mine) {sp : ℕ}
+      → sp ≡ (registers loaded).sp
+      → Within
+          (Pinned loaded before address room_there config may_hang (first mine))
+          (sp - room)
+          room
+  room_of_first _ {sp} same = λ a low high.
+      let thread = loaded.has_first_thread in
+      let found =
+        thread.has_stack_pages a (omega (low, same, thread.has_stack))
+          (omega (high, same, thread.has_stack)) in
+      ((_, found),
+        λ is_for_both.
+          let (offset, same_place, small) = is_for_both in
+          apart_from_stack loaded offset a omega found (sym same_place))
+
+  room_of_second : {born : Born} (progress : Progress) {sp : ℕ}
+      → IsBorn loaded born
+      → sp ≡ born.registers.sp
+      → Within
+          (Pinned loaded before address room_there config may_hang (second born progress))
+          (sp - room)
+          room
+  room_of_second {born} _ {sp} own same = λ a low high. own.is_new (page_of a) (
+      in_range loaded born.first born.count a (omega (low, same, own.has_stack))
+        (omega (high, same, own.has_stack, own.has_errno.0, own.has_errno.1)))
+
+  room_is_its : {role : Role} {other : Other} {mine : Mine} {here : Shared} {sp : ℕ}
+      → Fills role other mine
+      → Share loaded other mine here
+      → sp ≡ sp_of role
+      → Within (Pinned loaded before address room_there config may_hang role) (sp - room) room
+  room_is_its {mine} as_first _ same = room_of_first mine same
+  room_is_its (as_second {progress}) share same =
+      room_of_second progress share.on_other.is_born same
+
+  -- What a call may use for good, its thread may use.
+  pub may_use_own : (role : Role) (a : ℕ)
+      → Pinned loaded before address room_there config may_hang role a
+      → May loaded before address room_there config may_hang role a
+  may_use_own (first _) _ own = own.0
+  may_use_own (second _ _) _ own = inl own
+
+  has_room_there : {role : Role} {other : Other} {mine : Mine} {here : Shared} {sp : ℕ}
+      → Fills role other mine
+      → Share loaded other mine here
+      → sp ≡ sp_of role
+      → (sp % 16 ≡ 0)
+        × (room ≤ sp)
+        × (sp ≤ tagged_from)
+        × (may_write here.environment (sp - room) room ≡ true)
+  has_room_there {here} {sp} as_first share same =
+      let (is_aligned, is_high, rest) = has_room loaded share.stays same in
+      let own = by_size {now = here.environment} rest in
+      (is_aligned, is_high, omega (own.0, is_high), own.1)
+    where
+      by_size : {now : Environment}
+          → (room ≡ 0)
+            ⊎ ((sp - room + room ≤ tagged_from) × (may_write now (sp - room) room ≡ true))
+          → (sp - room + room ≤ tagged_from) × (may_write now (sp - room) room ≡ true)
+      by_size (inl never) = absurd (cc never)
+      by_size (inr own) = own
+  has_room_there {here} {sp} (as_second {born}) share same =
+      let has = share.on_other in
+      let own = has.is_born in
+      let inside = room_is_its as_second share same in
+      (omega (same, own.is_aligned), omega (same, own.has_stack),
+        omega (same, own.has_errno.0, own.has_errno.1, own.is_low),
+        all_allowed loaded share.stays (λ it. it.writable) (sp - room) room
+          λ k small.
+            let a = sp - room + k in
+            let found = has.pages (page_of a) (
+              in_range loaded born.first born.count a (omega (same, own.has_stack))
+                (omega (small, same, own.has_stack, own.has_errno.0, own.has_errno.1))) in
+            let kept : (here.environment.first_registers 1).sp ≡ born.registers.sp =
+              ap (λ (s : State). s.sp) has.first_registers in
+            let from_start : leb (here.environment.stack_from 1) a ≡ true =
+              (leb-eq-true_iff _ _).1 (omega (has.stack_from, same, own.has_stack)) in
+            let to_end : ltb a (here.environment.first_registers 1).sp ≡ true =
+              (ltb-eq-true_iff _ _).1 (omega (kept, small, same, own.has_stack)) in
+            rw (found, from_start, to_end) refl)
+
+  -- The thread is at a function's address.
+  pub enters : {left : ℕ} {role : Role} (known : List (ℕ × ℕ)) {pc : ℕ} {function : Function}
+      → leaves_x18 known ≡ true
+      → ((other : Other) (mine : Mine) (here : Shared)
+          → Fills role other mine
+          → Share loaded other mine here
+          → next_at here.environment (id_of role) pc ≡ call function)
+      → ((s : State)
+          → At role pc known s
+          → Runs left role (calling function s (room_below s) (contract function (id_of role) s)))
+      → (s : State) → At role pc known s
+      → Runs (suc left) role (ready s)
+  enters {left} {role} known {pc} {function} fine is_there later s it = λ value. by_value value
+    where
+      from_here : (s : State)
+          → At role pc known s
+          → Body loaded before address room_there config may_hang Newborn (Runs left) role (ready s)
+      from_here s it = begins λ other mine here fills share.
+          let (is_aligned, is_high, is_low, may) = has_room_there fills share it.1 in
+          (call function,
+            ap (next_at here.environment (id_of role)) it.0 ∙ is_there other mine here fills share,
+            (is_aligned, is_high, is_low, may,
+              λ a low high. may_use_own role a (room_is_its fills share it.1 a low high)),
+            same_role fills share (later s it))
+
+      by_value : (value : Option ℕ)
+          → Body loaded before address room_there config may_hang Newborn
+              (Runs left)
+              role
+              (lose (this before address room_there config may_hang) may_hang value (ready s))
+      by_value none = from_here s it
+      by_value (some value) =
+          from_here (record s { x = set_register s.x 18 value })
+            (at_without_x18 role known s value fine it)
+
+  -- ## In a call
+
+  abbrev pub AfterAsk :
+      ℕ
+      → (role : Role) → Other
+      → Mine
+      → Shared
+      → Function
+      → State
+      → List Pin
+      → (asked : Ask) → (Gives asked → Service)
+      → Type 0
+  AfterAsk left role other mine here =
+      after_ask here
+        (Onward loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (Forks loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (Leaves loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (Ends loaded before address room_there config may_hang Newborn (Runs left) role other mine
+          here)
+        (id_of role)
+
+  abbrev pub OwnPins : Role → List Pin → Type 0
+  OwnPins role = ArePinned (Pinned loaded before address room_there config may_hang role)
+
+  -- A call starts with a claim to the room below `sp`.
+  pub first_room_is_pinned :
+      (mine : Mine) {s : State} → s.sp ≡ (registers loaded).sp → OwnPins (first mine) (room_below s)
+  first_room_is_pinned mine same = ((omega, room_of_first mine same), tt)
+
+  pub second_room_is_pinned : {born : Born} (progress : Progress) {s : State}
+      → IsBorn loaded born
+      → s.sp ≡ born.registers.sp
+      → OwnPins (second born progress) (room_below s)
+  second_room_is_pinned progress own same = ((omega, room_of_second progress own same), tt)
+
+  mod _ {role : Role} {function : Function} {s : State} {pins : List Pin}
+      (pinned : OwnPins role pins) where
+    abbrev In : Service → Thread
+    In = calling function s pins
+
+    pub asks : {left : ℕ} {asked : Ask} {rest : Gives asked → Service}
+        → ((other : Other) (mine : Mine) (here : Shared)
+            → Fills role other mine
+            → Share loaded other mine here
+            → ServiceClear loaded before address room_there config may_hang role here.environment s
+                (Service.ask asked rest)
+              × AfterAsk left role other mine here function s pins asked rest)
+        → Runs (suc left) role (In (Service.ask asked rest))
+    asks each =
+        settled _ (λ _. refl) pinned
+          λ other mine here fills share.
+            let (clear, after) = each other mine here fills share in
+            record { clear = clear; after = after }
+
+    -- Any number that passes the test.
+    pub chooses : {left : ℕ} {test : ℕ → Bool} {rest : ℕ → Service}
+        → ((number : ℕ) → test number ≡ true → Runs left role (In (rest number)))
+        → Runs (suc left) role (In (Service.ask (Service.choose test) rest))
+    chooses later =
+        asks λ _ _ _ fills share. (tt, λ number passes. same_role fills share (later number passes))
+
+    pub gives : {left : ℕ} {is_int : Bool} {result : ℕ} {errno : Errno}
+        → s.sp ≡ sp_of role
+        → ((after : State) → IsReturn s is_int result after → Runs left role (ready after))
+        → Runs (suc left) role (In (Service.give is_int result errno))
+    gives same later =
+        settled _ (λ _. refl) pinned
+          λ other mine here fills share. record {
+            clear = tt;
+            after = λ after memory returns keeps.
+                same_role fills
+                  (after_opening loaded share (id_of role) memory
+                    (same_file {s = s} fills share same keeps))
+                  (later after returns);
+          }
+      where
+        same_file :
+            {s : State} {role : Role} {other : Other} {mine : Mine} {here : Shared} {memory : Bytes}
+            → Fills role other mine
+            → Share loaded other mine here
+            → s.sp ≡ sp_of role
+            → KeepsBut here (id_of role) s memory
+            → SameFile loaded here.memory memory
+        same_file {s} as_first share same keeps = same_after_first loaded share {s = s} same keeps
+        same_file {s} as_second share same keeps = same_after_second loaded share {s = s} same keeps
+
+  -- ## Calls that the first thread makes with addresses in the file
+
+  outside : {s : State} (offset size : ℕ)
+      → 0 < size
+      → offset + size ≤ 0x8000
+      → s.sp ≡ (registers loaded).sp
+      → IsOutsideRoom loaded before address room_there config may_hang s (base loaded + offset) size
+  outside offset size has_some small same = elim (outside_room loaded offset size same small) [
+    | inl never ↦ omega (never, has_some)
+    | inr apart ↦ apart
+  ]
+
+  -- What a call of the first thread's may use until it returns.
+  its_own : (mine : Mine) (offset size : ℕ)
+      → 0x4800 ≤ offset
+      → offset + size ≤ word_at
+      → Within
+          (Pinned loaded before address room_there config may_hang (first mine))
+          (base loaded + offset)
+          size
+  its_own _ offset size low small = λ a from to.
+      let k = a - base loaded in
+      let same : a ≡ base loaded + k = omega from in
+      (subst (IsThere loaded before address room_there config may_hang) (sym same)
+          (is_file's loaded k (omega (same, to, small))),
+        λ is_for_both.
+          let (offset', same', parts) = is_for_both in omega (same, same', parts, from, to))
+
+  abbrev pub pin_of : (offset size : ℕ) (is_lent : Bool) → Pin
+  pin_of offset size is_lent = record {
+    address = base loaded + offset;
+    size = size;
+    is_lent = is_lent;
+  }
+
+  pub is_pinned : {mine : Mine} {pins : List Pin}
+      → OwnPins (first mine) pins
+      → (offset size : ℕ) (is_lent : Bool) → 0 < size
+      → 0x4800 ≤ offset
+      → offset + size ≤ word_at
+      → OwnPins (first mine) (pin_of offset size is_lent ∷ pins)
+  is_pinned {mine} pinned offset size _ has_some low small =
+      ((has_some, its_own mine offset size low small), pinned)
+
+  mod _ {mine : Mine} {function : Function} {s : State} {pins : List Pin}
+      (pinned : OwnPins (first mine) pins) (same : s.sp ≡ (registers loaded).sp) (offset size : ℕ)
+      (has_some : 0 < size) (low : 0x4800 ≤ offset) (small : offset + size ≤ word_at) where
+    pub lends : {left : ℕ} {rest : Unit → Service}
+        → Runs left (first mine) (calling function s (pin_of offset size true ∷ pins) (rest tt))
+        → Runs
+            (suc left)
+            (first mine)
+            (calling function s pins (Service.ask (Service.lend (base loaded + offset) size) rest))
+    lends later = asks pinned λ other mine' here fills share. ((has_some,
+          omega (small, loaded.has_file.is_low),
+          may_write_data loaded share.stays offset size omega omega,
+          outside {s = s} offset size has_some omega same,
+          λ a from to. may_use_own (first mine) a (its_own mine offset size low small a from to)),
+        same_role fills share later)
+
+    pub reads : {left : ℕ} {rest : List ℕ → Service}
+        → ((other : Other) (here : Shared)
+            → Share loaded other mine here
+            → Runs left (first mine) (
+                calling function s
+                  (pin_of offset size false ∷ pins)
+                  (rest (bytes_at here.memory (base loaded + offset) size))))
+        → Runs
+            (suc left)
+            (first mine)
+            (calling function s pins (Service.ask (Service.read (base loaded + offset) size) rest))
+    reads {left} {rest} later = asks pinned each
+      where
+        each : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first mine) other mine'
+            → Share loaded other mine' here
+            → ServiceClear loaded before address room_there config may_hang
+                (first mine)
+                here.environment s
+                (Service.ask (Service.read (base loaded + offset) size) rest)
+              × AfterAsk left
+                  (first mine)
+                  other mine' here function s pins
+                  (Service.read (base loaded + offset) size)
+                  rest
+        each other _ here as_first share = ((has_some, omega (small, loaded.has_file.is_low),
+              (may_read_buffer loaded share.stays offset size omega).1,
+              outside {s = s} offset size has_some omega same,
+              λ a from to. (its_own mine offset size low small a from to).0),
+            same_role as_first share (later other here share))
+
+  -- The function reads the attribute, which is as it was made.
+  pub finds_attribute :
+      {left content : ℕ} {is_detached : Bool} {function : Function} {s : State} {pins : List Pin}
+      {next : List ℕ → Bool → Service} (pinned : OwnPins (first (made content is_detached)) pins)
+      (same : s.sp ≡ (registers loaded).sp)
+      → Runs left (first (made content is_detached)) (
+          calling function s
+            (pin_of attribute_at 64 false ∷ pins)
+            (next (bytes_of 64 content) is_detached))
+      → Runs
+          (suc (suc left))
+          (first (made content is_detached))
+          (calling function s pins (with_attribute s (base loaded + attribute_at) next))
+  finds_attribute {left} {content} {is_detached} {function} {s} {pins} {next} pinned same later =
+      reads pinned same attribute_at 64 omega omega omega {left = suc left} λ _ here share.
+        asks
+          (is_pinned {mine = made content is_detached} pinned attribute_at 64 false omega omega
+            omega)
+          {left = left}
+          λ other mine now fills share'. (tt, each _ share.attribute.0 other mine now fills share')
+    where
+      own : ℕ
+      own = base loaded + attribute_at
+
+      then : (found : Option (List ℕ × Bool)) (bytes : List ℕ) → Service
+      then found bytes = elim found [
+        | some (known, is_detached) ↦
+            cond (eqb (number_of known) (number_of bytes)) (next bytes is_detached)
+              Service.undefined
+        | none ↦ Service.undefined
+      ]
+
+      each : (bytes : List ℕ)
+          → bytes ≡ bytes_of 64 content
+          → (other : Other) (mine : Mine) (here : Shared)
+          → Fills (first (made content is_detached)) other mine
+          → Share loaded other mine here
+          → AfterAsk left
+              (first (made content is_detached))
+              other mine here function s
+              (pin_of attribute_at 64 false ∷ pins)
+              Service.look
+              λ now. then (now.attributes own) bytes
+      each bytes same_bytes other _ here as_first share = same_role as_first share (
+          subst
+            (λ service.
+              Runs left (first (made content is_detached))
+                (calling function s (pin_of attribute_at 64 false ∷ pins) service))
+            (sym (rw (share.attribute.1, same_bytes, number_same) refl)) later)
+        where
+          number_same :
+              eqb (number_of (bytes_of 64 content)) (number_of (bytes_of 64 content)) ≡ true
+          number_same = grind_qf
+
+  -- ## Steps with which the first thread changes what is shared
+
+  abbrev mir : Source
+  mir = this before address room_there config may_hang
+
+  abbrev at_ : Other → Mine → Point mir
+  at_ = point_of loaded before address room_there config may_hang
+
+  begins_at : (mine : Mine)
+      → has_attribute mine ≡ true
+      → at_ unborn mine ≡ at_begin before address room_there config may_hang
+  begins_at fresh _ = refl
+  begins_at (filled _) _ = refl
+  begins_at (made _ _) _ = refl
+  begins_at refused never = no_way never
+  begins_at idle never = no_way never
+  begins_at asleep never = no_way never
+
+  still_begins : (mine after : Mine)
+      → has_attribute mine ≡ true
+      → has_attribute after ≡ true
+      → Moves mir (at_ unborn mine) (at_ unborn after)
+  still_begins mine after has has_after =
+      subst (Moves mir (at_ unborn mine)) (begins_at mine has ∙ sym (begins_at after has_after))
+        stays
+
+  isnt_born : {A : Type 0} {born : Born} {progress : Progress} (mine : Mine)
+      → Fits (alive born progress) mine
+      → has_attribute mine ≡ true
+      → A
+  isnt_born fresh never _ = absurd never
+  isnt_born (filled _) never _ = absurd never
+  isnt_born (made _ _) never _ = absurd never
+  isnt_born refused never _ = absurd never
+  isnt_born idle _ never = no_way never
+  isnt_born asleep _ never = no_way never
+
+  isnt_over : {A : Type 0} (mine : Mine) → Fits over mine → has_attribute mine ≡ true → A
+  isnt_over fresh never _ = absurd never
+  isnt_over (filled _) never _ = absurd never
+  isnt_over (made _ _) never _ = absurd never
+  isnt_over refused never _ = absurd never
+  isnt_over idle _ never = no_way never
+  isnt_over asleep _ never = no_way never
+
+  mod _ {function : Function} {s : State} {pins : List Pin} where
+    -- The function has filled the attribute.
+    pub fills_attribute : {left : ℕ} {mine : Mine} {rest : Unit → Service} (content : ℕ)
+        → OwnPins (first mine) pins
+        → has_attribute mine ≡ true
+        → Runs left (first (filled content)) (calling function s pins (rest tt))
+        → Runs (suc left) (first mine) (
+            calling function s pins
+              (Service.ask (Service.fill (base loaded + attribute_at) (bytes_of 64 content)) rest))
+    fills_attribute {left} {mine} {rest} content pinned has later =
+        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+      where
+        each : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first mine) other mine'
+            → Share loaded other mine' here
+            → AfterAsk left
+                (first mine)
+                other mine' here function s pins
+                (Service.fill (base loaded + attribute_at) (bytes_of 64 content))
+                rest
+        each (alive born progress) _ _ as_first share =
+            isnt_born {born = born} {progress = progress} mine share.fits has
+        each over _ _ as_first share = isnt_over mine share.fits has
+        each unborn _ here as_first share = record {
+          now_at = filled content;
+          share = after_filling loaded share has content;
+          moved = still_begins mine (filled content) has refl;
+          later = later;
+        }
+
+    -- The model notes what it has filled it with.
+    pub notes_attribute : {left content : ℕ} {rest : Unit → Service} (is_detached : Bool)
+        → OwnPins (first (filled content)) pins
+        → Runs left (first (made content is_detached)) (calling function s pins (rest tt))
+        → Runs (suc left) (first (filled content)) (
+            calling function s pins (
+              Service.ask
+                (Service.change λ now. record now {
+                  attributes =
+                      changed now.attributes
+                        (base loaded + attribute_at)
+                        (some (bytes_of 64 content, is_detached));
+                })
+                rest))
+    notes_attribute {left} {content} {rest} is_detached pinned later =
+        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+      where
+        each : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first (filled content)) other mine'
+            → Share loaded other mine' here
+            → AfterAsk left
+                (first (filled content))
+                other mine' here function s pins
+                (Service.change λ now. record now {
+                  attributes =
+                      changed now.attributes
+                        (base loaded + attribute_at)
+                        (some (bytes_of 64 content, is_detached));
+                })
+                rest
+        each (alive _ _) _ _ as_first share = absurd share.fits
+        each over _ _ as_first share = absurd share.fits
+        each unborn _ here as_first share = record {
+          now_at = made content is_detached;
+          share = after_noting loaded is_detached share;
+          moved = stays;
+          later = later;
+        }
+
+    -- It writes the name, which nothing here reads.
+    pub fills_name : {left : ℕ} {mine : Mine} {rest : Unit → Service} (name : ℕ)
+        → OwnPins (first mine) pins
+        → Runs left (first mine) (calling function s pins (rest tt))
+        → Runs (suc left) (first mine) (
+            calling function s pins
+              (Service.ask (Service.fill (base loaded + name_at) (bytes_of 8 name)) rest))
+    fills_name name pinned later = asks pinned λ other mine' here fills share. (tt,
+        same_role fills
+          (after_memory loaded share (written (base loaded + name_at) (bytes_of 8 name) here.memory)
+            (same_beside loaded here.memory name_at (bytes_of 8 name) omega (inl omega)))
+          later)
+
+    -- There is no second thread, and MIR hears so.
+    pub is_refused : {left : ℕ} {mine : Mine} {rest : Unit → Service}
+        → OwnPins (first mine) pins
+        → has_attribute mine ≡ true
+        → Runs left (first refused) (calling function s pins (rest tt))
+        → Runs
+            (suc left)
+            (first mine)
+            (calling function s pins (Service.ask (Service.notify thread_refused) rest))
+    is_refused {left} {mine} {rest} pinned has later =
+        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+      where
+        each : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first mine) other mine'
+            → Share loaded other mine' here
+            → AfterAsk left
+                (first mine)
+                other mine' here function s pins
+                (Service.notify thread_refused)
+                rest
+        each (alive born progress) _ _ as_first share =
+            isnt_born {born = born} {progress = progress} mine share.fits has
+        each over _ _ as_first share = isnt_over mine share.fits has
+        each unborn _ here as_first share = record {
+          now_at = refused;
+          share = after_refusal loaded share has;
+          moved =
+              subst
+                (λ point. Moves mir point (refused_at before address room_there config may_hang))
+                (sym (begins_at mine has)) (to_refused before address room_there config may_hang);
+          later = later;
+        }
+
+    -- There is one.
+    pub starts_thread : {left : ℕ} {mine : Mine} {start argument : ℕ} {rest : Bool → Service}
+        → OwnPins (first mine) pins
+        → has_attribute mine ≡ true
+        → ((born : Born)
+            → IsBorn loaded born
+            → born.registers.pc ≡ start
+            → Newborn born (ready born.registers))
+        → Runs left (first idle) (calling function s pins (rest true))
+        → Runs left (first mine) (calling function s pins (rest false))
+        → Runs
+            (suc left)
+            (first mine)
+            (calling function s pins (Service.ask (Service.spawn start argument) rest))
+    starts_thread {left} {mine} {start} {argument} {rest} pinned has newborn if_so if_not =
+        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+      where
+        each : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first mine) other mine'
+            → Share loaded other mine' here
+            → AfterAsk left
+                (first mine)
+                other mine' here function s pins
+                (Service.spawn start argument)
+                rest
+        each (alive born progress) _ _ as_first share =
+            isnt_born {born = born} {progress = progress} mine share.fits has
+        each over _ _ as_first share = isnt_over mine share.fits has
+        each unborn _ here as_first share =
+            (λ birth memory keeps.
+                let after = after_start loaded share birth memory keeps has in
+                record {
+                  born = born_from loaded birth;
+                  same_registers = refl;
+                  share = after;
+                  moved =
+                      subst
+                        (λ point.
+                          Moves mir point (started_at before address room_there config may_hang))
+                        (sym (begins_at mine has))
+                        (to_started before address room_there config may_hang);
+                  later = if_so;
+                  newborn = newborn (born_from loaded birth) after.on_other.is_born birth.at_start;
+                },
+              same_role as_first share if_not)
+
+    -- ## Waiting
+
+    started_both : {A : Type 0} (other : Other)
+        → Fits other idle
+        → (Moves mir (at_ other idle) (at_ other asleep)
+            → Moves mir (at_ other asleep) (at_ other idle)
+            → A)
+        → A
+    started_both unborn never _ = absurd never
+    started_both (alive _ _) _ next = next stays stays
+    started_both over _ next = next stays stays
+
+    -- It falls asleep if the word is still 0.
+    pub falls_asleep : {left : ℕ} {rest : Bool → Service}
+        → OwnPins (first idle) pins
+        → s.sp ≡ (registers loaded).sp
+        → Runs left (first asleep) (calling function s pins (rest true))
+        → Runs left (first idle) (calling function s pins (rest false))
+        → Runs
+            (suc left)
+            (first idle)
+            (calling function s pins (Service.ask (Service.sleep (base loaded + word_at) 0) rest))
+    falls_asleep {left} {rest} pinned same if_so if_not =
+        asks pinned λ other mine' here fills share. each other mine' here fills share
+      where
+        sleeps : (other : Other) (here : Shared)
+            → Share loaded other idle here
+            → (does : Bool)
+            → eqb (number_of (bytes_at here.memory (base loaded + word_at) 4)) 0 ≡ does
+            → Onward loaded before address room_there config may_hang Newborn
+                (Runs left)
+                (first idle)
+                other idle here
+                (record here {
+                  environment = sleeps_from 0 (base loaded + word_at) does here.environment;
+                })
+                (calling function s pins (rest does))
+        sleeps other here share true is_equal = started_both other share.fits λ to_sleep _. record {
+          now_at = asleep;
+          share = after_sleeping loaded true share λ _. isnt other share is_equal;
+          moved = to_sleep;
+          later = if_so;
+        }
+          where
+            isnt : (other : Other)
+                → Share loaded other idle here
+                → eqb (number_of (bytes_at here.memory (base loaded + word_at) 4)) 0 ≡ true
+                → has_stored other ≡ false
+            isnt other share is_equal = by_test (has_stored other) refl
+              where
+                by_test : (test : Bool) → has_stored other ≡ test → test ≡ false
+                by_test false _ = refl
+                by_test true has =
+                    let is_zero = (eqb-eq-true_iff _ _).0 is_equal in
+                    absurd (omega (is_zero, share.word has))
+        sleeps other here share false _ = record {
+          now_at = idle;
+          share = share;
+          moved = stays;
+          later = if_not;
+        }
+
+        each : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first idle) other mine'
+            → Share loaded other mine' here
+            → ServiceClear loaded before address room_there config may_hang
+                (first idle)
+                here.environment s
+                (Service.ask (Service.sleep (base loaded + word_at) 0) rest)
+              × AfterAsk left
+                  (first idle)
+                  other mine' here function s pins
+                  (Service.sleep (base loaded + word_at) 0)
+                  rest
+        each other _ here as_first share = ((omega, omega loaded.has_file.is_low,
+              (may_read_buffer loaded share.stays word_at 4 omega).1,
+              outside {s = s} word_at 4 omega omega same,
+              λ a from to.
+                let k = a - base loaded in
+                subst (IsThere loaded before address room_there config may_hang)
+                  (let e : base loaded + k ≡ a = omega from in e)
+                  (is_file's loaded k (omega (from, to)))),
+            sleeps other here share _ refl)
+
+    -- The wait is over, for whatever reason.
+    pub wakes : {left : ℕ} {has_limit : Bool} {rest : Bool → Service}
+        → OwnPins (first asleep) pins
+        → ((was_woken : Bool) → Runs left (first idle) (calling function s pins (rest was_woken)))
+        → Runs
+            (suc left)
+            (first asleep)
+            (calling function s pins (Service.ask (Service.wait has_limit) rest))
+    wakes {left} {has_limit} {rest} pinned later =
+        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+      where
+        fits_idle : (other : Other) → Fits other asleep → Fits other idle
+        fits_idle unborn never = never
+        fits_idle (alive _ _) fits = fits
+        fits_idle over fits = fits
+
+        each : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first asleep) other mine'
+            → Share loaded other mine' here
+            → AfterAsk left
+                (first asleep)
+                other mine' here function s pins
+                (Service.wait has_limit)
+                rest
+        each other _ here as_first share =
+            started_both other (fits_idle other share.fits) λ _ to_wake. record {
+              now_at = idle;
+              share = after_waking loaded share;
+              moved = to_wake;
+              later = later _;
+            }
+
+    -- ## Ends
+
+    pub exits : {left : ℕ} {mine : Mine} {code : ℕ}
+        → OwnPins (first mine) pins
+        → ((other : Other)
+            → Fits other mine
+            → EndsAs mir may_hang (events_of other mine) (at_ other mine) (Mir.exited code))
+        → Runs (suc left) (first mine) (calling function s pins (Service.exit code))
+    exits {mine} {code} pinned ends =
+        settled _ (λ _. refl) pinned
+          λ other mine' here fills share. record { clear = tt; after = by_role fills share }
+      where
+        by_role : {other : Other} {mine' : Mine} {here : Shared}
+            → Fills (first mine) other mine'
+            → Share loaded other mine' here
+            → EndsAs mir may_hang (events_of other mine') (at_ other mine') (Mir.exited code)
+        by_role as_first share = ends _ share.fits
+
+  pub traps : {left : ℕ} {mine : Mine} {s : State} {number : ℕ}
+      → ((other : Other)
+          → Fits other mine
+          → EndsAs mir may_hang (events_of other mine) (at_ other mine) Mir.overflowed)
+      → Runs (suc left) (first mine) (running s (Code.exit (Code.trap number)))
+  traps {mine} ends =
+      settled _ (λ _. refl) tt
+        λ other mine' here fills share. record { clear = tt; after = by_role fills share }
+    where
+      by_role : {other : Other} {mine' : Mine} {here : Shared}
+          → Fills (first mine) other mine'
+          → Share loaded other mine' here
+          → EndsAs mir may_hang (events_of other mine') (at_ other mine') Mir.overflowed
+      by_role as_first share = ends _ share.fits
+
+  -- ## The second thread's own steps
+
+  word_is_for_both : (born : Born) (progress : Progress)
+      → Within
+          (May loaded before address room_there config may_hang (second born progress))
+          (base loaded + word_at)
+          4
+  word_is_for_both _ _ = λ a from to.
+      let k = a - base loaded in
+      let same : base loaded + k ≡ a = omega from in
+      inr
+        (subst (IsThere loaded before address room_there config may_hang) same
+            (is_file's loaded k (omega (from, to))),
+          (k, sym same, inr (omega from, omega (from, to))))
+
+  -- It stores the 1.
+  pub stores_word :
+      {left : ℕ} {born : Born} {s : State} {kind : _} {rest : Unit → Code.Program State}
+      → Runs left (second born stored) (running s (rest tt))
+      → Runs
+          (suc left)
+          (second born early)
+          (running s (Code.ask (Code.store kind (base loaded + word_at) 4 1) rest))
+  stores_word {left} {born} {s} {kind} {rest} later =
+      accesses λ other mine here fills share. (word_is_there, may fills share, each fills share)
+    where
+      word_is_there :
+          (0 < 4)
+          × Within
+              (May loaded before address room_there config may_hang (second born early))
+              (base loaded + word_at)
+              4
+      word_is_there = (omega, word_is_for_both born early)
+
+      may : {other : Other} {mine : Mine} {here : Shared}
+          → Fills (second born early) other mine
+          → Share loaded other mine here
+          → verdict here.environment 1 (Code.store kind (base loaded + word_at) 4 1) ≡ allowed
+      may _ share = may_store_by loaded share.stays 1 kind word_at 4 1 omega omega
+
+      each : {other : Other} {mine : Mine} {here : Shared}
+          → Fills (second born early) other mine
+          → Share loaded other mine here
+          → Onward loaded before address room_there config may_hang Newborn
+              (Runs left)
+              (second born early)
+              other mine here
+              (record here { memory = written (base loaded + word_at) (bytes_of 4 1) here.memory })
+              (running s (rest tt))
+      each as_second share = record {
+        now_at = stored;
+        share = after_storing loaded share;
+        moved = stays;
+        later = later;
+      }
+
+  -- It wakes who sleeps there.
+  pub wakes_all :
+      {left : ℕ} {born : Born} {function : Function} {s : State} {pins : List Pin}
+      {rest : Bool → Service}
+      → OwnPins (second born stored) pins
+      → ((was_any : Bool) → Runs left (second born woke) (calling function s pins (rest was_any)))
+      → Runs
+          (suc left)
+          (second born stored)
+          (calling function s pins (Service.ask (Service.wake (base loaded + word_at) true) rest))
+  wakes_all {left} {born} {function} {s} {pins} {rest} pinned later =
+      asks pinned λ other mine here fills share. (tt, each fills share)
+    where
+      each : {other : Other} {mine : Mine} {here : Shared}
+          → Fills (second born stored) other mine
+          → Share loaded other mine here
+          → AfterAsk left
+              (second born stored)
+              other mine here function s pins
+              (Service.wake (base loaded + word_at) true)
+              rest
+      each as_second share = record {
+        now_at = woke;
+        share = after_waking_all loaded share;
+        moved = stays;
+        later = later _;
+      }
+
+  -- It returns to where it came from.
+  pub finishes : {left : ℕ} {born : Born} {s : State}
+      → s.pc ≡ born.registers.x 30
+      → IsKept born.registers s
+      → Runs (suc left) (second born woke) (ready s)
+  finishes {left} {born} {s} back kept = λ value. by_value value
+    where
+      from_here : (s : State)
+          → s.pc ≡ born.registers.x 30
+          → IsKept born.registers s
+          → Body loaded before address room_there config may_hang Newborn
+              (Runs left)
+              (second born woke)
+              (ready s)
+      from_here s back kept = begins λ other mine here fills share.
+          let (found, leaves) = each s back fills share in (Next.finish, found, kept, leaves)
+        where
+          each : {other : Other} {mine : Mine} {here : Shared} (s : State)
+              → s.pc ≡ born.registers.x 30
+              → Fills (second born woke) other mine
+              → Share loaded other mine here
+              → (next_at here.environment 1 s.pc ≡ Next.finish)
+                × AfterNext left (second born woke) other mine here s Next.finish
+          each {here} s back as_second share =
+              let same = ap (λ (first : State). first.x 30) share.on_other.first_registers in
+              let is_it : eqb s.pc ((here.environment.first_registers 1).x 30) ≡ true =
+                (eqb-eq-true_iff _ _).1 (back ∙ sym same) in
+              (rw is_it refl, after_leaving loaded share)
+
+      by_value : (value : Option ℕ)
+          → Body loaded before address room_there config may_hang Newborn
+              (Runs left)
+              (second born woke)
+              (lose (this before address room_there config may_hang) may_hang value (ready s))
+      by_value none = from_here s back kept
+      by_value (some value) =
+          from_here (record s { x = set_register s.x 18 value }) back
+            (record {
+              registers = λ n low high.
+                  let isnt : eqb n 18 ≡ false = grind_qf only low in
+                  ap (λ test. cond test value (s.x n)) isnt ∙ kept.registers n low high;
+              stack = kept.stack;
+              vectors = kept.vectors;
+              fpcr = kept.fpcr;
+            })

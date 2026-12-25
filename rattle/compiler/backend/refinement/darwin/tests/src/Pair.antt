@@ -9,20 +9,28 @@ from A64.Machine.State use State
 from MacOS.Bytes use bytes_at, bytes_of
 from MacOS.Function use Function
 from MacOS.Machine.Environment use
-    Environment, Page, Sleeper, is_in, is_of_thread, is_thread, of_thread, open_pages, opened,
-    page_of, read_write
+    Environment, Page, Sleeper, change, change_sleepers, free_thread, gone, is_asleep_at, is_in,
+    is_of_thread, is_sleeper, is_thread, of_thread, open_pages, opened, page_of, read_write,
+    without_thread, woken
 from MacOS.Machine.Interface use Event, noticed, thread_ended, thread_refused, thread_started
 from MacOS.Machine.Process use Process
-from MacOS.Numbers use address_end, page_bytes, thread_stack
-from MacOS.Proofs.Placed use HoldsTo, Stays, base, shape
-from MacOS.Proofs.Simple use Bytes, simple
+from MacOS.Machine.Step use Birth, with_thread
+from MacOS.Numbers use address_end, page_bytes, room, thread_stack
+from MacOS.Proofs.Placed use
+    HoldsTo, Stays, base, holds_at_first, is_open, is_there, kept_after_call, of_all_pages,
+    registers, shape, stays_at_first
+from MacOS.Proofs.Simple use Bytes, reads_back, simple, written, written_apart
 from MacOS.Start use Launch, Loaded
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from RattleDarwinTests.Threads use Shared
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDarwinLemmas.Bools use no_way
+from RattleDarwinTests.Threads use
+    KeepsBut, KeepsOutside, Shared, all_woken, awake, shared, sleeps_from
+from native.Bool use eqb
+from native.List use get_or, length
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
+from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## The stages
@@ -78,6 +86,17 @@ events_of unborn refused = [ noticed 0 thread_refused ]
 events_of unborn _ = []
 events_of (alive _ _) _ = [ noticed 0 (thread_started 1) ]
 events_of over _ = [ noticed 0 (thread_started 1), noticed 1 thread_ended ]
+
+abbrev pub has_attribute : Mine → Bool
+has_attribute fresh = true
+has_attribute (filled _) = true
+has_attribute (made _ _) = true
+has_attribute _ = false
+
+abbrev pub knows : Mine → Bool
+knows idle = true
+knows asleep = true
+knows _ = false
 
 -- The offsets of what this proof follows.
 abbrev pub attribute_at : ℕ
@@ -244,3 +263,617 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           (λ environment.
             Share other mine (record now { environment = environment; memory = memory }))
           (sym (nothing_to_open id)) (after_memory memory same)
+
+  -- ## The bytes
+
+  is_small : {offset : ℕ} → IsUsed offset → offset < 0x8000
+  is_small (inl low) = omega
+  is_small (inr same) = omega
+
+  either : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+  either a b = omega
+
+  by_order : {a low high : ℕ}
+      → (a < low) ⊎ (low ≤ a)
+      → (a < high) ⊎ (high ≤ a)
+      → (low ≤ a → a < high → ⊥)
+      → (a < low) ⊎ (high ≤ a)
+  by_order (inl below) _ _ = inl below
+  by_order _ (inr above) _ = inr above
+  by_order (inr after) (inl before) never = absurd (never after before)
+
+  -- What a file's thread writes elsewhere leaves what is followed alone.
+  pub same_beside : (memory : Bytes) (offset : ℕ) (bytes : List ℕ)
+      → 0x4840 ≤ offset
+      → (offset + length bytes ≤ word_at) ⊎ (word_at < offset)
+      → SameFile memory (written (base loaded + offset) bytes memory)
+  same_beside memory offset bytes high apart used is_used =
+      written_apart bytes (base loaded + offset) memory (base loaded + used) (by_kind is_used apart)
+    where
+      by_kind :
+          IsUsed used
+          → (offset + length bytes ≤ word_at) ⊎ (word_at < offset)
+          → (base loaded + used < base loaded + offset)
+            ⊎ (base loaded + offset + length bytes ≤ base loaded + used)
+      by_kind (inl low) _ = inl omega
+      by_kind (inr same) (inl below) = inr (omega (same, below))
+      by_kind (inr same) (inr above) = inl (omega (same, above))
+
+  pub in_range : (first count address : ℕ)
+      → first * page_bytes ≤ address
+      → address < (first + count) * page_bytes
+      → is_in first count (page_of address) ≡ true
+  in_range first count address low high =
+      let a : first ≤ page_of address = omega low in
+      let b : page_of address < first + count = omega high in grind_qf only (a, b)
+
+  pub is_file's : (offset : ℕ)
+      → offset < 0x8000
+      → (page : Page) × (there.pages (page_of (base loaded + offset)) ≡ some page)
+  is_file's = is_there loaded (stays_at_first loaded)
+
+  -- No byte of the file is on a page of the second thread's.
+  apart_from_its : {born : Born}
+      → IsBorn born
+      → (offset address : ℕ) → offset < 0x8000
+      → born.first * page_bytes ≤ address
+      → address < (born.first + born.count) * page_bytes
+      → ¬ (base loaded + offset ≡ address)
+  apart_from_its {born} is_born offset address small low high same =
+      let (page, found) = is_file's offset small in
+      let is_new =
+        is_born.is_new (page_of address) (in_range born.first born.count address low high) in
+      none-ne-some page (sym is_new ∙ ap (λ a. there.pages (page_of a)) (sym same) ∙ found)
+
+  mod _ {other : Other} {mine : Mine} {now : Shared} (it : Share other mine now) where
+    -- ## The end of a call leaves the file's bytes alone
+
+    pub same_after_first : {s : State} {memory : Bytes}
+        → s.sp ≡ (registers loaded).sp
+        → KeepsBut now 0 s memory
+        → SameFile now.memory memory
+    same_after_first {s} {memory} at_sp keeps offset is_used =
+        kept_after_call loaded {now = now.environment} {sp = s.sp} {memory = now.memory}
+          {after = memory} it.stays at_sp keeps offset (is_small is_used)
+
+  pub same_after_second :
+      {born : Born} {progress : Progress} {mine : Mine} {now : Shared}
+      (it : Share (alive born progress) mine now) {s : State} {memory : Bytes}
+      → s.sp ≡ born.registers.sp
+      → KeepsBut now 1 s memory
+      → SameFile now.memory memory
+  same_after_second {born} {now} it {s} at_sp keeps offset is_used =
+      let has = it.on_other in
+      let own = has.is_born in
+      keeps (base loaded + offset)
+        (by_order (either (base loaded + offset) (s.sp - room))
+          (either (base loaded + offset) (s.sp - room + room))
+          λ low high.
+            apart_from_its own offset (base loaded + offset) (is_small is_used)
+              (omega (low, at_sp, own.has_stack))
+              (omega (high, at_sp, own.has_stack, own.has_errno.0, own.has_errno.1)) refl)
+        (by_order (either (base loaded + offset) (now.environment.errno_at 1))
+          (either (base loaded + offset) (now.environment.errno_at 1 + 4))
+          λ low high.
+            apart_from_its own offset (base loaded + offset) (is_small is_used)
+              (omega (low, has.errno_at, own.has_stack, own.has_errno.0))
+              (omega (high, has.errno_at, own.has_errno.1)) refl)
+
+  -- ## The attribute, before there is a second thread
+
+  abbrev with_attributes : Environment → (ℕ → Option (List ℕ × Bool)) → Environment
+  with_attributes now attributes = record now { attributes = attributes }
+
+  same_places :
+      {now : Environment} {sleepers : List Sleeper} {attributes : ℕ → Option (List ℕ × Bool)}
+      → Stays loaded now
+      → Stays loaded (record now { sleepers = sleepers; attributes = attributes })
+  same_places it = record {
+    code = it.code;
+    entries = it.entries;
+    first_registers = it.first_registers;
+    stack_from = it.stack_from;
+    errno_at = it.errno_at;
+    pages = it.pages;
+  }
+
+  mod _ {mine : Mine} {now : Shared} (it : Share unborn mine now)
+      (early : has_attribute mine ≡ true) where
+    no_events_yet : now.trace ≡ []
+    no_events_yet = it.trace ∙ by_kind mine early
+      where
+        by_kind : (mine : Mine) → has_attribute mine ≡ true → events_of unborn mine ≡ []
+        by_kind fresh _ = refl
+        by_kind (filled _) _ = refl
+        by_kind (made _ _) _ = refl
+        by_kind refused never = absurd (cc never)
+        by_kind idle _ = refl
+        by_kind asleep _ = refl
+
+    no_sleepers_yet : now.environment.sleepers ≡ []
+    no_sleepers_yet = it.sleepers ∙ by_kind mine early
+      where
+        by_kind : (mine : Mine) → has_attribute mine ≡ true → sleepers_of unborn mine ≡ []
+        by_kind fresh _ = refl
+        by_kind (filled _) _ = refl
+        by_kind (made _ _) _ = refl
+        by_kind refused _ = refl
+        by_kind idle _ = refl
+        by_kind asleep never = absurd (cc never)
+
+    pub after_filling : (content : ℕ)
+        → Share unborn (filled content) (record now {
+          memory = written (base loaded + attribute_at) (bytes_of 64 content) now.memory;
+        })
+    after_filling content = record {
+      fits = tt;
+      stays = it.stays;
+      none_open = it.none_open;
+      on_other = it.on_other;
+      sleepers = no_sleepers_yet;
+      holds = λ offset small.
+          written_apart (bytes_of 64 content) (base loaded + attribute_at) now.memory
+            (base loaded + offset) (inl omega)
+          ∙ it.holds offset small;
+      word = λ never. no_way never;
+      attribute = reads_back (bytes_of 64 content) (base loaded + attribute_at) now.memory;
+      trace = no_events_yet;
+    }
+
+    pub after_refusal :
+        Share unborn refused (record now { trace = now.trace ++ [ noticed 0 thread_refused ] })
+    after_refusal = record {
+      fits = tt;
+      stays = it.stays;
+      none_open = it.none_open;
+      on_other = it.on_other;
+      sleepers = no_sleepers_yet;
+      holds = it.holds;
+      word = λ never. no_way never;
+      attribute = tt;
+      trace = ap (λ trace. trace ++ [ noticed 0 thread_refused ]) no_events_yet;
+    }
+
+  pub after_noting : {content : ℕ} {now : Shared} (is_detached : Bool)
+      → Share unborn (filled content) now
+      → Share unborn (made content is_detached) (record now {
+        environment = with_attributes now.environment (
+            change now.environment.attributes
+              (base loaded + attribute_at)
+              (some (bytes_of 64 content, is_detached)));
+      })
+  after_noting {content} {now} is_detached it = record {
+    fits = tt;
+    stays = same_places it.stays;
+    none_open = it.none_open;
+    on_other = it.on_other;
+    sleepers = it.sleepers;
+    holds = it.holds;
+    word = λ never. no_way never;
+    attribute = (it.attribute,
+        let own = base loaded + attribute_at in
+          let same : eqb own own ≡ true = grind_qf in
+          ap
+            (λ test.
+              cond test (some (bytes_of 64 content, is_detached)) (now.environment.attributes own))
+            same);
+    trace = it.trace;
+  }
+
+  -- ## The second thread's start
+
+  abbrev pub born_from : {now : Environment} {start argument : ℕ} → Birth now start argument → Born
+  born_from birth = record {
+    registers = birth.registers;
+    first = birth.first_page;
+    count = birth.page_count;
+    errno = birth.errno_at;
+  }
+
+  -- No page of the start is new, and none of the second thread's.
+  is_no_second's :
+      (page : ℕ) (it : Page) → there.pages page ≡ some it → is_of_thread 1 it.owner ≡ false
+  is_no_second's = of_all_pages loaded (λ it. is_of_thread 1 it.owner ≡ false) refl refl refl
+
+  is_new_to_both : {now : Environment} (page : ℕ)
+      → Stays loaded now
+      → now.pages page ≡ none
+      → there.pages page ≡ none
+  is_new_to_both {now} page stays free = by_page (there.pages page) refl
+    where
+      by_page : (found : Option Page) → there.pages page ≡ found → found ≡ none
+      by_page none _ = refl
+      by_page (some it) found = absurd (none-ne-some it (sym free ∙ stays.pages page it found))
+
+  abbrev after_birth :
+      (now : Shared) {start argument : ℕ} → Birth now.environment start argument → Bytes → Shared
+  after_birth now birth memory = record {
+    environment = with_thread 1 birth;
+    memory = memory;
+    trace = now.trace ++ [ noticed 0 (thread_started 1) ];
+  }
+
+  mod _ {mine : Mine} {now : Shared} (it : Share unborn mine now) {start argument : ℕ}
+      (birth : Birth now.environment start argument) (memory : Bytes)
+      (keeps : KeepsOutside now.memory birth.first_page birth.page_count memory) where
+    abbrev born : Born
+    born = born_from birth
+
+    abbrev its : (page : ℕ) → Bool
+    its = is_its born
+
+    is_born : IsBorn born
+    is_born = record {
+      is_new = λ page inside. is_new_to_both page it.stays (birth.is_free.2 page inside);
+      is_low = birth.is_free.1;
+      is_aligned = birth.is_aligned;
+      has_stack = birth.has_stack;
+      has_errno = birth.has_errno;
+      no_page = is_new_to_both (page_of (birth.registers.x 30)) it.stays birth.returns_outside.0;
+      no_function =
+          ap (λ entries. entries (birth.registers.x 30)) (sym it.stays.entries)
+          ∙ birth.returns_outside.1;
+    }
+
+    abbrev found_at : (page : ℕ) (test : Bool) → Option Page
+    found_at page test = cond test (some its_page) (now.environment.pages page)
+
+    has_it : Has born (with_thread 1 birth)
+    has_it = record {
+      is_born = is_born;
+      first_registers = refl;
+      stack_from = refl;
+      errno_at = refl;
+      pages = λ page inside. ap (found_at page) inside;
+      no_others = λ page own found is_second. by_test page own (its page) refl found is_second;
+    }
+      where
+        by_test : (page : ℕ) (own : Page) (test : Bool)
+            → its page ≡ test
+            → found_at page test ≡ some own
+            → is_of_thread 1 own.owner ≡ true
+            → its page ≡ true
+        by_test _ _ true inside _ _ = inside
+        by_test page own false _ found is_second =
+            no_way (sym (it.on_other page own found) ∙ is_second)
+
+    stays_after : Stays loaded (with_thread 1 birth)
+    stays_after = record {
+      code = it.stays.code;
+      entries = it.stays.entries;
+      first_registers = it.stays.first_registers;
+      stack_from = it.stays.stack_from;
+      errno_at = it.stays.errno_at;
+      pages = λ page own found. by_test page own found (its page) refl;
+    }
+      where
+        by_test : (page : ℕ) (own : Page)
+            → there.pages page ≡ some own
+            → (test : Bool) → its page ≡ test
+            → found_at page test ≡ some own
+        by_test page own found true inside =
+            absurd (none-ne-some own (sym (is_born.is_new page inside) ∙ found))
+        by_test page own found false _ = it.stays.pages page own found
+
+    kept_by_birth : SameFile now.memory memory
+    kept_by_birth offset is_used = keeps (base loaded + offset) (
+        by_order (either (base loaded + offset) (birth.first_page * page_bytes))
+          (either (base loaded + offset)
+            (birth.first_page * page_bytes + birth.page_count * page_bytes))
+          λ low high.
+            apart_from_its is_born offset (base loaded + offset) (is_small is_used) low (omega high)
+              refl)
+
+    pub after_start :
+        has_attribute mine ≡ true → Share (alive born early) idle (after_birth now birth memory)
+    after_start is_early = record {
+      fits = tt;
+      stays = stays_after;
+      none_open = λ page own found. by_test page own (its page) found;
+      on_other = has_it;
+      sleepers = no_sleepers_yet it is_early;
+      holds = λ offset less. kept_by_birth offset (inl omega) ∙ it.holds offset less;
+      word = λ never. no_way never;
+      attribute = tt;
+      trace = ap (λ trace. trace ++ [ noticed 0 (thread_started 1) ]) (no_events_yet it is_early);
+    }
+      where
+        by_test : (page : ℕ) (own : Page) (test : Bool)
+            → found_at page test ≡ some own
+            → own.opened_by ≡ none
+        by_test _ _ true found = ap (λ (it : Page). it.opened_by) (sym (some-injective _ _ found))
+        by_test page own false found = it.none_open page own found
+
+  -- ## Waiting
+
+  abbrev with_sleepers : Environment → List Sleeper → Environment
+  with_sleepers now sleepers = record now { sleepers = sleepers }
+
+  -- Only who sleeps changes.
+  re_sleep : {other : Other} {mine after : Mine} {now : Shared} {sleepers : List Sleeper}
+      → Share other mine now
+      → knows mine ≡ true
+      → knows after ≡ true
+      → sleepers ≡ sleepers_of other after
+      → Share other after (record now { environment = with_sleepers now.environment sleepers })
+  re_sleep {other} {mine} {after} {now} {sleepers} it known known_after same = record {
+    fits = fits other mine after it.fits known known_after;
+    stays = same_places it.stays;
+    none_open = it.none_open;
+    on_other = same_other other it.on_other;
+    sleepers = same;
+    holds = it.holds;
+    word = it.word;
+    attribute = no_attribute after known_after;
+    trace = it.trace ∙ same_events other mine after it.fits known known_after;
+  }
+    where
+      fits : (other : Other) (mine after : Mine)
+          → Fits other mine
+          → knows mine ≡ true
+          → knows after ≡ true
+          → Fits other after
+      fits unborn idle _ never _ _ = absurd never
+      fits unborn asleep _ never _ _ = absurd never
+      fits unborn fresh _ _ never _ = no_way never
+      fits unborn (filled _) _ _ never _ = no_way never
+      fits unborn (made _ _) _ _ never _ = no_way never
+      fits unborn refused _ _ never _ = no_way never
+      fits (alive _ _) _ idle _ _ _ = tt
+      fits (alive _ _) _ asleep _ _ _ = tt
+      fits (alive _ _) _ fresh _ _ never = no_way never
+      fits (alive _ _) _ (filled _) _ _ never = no_way never
+      fits (alive _ _) _ (made _ _) _ _ never = no_way never
+      fits (alive _ _) _ refused _ _ never = no_way never
+      fits over _ idle _ _ _ = tt
+      fits over _ asleep _ _ _ = tt
+      fits over _ fresh _ _ never = no_way never
+      fits over _ (filled _) _ _ never = no_way never
+      fits over _ (made _ _) _ _ never = no_way never
+      fits over _ refused _ _ never = no_way never
+
+      same_other : (other : Other)
+          → OnOther other now.environment
+          → OnOther other (with_sleepers now.environment sleepers)
+      same_other unborn has = has
+      same_other over has = has
+      same_other (alive _ _) has = record {
+        is_born = has.is_born;
+        first_registers = has.first_registers;
+        stack_from = has.stack_from;
+        errno_at = has.errno_at;
+        pages = has.pages;
+        no_others = has.no_others;
+      }
+
+      no_attribute : (after : Mine)
+          → knows after ≡ true
+          → Attribute after (record now { environment = with_sleepers now.environment sleepers })
+      no_attribute idle _ = tt
+      no_attribute asleep _ = tt
+      no_attribute fresh never = no_way never
+      no_attribute (filled _) never = no_way never
+      no_attribute (made _ _) never = no_way never
+      no_attribute refused _ = tt
+
+      same_events : (other : Other) (mine after : Mine)
+          → Fits other mine
+          → knows mine ≡ true
+          → knows after ≡ true
+          → events_of other mine ≡ events_of other after
+      same_events unborn idle _ never _ _ = absurd never
+      same_events unborn asleep _ never _ _ = absurd never
+      same_events unborn fresh _ _ never _ = no_way never
+      same_events unborn (filled _) _ _ never _ = no_way never
+      same_events unborn (made _ _) _ _ never _ = no_way never
+      same_events unborn refused _ _ never _ = no_way never
+      same_events (alive _ _) _ _ _ _ _ = refl
+      same_events over _ _ _ _ _ = refl
+
+  -- The first thread compares the word, and falls asleep if it is 0.
+  pub after_sleeping : {other : Other} {now : Shared} (does : Bool)
+      → Share other idle now
+      → (does ≡ true → has_stored other ≡ false)
+      → Share other
+          (cond does asleep idle)
+          (record now { environment = sleeps_from 0 (base loaded + word_at) does now.environment })
+  after_sleeping false it _ = it
+  after_sleeping {other} true it isnt = re_sleep it refl refl λ i.
+      record {
+        thread = 0;
+        address = base loaded + word_at;
+        is_woken = sym (isnt_woke other (isnt refl)) i;
+      }
+      ∷ it.sleepers i
+    where
+      isnt_woke : (other : Other) → has_stored other ≡ false → is_woke other ≡ false
+      isnt_woke unborn _ = refl
+      isnt_woke (alive _ early) _ = refl
+      isnt_woke (alive _ stored) never = no_way (sym never)
+      isnt_woke (alive _ woke) never = no_way (sym never)
+      isnt_woke over never = no_way (sym never)
+
+  -- It wakes up, or a wait ends early.
+  pub after_waking : {other : Other} {now : Shared}
+      → Share other asleep now
+      → Share other idle (record now { environment = awake 0 now.environment })
+  after_waking it = re_sleep it refl refl (ap (change_sleepers (is_sleeper 0) gone) it.sleepers)
+
+  -- ## The second thread's steps
+
+  known_by : {born : Born} {progress : Progress} (mine : Mine)
+      → Fits (alive born progress) mine
+      → knows mine ≡ true
+  known_by idle _ = refl
+  known_by asleep _ = refl
+  known_by fresh never = absurd never
+  known_by (filled _) never = absurd never
+  known_by (made _ _) never = absurd never
+  known_by refused never = absurd never
+
+  nothing_of : (mine : Mine) {now : Shared} → knows mine ≡ true → Attribute mine now
+  nothing_of idle _ = tt
+  nothing_of asleep _ = tt
+  nothing_of refused _ = tt
+  nothing_of fresh _ = tt
+  nothing_of (filled _) never = no_way never
+  nothing_of (made _ _) never = no_way never
+
+  fits_alive : {born : Born} {progress : Progress} (mine : Mine)
+      → knows mine ≡ true
+      → Fits (alive born progress) mine
+  fits_alive idle _ = tt
+  fits_alive asleep _ = tt
+  fits_alive refused never = no_way never
+  fits_alive fresh never = no_way never
+  fits_alive (filled _) never = no_way never
+  fits_alive (made _ _) never = no_way never
+
+  fits_over : (mine : Mine) → knows mine ≡ true → Fits over mine
+  fits_over idle _ = tt
+  fits_over asleep _ = tt
+  fits_over refused never = no_way never
+  fits_over fresh never = no_way never
+  fits_over (filled _) never = no_way never
+  fits_over (made _ _) never = no_way never
+
+  same_sleepers : (other after : Other) (mine : Mine)
+      → is_woke other ≡ is_woke after
+      → sleepers_of other mine ≡ sleepers_of after mine
+  same_sleepers _ _ asleep same =
+      λ i. [ record { thread = 0; address = base loaded + word_at; is_woken = same i } ]
+  same_sleepers _ _ fresh _ = refl
+  same_sleepers _ _ (filled _) _ = refl
+  same_sleepers _ _ (made _ _) _ = refl
+  same_sleepers _ _ refused _ = refl
+  same_sleepers _ _ idle _ = refl
+
+  same_memory : {born : Born} {now : Environment} {sleepers : List Sleeper}
+      → Has born now
+      → Has born (with_sleepers now sleepers)
+  same_memory has = record {
+    is_born = has.is_born;
+    first_registers = has.first_registers;
+    stack_from = has.stack_from;
+    errno_at = has.errno_at;
+    pages = has.pages;
+    no_others = has.no_others;
+  }
+
+  pub after_storing : {born : Born} {mine : Mine} {now : Shared}
+      → Share (alive born early) mine now
+      → Share
+          (alive born stored)
+          mine
+          (record now { memory = written (base loaded + word_at) (bytes_of 4 1) now.memory })
+  after_storing {born} {mine} {now} it =
+      let known = known_by {born = born} {progress = early} mine it.fits in
+      record {
+        fits = fits_alive {born = born} {progress = stored} mine known;
+        stays = it.stays;
+        none_open = it.none_open;
+        on_other = it.on_other;
+        sleepers = it.sleepers ∙ same_sleepers (alive born early) (alive born stored) mine refl;
+        holds = λ offset small.
+            written_apart (bytes_of 4 1) (base loaded + word_at) now.memory (base loaded + offset)
+              (inl omega)
+            ∙ it.holds offset small;
+        word = λ _.
+            ap (λ bytes. get_or bytes 0 0)
+              (reads_back (bytes_of 4 1) (base loaded + word_at) now.memory);
+        attribute = nothing_of mine known;
+        trace = it.trace;
+      }
+
+  abbrev wake_there : List Sleeper → List Sleeper
+  wake_there = change_sleepers (is_asleep_at (base loaded + word_at)) woken
+
+  pub after_waking_all : {born : Born} {mine : Mine} {now : Shared}
+      → Share (alive born stored) mine now
+      → Share
+          (alive born woke)
+          mine
+          (record now { environment = all_woken (base loaded + word_at) now.environment })
+  after_waking_all {born} {mine} {now} it =
+      let known = known_by {born = born} {progress = stored} mine it.fits in
+      record {
+        fits = fits_alive {born = born} {progress = woke} mine known;
+        stays = same_places it.stays;
+        none_open = it.none_open;
+        on_other = same_memory it.on_other;
+        sleepers = ap wake_there it.sleepers ∙ by_kind mine;
+        holds = it.holds;
+        word = it.word;
+        attribute = nothing_of mine known;
+        trace = it.trace;
+      }
+    where
+      by_kind : (mine : Mine)
+          → wake_there (sleepers_of (alive born stored) mine) ≡ sleepers_of (alive born woke) mine
+      by_kind asleep =
+          let own = base loaded + word_at in
+          let same : eqb own own ≡ true = grind_qf in rw same refl
+      by_kind fresh = refl
+      by_kind (filled _) = refl
+      by_kind (made _ _) = refl
+      by_kind refused = refl
+      by_kind idle = refl
+
+  pub after_leaving : {born : Born} {mine : Mine} {now : Shared}
+      → Share (alive born woke) mine now
+      → Share over mine (record now {
+        environment = free_thread 1 now.environment;
+        trace = now.trace ++ [ noticed 1 thread_ended ];
+      })
+  after_leaving {born} {mine} {now} it =
+      let known = known_by {born = born} {progress = woke} mine it.fits in
+      record {
+        fits = fits_over mine known;
+        stays = record {
+          code = it.stays.code;
+          entries = it.stays.entries;
+          first_registers = it.stays.first_registers;
+          stack_from = it.stays.stack_from;
+          errno_at = it.stays.errno_at;
+          pages = λ page own found.
+              ap (without_thread 1) (it.stays.pages page own found)
+              ∙ ap (λ test. cond test none (some own)) (is_no_second's page own found);
+        };
+        none_open = λ page own found.
+            it.none_open page own (still_there (now.environment.pages page) own found).0;
+        on_other = λ page own found. (still_there (now.environment.pages page) own found).1;
+        sleepers = it.sleepers ∙ same_sleepers (alive born woke) over mine refl;
+        holds = it.holds;
+        word = it.word;
+        attribute = nothing_of mine known;
+        trace = ap (λ trace. trace ++ [ noticed 1 thread_ended ]) it.trace;
+      }
+    where
+      still_there : (found : Option Page) (own : Page)
+          → without_thread 1 found ≡ some own
+          → (found ≡ some own) × (is_of_thread 1 own.owner ≡ false)
+      still_there none own never = absurd (none-ne-some own never)
+      still_there (some page) own same = by_test (is_of_thread 1 page.owner) refl same
+        where
+          by_test : (test : Bool)
+              → is_of_thread 1 page.owner ≡ test
+              → cond test none (some page) ≡ some own
+              → (some page ≡ some own) × (is_of_thread 1 own.owner ≡ false)
+          by_test true _ never = absurd (none-ne-some own never)
+          by_test false isnt same = (same,
+              subst (λ (it : Page). is_of_thread 1 it.owner ≡ false) (some-injective _ _ same) isnt)
+
+  -- ## At the start
+
+  pub at_start : Share unborn fresh (shared initial)
+  at_start = record {
+    fits = tt;
+    stays = stays_at_first loaded;
+    none_open = is_open loaded;
+    on_other = is_no_second's;
+    sleepers = loaded.no_sleepers;
+    holds = λ offset small. holds_at_first loaded offset omega;
+    word = λ never. no_way never;
+    attribute = tt;
+    trace = loaded.no_events;
+  }
