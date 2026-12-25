@@ -20,7 +20,10 @@ from A64.Syntax.Operand use Reg, RegSp, reg, reg_sp, x64, zr
 from A64.Word use truncate
 use A64Order.Buffers as Order
 from A64Order.Buffers use Buffered
-from A64Order.Code use Call, Code, Item, Phase, calls, inside, item_at, needs, ready, runs, went_on
+from A64Order.Code use
+    Call, Code, Item, Phase, acts, calls, inside, item_at, needs, of_instruction, ready, runs,
+    went_on
+from A64Order.Doing use Doing
 from A64Order.Proofs.Knowing use Fact, leaves_known, waits_well
 from A64Order.Proofs.Waiting use Follows, Leads, Table, WaitsWell, leaves
 from ByteOrder.Language use Event, set
@@ -58,14 +61,15 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- What is known at an item, whichever one it is.
-abbrev pub known_at : Option Item → List Fact
-known_at none = []
-known_at (some (runs i)) = facts i
-known_at (some (calls _)) = usual
+-- What is known at an item, whichever one it is. An item that isn't a call is the image's instruction there
+-- (`RunsHere`).
+abbrev pub known_at : Option Item → Option Instruction → List Fact
+known_at none _ = []
+known_at (some (acts _)) found = elim found [ some i ↦ facts i | none ↦ [] ]
+known_at (some (calls _)) _ = usual
 
-abbrev pub known_in : Code → Table
-known_in code id pc = known_at (item_at code id pc)
+abbrev pub known_in : Image → Code → Table
+known_in image code id pc = known_at (item_at code id pc) (code_at image pc)
 
 -- Tests of one call: what it uses isn't younger than what `sp` and x30 rest on, and it leaves these two alone.
 abbrev pub is_plain_call : Call → Bool
@@ -80,18 +84,6 @@ pub record HasPlainCalls (image : Image) (code : Code) : Type 0 where
   pub is_plain : (id : ThreadId) (pc : ℕ) (it : Call)
       → item_at code id pc ≡ some (calls it)
       → is_plain_call it ≡ true
-
-pub waits_well_in :
-    (image : Image) (code : Code) → HasPlainCalls image code → WaitsWell code (known_in code)
-waits_well_in _ code plain id pc it is_item = go it is_item
-  where
-    go : (it : Item)
-        → item_at code id pc ≡ some it
-        → waits_well (known_at (item_at code id pc)) (needs it) ≡ true
-    go (runs i) here = ap (λ found. waits_well (known_at found) (needs (runs i))) here ∙ well i
-    go (calls it) here =
-        ap (λ found. waits_well (known_at found) (needs (calls it))) here
-        ∙ grind_qf (plain.is_plain id pc it here)
 
 either_leads : (Good : State → Type 0) (b : Bool) (one two : Program State)
     → Leads Good one
@@ -160,6 +152,35 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
     (is_code : IsCodeOf host code Waits HasBegun Agrees first begin.registers)
     (keep_up : CallsKeepUp host code Waits HasBegun Agrees first)
     (plain : HasPlainCalls host.image code) where
+  -- An item that isn't a call.
+  record RunsAt (pc : ℕ) (it : Doing) : Type 0 where
+    instruction : Instruction
+    same_item : it ≡ of_instruction instruction
+    is_there : code_at host.image pc ≡ some instruction
+
+  runs_at :
+      (id : ThreadId) (pc : ℕ) (it : Doing) → item_at code id pc ≡ some (acts it) → RunsAt pc it
+  runs_at id pc it here =
+      let (i, same, runs) =
+        is_code.runs_here id (record begin.registers.state { pc = pc }) it here in
+      record { instruction = i; same_item = same; is_there = runs.is_there }
+
+  pub waits_well_in : WaitsWell code (known_in host.image code)
+  waits_well_in id pc it is_item = go it is_item
+    where
+      go : (it : Item)
+          → item_at code id pc ≡ some it
+          → waits_well (known_in host.image code id pc) (needs it) ≡ true
+      go (acts it) here =
+          let at = runs_at id pc it here in
+          ap (λ item. waits_well (known_at item (code_at host.image pc)) (needs (acts it))) here
+          ∙ ap (λ found. waits_well (known_at (some (acts it)) found) (needs (acts it))) at.is_there
+          ∙ ap (λ (it : Doing). waits_well (facts at.instruction) it.needs) at.same_item
+          ∙ well at.instruction
+      go (calls it) here =
+          ap (λ item. waits_well (known_at item (code_at host.image pc)) (needs (calls it))) here
+          ∙ grind_qf (plain.is_plain id pc it here)
+
   -- What the chip says of an instruction that a thread is at.
   record IsLetIn (registers : Registers) (i : Instruction) : Type 0 where
     arrives : leads registers.last i ≡ true
@@ -195,31 +216,36 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
 
   abbrev HasBegunWell : ThreadId → Phase → Type 0
   HasBegunWell _ (ready _) = Unit
-  HasBegunWell id (inside start _ _ rest) =
-      (i : Instruction) → item_at code id start.pc ≡ some (runs i) → IsWithin i start.pc rest
+  HasBegunWell _ (inside start _ _ rest) =
+      (i : Instruction) → code_at host.image start.pc ≡ some i → IsWithin i start.pc rest
 
   begins_well :
-      {now : Buffered} (reached : Order.Reaches code now) (id : ThreadId) {s : State}
-      {i : Instruction}
+      {now : Buffered} (reached : Order.Reaches code now) (id : ThreadId) {s : State} {it : Doing}
       → now.threads id ≡ ready s
-      → item_at code id s.pc ≡ some (runs i)
-      → HasBegunWell id (inside s 0 0 (step i s))
-  begins_well {now} reached id {s} {i} is_ready_there is_item = λ j is_j.
-      subst (λ j. IsWithin j s.pc (step i s)) {x = i} (cc only (is_item, is_j))
-        (record { comes_there = let_in.0; is_followed = let_in.1; goes_there = goes_next i s })
+      → item_at code id s.pc ≡ some (acts it)
+      → HasBegunWell id (inside s 0 0 (it.step s))
+  begins_well {now} reached id {s} {it} is_ready_there is_item = λ i is_there.
+      let (j, same_item, here) = is_code.runs_here id s it is_item in
+      let let_in = lets_in j here in
+      subst (λ i. IsWithin i s.pc (it.step s)) {x = j} (cc only (here.is_there, is_there))
+        (record {
+          comes_there = let_in.0;
+          is_followed = let_in.1;
+          goes_there = λ loads.
+              subst (λ (it : Doing). Leads (λ last. last.pc ≡ truncate 64 (s.pc + 4)) (it.step s))
+                (sym same_item) (goes_next j s loads);
+        })
     where
-      let_in :
-          (may_come (awaits i) ≡ true)
-          × (loads_link i ≡ true → HasLinkWait host.image (truncate 64 (s.pc + 4)))
-      let_in =
+      lets_in : (i : Instruction)
+          → Runs host s i
+          → (may_come (awaits i) ≡ true)
+            × (loads_link i ≡ true → HasLinkWait host.image (truncate 64 (s.pc + 4)))
+      lets_in i here =
           let it =
             (programs_follow abi host source layouts first code Waits HasBegun Agrees begin is_code
               keep_up now reached).1 in
           go it.steps it.runs (it.together.stands id) (ap phase_of is_ready_there)
         where
-          here : Runs host s i
-          here = is_code.runs_here id s i is_item
-
           go : {labels : List Label} {process : Process (a64 abi)} {phase : _}
               → ProcessSteps host first labels process
               → process.ended ≡ none
@@ -295,8 +321,8 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
           → Order.StepOf code id now after
           → ((id : ThreadId) → HasBegunWell id (now.threads id))
           → (other : ThreadId) → HasBegunWell other (after.threads other)
-      go (Order.begins {s} {i} is_ready_there is_item) others =
-          with_one now.threads id (inside s 0 0 (step i s))
+      go (Order.begins {s} {it} is_ready_there is_item) others =
+          with_one now.threads id (inside s 0 0 (it.step s))
             (begins_well before id is_ready_there is_item) others
       go (Order.asks {start} {loaded} {stored} {asked} {rest} is_there _) others =
           let answer = Order.found asked (Order.seen_by now id) in
@@ -306,7 +332,8 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
             others
       go (Order.ends {after} _) others = with_one now.threads id (ready after) tt others
       go (Order.calls_out {s} {it} answer _ is_item _ _) others =
-          with_one now.threads id _ (λ i is_i. absurd (cc only (is_item, is_i))) others
+          with_one now.threads id _
+            (λ i is_i. absurd (cc only (plain.is_outside id s.pc it is_item, is_i))) others
       go (Order.lands _ _ _ _ _) others = others
 
   -- ## Where a thread goes
@@ -366,36 +393,50 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
 
   arrives_at : {id : ThreadId} {pc : ℕ} {after : State}
       → HasEnded id pc after
-      → (next : Instruction) → item_at code id after.pc ≡ some (runs next)
+      → (next : Instruction) → Runs host after next
       → leads (code_at host.image pc) next ≡ true
-  arrives_at {id} {after} it next is_next =
-      let let_in = is_let_in it.steps it.goes_on id it.registers it.is_task next (
-        subst (λ s. Runs host s next) (sym it.same_state)
-          (is_code.runs_here id after next is_next)) in
+  arrives_at {id} {after} it next here =
+      let let_in =
+        is_let_in it.steps it.goes_on id it.registers it.is_task next
+          (subst (λ s. Runs host s next) (sym it.same_state) here) in
       ap (λ last. leads last next) (sym it.same_last) ∙ let_in.arrives
 
   pub follows_table : (now : Buffered)
       → Order.Reaches code now
-      → (id : ThreadId) → Follows (known_in code) code id (now.threads id)
+      → (id : ThreadId) → Follows (known_in host.image code) code id (now.threads id)
   unfolding Leads leaves_known
   follows_table now reached id = by_phase (now.threads id) refl
     where
+      -- What is known where the thread has come to.
+      known_after : State → List Fact
+      known_after after = known_in host.image code id after.pc
+
       -- From an instruction.
       from_word : {start after : State} (i : Instruction)
           → IsWithin i start.pc (ret after)
-          → item_at code id start.pc ≡ some (runs i)
+          → code_at host.image start.pc ≡ some i
           → HasEnded id start.pc after
           → (found : Option Item) → item_at code id after.pc ≡ found
-          → leaves_known (facts i) (needs (runs i)) (known_at found) ≡ true
-      from_word _ _ _ _ none _ = refl
-      from_word {start} {after} i it here ended (some (runs next)) is_next =
-          let is_here : code_at host.image start.pc ≡ some i =
-            (is_code.runs_here id start i here).is_there in
-          let is_there : code_at host.image after.pc ≡ some next =
-            (is_code.runs_here id after next is_next).is_there in
-          known_for i next (record {
+          → leaves_known (facts i) (needs (runs i)) (known_after after) ≡ true
+      from_word {start} {after} i _ _ _ none is_none =
+          ap
+            (λ item.
+              leaves_known (facts i) (needs (runs i)) (known_at item (code_at host.image after.pc)))
+            is_none
+      from_word {start} {after} i it here ended (some (acts doing)) is_next =
+          let (next, _, runs_next) = is_code.runs_here id after doing is_next in
+          let is_there : code_at host.image after.pc ≡ some next = runs_next.is_there in
+          ap
+            (λ item.
+              leaves_known (facts i) (needs (runs i)) (known_at item (code_at host.image after.pc)))
+            is_next
+          ∙ ap
+              (λ found.
+                leaves_known (facts i) (needs (runs i)) (known_at (some (acts doing)) found))
+              is_there
+          ∙ known_for i next (record {
             comes_there = it.comes_there;
-            leads_on = ap (λ last. leads last next) (sym is_here) ∙ arrives_at ended next is_next;
+            leads_on = ap (λ last. leads last next) (sym here) ∙ arrives_at ended next runs_next;
             link_waits = λ loads.
                 let place : after.pc ≡ truncate 64 (start.pc + 4) = it.goes_there loads in
                 ap (λ found. elim found [ some next ↦ is_link_wait next | none ↦ false ])
@@ -405,7 +446,11 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
                 ∙ (it.is_followed loads).is_wait;
           })
       from_word {start} {after} i it here ended (some (calls call)) is_next =
-          known_for_call i it.comes_there (loads_none (loads_link i) refl)
+          ap
+            (λ item.
+              leaves_known (facts i) (needs (runs i)) (known_at item (code_at host.image after.pc)))
+            is_next
+          ∙ known_for_call i it.comes_there (loads_none (loads_link i) refl)
         where
           loads_none : (b : Bool) → loads_link i ≡ b → loads_link i ≡ false
           loads_none false same = same
@@ -419,15 +464,33 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
           → item_at code id start.pc ≡ some (calls it)
           → HasEnded id start.pc after
           → (found : Option Item) → item_at code id after.pc ≡ found
-          → leaves_known usual (needs (calls it)) (known_at found) ≡ true
-      from_call _ _ _ none _ = refl
-      from_call {start} it here ended (some (runs next)) is_next =
-          known_after_call (needs (calls it)) next (grind_qf (plain.is_plain id start.pc it here)) (
-            ap (λ last. leads last next) (sym (plain.is_outside id start.pc it here))
-            ∙ arrives_at ended next is_next)
-      from_call {start} it here _ (some (calls _)) _ = grind_qf (plain.is_plain id start.pc it here)
+          → leaves_known usual (needs (calls it)) (known_after after) ≡ true
+      from_call {after} it _ _ none is_none =
+          ap
+            (λ item.
+              leaves_known usual (needs (calls it)) (known_at item (code_at host.image after.pc)))
+            is_none
+      from_call {start} {after} it here ended (some (acts doing)) is_next =
+          let (next, _, runs_next) = is_code.runs_here id after doing is_next in
+          ap
+            (λ item.
+              leaves_known usual (needs (calls it)) (known_at item (code_at host.image after.pc)))
+            is_next
+          ∙ ap (λ found. leaves_known usual (needs (calls it)) (known_at (some (acts doing)) found))
+              runs_next.is_there
+          ∙ known_after_call (needs (calls it)) next (grind_qf (plain.is_plain id start.pc it here))
+              (ap (λ last. leads last next) (sym (plain.is_outside id start.pc it here))
+                ∙ arrives_at ended next runs_next)
+      from_call {start} {after} it here _ (some (calls _)) is_next =
+          ap
+            (λ item.
+              leaves_known usual (needs (calls it)) (known_at item (code_at host.image after.pc)))
+            is_next
+          ∙ grind_qf (plain.is_plain id start.pc it here)
 
-      by_phase : (phase : Phase) → now.threads id ≡ phase → Follows (known_in code) code id phase
+      by_phase : (phase : Phase)
+          → now.threads id ≡ phase
+          → Follows (known_in host.image code) code id phase
       by_phase (ready _) _ = tt
       by_phase (inside _ _ _ (ask _ _)) _ = tt
       by_phase (inside _ _ _ (exit _)) _ = tt
@@ -435,28 +498,35 @@ mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : 
         where
           by_item : (found : Option Item) → item_at code id start.pc ≡ found → elim found [
             | some it ↦
-                leaves_known
-                  (known_at (item_at code id start.pc))
-                  (needs it)
-                  (known_at (item_at code id after.pc))
+                leaves_known (known_in host.image code id start.pc) (needs it) (known_after after)
                 ≡ true
             | none ↦ Unit
           ]
           by_item none _ = tt
-          by_item (some (runs i)) here =
+          by_item (some (acts it)) here =
+              let at = runs_at id start.pc it here in
               ap
-                (λ found.
-                  leaves_known (known_at found) (needs (runs i))
-                    (known_at (item_at code id after.pc)))
+                (λ item.
+                  leaves_known (known_at item (code_at host.image start.pc)) (needs (acts it))
+                    (known_after after))
                 here
-              ∙ from_word {start = start} i
-                  (subst (HasBegunWell id) is_there (all_begun_well reached id) i here) here
-                  (has_ended reached id is_there) (item_at code id after.pc) refl
+              ∙ ap
+                  (λ found.
+                    leaves_known (known_at (some (acts it)) found) (needs (acts it))
+                      (known_after after))
+                  at.is_there
+              ∙ ap
+                  (λ (it : Doing). leaves_known (facts at.instruction) it.needs (known_after after))
+                  at.same_item
+              ∙ from_word {start = start} at.instruction
+                  (subst (HasBegunWell id) is_there (all_begun_well reached id) at.instruction
+                    at.is_there)
+                  at.is_there (has_ended reached id is_there) (item_at code id after.pc) refl
           by_item (some (calls it)) here =
               ap
-                (λ found.
-                  leaves_known (known_at found) (needs (calls it))
-                    (known_at (item_at code id after.pc)))
+                (λ item.
+                  leaves_known (known_at item (code_at host.image start.pc)) (needs (calls it))
+                    (known_after after))
                 here
               ∙ from_call {start = start} it here (has_ended reached id is_there)
                   (item_at code id after.pc) refl

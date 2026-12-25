@@ -53,7 +53,7 @@ VARIANTS = [
      '      (slot ≡ slot)',
      'still_bound'),
     ('the thread is in another call', 'src/Ready.antt', 'open_pages task.id now ≡ now', 'open_pages (task.id + 1) now ≡ now',
-     'takes_error'),
+     'maps_at'),
     ('the slot may be on the stack', 'src/Ready.antt', 'pub is_apart : IsApart (s.register Rsp) (slot_at task slot) 8',
      'pub is_apart : slot ≡ slot', 'still_bound'),
     ('a function of libSystem may change x19', 'src/Runs.antt', '(r : Register) → 19 ≤ x_number r → after.register r ≡ s.register r',
