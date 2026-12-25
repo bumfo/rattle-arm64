@@ -1,0 +1,148 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `tests FOLDER COUNT`: writes this many Mach-O files with random contents, and checks what they have between their
+//! first page and dyld's part. bootstrap/darwin/tests/files.py compares the rest with the definition. Then it
+//! asks for files that the writer has to refuse. The places of the entry are not of code that runs.
+
+#![dialect(Rust)]
+
+use aarch64::PAGE_BYTES;
+use macho::{CONSTANTS, MOST_IMPORTS, Places};
+use object::Rope;
+use object::Run;
+use pool::Pool;
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+}
+
+/// So many bytes, in runs of any length. Some end on a page, and some have pages of zeros that take no memory.
+fn body(size: usize, random: &mut Random) -> Rope {
+    let page = PAGE_BYTES as usize;
+    let mut rope = Rope::new();
+    let mut left = size;
+    while left > 0 {
+        let to_page = (left - 1) % page + 1;
+        let part = match random.below(6) {
+            0 => to_page,
+            1 => random.below(40) as usize,
+            2 => random.below(5 * page as u64) as usize,
+            3 => page,
+            4 => to_page.saturating_sub(1),
+            _ => random.below(3000) as usize,
+        }
+        .min(left);
+        let zeros = match random.below(5) {
+            0 => part,
+            1 => part / 2,
+            2 => part.min(page),
+            _ => 0,
+        };
+        let bytes = (0..part - zeros).map(|_| random.next() as u8).collect();
+        rope.push_run(Run::new(bytes, zeros));
+        left -= part;
+    }
+    rope
+}
+
+fn names(count: usize, random: &mut Random) -> Vec<Vec<u8>> {
+    (0..count).map(|_| (0..1 + random.below(30)).map(|_| b'a' + random.below(26) as u8).collect()).collect()
+}
+
+fn random_places(random: &mut Random) -> Places {
+    let mut pages = || 1 + random.below(6);
+    let code = CONSTANTS + pages() * PAGE_BYTES;
+    let variables = code + pages() * PAGE_BYTES;
+    let zeros = variables + pages() * PAGE_BYTES;
+    let end = zeros + pages() * pages() * pages() * PAGE_BYTES;
+    let entry = code + random.below((variables - code) / 4) * 4;
+    Places { code, variables, zeros, end, entry }
+}
+
+fn is_refused(places: Places, imports: usize, stack: u64, size: u64) -> bool {
+    let names = names(imports, &mut Random(5));
+    macho::write(&places, &names, stack, Rope::zeros(size as usize), &Pool::new(1)).is_none()
+}
+
+fn refusals() {
+    const P: u64 = PAGE_BYTES;
+    let good = Places { code: 3 * P, variables: 4 * P, zeros: 5 * P, end: 6 * P, entry: 3 * P + 8 };
+    let size = 3 * P;
+    assert!(!is_refused(good, 1, 0, size));
+    assert!(!is_refused(good, MOST_IMPORTS, 1 << 28, size));
+    let wrong = [
+        Places { code: 2 * P, ..good },
+        Places { code: 4 * P, ..good },
+        Places { code: 3 * P + 4096, ..good },
+        Places { variables: 5 * P, ..good },
+        Places { variables: 4 * P + 8, ..good },
+        Places { zeros: 6 * P, ..good },
+        Places { zeros: 5 * P - 1, ..good },
+        Places { end: 6 * P + 16, ..good },
+        Places { end: 5 * P, ..good },
+        Places { entry: 3 * P - 4, ..good },
+        Places { entry: 4 * P, ..good },
+        Places { entry: 3 * P + 2, ..good },
+        Places { end: 1 << 32, ..good },
+        Places { end: 1 << 33, ..good },
+        Places { end: u64::MAX - P + 1, ..good },
+    ];
+    for (i, places) in wrong.iter().enumerate() {
+        assert!(is_refused(*places, 1, 0, places.zeros.saturating_sub(CONSTANTS)), "places {i}");
+    }
+    // With the names of many functions, dyld's part goes beyond 4 GiB.
+    let last = Places { end: (1 << 32) - P, ..good };
+    assert!(!is_refused(last, 1, 0, size));
+    assert!(is_refused(last, MOST_IMPORTS, 0, size));
+    assert!(is_refused(good, 0, 0, size));
+    assert!(is_refused(good, MOST_IMPORTS + 1, 0, size));
+    assert!(is_refused(good, 1, P - 16, size));
+    assert!(is_refused(good, 1, (1 << 28) + P, size));
+    assert!(is_refused(good, 1, 0, size - 1));
+    assert!(is_refused(good, 1, 0, size + P));
+}
+
+fn main() {
+    let folder = std::env::args().nth(1).unwrap();
+    let count: u64 = std::env::args().nth(2).unwrap().parse().unwrap();
+    refusals();
+    for i in 0..count {
+        let random = &mut Random(i);
+        let places = random_places(random);
+        let size = (places.zeros - CONSTANTS) as usize;
+        let rope = body(size, random);
+        let wanted = rope.to_vec();
+        let imports = match random.below(4) {
+            0 => 1,
+            1 => MOST_IMPORTS as u64,
+            _ => 1 + random.below(60),
+        };
+        let names = names(imports as usize, random);
+        let stack = random.below(1000) * PAGE_BYTES;
+        let made = macho::write(&places, &names, stack, rope, &Pool::new(1 + i as usize % 4)).unwrap().to_vec();
+        assert!(made[CONSTANTS as usize..places.zeros as usize] == wanted[..], "the contents of file {i}");
+        std::fs::write(format!("{folder}/{i}"), &made).unwrap();
+        println!(
+            "{} {} {} {} {} {stack} {}",
+            places.code,
+            places.variables,
+            places.zeros,
+            places.end,
+            places.entry,
+            names.iter().map(|it| String::from_utf8(it.clone()).unwrap()).collect::<Vec<_>>().join(","),
+        );
+    }
+}
