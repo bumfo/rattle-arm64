@@ -1,0 +1,254 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- In a fair run each thread is at some later time in no instruction, or the process has ended while it is in
+-- one.
+from A64.Machine.Program use Answer, Program, ret, Request
+from A64.Machine.State use State
+from ByteOrder.Buffers use is_some
+from MacOS.Machine.Interface use Event, Status, ThreadId
+from MacOS.Machine.Process use Process, Thread, absent, calling, ended, ready, running
+from MacOS.Machine.Run use IsNext, IsStepOf, Often, Run, may_wait, waits_in
+from MacOS.Machine.Step use Activity, Label, Step, add_event, progress, takes
+from MacOSOrder.Endless.Frozen use
+    is_over_after, now_at, on_at, same_at, status_at, waits_after, was_on_before
+from MacOSOrder.Endless.Threads use
+    Went, accesses, another_goes, commits, finishes, is_born, loses, serves, went
+from MacOSOrder.Model use arm
+from MacOSOrder.Runs.Covered use blank, event_leaves
+from MacOSOrder.Runs.Idling use is_busy
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Bool use Bool, false, true, true≢false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-ne-none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {start : Process arm} (is_on : start.status ≡ none) (run : Run start) where
+  abbrev pub thread_at : (time : ℕ) → ThreadId → Thread
+  thread_at time u = (now_at is_on run time).threads u
+
+  abbrev pub busy_at : (time : ℕ) → ThreadId → Bool
+  busy_at time u = is_busy (thread_at time u)
+
+  -- From an end on, everything is as before it.
+  pub ended_same : (time : ℕ)
+      → is_some (status_at is_on run (suc time)) ≡ true
+      → (more : ℕ) → now_at is_on run (more + time) ≡ now_at is_on run time
+  ended_same time over zero = ap (now_at is_on run) {x = zero + time} omega
+  ended_same time over (suc more) =
+      ap (now_at is_on run) {x = suc more + time} {y = suc (more + time)} omega
+      ∙ (waits_after is_on run (more + time) (over_on more)).0
+      ∙ ended_same time over more
+    where
+      over_on : (more : ℕ) → is_some (status_at is_on run (suc (more + time))) ≡ true
+      over_on zero = ap (λ t. is_some (status_at is_on run (suc t))) {x = zero + time} omega ∙ over
+      over_on (suc more) =
+          ap (λ t. is_some (status_at is_on run (suc t))) {x = suc more + time}
+            {y = suc (more + time)} omega
+          ∙ is_over_after is_on run (suc (more + time)) (over_on more)
+
+  -- From some time on the thread stays in its instruction, or at some time it is in none.
+  abbrev pub Leaves : ThreadId → ℕ → Type 0
+  Leaves u time =
+      (later : ℕ) × (time ≤ later)
+      × ((busy_at later u ≡ false)
+          ⊎ ((busy_at later u ≡ true)
+              × ((more : ℕ) → now_at is_on run (more + later) ≡ now_at is_on run later)))
+
+  leaves_later : {u : ThreadId} {time : ℕ} → Leaves u (suc time) → Leaves u time
+  unfolding Leaves
+  leaves_later (later, after, it) = (later, omega after, it)
+
+  IsRestOf : Program State → Program State → Type 0
+  IsRestOf after (Program.ask asked rest) = (given : Answer asked) × (after ≡ rest given)
+  IsRestOf _ _ = ⊥
+
+  abbrev pub Happens : (Request → Bool) → ThreadId → ℕ → Type 0
+  Happens may_hang u time =
+      IsStepOf {M = arm} u (run.label time)
+      ⊎ (may_wait may_hang (run.state time) u ≡ true)
+      ⊎ (is_some (run.state time).status ≡ true)
+
+  busy_waits :
+      (may_hang : Request → Bool) (now : Process arm) (u : ThreadId) {s : State}
+      {tree : Program State}
+      → now.threads u ≡ running s tree
+      → may_wait may_hang now u ≡ false
+  busy_waits may_hang now u is_it =
+      ap
+        (λ (thread : Thread). elim thread [
+          | absent ↦ true
+          | ended ↦ true
+          | calling _ _ _ rest ↦ waits_in now u may_hang rest
+          | _ ↦ false
+        ])
+        is_it
+
+  state_in : Thread → State
+  state_in (running s _) = s
+  state_in _ = blank
+
+  tree_in : Thread → Program State
+  tree_in (running _ tree) = tree
+  tree_in _ = ret blank
+
+  activity_of : Activity → Option Label → Activity
+  activity_of _ (some it) = it.activity
+  activity_of other none = other
+
+  event_threads :
+      (event : Option Event) (now : Process arm) → (add_event event now).threads ≡ now.threads
+  event_threads (some _) _ = refl
+  event_threads none _ = refl
+
+  no_running : {A : Type 0} {thread : Thread} {s : State} {tree : Program State} {here : Thread}
+      → here ≡ thread
+      → here ≡ running s tree
+      → is_busy thread ≡ false
+      → A
+  no_running one two never = absurd (true≢false (ap is_busy (sym two ∙ one) ∙ never))
+
+  mod _ (may_hang : Request → Bool) (u : ThreadId)
+      (goes_on : Often {M = arm} (Happens may_hang u)) where
+    -- `again` is what is known of what is left after the next request.
+    Again : State → Program State → Type 0
+    Again s tree =
+        (time : ℕ) (after : Program State)
+        → IsRestOf after tree
+        → thread_at time u ≡ running s after
+        → Leaves u time
+
+    -- What the step of the process does to a thread inside an instruction.
+    by_went : {s : State} {tree : Program State} {time : ℕ} {label : Label} {after : Process arm}
+        → Again s tree
+        → Went (run.state time) label after u
+        → (run.state time).threads u ≡ running s tree
+        → thread_at (suc time) u ≡ after.threads u
+        → after.status ≡ none
+        → (¬ (label.activity ≡ progress u)
+            → thread_at (suc time) u ≡ running s tree
+            → Leaves u time)
+        → Leaves u time
+    unfolding Again IsRestOf tree_in state_in
+    by_went _ (another_goes same isnt) is_here next _ stays = stays isnt (next ∙ same ∙ is_here)
+    by_went _ (Went.starts is_it _ _) is_here _ _ _ = no_running is_it is_here refl
+    by_went {s} {tree} {time} again (accesses {s = s'} {rest = rest} given is_it after) is_here next
+          _ _ =
+        let same : running s' (Program.ask _ rest) ≡ running s tree = sym is_it ∙ is_here in
+        leaves_later (
+          again (suc time) (rest given)
+            (subst (IsRestOf (rest given)) (ap tree_in same) (given, refl))
+            (next ∙ after ∙ ap (λ s. running s (rest given)) (ap state_in same)))
+    by_went {time = time} _ (commits _ after) _ next _ _ =
+        (suc time, omega, inl (ap is_busy (next ∙ after)))
+    by_went _ (Went.enters is_it _ _) is_here _ _ _ = no_running is_it is_here refl
+    by_went _ (Went.serves _ is_it _ _ _) is_here _ _ _ = no_running is_it is_here refl
+    by_went _ (Went.leaves is_it _) is_here _ _ _ = no_running is_it is_here refl
+    by_went _ (Went.finishes is_it _ _) is_here _ _ _ = no_running is_it is_here refl
+    by_went _ (Went.loses _ is_it _) is_here _ _ _ = no_running is_it is_here refl
+    by_went {time = time} _ (is_born _ after _) _ next _ _ =
+        (suc time, omega, inl (ap is_busy (next ∙ after)))
+    by_went _ (Went.stops over) _ _ on _ = absurd (some-ne-none _ (sym over ∙ on))
+
+    -- The next step of the process.
+    one_step : {s : State} {tree : Program State} {time : ℕ}
+        → Again s tree
+        → thread_at time u ≡ running s tree
+        → Happens may_hang u time ⊎ (thread_at (suc time) u ≡ running s tree → Leaves u (suc time))
+        → Leaves u time
+    unfolding Leaves Happens
+    one_step {s} {tree} {time} again is_it left = go (status_at is_on run (suc time)) refl
+      where
+        go : (status : Option Status) → status_at is_on run (suc time) ≡ status → Leaves u time
+        go (some _) over = (time, omega, inr (ap is_busy is_it, ended_same time (ap is_some over)))
+        go none on = step (run.label time) (run.steps time) refl
+          where
+            here : now_at is_on run time ≡ run.state time
+            here = same_at is_on run time (was_on_before is_on run time on)
+
+            next : now_at is_on run (suc time) ≡ run.state (suc time)
+            next = same_at is_on run (suc time) on
+
+            is_here : (run.state time).threads u ≡ running s tree
+            is_here = ap (λ (now : Process arm). now.threads u) (sym here) ∙ is_it
+
+            -- Another goes, or nothing happens.
+            stays :
+                ¬ IsStepOf {M = arm} u (run.label time)
+                → thread_at (suc time) u ≡ running s tree
+                → Leaves u time
+            stays isnt still = elim left [
+              | inl (inl its) ↦ absurd (isnt its)
+              | inl (inr (inl waits)) ↦
+                  absurd (true≢false (sym waits ∙ busy_waits may_hang (run.state time) u is_here))
+              | inl (inr (inr over)) ↦
+                  absurd (true≢false (sym over ∙ ap is_some (was_on_before is_on run time on)))
+              | inr later_on ↦ leaves_later (later_on still)
+            ]
+
+            step : (label : Option Label)
+                → IsNext (run.state time) label (run.state (suc time))
+                → run.label time ≡ label
+                → Leaves u time
+            step none same is_label =
+                stays (λ (_, its). some-ne-none _ (sym its ∙ is_label))
+                  (ap (λ (now : Process arm). now.threads u) (next ∙ same) ∙ is_here)
+            step (some label) goes is_label = raw goes next
+              where
+                raw : {after : Process arm}
+                    → Step (run.state time) label after
+                    → now_at is_on run (suc time) ≡ after
+                    → Leaves u time
+                raw (takes {label} {after} _ it _) next =
+                    by_went again (went it u) is_here
+                      (ap (λ (now : Process arm). now.threads u) next
+                        ∙ ap (λ threads. threads u) (event_threads label.event after))
+                      (sym (event_leaves label.event after)
+                        ∙ ap (λ (now : Process arm). now.status) (sym next)
+                        ∙ on_at is_on run (suc time))
+                      λ isnt.
+                        stays
+                          λ (_, its). isnt (ap (activity_of label.activity) (sym is_label ∙ its))
+
+    -- Until the thread takes a step.
+    in_tree : (s : State) (tree : Program State)
+        → Again s tree
+        → (wait time : ℕ) → Happens may_hang u (wait + time)
+        → thread_at time u ≡ running s tree
+        → Leaves u time
+    in_tree _ _ again zero time happens is_it =
+        one_step again is_it (inl (subst (Happens may_hang u) {x = zero + time} omega happens))
+    in_tree s tree again (suc wait) time happens is_it = one_step again is_it (
+        inr (
+          in_tree s tree again wait (suc time)
+            (subst (Happens may_hang u) {x = suc wait + time} omega happens)))
+
+    from_tree : (s : State) (tree : Program State)
+        → Again s tree
+        → (time : ℕ) → thread_at time u ≡ running s tree
+        → Leaves u time
+    from_tree s tree again time is_it =
+        let (later, after, happens) = goes_on time in
+        in_tree s tree again (later - time) time
+          (subst (Happens may_hang u) {x = later} omega happens) is_it
+
+    leaves_tree : (s : State) (tree : Program State) (time : ℕ)
+        → thread_at time u ≡ running s tree
+        → Leaves u time
+    unfolding Again IsRestOf
+    leaves_tree s (Program.ask asked rest) =
+        from_tree s (Program.ask asked rest) λ time _ (given, same) is_it.
+          leaves_tree s (rest given) time (is_it ∙ ap (running s) same)
+    leaves_tree s (Program.ret t) = from_tree s (Program.ret t) λ _ _ never _. absurd never
+    leaves_tree s (Program.exit why) = from_tree s (Program.exit why) λ _ _ never _. absurd never
+
+    pub leaves : (time : ℕ) → Leaves u time
+    unfolding Leaves
+    leaves time = go (thread_at time u) refl
+      where
+        go : (thread : Thread) → thread_at time u ≡ thread → Leaves u time
+        go (running s tree) is_it = leaves_tree s tree time is_it
+        go (ready _) is_it = (time, omega, inl (ap is_busy is_it))
+        go (calling _ _ _ _) is_it = (time, omega, inl (ap is_busy is_it))
+        go ended is_it = (time, omega, inl (ap is_busy is_it))
+        go absent is_it = (time, omega, inl (ap is_busy is_it))
