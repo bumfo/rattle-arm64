@@ -17,17 +17,23 @@
 -- decided the choice of its address, and here, as in `aarch64.cat`, only stores do. An access that isn't
 -- whole is one access for each byte.
 --
+-- A call of the outside is new here. It stands in the list of all stores. The outside sees the calls in
+-- that order, and a thread goes on after its call. So this assumes three things of the system: a call is
+-- made after all earlier loads of its thread, what follows it comes after it, and if the outside of one
+-- call knows of another call, that one came before.
+--
 -- A CASAL that fails may also write back what it has read. That is left out: whoever reads such a
 -- store could read the one before it instead.
 
 from ByteOrder.Language use
-    Instruction, LoadKind, Program, Thread, ThreadId, Write, acquires, acquires_pc, all_of, byte,
-    choose, compute, covers, fence, full, in_part, instruction_at, is_acquire, is_release, is_whole,
-    jump, load, loads, number, parts, plain, set, store, stores, update, value_of
+    Event, Instruction, LoadKind, Operand, Program, Result, Thread, ThreadId, Write, acquires,
+    acquires_pc, all_of, byte, call, called, choose, compute, covers, event_of, fence, finish, full,
+    in_part, instruction_at, is_acquire, is_release, is_whole, jump, load, loads, number,
+    operand_of, parts, plain, set, store, stores, update, value_of, with_results
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌-◌, ◌≤◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -58,6 +64,13 @@ seen memory zero address = memory.start address
 seen memory (suc time) address =
     cond (covers (memory.message (suc time)).write address)
       (byte (memory.message (suc time)).write address) (seen memory time address)
+
+-- The calls of the outside that stand among the stores up to a time, oldest first.
+unfoldable pub events : Memory → (time : ℕ) → List Event
+events memory zero = []
+events memory (suc time) =
+    let it = memory.message (suc time) in
+    cond it.write.is_call (events memory time ++ [ event_of it.by it.write ]) (events memory time)
 
 -- The names in brackets are the source's.
 pub record Views : Type 0 where
@@ -113,6 +126,36 @@ before_store s is_release rests =
     max rests
       (max s.control (max s.acquired (max s.stored (cond is_release (max s.read s.written) 0))))
 
+-- A call comes after what is asked for, after all loads of the thread, and after what each store waits
+-- for. If it is drained, it also comes after all its stores.
+abbrev pub before_call : Views → (is_drained : Bool) (rests : ℕ) → ℕ
+before_call s is_drained rests = max s.read (before_store s is_drained rests)
+
+-- Each register's new view is that of what it was computed from. `s` has the views from before.
+unfoldable pub with_views : Views → List Result → (known rests : ℕ → ℕ) → (ℕ → ℕ) × (ℕ → ℕ)
+with_views s [] known rests = (known, rests)
+with_views s (it ∷ rest) known rests =
+    let from = operand_of it s.own.registers in
+    with_views s rest (set known it.into (view_of from.uses s.known))
+      (set rests it.into (max (view_of it.by.uses s.rests) (view_of from.uses s.rests)))
+
+abbrev pub finished : Views → (results : List Result) (to : Operand) (control : List ℕ) → Views
+finished s results to control = record s {
+  own = record {
+    pc = value_of to s.own.registers;
+    registers = with_results results s.own.registers s.own.registers;
+  };
+  known = (with_views s results s.known s.rests).0;
+  rests = (with_views s results s.known s.rests).1;
+  control = max (view_of control s.rests) s.control;
+}
+
+abbrev pub after_call : Views → (into answer time : ℕ) → Views
+after_call s into answer time = record (puts s into answer time time) {
+  acquired = max time s.acquired;
+  made = set s.made time true;
+}
+
 -- A load reads each byte as of some time. But a thread may read what it has stored before others see it.
 abbrev pub moment : Views → (time : ℕ → ℕ) (address : ℕ) → ℕ
 moment s time address = max (time address) (s.forward_time address)
@@ -164,6 +207,10 @@ mod _ (memory : Memory) where
         acquired = cond does_acquire (max view s.acquired) s.acquired;
       }
 
+abbrev pub is_same_kind : Bool → Bool → Bool
+is_same_kind true it = it
+is_same_kind false it = not it
+
 mod _ (memory : Memory) (id : ThreadId) where
   -- The promise at `time` is this store, and all that must come before it does.
   abbrev pub may_write : Views → (before : ℕ) → Write → (time : ℕ) → Bool
@@ -174,6 +221,7 @@ mod _ (memory : Memory) (id : ThreadId) where
       && eqb it.write.at write.at
       && eqb it.write.bytes write.bytes
       && eqb it.write.value write.value
+      && is_same_kind it.write.is_call write.is_call
       && not (s.made time)
       && ltb before time
       && all_in write.bytes write.at λ address. ltb (s.coherent address) time
@@ -227,6 +275,7 @@ mod _ (memory : Memory) (id : ThreadId) where
         at = value_of at s.own.registers;
         bytes = bytes;
         value = value_of value s.own.registers;
+        is_call = false;
       } in
       let needs = max (view_of at.uses s.known) (view_of value.uses s.known) in
       let address_rests = view_of at.uses s.rests in
@@ -250,7 +299,12 @@ mod _ (memory : Memory) (id : ThreadId) where
         (elim (new (number bytes address (found memory s time)) (all_of uses s.own.registers)) [
           | none ↦ some (goes_on read)
           | some value ↦
-              let write : Write = record { at = address; bytes = bytes; value = value } in
+              let write : Write = record {
+                at = address;
+                bytes = bytes;
+                value = value;
+                is_call = false;
+              } in
               let needs =
                 max address_needs
                   (max (view_of uses s.known) (read_view memory s before bytes address time)) in
@@ -280,6 +334,17 @@ mod _ (memory : Memory) (id : ThreadId) where
   execute s (jump to) _ = some (
       goes_to (record s { control = max (view_of to.uses s.rests) s.control })
         (value_of to s.own.registers))
+  execute s (finish results to control) _ = some (finished s results to control)
+  -- The outside's answer is what the promise says. All that follows comes after the call.
+  execute s (call into asked is_drained allows) choice =
+      let time = choice 0 in
+      let answer = (memory.message time).write.at in
+      let number = value_of asked s.own.registers in
+      cond
+        (may_write s (before_call s is_drained (view_of asked.uses s.rests)) (called number answer)
+            time
+          && allows (events memory (time - 1)) number answer)
+        (some (goes_on (after_call s into answer time))) none
 
 pub record Arm : Type 0 where
   pub memory : Memory
@@ -307,7 +372,7 @@ abbrev pub arm_start : Program → Arm
 arm_start program = record {
   memory = record {
     length = 0;
-    message = λ _. record { by = 0; write = record { at = 0; bytes = 0; value = 0 } };
+    message = λ _. record { by = 0; write = called 0 0 };
     start = program.memory;
   };
   threads = first_views program;
