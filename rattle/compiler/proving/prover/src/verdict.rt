@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the rattle-arm64 authors, 2026-12-25
 
 //! The last step, which links the crates' theorems.
 
@@ -30,23 +31,26 @@ use crate::layouts::{Shown, crate_is_typed, explain_untyped};
 use crate::link::routines::Routines;
 use crate::link::slices::{add_slices, cut_to_slices};
 use crate::select::find_missing;
-use crate::target::{all_for_the_build, for_the_build};
-use crate::verdict::staged::{Host, define_crates, is_verified, program_path, quote_limits};
+use crate::target::{all_for_the_build, for_the_build, target};
+use crate::verdict::staged::{
+    Host, calls, define_crates, is_verified, loader, program_path, quote_limits,
+};
 use crate::{Error, Prover, Theorem};
 use antt::{Interface, Later, Module, Project, StoredInterface, Term};
 use base::{ItemId, ItemPath, Name};
 use codegen::{Named, Unit};
-use goals::Library;
+use goals::{Library, Platform};
 pub use layer::Assembled;
 use layer::{Layer, layers_of};
 use limits::CompilationConfig;
 use quote::{cite, quote_id};
 
-/// MIR that antt has found to meet `main`'s contract, on x86-64 Linux with these limits.
+/// MIR that antt has found to meet `main`'s contract, on this platform with these limits.
 #[derive(Drop)]
 pub struct Verdict<level l> logic l {
     crates: Vec<Unit>,
     main: ItemId,
+    platform: Platform,
     limits: CompilationConfig,
     uses_avx512: bool,
     assembly: Vec<Named<Vec<u8>>>,
@@ -54,7 +58,7 @@ pub struct Verdict<level l> logic l {
     kept: Vec<Name>,
     axioms: Vec<String>,
     pub ghost was_checked: {
-        ∥ (WasChecked {l}) crates main limits uses_avx512
+        ∥ (WasChecked {l}) platform crates main limits uses_avx512
           (map (λ it. (it.id, it.item)) assembly) axioms ∥₁
     },
 }
@@ -87,8 +91,11 @@ impl Prover {
         add_slices(&mut project, &theorems, &added, &stacked);
 
         let routines = Routines::of(&theorems);
+        if matches!(self.platform, Platform::Arm64Mac) && !routines.is_empty() {
+            return Err(vec![Error::HasAssembly]);
+        }
         routines.check_processor(allows_avx512)?;
-        add_typing_with(&mut project, &theorems, &routines, limits);
+        add_typing_with(&mut project, &theorems, &routines, self.platform, limits);
 
         let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
         let (layers, assembled) = (layers_of(&stacked), routines.assembled());
@@ -101,6 +108,7 @@ impl Prover {
             &layers,
             &assembled,
             main_crate,
+            self.platform,
             limits,
             uses_avx512,
         );
@@ -116,6 +124,7 @@ impl Prover {
         Ok(Verdict {
             crates: mir_of(layers),
             main: main_of(main_crate),
+            platform: self.platform,
             limits,
             uses_avx512,
             assembly: assembling::code_of(assembled),
@@ -178,6 +187,13 @@ impl Verdict {
     }
 
     #[total]
+    pub fn platform(&self) -> Platform
+        ensures { result ≡ self.now.platform }
+    {
+        self.platform
+    }
+
+    #[total]
     pub fn limits(&self) -> CompilationConfig
         ensures { result ≡ self.now.limits }
     {
@@ -233,6 +249,7 @@ fn add_typing_with<level l>(
     project: &mut Project,
     theorems: &[Theorem],
     routines: &Routines,
+    platform: Platform,
     limits: CompilationConfig,
 )
     logic l
@@ -241,16 +258,21 @@ fn add_typing_with<level l>(
 {
     if routines.is_empty() {
         let typed: Vec<&Theorem> = theorems.iter().collect();
-        return add_typing(project, &typed, limits);
+        return add_typing(project, &typed, platform, limits);
     }
     let stand_ins = routines.add_stand_ins(project);
     let mut typed: Vec<&Theorem> = theorems.iter().collect();
     typed.push(&stand_ins);
-    add_typing(project, &typed, limits);
+    add_typing(project, &typed, platform, limits);
 }
 
 /// A slice, or a crate whose typing step was skipped or ran with other limits, is checked here.
-fn add_typing<level l>(project: &mut Project, theorems: &[&Theorem], limits: CompilationConfig)
+fn add_typing<level l>(
+    project: &mut Project,
+    theorems: &[&Theorem],
+    platform: Platform,
+    limits: CompilationConfig,
+)
     logic l
     ensures { (StaysDirect {l}) ((libraries_of {l}) project.old) ((libraries_of {l}) project.new) }
     panics_only_if { AnttMayPanic }
@@ -259,7 +281,7 @@ fn add_typing<level l>(project: &mut Project, theorems: &[&Theorem], limits: Com
 
     let mut number: u32 = 0;
     for &it in theorems {
-        add_typing_of(project, it, number, &all, limits);
+        add_typing_of(project, it, number, &all, platform, limits);
         number = number.saturating_add(1);
     }
 }
@@ -269,6 +291,7 @@ fn add_typing_of<level l>(
     theorem: &Theorem,
     number: u32,
     all: &[Shown<'_>],
+    platform: Platform,
     limits: CompilationConfig,
 )
     logic l
@@ -278,7 +301,7 @@ fn add_typing_of<level l>(
     if !matches!(theorem.typed_with, Some(own) if own.is_same(limits)) {
         project.add_module(
             theorem.place().path(Library::Typing),
-            crate_is_typed(theorem, number, all, limits),
+            crate_is_typed(theorem, number, all, platform, limits),
         );
     } else if theorem.lower.is_none() {
         project.add_interface(&Interface::from_bytes(theorem.typing.as_slice().to_vec()));
@@ -292,7 +315,7 @@ fn main_of(main_crate: &str) -> ItemId
     ItemId::root(main_crate).child("main")
 }
 
-/// `theorem : IsVerified x86_64 limits linux_calls linux_loader code main main-guarantee`
+/// `theorem : IsVerified target limits calls loader code main main-guarantee`, for the platform's
 ///
 /// With machine code, it is `IsVerifiedWith routines` of the same.
 #[never_panics]
@@ -303,6 +326,7 @@ fn program_theorem<level l>(
     layers: &[Layer],
     routines: &[Assembled],
     main_crate: &str,
+    platform: Platform,
     limits: CompilationConfig,
     uses_avx512: bool,
 ) -> Module
@@ -310,7 +334,7 @@ fn program_theorem<level l>(
     ensures stated {
         (IsStated {l})
           (definitions_of result)
-          ((statement {l}) (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
+          ((statement {l}) platform (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
     }
     ensures assembled {
         0 < length routines.now
@@ -320,19 +344,20 @@ fn program_theorem<level l>(
     let mut program = Module::new();
     program.take_level();
     let host = Host {
+        platform,
         limits,
         has_routines: !routines.is_empty(),
         has_imports: false,
     };
 
-    let about = statement(routines, Term::Innermost(0), main_crate, limits);
+    let about = statement(routines, Term::Innermost(0), main_crate, platform, limits);
     define_crates(&mut program, theorems, added);
     let proof = is_verified(&mut program, stacked, main_crate, &host);
     let carried = quoting::carry(&mut program, layers, Term::lambda("code", about), proof);
-    all_for_the_build(&mut program);
+    all_for_the_build(platform, &mut program);
 
-    let stated = statement(routines, quoting::code(layers), main_crate, limits);
-    let (stated, proof) = (for_the_build(stated), for_the_build(carried));
+    let stated = statement(routines, quoting::code(layers), main_crate, platform, limits);
+    let (stated, proof) = (for_the_build(platform, stated), for_the_build(platform, carried));
     assembling::define(&mut program, routines, uses_avx512);
     program.define_opaque("theorem", stated, proof, None);
     program
@@ -355,21 +380,23 @@ fn statement<level l>(
     routines: &[Assembled],
     code: Term,
     main_crate: &str,
+    platform: Platform,
     limits: CompilationConfig,
 ) -> Term
     logic l
     ensures {
-        term_of result ≡ (statement_of {l}) (length routines.now) limits (term_of code) main_crate.now
+        term_of result
+        ≡ (statement_of {l}) platform (length routines.now) limits (term_of code) main_crate.now
     }
 {
     let contracts = ItemPath::root("Rattle")
         .child(main_crate)
         .child("contracts");
     claim(routines)
-        .apply(cite("RattleLanguage", "Target", "x86_64"))
+        .apply(target(platform))
         .apply(quote_limits(limits))
-        .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
-        .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+        .apply(calls(platform))
+        .apply(loader(platform))
         .apply(code)
         .apply(quote_id(main_of(main_crate)))
         .apply(Term::global(&contracts, "main-guarantee"))
