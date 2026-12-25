@@ -7,7 +7,9 @@ Usage: kinds.py FOLDER HERD7 [N [SEED [SECONDS]]], with N random programs, on ea
 Each program is given to herd7 as text. The script takes the requests and `uses` of the same instructions from the model
 and finds all final states by Arm's rules (axioms.py). Both must have the same ones. First, there are two accesses in
 one thread, of each two kinds and with everything between them that could order them, while another thread looks at both
-in four ways. Then there are random programs, most of the shapes in which order shows. Others have accesses to one place.
+in four ways. Then there are two accesses with a third one between them, to a place of its own, which orders them if it
+acquires or releases. Then there are random programs, most of the shapes in which order shows. Others have accesses to one
+place.
 
 A mistake in a kind, such as an LDAPR that waits for earlier stores like LDAR, must give other states in some program."""
 
@@ -33,6 +35,8 @@ ACCESSES = {
     # What it loads is overwritten.
     "unused ldadd": ("ldaddal w{v}, w{t}, [x{a}]", 0, lambda v: lambda old: old + v, False),
 }
+# Loads that only order.
+INTO_ZERO = {f"{name} wzr": (f"{name} wzr, [x{{a}}]", 0, None, False) for name in ("ldr", "ldar", "ldapr")}
 # With the zero register for what is loaded, they don't acquire. The model is silent on them, since no request says that.
 WITHOUT_RESULT = {
     "swp wzr": ("swpal w{v}, wzr, [x{a}]", 0, lambda v: lambda old: v, False),
@@ -90,7 +94,7 @@ class Program:
             for n, (link, access, place) in enumerate(thread):
                 # Registers 1 to 4 for what is loaded, 5 to 8 for numbers, 9 to 12 for addresses, 13 to 16 are free.
                 now = {"t": 1 + n, "v": 5 + n, "a": 9 + n, "z": 13 + n, "u": 17}
-                text, before, value, shown = {**ACCESSES, **WITHOUT_RESULT}[access]
+                text, before, value, shown = {**ACCESSES, **INTO_ZERO, **WITHOUT_RESULT}[access]
                 number = 1 << sum(map(len, threads[:p])) + n
                 self.start += [f"{p}:X{now['a']}={place}", f"{p}:X{now['v']}={number}", f"{p}:X{now['t']}={before}"]
                 for part in LINKS[link]:
@@ -167,6 +171,17 @@ def pairs(accesses):
                                [("nothing", one, "y"), (link, two, "x")]]
 
 
+def between():
+    """Each access between two others."""
+    for one in ("ldr", "str", "stlr"):
+        for middle in ACCESSES | INTO_ZERO:
+            for two in ("ldr", "str"):
+                for first in ("ldr", "str"):
+                    for second in ("ldr", "str"):
+                        yield [[("nothing", first, "x"), ("dmb ish", second, "y")],
+                               [("nothing", one, "y"), ("nothing", middle, "z"), ("nothing", two, "x")]]
+
+
 # The places that each thread accesses.
 SHAPES = [["xy", "yx"], ["xy", "xy"], ["xyx", "yx"], ["xxy", "yyx"], ["xy", "yz", "zx"], ["x", "xy", "yx"],
           ["x", "xy", "yz", "zx"], ["x", "xy", "y", "yx"], ["xyz", "zx"], ["xy", "y", "yx"]]
@@ -192,16 +207,18 @@ def main():
     count, seed, seconds = map(int, rest + ["500", "1", "1"][len(rest):])
     r = random.Random(seed)
     both = [Program(f"b{i}", t) for i, t in enumerate(pairs(ACCESSES))]
+    three = [Program(f"m{i}", t) for i, t in enumerate(between())]
     some = [Program(f"r{i}", any_program(r)) for i in range(count)]
     names = ["ldr", "str"]
     silent = [Program(f"s{i}", t) for i, t in enumerate(pairs({k: ACCESSES[k] for k in names} | WITHOUT_RESULT))
               if any(access in WITHOUT_RESULT for _, access, _ in t[1])]
     instructions = litmus.Instructions(folder)
-    instructions.ask(text for p in both + some + silent for text in p.instructions())
+    instructions.ask(text for p in both + three + some + silent for text in p.instructions())
     known = instructions.known
-    printed = litmus.run(herd7, folder, {p.name: p.test() for p in both + some + silent}, seconds=seconds)
+    printed = litmus.run(herd7, folder, {p.name: p.test() for p in both + three + some + silent}, seconds=seconds)
     wrong = 0
-    for title, programs in (("two accesses in one thread", both), ("random programs", some)):
+    for title, programs in (("two accesses in one thread", both), ("with one between them", three),
+                            ("random programs", some)):
         done = [p for p in programs if p.name in printed]
         differ = [p for p in done if p.seen(printed[p.name]) != p.expected(known)]
         wrong += len(differ)
@@ -212,9 +229,9 @@ def main():
         threads = [sum(len(p.threads) == n for p in done) for n in (2, 3, 4)]
         print(f"{title}: {threads[0]} of two threads, {threads[1]} of three and {threads[2]} of four. {len(differ)} have "
               f"other final states. herd7 took too long for {len(programs) - len(done)}")
-    missed = 0
+    missed, done = 0, [p for p in both + three if p.name in printed]
     for name, change in MISTAKES.items():
-        found = sum(p.seen(printed[p.name]) != p.expected(known, axioms.KINDS | change) for p in both)
+        found = sum(p.seen(printed[p.name]) != p.expected(known, axioms.KINDS | change) for p in done)
         missed += not found
         print(f"  mistake: {name}: found in {found}")
     for name in WITHOUT_RESULT:
