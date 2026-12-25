@@ -14,7 +14,10 @@ here=library/darwin tree=build/library/darwin/std
 
 # What macOS has no use for, or what has no version for macOS yet.
 left_out=(src/{fs/extended.rt,net/{dns,encoding,lookup,socket,tcp,udp}{,.rt},os/linux{,.rt},os/unix/net{,.rt},signal.rt}
-  specs/System/Signals.antt proofs/{Invariants/Signals,System/Linux/{Attributes,Header,Signals,Sockets,Wrappers}}.antt)
+  specs/System/Signals.antt
+  proofs/Invariants/{Dns,Signals}.antt
+  proofs/System/Linux/{Attributes,Header,Signals,Sockets,Wrappers}.antt
+  proofs/System/Vectored/{Flags,Header,Peers,Receiving,Sending}.antt)
 
 # copy FOLDER: upstream's std less those, with a file in place of each link.
 copy() {
