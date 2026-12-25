@@ -1,0 +1,216 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The assembler's instructions as steps of the Mac's chip, for any goal that holds before a step if it holds after it.
+-- This does for `Performs` what `before_run` of upstream's `runtime/theory/lemmas/Bridge.antt` does for `Follows`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use MayRun, Registers, Step, a64_chip
+from Rattle.assembler.specs.Follows use
+    AllPass, Allows, HasCode, MakesAccess, OwnSuits, Quietly, Shows, Suits, arrives, steps
+from Rattle.assembler.specs.Fragments use Is, Placement
+from Rattle.assembler.specs.Instructions use
+    Add, Alu, Call, CallIndirect, Instruction, Locked, Relative, Shift, ShiftImm, Shl, Store, StoreWide
+from Rattle.assembler.specs.Lemmas.Aarch64.Performs use a64_performs
+from Rattle.assembler.specs.Machine use
+    Act, CanExecute, Core, access_of, act_of, destination, execute, stored
+from Rattle.assembler.specs.Own use
+    IsOwn, OwnInstruction, add_borrow, fence, load_acquire, own_act, pop_link, push_link, refers,
+    store_release
+from RattleFunction.Processor use Access, Cpu, Image, plain
+from RattleLanguage.Bytes use range
+from RattleWhole.Convention use SameNotes, then_same
+from RattleWhole.Libsystem use Ghost, notes
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+-- ## Memory
+
+abbrev pub AreBytes : (ℕ → ℕ) → Type 0
+AreBytes bytes = (address : ℕ) → bytes address < 256
+
+-- Only writable bytes differ, and they are still bytes.
+abbrev pub Changes : (writable : ℕ → Bool) (old new : ℕ → ℕ) → Type 0
+Changes writable old new =
+    (address : ℕ) → (new address ≡ old address) ⊎ ((writable address ≡ true) × (new address < 256))
+
+pub stored_byte : (count start word : ℕ) (bytes : ℕ → ℕ) (address : ℕ)
+    → (stored count start word bytes address ≡ bytes address)
+      ⊎ ((start ≤ address)
+          × (address < start + count)
+          × (stored count start word bytes address < 256))
+unfolding stored
+stored_byte zero _ _ _ _ = inl refl
+stored_byte (suc count) start word bytes address =
+    grind_qf only (stored_byte count (start + 1) (word / 256) bytes address)
+
+pub stored_changes : {writable : ℕ → Bool} (count start word : ℕ) (bytes : ℕ → ℕ)
+    → AllPass writable (range start count)
+    → Changes writable bytes (stored count start word bytes)
+stored_changes count start word bytes allowed address =
+    elim (stored_byte count start word bytes address) [
+      | inl same ↦ inl same
+      | inr (above, below, is_byte) ↦ inr (allowed.each address above below, is_byte)
+    ]
+
+execute_changes : (readable writable : ℕ → Bool) (i : Instruction) (next result : ℕ) (s : Core)
+    → Allows (plain readable writable) (access_of i s)
+    → Changes writable s.bytes (execute i next result s).bytes
+execute_changes _ _ (Store _ _ r) _ _ s allowed = stored_changes _ _ (s.register r) s.bytes allowed
+execute_changes _ _ (StoreWide _) _ _ s allowed = stored_changes 32 _ s.wide s.bytes allowed
+execute_changes _ _ (Locked _ _ _ _) _ _ _ allowed = absurd allowed
+execute_changes _ _ (Relative Call _) _ _ _ _ = λ _. inl refl
+execute_changes _ _ (Relative _ _) _ _ _ _ = λ _. inl refl
+execute_changes _ _ (Alu Add _ _) _ _ _ _ = λ _. inl refl
+execute_changes _ _ (Shift Shl _) _ _ _ _ = λ _. inl refl
+execute_changes _ _ (ShiftImm Shl _ _) _ _ _ _ = λ _. inl refl
+execute_changes _ _ _ _ _ _ _ = λ _. inl refl
+
+own_changes : (readable writable : ℕ → Bool) (i : OwnInstruction) (next result : ℕ) (s : Core)
+    → Allows (plain readable writable) ((own_act i next).access s)
+    → Changes writable s.bytes ((own_act i next).after result s).bytes
+own_changes _ _ push_link _ _ s allowed = stored_changes 8 _ s.link s.bytes allowed
+own_changes _ _ (store_release _ _ r) _ _ s allowed =
+    stored_changes _ _ (s.register r) s.bytes allowed
+own_changes _ _ (refers Call _ _) _ _ _ _ = λ _. inl refl
+own_changes _ _ _ _ _ _ _ = λ _. inl refl
+
+pub still_bytes :
+    (writable : ℕ → Bool) (old new : ℕ → ℕ) → Changes writable old new → AreBytes old → AreBytes new
+still_bytes _ _ _ changes before address = elim (changes address) [
+  | inl same ↦ rw same (before address)
+  | inr new ↦ new.1
+]
+
+-- ## What runs, and what it has to reach
+
+-- Where the code is, what its steps may touch, and a goal that holds before a step if it holds after it.
+pub record Task : Type 1 where
+  pub image : Image
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub has_bytes : (address n : ℕ) → image.bytes address ≡ some n → n < 256
+  pub readable : ℕ → Bool
+  pub writable : ℕ → Bool
+  pub Safe : Registers → Ghost → (bytes : ℕ → ℕ) → Type 0
+  pub before_step : (cpu : Cpu Registers) (ghost : Ghost)
+      → MayRun image (plain readable writable) cpu
+      → ((after : Cpu Registers)
+          → Step image (plain readable writable) cpu after
+          → Safe after.registers (notes image cpu.registers ghost) after.bytes)
+      → Safe cpu.registers ghost cpu.bytes
+
+-- The thread's notes, but for `errno`. That something may have been stored needs no proof.
+pub record Noted (first later : Ghost) : Type 0 where
+  pub same : SameNotes first later
+  pub is_clean : first.is_clean ≡ true → later.is_clean ≡ true
+
+abbrev pub may_have_stored : Ghost → Ghost
+may_have_stored ghost = record ghost { is_clean = false }
+
+-- The goal holds of any processor whose state this is.
+abbrev pub From : Task → Ghost → (pc : ℕ) → Core → Type 0
+From task noted pc s =
+    AreBytes s.bytes
+    → (registers : Registers) (ghost : Ghost)
+    → Shows a64_chip registers pc s
+    → Noted noted ghost
+    → task.Safe registers ghost s.bytes
+
+mod _ (task : Task) where
+  still_noted : {first ghost : Ghost} (registers : Registers)
+      → SameNotes first ghost
+      → SameNotes first (notes task.image registers ghost)
+  still_noted _ same =
+      then_same same (record { doing = refl; home = refl; c_stack = refl; attribute = refl })
+
+  walks :
+      {Goal : Registers → Type 0} {first : Ghost} {registers : Registers} {ghost : Ghost}
+      (bytes : ℕ → ℕ)
+      → Quietly a64_chip task.image Goal registers
+      → SameNotes first ghost
+      → ((last : Registers) (later : Ghost)
+          → Goal last
+          → SameNotes first later
+          → task.Safe last later bytes)
+      → task.Safe registers ghost bytes
+  walks _ (arrives there) same then = then _ _ there same
+  walks {registers} {ghost} bytes (steps may quiet next) same then =
+      task.before_step (record { registers = registers; bytes = bytes }) ghost
+        (may task.readable task.writable bytes)
+        λ after step.
+          subst⁻¹ (task.Safe after.registers (notes task.image registers ghost))
+            (quiet task.readable task.writable bytes after step)
+            (walks bytes (next task.readable task.writable bytes after step)
+              (still_noted registers same) then)
+
+  acts :
+      {act : Act} {s : Core} {registers : Registers} {first ghost : Ghost}
+      → Quietly a64_chip
+          task.image
+          (MakesAccess a64_chip task.image (plain task.readable task.writable) act s)
+          registers
+      → AreBytes s.bytes
+      → act.CanRun s
+      → Allows (plain task.readable task.writable) (act.access s)
+      → SameNotes first ghost
+      → ((result : ℕ) → From task (may_have_stored first) (act.goes_to s) (act.after result s))
+      → ((result : ℕ) → AreBytes (act.after result s).bytes)
+      → task.Safe registers ghost s.bytes
+  acts {act} {s} {first} quiet are_bytes can allowed same then still =
+      walks {first = first} s.bytes quiet same λ registers ghost made same.
+        let (may, after_it) = made.access s.bytes are_bytes can allowed in
+        task.before_step (record { registers = registers; bytes = s.bytes }) ghost may
+          λ after step.
+            let (result, _, is_after, quiet) = after_it after step in
+            subst⁻¹ (task.Safe after.registers (notes task.image registers ghost)) is_after
+              (walks {first = first} (act.after result s).bytes quiet (still_noted registers same)
+                λ last later shows same.
+                  then result (still result) last later shows (record {
+                    same = record {
+                      doing = same.doing;
+                      home = same.home;
+                      c_stack = same.c_stack;
+                      attribute = same.attribute;
+                    };
+                    is_clean = λ never. absurd (cc only never);
+                  }))
+
+  pub runs :
+      {i : Instruction} {from to : ℕ} {s : Core} {noted : Ghost}
+      → Is i task.at from to
+      → CanExecute i to s
+      → Allows (plain task.readable task.writable) (access_of i s)
+      → ((result : ℕ)
+          → From task (may_have_stored noted) (destination i to s) (execute i to result s))
+      → From task noted from s
+  runs {i} {from} {to} {s} is can allowed then are_bytes registers ghost shows noted =
+      acts {act = act_of i to}
+        (a64_performs.performs task.image task.at (plain task.readable task.writable) i from to
+          registers s task.has_code is shows task.has_bytes tt)
+        are_bytes can allowed noted.same then
+        λ result.
+          still_bytes task.writable _ _
+            (execute_changes task.readable task.writable i to result s allowed) are_bytes
+
+  pub runs_own :
+      {i : OwnInstruction} {from to : ℕ} {s : Core} {noted : Ghost}
+      → IsOwn i task.at from to
+      → (own_act i to).CanRun s
+      → Allows (plain task.readable task.writable) ((own_act i to).access s)
+      → ((result : ℕ)
+          → From task
+              (may_have_stored noted)
+              ((own_act i to).goes_to s)
+              ((own_act i to).after result s))
+      → From task noted from s
+  runs_own {i} {from} {to} {s} is can allowed then are_bytes registers ghost shows noted =
+      acts {act = own_act i to}
+        (a64_performs.performs_own task.image task.at (plain task.readable task.writable) i from to
+          registers s task.has_code is shows task.has_bytes tt)
+        are_bytes can allowed noted.same then
+        λ result.
+          still_bytes task.writable _ _
+            (own_changes task.readable task.writable i to result s allowed) are_bytes
