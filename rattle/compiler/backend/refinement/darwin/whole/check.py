@@ -43,6 +43,7 @@ CHOSEN = {
     "MacOSOrder": "a64-model/order/macos",
     "RattleDarwin": REFINEMENT + "/darwin",
     "RattleDarwinLemmas": REFINEMENT + "/darwin/lemmas",
+    "RattleDarwinOrder": REFINEMENT + "/darwin/order",
     "RattleDarwinTests": REFINEMENT + "/darwin/tests",
     "RattleWhole": WHOLE,
     "RattleTrial": TRIAL,
