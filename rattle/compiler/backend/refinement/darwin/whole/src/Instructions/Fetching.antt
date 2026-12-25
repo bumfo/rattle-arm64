@@ -1,0 +1,235 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread fetches an instruction of the program. Beside it, the same instruction begins.
+
+from A64.Encoding.Instruction use decode
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use allows_first
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Next as Fetched
+from MacOS.Machine.Process use
+    Process, Thread, call, finish, instruction, next_at, no_code, ready, running, unknown
+from MacOS.Machine.Step use progress, set_all
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use
+    MayRun, Registers, byte_or_zero, code_only, instruction_at, word_at
+from Rattle.assembler.specs.Aarch64.X18 use reads_x18
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage
+from RattleFunction.Processor use Image, Processor, Rights
+from RattleLanguage.Options use bind, is_some
+from RattleRacesA64.Loads use begun
+from RattleRacesA64.Steps use code_at, has_word
+from RattleThreads.Buffers use assigned
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use executing
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Alike use Alike, IsToWait, Takes, Twins, most
+from RattleWhole.Going use has_asked_as, its_own, turns
+from RattleWhole.Host use Loading, PlaceOf, mac_host, service_at
+from RattleWhole.Libsystem use
+    Ghost, comes_back, exits, in_code, is_over, keeps_clean, mac_chip, may_call, quiet_call, returns
+from RattleWhole.Positions use InCode, Position
+from RattleWhole.Sides use Keeps, Next
+from RattleWhole.Memory use is_live
+from RattleWhole.Stage use Stage, mac_relation, owes
+from RattleWhole.Tables use at_own, elsewhere
+from RattleWhole.World use world_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What the Mac fetches
+
+abbrev as_instruction : Fetched → Option Instruction
+as_instruction (instruction it) = some it
+as_instruction _ = none
+
+fetched_is : {i : Instruction} (is_end : Bool) (found : Option Function) (may : Bool)
+    (word : Option Instruction) (refused : Bool)
+    → cond is_end finish (elim found [
+        | some function ↦ call function
+        | none ↦
+            cond may (elim word [ some it ↦ instruction it | none ↦ unknown ]) (cond refused no_code unknown)
+      ])
+      ≡ instruction i
+    → (found ≡ none) × (word ≡ some i)
+fetched_is true _ _ _ _ never = absurd (none-ne-some _ (ap as_instruction never))
+fetched_is false (some _) _ _ _ never = absurd (none-ne-some _ (ap as_instruction never))
+fetched_is false none true (some _) _ is = (refl, ap as_instruction is)
+fetched_is false none true none _ never = absurd (none-ne-some _ (ap as_instruction never))
+fetched_is false none false _ true never = absurd (none-ne-some _ (ap as_instruction never))
+fetched_is false none false _ false never = absurd (none-ne-some _ (ap as_instruction never))
+
+digits : (code byte : ℕ → ℕ) (at : ℕ)
+    → code at ≡ byte at
+    → code (at + 1) ≡ byte (at + 1)
+    → code (at + 2) ≡ byte (at + 2)
+    → code (at + 3) ≡ byte (at + 3)
+    → number_of (bytes_at code at 4)
+      ≡ byte at + 2 ^ 8 * byte (at + 1) + 2 ^ 16 * byte (at + 2) + 2 ^ 24 * byte (at + 3)
+digits code byte at one two three four =
+    let second : suc at ≡ at + 1 = omega in
+    let third : suc (at + 1) ≡ at + 2 = omega in
+    let fourth : suc (at + 2) ≡ at + 3 = omega in
+    rw (second, third, fourth, one, two, three, four) omega
+
+as_digits : (image : Image) (at : ℕ)
+    → word_at image at
+      ≡ byte_or_zero (image.bytes at) + 2 ^ 8 * byte_or_zero (image.bytes (at + 1))
+        + 2 ^ 16 * byte_or_zero (image.bytes (at + 2)) + 2 ^ 24 * byte_or_zero (image.bytes (at + 3))
+unfolding word_at
+as_digits _ _ = refl
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage} {is_chosen : Bool}
+    {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) {s : State}
+    {registers : Registers} {ghost : Ghost} {i : Instruction} (is_ready : now.threads id ≡ ready s)
+    (is_beside : beside.tasks id ≡ Middle.ready (registers, ghost))
+    (there :
+      InCode loading.fixed place.start id
+        (world_of loading.fixed.attribute_at is_chosen now id) (old.left id) s registers ghost)
+    (fetched : next_at now.environment id s.pc ≡ instruction i)
+    (no_service : service_at loading.fixed place.start registers.state ghost ≡ none) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  same_pc : s.pc ≡ registers.state.pc
+  same_pc = ap (λ (it : State). it.pc) there.alike.1
+
+  -- ## Beside, it begins
+
+  abbrev next : Middle.Process P
+  next = record (Middle.with_task beside id (executing (registers, ghost) [])) {
+    stable = assigned beside.stable id beside.mapped;
+  }
+
+  begins : ProcessSteps (mac_host loading abi place) beside [ Middle.other_step ] next
+  begins = then_steps id old.runs (Middle.by_user is_beside (Middle.begins no_service)) stays
+
+  what_it_is : (now.environment.entries s.pc ≡ none)
+      × (decode (number_of (bytes_at now.environment.code s.pc 4)) ≡ some i)
+  what_it_is = fetched_is _ (now.environment.entries s.pc) _ _ _ fetched
+
+  no_entry : loading.fixed.entries registers.state.pc ≡ none
+  no_entry =
+      subst (λ (entries : ℕ → Option Function). entries registers.state.pc ≡ none) old.pages.entries
+        (subst (λ pc. now.environment.entries pc ≡ none) same_pc what_it_is.0)
+
+  mod _ (keeps : Keeps (mac_host loading abi place) beside) where
+    -- The thread library's theorem says that it may run there.
+    may_run : (rights : Rights) × (bytes : ℕ → ℕ)
+        × MayRun loading.fixed.image rights (record { registers = registers; bytes = bytes })
+    may_run =
+        let (rights, bytes, may, _, _, _, _) =
+          (keeps.stays_sound [ Middle.other_step ] next begins old.runs id).instruction
+            (registers, ghost) [] (at_own beside.tasks id (executing (registers, ghost) [])) in
+        (rights, bytes, elim may.may_run [
+          | inl (_, it) ↦ it
+          | inr (_, (what, is_quiet, _, _)) ↦ absurd (none-ne-some _ (
+              sym (ap (λ found. bind found λ function. elim ghost.doing [
+                  | in_code ↦
+                      cond (may_call registers.state) (quiet_call loading.fixed registers.state ghost function)
+                        none
+                  | returns result ↦ some (comes_back function result)
+                  | exits ↦ none
+                  | is_over ↦ none
+                ]) no_entry)
+              ∙ is_quiet))
+        ])
+
+    same_byte : (offset : ℕ) → offset < 4
+        → now.environment.code (registers.state.pc + offset)
+          ≡ byte_or_zero ((code_only loading.fixed.image).bytes (registers.state.pc + offset))
+    same_byte offset early =
+        by_byte _ (may_run.2.is_code offset early) refl
+      where
+        by_byte : (found : Option ℕ) → is_some found ≡ true
+            → (code_only loading.fixed.image).bytes (registers.state.pc + offset) ≡ found
+            → now.environment.code (registers.state.pc + offset)
+              ≡ byte_or_zero ((code_only loading.fixed.image).bytes (registers.state.pc + offset))
+        by_byte (some byte) _ is =
+            (old.pages.code _ byte is).0 ∙ sym (ap byte_or_zero is)
+        by_byte none never _ = absurd (false≢true never)
+
+    same_at : (at offset : ℕ) → offset < 4 → registers.state.pc + offset ≡ at
+        → now.environment.code at ≡ byte_or_zero ((code_only loading.fixed.image).bytes at)
+    same_at at offset early is =
+        subst (λ at. now.environment.code at ≡ byte_or_zero ((code_only loading.fixed.image).bytes at)) is
+          (same_byte offset early)
+
+    same_word : number_of (bytes_at now.environment.code registers.state.pc 4)
+        ≡ word_at (code_only loading.fixed.image) registers.state.pc
+    same_word =
+        let pc = registers.state.pc in
+        digits now.environment.code (λ at. byte_or_zero ((code_only loading.fixed.image).bytes at)) pc
+          (same_at pc 0 omega omega) (same_at (pc + 1) 1 omega refl) (same_at (pc + 2) 2 omega refl)
+          (same_at (pc + 3) 3 omega refl)
+        ∙ sym (as_digits (code_only loading.fixed.image) pc)
+
+    is_there : instruction_at loading.fixed.image registers.state.pc ≡ some i
+    is_there =
+        ap decode (sym same_word)
+        ∙ subst (λ pc. decode (number_of (bytes_at now.environment.code pc 4)) ≡ some i) same_pc
+            what_it_is.1
+
+    has_its_bytes : has_word loading.fixed.image registers.state.pc ≡ true
+    has_its_bytes =
+        let it = may_run.2 in
+        let one = it.is_code 0 omega in
+        let two = it.is_code 1 omega in
+        let three = it.is_code 2 omega in
+        let four = it.is_code 3 omega in
+        rw (one, two, three, four) refl
+
+    is_code : code_at loading.fixed.image registers.state.pc ≡ some i
+    is_code = rw has_its_bytes is_there
+
+    -- No instruction that the chip runs reads x18. `Twins` follows from this for each instruction.
+    pub spares_x18 : reads_x18 i ≡ false
+    spares_x18 =
+        let it = may_run.2 in
+        subst (λ i. reads_x18 i ≡ false) (some-injective _ _ (sym it.decodes ∙ is_there)) it.spares_x18
+
+    pub fetches : (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P)
+        (may_hang : HangingCalls) {requests : ℕ}
+        → Twins (step i s) (step i registers.state)
+        → Takes requests (step i s)
+        → requests < most
+        → (keeps_clean i ghost.is_clean ≡ true → (now.views id ≡ []) ⊎ IsToWait (step i s))
+        → Next (mac_relation loading abi start_takes some_place first) may_hang old
+            (record { activity = progress id; event = none })
+            (set_all now id (running s (step i s)) now.memory (now.views id))
+            none
+    fetches some_place first may_hang {requests} twins takes few is_clean =
+        turns loading abi old id next.stable some_place first may_hang
+          (subst⁻¹ (λ thread. is_live thread ≡ true) is_ready refl) refl
+          (sym (ap owes is_ready))
+          (λ first early. old.ledger.starts (
+              subst (λ who. has_asked_as loading abi old id (now.threads who) (beside.tasks who) ≡ false) first
+                (subst⁻¹ (λ thread. has_asked_as loading abi old id thread (beside.tasks id) ≡ false) is_ready
+                  (subst⁻¹ (λ task. has_asked_as loading abi old id (ready s) task ≡ false) is_beside early))))
+          (Position.in_instruction (record {
+            instruction = i;
+            is_there = is_code;
+            runs = there.runs;
+            tree = step i registers.state;
+            has_made = begun;
+            twins = twins;
+            has_left = takes;
+            owns = there.usual.owns;
+            attribute = there.usual.attribute;
+            is_clean = is_clean;
+          }))
+          begins (its_own loading abi old id) (inr (grind only (few, there.has_left)))
