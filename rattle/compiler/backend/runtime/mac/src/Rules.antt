@@ -1,0 +1,334 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One rule for each instruction of the routines, in the form of upstream's `runtime/theory/lemmas/Runs.antt`.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Service use Errno
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, Placement, RefersToLabel, RefersToSymbol, When, WithLabel,
+    label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass, Allows, HasCode
+from Rattle.assembler.specs.Instructions use
+    Add, Address, Alu, Bits64, CallIndirect, Cmp, Condition, Imm, Instruction, Jump, JumpIf, Load,
+    LoadAddress, Mem, Mov, MovAbs, Reg, Register, Ret, Rsp, ShiftImm, Shl, Shr, SignExtend, Source,
+    Store, Sub, Width, ZeroExtend
+from Rattle.assembler.specs.Loaded use IsUserAddress, sign_extend
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, access_of, bit_count, byte_count, immediate_word, carried, compared, compute, destination, effective,
+    execute, is_known, load, negate, push, set_bytes, set_flags, set_register, source_access,
+    source_word, test, wrap
+from Rattle.assembler.specs.Own use AfterEntry
+from Rattle.object.types use symbol-Symbol as Symbol
+from RattleFunction.Processor use Access, Image, reads, writes
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleRuntimeMac.Runs use HasRoom, Holds, IsBack, Runs, calls, goes_on, goes_on_own, rights_in, stops
+from RattleRuntimeMac.World use Does, IsDefined, World, exits, gives
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Application, so that a proof reads as one rule for each instruction.
+infixr 1 ◌◁◌
+abbrev pub ◌◁◌ : {A B : Type 0} → (A → B) → A → B
+rule ◁ rest = rule rest
+
+-- Where one routine's code is, whose thread runs it, and what it has to get to.
+pub record Task : Type 1 where
+  pub image : Image
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub id : ThreadId
+  pub Then : (trace : List Event) (now : Environment) (pc : ℕ) → Core → Type 0
+  pub Ends : (trace : List Event) (code : ℕ) → Type 0
+
+abbrev pub RunsFrom : Task → List Event → Environment → (pc : ℕ) → Core → Type 0
+RunsFrom task = Runs task.image task.id task.Then task.Ends
+
+pub record Performs (task : Task) (trace : List Event) (now : Environment) (Code : Fragment) (s : Core)
+    : Type 0 where
+  pub from : {from to : ℕ} → Code task.at from to → RunsFrom task trace now from s
+
+-- ## Labels
+
+-- `Code` binds the label, and goes on from there as `Rest`.
+pub record Has (Code : Fragment) (label : Label) (Rest : Fragment) : Type 0 where
+  pub find : {at : Placement} {from to : ℕ} → Code at from to → Rest at (label_address at label) to
+
+pub here : {label : Label} {Rest : Fragment} → Has (Binds label ▹ Rest) label Rest
+here {Rest} = record {
+  find = λ {at} {to} code.
+      subst (λ start. Rest at start to) (code.first.0 ∙ sym code.first.1) code.rest;
+}
+
+pub later : {First Code Rest : Fragment} {label : Label}
+    → Has Code label Rest
+    → Has (First ▹ Code) label Rest
+later has = record { find = λ code. has.find code.rest }
+
+regrouped : {First Second Rest : Fragment} {at : Placement} {from to : ℕ}
+    → ((First ▹ Second) ▹ Rest) at from to
+    → (First ▹ Second ▹ Rest) at from to
+regrouped code = record {
+  middle = _;
+  first = code.first.first;
+  rest = record { middle = _; first = code.first.rest; rest = code.rest };
+}
+
+label_is_low : (at : Placement) (label : Label) → IsUserAddress (label_address at label)
+label_is_low at label = omega only (at.has_label label, at.image.in_user_space)
+
+mod _ {task : Task} {trace : List Event} {now : Environment} where
+  abbrev Goes : Fragment → Core → Type 0
+  Goes = Performs task trace now
+
+  pub labeled : {Code : Label → Fragment} {s : Core}
+      → ((label : Label) → Goes (Code label) s)
+      → Goes (WithLabel Code) s
+  labeled next = record { from = λ code. (next code.label).from code.code }
+
+  mod _ {Rest : Fragment} {s : Core} where
+    pub regroups : {First Second : Fragment}
+        → Goes (First ▹ Second ▹ Rest) s
+        → Goes ((First ▹ Second) ▹ Rest) s
+    regroups next = record { from = λ code. next.from (regrouped code) }
+
+    pub labeled_first : {Code : Label → Fragment}
+        → ((label : Label) → Goes (Code label ▹ Rest) s)
+        → Goes (WithLabel Code ▹ Rest) s
+    labeled_first next = record {
+      from = λ code.
+          (next code.first.label).from
+            (record { middle = _; first = code.first.code; rest = code.rest });
+    }
+
+    pub does_nothing : Goes Rest s → Goes (Nothing ▹ Rest) s
+    does_nothing next = record {
+      from = λ code.
+          subst (λ pc. RunsFrom task trace now pc s) code.first (next.from code.rest);
+    }
+
+    pub passes : {label : Label} → Goes Rest s → Goes (Binds label ▹ Rest) s
+    passes next = record {
+      from = λ code.
+          subst (λ pc. RunsFrom task trace now pc s) code.first.0 (next.from code.rest);
+    }
+
+    -- ## Instructions that go on with the next
+
+    straight : {i : Instruction}
+        → ((to : ℕ) → CanExecute i to s × (destination i to s ≡ to))
+        → Allows (rights_in now task.id) (access_of i s)
+        → ((to result : ℕ) → Goes Rest (execute i to result s))
+        → Goes (Is i ▹ Rest) s
+    straight {i} can allowed next = record {
+      from = λ code. goes_on task.has_code code.first (can code.middle).0 allowed λ result.
+          subst⁻¹ (λ pc. RunsFrom task trace now pc (execute i code.middle result s))
+            (can code.middle).1 ((next code.middle result).from code.rest);
+    }
+
+    pub moves : {r other : Register}
+        → Goes Rest (set_register r (s.register other) s)
+        → Goes (Is (Mov r (Reg other)) ▹ Rest) s
+    moves next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+    pub sets : {r : Register} {n : ℤ}
+        → Goes Rest (set_register r (immediate_word n) s)
+        → Goes (Is (Mov r (Imm n)) ▹ Rest) s
+    sets next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+    pub sets_word : {r : Register} {n : ℕ}
+        → Goes Rest (set_register r n s)
+        → Goes (Is (MovAbs r n) ▹ Rest) s
+    sets_word next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+    pub cuts : {r : Register} {w : Width}
+        → Goes Rest (set_register r (s.register r % 2 ^ bit_count w) s)
+        → Goes (Is (ZeroExtend r w) ▹ Rest) s
+    cuts next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+    pub extends_sign : {r : Register} {w : Width}
+        → Goes Rest (set_register r (sign_extend (bit_count w) (s.register r)) s)
+        → Goes (Is (SignExtend r w) ▹ Rest) s
+    extends_sign next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+    pub compares : {r : Register} {from : Source}
+        → source_access from s ≡ none
+        → Goes Rest (set_flags (compared (s.register r) (source_word from s)) s)
+        → Goes (Is (Alu Cmp r from) ▹ Rest) s
+    compares no_access next = straight (λ _. (tt, refl)) (rw no_access tt) λ _ _. next
+
+    pub adds : {r : Register} {from : Source} (total : ℕ)
+        → source_access from s ≡ none
+        → wrap (s.register r + source_word from s + 0) ≡ total
+        → ((flags : Flags) → Goes Rest (set_flags flags (set_register r total s)))
+        → Goes (Is (Alu Add r from) ▹ Rest) s
+    adds _ no_access is_total next =
+        straight (λ _. (tt, refl)) (rw no_access tt) λ _ _. rw is_total (next _)
+
+    pub subtracts : {r : Register} {from : Source} (difference : ℕ)
+        → source_access from s ≡ none
+        → wrap (s.register r + negate (source_word from s + 0)) ≡ difference
+        → ((flags : Flags) → Goes Rest (set_flags flags (set_register r difference s)))
+        → Goes (Is (Alu Sub r from) ▹ Rest) s
+    subtracts _ no_access is_difference next =
+        straight (λ _. (tt, refl)) (rw no_access tt) λ _ _. rw is_difference (next _)
+
+    pub shifts_right : {r : Register} {count : ℕ}
+        → Goes Rest (compute r (s.register r / 2 ^ (count % 64)) s)
+        → Goes (Is (ShiftImm Shr r count) ▹ Rest) s
+    shifts_right next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+    pub shifts_left : {r : Register} {count : ℕ}
+        → Goes Rest (compute r (wrap (s.register r * 2 ^ (count % 64))) s)
+        → Goes (Is (ShiftImm Shl r count) ▹ Rest) s
+    shifts_left next = straight (λ _. (tt, refl)) tt λ _ _. next
+
+    pub loads : {r : Register} {a : Address} (address : ℕ) {word : ℕ}
+        → effective a s ≡ address
+        → Allows (rights_in now task.id) (some (reads (range address 8)))
+        → load 8 address s.bytes ≡ word
+        → Goes Rest (set_register r word s)
+        → Goes (Is (Mov r (Mem a)) ▹ Rest) s
+    loads _ is_at allowed holds next =
+        straight (λ _. (tt, refl)) (rw is_at allowed) λ _ _. rw (is_at, holds) next
+
+    pub loads_part : {r : Register} {w : Width} {a : Address} (address : ℕ) {word : ℕ}
+        → effective a s ≡ address
+        → Allows (rights_in now task.id) (some (reads (range address (byte_count w))))
+        → load (byte_count w) address s.bytes ≡ word
+        → Goes Rest (set_register r word s)
+        → Goes (Is (Load r w a) ▹ Rest) s
+    loads_part _ is_at allowed holds next =
+        straight (λ _. (tt, refl)) (rw is_at allowed) λ _ _. rw (is_at, holds) next
+
+    pub stores : {r : Register} {a : Address} (address : ℕ)
+        → effective a s ≡ address
+        → Allows (rights_in now task.id) (some (writes (range address 8)))
+        → Goes Rest (set_bytes 8 address (s.register r) s)
+        → Goes (Is (Store Bits64 a r) ▹ Rest) s
+    stores _ is_at allowed next = straight (λ _. (tt, refl)) (rw is_at allowed) λ _ _. rw is_at next
+
+    pub takes_address : {r : Register} {symbol : Symbol}
+        → Goes Rest (set_register r (task.at.image.address symbol) s)
+        → Goes (RefersToSymbol (LoadAddress r) symbol ▹ Rest) s
+    takes_address next = record {
+      from = λ code. goes_on_own task.has_code code.first tt tt λ _. next.from code.rest;
+    }
+
+    -- The function's first code, which stores the return address.
+    pub enters :
+        8 ≤ s.register Rsp
+        → Allows (rights_in now task.id) (some (writes (range (s.register Rsp - 8) 8)))
+        → Goes Rest (push s.link s)
+        → Goes (AfterEntry Rest) s
+    enters has_room allowed next = record {
+      from = λ code. goes_on_own task.has_code code.first has_room allowed λ _. next.from code.rest;
+    }
+
+    -- ## Jumps
+
+    pub branches : {c : Condition} {label : Label} {Other : Fragment}
+        → Has Rest label Other
+        → is_known c s.flags ≡ true
+        → (test c s.flags ≡ true → Goes Other s)
+        → (test c s.flags ≡ false → Goes Rest s)
+        → Goes (RefersToLabel (JumpIf c) label ▹ Rest) s
+    branches {c} {label} has known taken not_taken = record {
+      from = λ code.
+          let (_, is, target) = code.first in
+          let either : (b : Bool)
+              → test c s.flags ≡ b
+              → RunsFrom task trace now (cond b (label_address task.at label) code.middle) s =
+            elim [
+              | true ↦ λ holds. (taken holds).from (has.find code.rest)
+              | false ↦ λ fails. (not_taken fails).from code.rest
+            ] in
+          goes_on task.has_code is (rw target (label_is_low task.at label), known) tt
+            λ _. rw target (either _ refl);
+    }
+
+    pub jumps : {label : Label} {Other : Fragment}
+        → Has Rest label Other
+        → Goes Other s
+        → Goes (RefersToLabel Jump label ▹ Rest) s
+    jumps {label} has next = record {
+      from = λ code.
+          let (_, is, target) = code.first in
+          goes_on task.has_code is (rw target (label_is_low task.at label)) tt
+            λ _. rw target (next.from (has.find code.rest));
+    }
+
+    -- ## A function of libSystem
+
+    pub asks : {r : Register} (function : Function)
+        → now.entries (s.register r) ≡ some function
+        → IsUserAddress (s.register r)
+        → HasRoom now s
+        → ((t : State)
+            → Holds t s.register
+            → IsDefined task.id
+                (s.register Rsp)
+                (contract function task.id t)
+                (record { environment = now; bytes = s.bytes }))
+        → ((t : State) (code : ℕ) (trace_after : List Event) (after : World)
+            → Holds t s.register
+            → Does task.id
+                (contract function task.id t)
+                trace
+                (record { environment = now; bytes = s.bytes })
+                (exits code)
+                trace_after after
+            → task.Ends trace_after code)
+        → ((t : State) (is_int : Bool) (result : ℕ) (errno : Errno) (trace_after : List Event)
+            (world : World) (after : Core)
+            → Holds t s.register
+            → Does task.id
+                (contract function task.id t)
+                trace
+                (record { environment = now; bytes = s.bytes })
+                (gives is_int result errno)
+                trace_after world
+            → IsBack s world task.id is_int result errno after
+            → Performs task trace_after world.environment Rest after)
+        → Goes (Is (CallIndirect r) ▹ Rest) s
+    asks function is_entry is_low room is_defined ends next = record {
+      from = λ code.
+          goes_on task.has_code code.first (is_low, omega only room.has_room) tt λ _.
+            calls function is_entry
+              (record {
+                is_aligned = room.is_aligned;
+                has_room = room.has_room;
+                is_low = room.is_low;
+                may_use = room.may_use;
+              })
+              is_defined ends
+              λ t is_int result errno trace_after world after holds does back.
+                (next t is_int result errno trace_after world after holds does (record {
+                  gives = back.gives;
+                  keeps = back.keeps;
+                  keeps_unnamed = back.keeps_unnamed;
+                  memory = back.memory;
+                  errno = back.errno;
+                  are_words = back.are_words;
+                  are_bytes = back.are_bytes;
+                })).from code.rest;
+    }
+
+  -- The last instruction.
+  pub returns : {s : Core} (back : ℕ)
+      → Allows (rights_in now task.id) (some (reads (range (s.register Rsp) 8)))
+      → load 8 (s.register Rsp) s.bytes ≡ back
+      → IsUserAddress back
+      → task.Then trace now back (set_register Rsp (s.register Rsp + 8) s)
+      → Goes (Is Ret) s
+  returns _ allowed holds is_low done = record {
+    from = λ code. goes_on task.has_code code (rw holds is_low) allowed λ _. rw holds (stops done);
+  }
