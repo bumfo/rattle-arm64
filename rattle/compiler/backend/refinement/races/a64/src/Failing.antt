@@ -1,0 +1,183 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A64's processor, with a CASAL that is only a load when it fails: Arm's text has no store there, and no
+-- order after the thread's earlier stores.
+
+from A64.Encoding.Instruction use decode
+from A64.Machine.Program use
+    Answer, Program, Request, ask, releases, ret, store as store_request, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Aarch64.Chip use
+    Permits, Registers, a64_chip, but_x18, outcome, word_at
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use Abi, processor_of
+use RattleFunction.Processor as P
+from RattleFunction.Processor use Cpu, Image, OnlyLoads, Processor, Rights, atomic, updates
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Covers, Holds, IsItsLoad, Patch, loads
+from RattleThreads.Machine use Host, MayFail, code_bytes
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bytes of an image that can be executed. The start code changes others.
+abbrev pub code_only : Image → Image
+code_only image = record image { bytes = code_bytes image }
+
+pub record Fails (image : Image) (cpu : Cpu Registers) : Type 0 where
+  pub instruction : Instruction
+  pub decodes : decode (word_at (code_only image) cpu.registers.state.pc) ≡ some instruction
+  pub address : ℕ
+  pub bytes : ℕ
+  pub new : ℕ → Option ℕ
+  pub rest : ℕ → Program State
+  pub is_update : step instruction cpu.registers.state ≡ ask (update address bytes new) rest
+  pub stores_none : new (load bytes address cpu.bytes) ≡ none
+
+abbrev pub a64 : Abi a64_chip → Processor
+a64 abi = record (processor_of a64_chip abi) { fails_as_load = some Fails }
+
+-- `HasSameCode` asks for this.
+pub still_loads : {old new : Image}
+    → code_bytes new ≡ code_bytes old
+    → (cpu : Cpu Registers) → Fails old cpu → Fails new cpu
+unfolding word_at
+still_loads {old} {new} same cpu fails = record {
+  instruction = fails.instruction;
+  decodes =
+      ap (λ bytes. decode (word_at (record old { bytes = bytes }) cpu.registers.state.pc)) same
+      ∙ fails.decodes;
+  address = fails.address;
+  bytes = fails.bytes;
+  new = fails.new;
+  rest = fails.rest;
+  is_update = fails.is_update;
+  stores_none = fails.stores_none;
+}
+
+-- ## Which instructions these are
+
+-- An update that leaves what it finds in this memory.
+abbrev pub IsMissed : Request → (memory : ℕ → ℕ) → Type 0
+IsMissed (update address bytes new) memory = new (load bytes address memory) ≡ none
+IsMissed _ _ = ⊥
+
+abbrev asked : Program State → Option Request
+asked (ask q _) = some q
+asked _ = none
+
+mod _ {abi : Abi a64_chip} {image : Image} {cpu : Cpu Registers} {instruction : Instruction}
+    (is_there : decode (word_at (code_only image) cpu.registers.state.pc) ≡ some instruction)
+    (fails : OnlyLoads (a64 abi) image cpu) where
+  pub is_missed : (q : Request) (rest : Answer q → Program State)
+      → step instruction cpu.registers.state ≡ ask q rest
+      → IsMissed q cpu.bytes
+  is_missed q rest is_asked =
+      let same : fails.instruction ≡ instruction = cc only (sym fails.decodes ∙ is_there) in
+      let both =
+        ap asked (
+          sym fails.is_update
+          ∙ ap (λ it. step it cpu.registers.state) same
+          ∙ is_asked) in
+      subst (λ it. IsMissed it cpu.bytes)
+        (some-injective (update fails.address fails.bytes fails.new) q both) fails.stores_none
+
+  -- CASAL finds another value than the one in its register.
+  pub finds_other : (address bytes expected new : ℕ) (rest : ℕ → Program State)
+      → step instruction cpu.registers.state
+        ≡ ask (update address bytes λ old. cond (eqb old expected) (some new) none) rest
+      → eqb (load bytes address cpu.bytes) expected ≡ false
+  finds_other address bytes expected new rest is_asked =
+      by_test (eqb (load bytes address cpu.bytes) expected) (is_missed _ rest is_asked)
+    where
+      by_test : (b : Bool) → cond b (some new) none ≡ none → b ≡ false
+      by_test true never = absurd (none-ne-some _ (sym never))
+      by_test false _ = refl
+
+  -- SWPAL and LDADDAL store whatever they find.
+  pub always_stores : (address bytes : ℕ) (new : ℕ → ℕ) (rest : ℕ → Program State)
+      → ¬ (step instruction cpu.registers.state ≡ ask (update address bytes λ old. some (new old)) rest)
+  always_stores address bytes new rest is_asked =
+      none-ne-some _ (sym (is_missed _ rest is_asked))
+
+  pub isnt_a_store : (address bytes value : ℕ) (rest : Unit {0} → Program State)
+      → ¬ (step instruction cpu.registers.state ≡ ask (store_request releases address bytes value) rest)
+  isnt_a_store address bytes value rest is_asked = is_missed _ rest is_asked
+
+-- ## The step that such an instruction can take
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) (stable : ℕ → Bool) (start : Registers)
+    (instruction : Instruction)
+    (is_there : decode (word_at host.image start.state.pc) ≡ some instruction)
+    (address bytes : ℕ) (new : ℕ → Option ℕ) (rest : ℕ → Program State)
+    (is_asked : step instruction start.state ≡ ask (update address bytes new) rest) where
+  is_for : (rights : Rights) (memory : ℕ → ℕ) (old : Patch)
+      → Permits rights memory (ask (update address bytes new) rest)
+      → Covers old (range address bytes)
+      → IsItsLoad rights (loads old)
+  unfolding Permits
+  is_for (P.plain _ _) _ _ never _ = never.0
+  is_for (atomic _) _ old permits covers =
+      subst (λ it. IsItsLoad (atomic it) (loads old)) (sym permits.0) covers
+
+  ends : (n : ℕ) (after : State) (memory : ℕ → ℕ)
+      → load bytes address memory ≡ n
+      → new (load bytes address memory) ≡ none
+      → rest n ≡ ret after
+      → outcome (step instruction start.state) memory
+        ≡ some (record { state = after; memory = memory })
+  unfolding outcome
+  ends n after memory is_found misses is_last = rw (is_asked, misses, is_found, is_last)
+
+  same_word :
+      ((i : ℕ) → i < 4 → in_range host.image.code (start.state.pc + i) ≡ true)
+      → word_at (code_only host.image) start.state.pc ≡ word_at host.image start.state.pc
+  unfolding word_at
+  same_word is_code =
+      let first : in_range host.image.code start.state.pc ≡ true =
+        subst (λ at. in_range host.image.code at ≡ true) omega (is_code 0 omega) in
+      rw (first, is_code 1 omega, is_code 2 omega, is_code 3 omega)
+
+  pub can_fail : (old : Patch) (n : ℕ) (after : State) (registers : Registers) (x18 : ℕ)
+      → Covers old (range address bytes)
+      → ((memory : ℕ → ℕ) → Holds memory old → load bytes address memory ≡ n)
+      → new n ≡ none
+      → rest n ≡ ret after
+      → registers.state ≡ but_x18 x18 after
+      → MayFail host stable start [] old registers
+  can_fail old n after registers x18 covers is_read stores_none is_last same rights memory alone =
+      let may = alone.may_run in
+      let same_instruction : may.instruction ≡ instruction =
+        cc only (sym may.decodes ∙ is_there) in
+      (is_for rights memory old
+          (subst (λ (it : Program State). Permits rights memory it)
+            (ap (λ (it : Instruction). step it start.state) same_instruction ∙ is_asked)
+            may.is_permitted)
+          covers,
+        λ replays.
+          let is_found = is_read memory replays.0 in
+          let misses : new (load bytes address memory) ≡ none = ap new is_found ∙ stores_none in
+          (record {
+              instruction = instruction;
+              decodes = ap decode (same_word may.is_code) ∙ is_there;
+              address = address;
+              bytes = bytes;
+              new = new;
+              rest = rest;
+              is_update = is_asked;
+              stores_none = misses;
+            },
+            record {
+              instruction = instruction;
+              decodes = is_there;
+              left = after;
+              ends = ends n after memory is_found misses is_last;
+              x18 = x18;
+              same_but_x18 = same;
+            }))

@@ -1,0 +1,220 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the race library says of loads, for each request of an A64 instruction, the second of an LDP
+-- included: what a request loads, the instruction has a right to load, and a plain load never has atomic
+-- rights. So `IsRaceFree` gives the premises of the theorem about A64's order of memory, which are about
+-- the request that a thread asks next.
+
+from A64.Encoding.Instruction use decode
+from A64.Machine.Program use
+    Answer, LoadKind, Program, Request, StoreKind, acquires, acquires_pc, ask, barrier, load, plain,
+    ret, store, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from A64.Syntax.Integer use Barrier
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Aarch64.Chip use
+    HasEnded, Permits, Registers, a64_chip, answer, changed, word_at
+use Rattle.assembler.specs.Machine as M
+from Rattle.assembler.specs.Running use Abi
+use RattleFunction.Processor as P
+from RattleFunction.Processor use Rights, atomic
+from RattleLanguage.Bytes use in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Races use IsCalm, IsLoading, in_instruction
+from RattleRacesA64.Failing use a64
+from RattleThreads.Buffers use
+    Holds, IsPlain, Log, Patch, Replays, Store, lets_read, loads, patched, replayed, stores
+from RattleThreads.Machine use Host, Label, MayBeAlone, Process, ProcessStep, executing
+from RattleThreads.Races use Loads, LoadsPlainly, StoresAlone, holds_unordered
+from std.Bool use Bool, false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The instruction has made the actions of this log, and `rest` of its tree is left. A thread's machine makes
+-- one action for each request, or several for the bytes of a plain one.
+pub data Leaves (whole : Program State) : Log → (rest : Program State) → Type 0 where
+  begun : Leaves whole [] whole
+  has_loaded : {log : Log} {kind : LoadKind} {at bytes : ℕ} {rest : ℕ → Program State}
+      (old : Patch) (n : ℕ)
+      → Leaves whole log (ask (load kind at bytes) rest)
+      → ((memory : ℕ → ℕ) → Holds memory old → M.load bytes at memory ≡ n)
+      → Leaves whole (loads old ∷ log) (rest n)
+  has_stored : {log : Log} {kind : StoreKind} {at bytes value : ℕ}
+      {rest : Unit {0} → Program State} (it : Store)
+      → Leaves whole log (ask (store kind at bytes value) rest)
+      → ((memory : ℕ → ℕ) → patched it.patch memory ≡ M.stored bytes at value memory)
+      → Leaves whole (stores it ∷ log) (rest tt)
+  has_passed : {log : Log} {it : Barrier} {rest : Unit {0} → Program State}
+      → Leaves whole log (ask (barrier it) rest)
+      → Leaves whole log (rest tt)
+
+-- With atomic rights nothing is left after the first request.
+abbrev StillPermits : Rights → (memory : ℕ → ℕ) → Program State → Type 0
+StillPermits (P.plain readable writable) = Permits (P.plain readable writable)
+StillPermits (atomic only) = λ memory rest. Permits (atomic only) memory rest ⊎ HasEnded rest
+
+next_permits : (rights : Rights) (memory : ℕ → ℕ) (q : Request) (rest : Answer q → Program State)
+    → StillPermits rights memory (ask q rest)
+    → StillPermits rights (changed q memory) (rest (answer q memory))
+unfolding Permits
+next_permits (P.plain _ _) _ _ _ permits = permits.1
+next_permits (atomic _) _ _ _ (inl permits) = inr permits.1
+next_permits (atomic _) _ _ _ (inr never) = absurd never
+
+at_first : {whole : Program State} (rights : Rights) (memory : ℕ → ℕ)
+    → Permits rights memory whole
+    → StillPermits rights memory whole
+at_first (P.plain _ _) _ permits = permits
+at_first (atomic _) _ permits = inl permits
+
+still_permits : {whole rest : Program State} {log : Log} (rights : Rights) (memory : ℕ → ℕ)
+    → Permits rights memory whole
+    → Leaves whole log rest
+    → Replays log memory
+    → StillPermits rights (replayed log memory) rest
+still_permits rights memory permits begun _ = at_first rights memory permits
+still_permits rights memory permits (has_loaded {log} {rest} old n leaves is_read) replays =
+    subst (λ answer. StillPermits rights (replayed log memory) (rest answer))
+      (is_read (replayed log memory) replays.0)
+      (next_permits rights _ _ _ (still_permits rights memory permits leaves replays.1))
+still_permits rights memory permits (has_stored {log} {rest} it leaves is_stored) replays =
+    subst (λ after. StillPermits rights after (rest tt)) (sym (is_stored (replayed log memory)))
+      (next_permits rights _ _ _ (still_permits rights memory permits leaves replays.1))
+still_permits rights memory permits (has_passed leaves) replays =
+    next_permits rights _ _ _ (still_permits rights memory permits leaves replays)
+
+permits_this : {q : Request} {rest : Answer q → Program State} (rights : Rights) (memory : ℕ → ℕ)
+    → StillPermits rights memory (ask q rest)
+    → Permits rights memory (ask q rest)
+permits_this (P.plain _ _) _ permits = permits
+permits_this (atomic _) _ (inl permits) = permits
+permits_this (atomic _) _ (inr never) = absurd never
+
+-- ## The rights to load
+
+abbrev pub loads_from : Request → (address : ℕ) → Bool
+loads_from (load _ at bytes) = in_range (range at bytes)
+loads_from (update at bytes _) = in_range (range at bytes)
+loads_from _ = λ _. false
+
+any_load : (q : Request) (rest : Answer q → Program State) (rights : Rights) (memory : ℕ → ℕ)
+    (address : ℕ)
+    → Permits rights memory (ask q rest)
+    → loads_from q address ≡ true
+    → lets_read rights address ≡ true
+unfolding Permits
+any_load (load _ _ _) _ (P.plain _ _) _ address permits inside =
+    permits.0.each address (grind_qf only inside) (grind_qf only inside)
+any_load (load plain _ _) _ (atomic _) _ _ never _ = absurd never.0
+any_load (load acquires _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_read (atomic it) address) permits.0 ∙ inside
+any_load (load acquires_pc _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_read (atomic it) address) permits.0 ∙ inside
+any_load (update _ _ _) _ (P.plain _ _) _ _ never _ = absurd never.0
+any_load (update _ _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_read (atomic it) address) permits.0 ∙ inside
+any_load (store _ _ _ _) _ _ _ _ _ never = absurd (false≢true never)
+any_load (barrier _) _ _ _ _ _ never = absurd (false≢true never)
+
+only_plain : (at bytes : ℕ) (rest : ℕ → Program State) (rights : Rights) (memory : ℕ → ℕ)
+    → Permits rights memory (ask (load plain at bytes) rest)
+    → IsPlain rights
+unfolding Permits
+only_plain _ _ _ (P.plain _ _) _ _ = tt
+only_plain _ _ _ (atomic _) _ never = absurd never.0
+
+by_test : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+by_test true never = absurd (never refl)
+by_test false _ = refl
+
+-- ## The request that a thread asks next
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
+  pub record AsksAt (start : Registers) (log : Log) (q : Request) : Type 0 where
+    pub instruction : Instruction
+    pub decodes : decode (word_at host.image start.state.pc) ≡ some instruction
+    pub rest : Answer q → Program State
+    pub leaves : Leaves (step instruction start.state) log (ask q rest)
+
+  mod _ {stable : ℕ → Bool} {start : Registers} {log : Log} {q : Request}
+      (asks : AsksAt start log q) where
+    is_permitted : (rights : Rights) (memory : ℕ → ℕ)
+        → MayBeAlone host stable start log rights memory
+        → Permits rights (replayed log memory) (ask q asks.rest)
+    is_permitted rights memory alone =
+        let may = alone.may_run in
+        let same : asks.instruction ≡ may.instruction = cc only (sym may.decodes ∙ asks.decodes) in
+        permits_this rights (replayed log memory) (
+          still_permits rights memory may.is_permitted
+            (subst (λ it. Leaves (step it start.state) log (ask q asks.rest)) same asks.leaves)
+            alone.replays)
+
+    pub loads_there : (address : ℕ)
+        → loads_from q address ≡ true
+        → Loads host stable start log address
+    loads_there address inside rights memory alone =
+        any_load q asks.rest rights (replayed log memory) address (is_permitted rights memory alone)
+          inside
+
+  pub loads_plainly : {stable : ℕ → Bool} {start : Registers} {log : Log} {at bytes : ℕ}
+      → AsksAt start log (load plain at bytes)
+      → (address : ℕ) → in_range (range at bytes) address ≡ true
+      → LoadsPlainly host stable start log address
+  loads_plainly {at} {bytes} asks address inside rights memory alone =
+      (only_plain at bytes asks.rest rights _ (is_permitted asks rights memory alone),
+        loads_there asks address inside rights memory alone)
+
+  -- ## What the theorem about the order of memory asks
+
+  mod _ (now : Process (a64 abi)) where
+    pub data Asks (id : ThreadId) (q : Request) : Type 0 where
+      asks : (start : Registers) (log : Log)
+          → now.tasks id ≡ executing start log
+          → AsksAt start log q
+          → Asks id q
+
+    pub record RequestsAreCalm : Type 0 where
+      pub stores_alone : StoresAlone host now
+      pub unseen : (id other : ThreadId) (address : ℕ) (q : Request)
+          → ¬ (other ≡ id)
+          → holds_unordered now.memory id address ≡ true
+          → Asks other q
+          → loads_from q address ≡ false
+      pub loads_alone : (id other : ThreadId) (address at bytes : ℕ) (label : Label)
+          (next : Process (a64 abi))
+          → ¬ (other ≡ id)
+          → Asks id (load plain at bytes)
+          → loads_from (load plain at bytes) address ≡ true
+          → ProcessStep host now other label next
+          → next.memory.ram address ≡ now.memory.ram address
+
+    pub requests_are_calm : IsCalm host now → RequestsAreCalm
+    requests_are_calm calm = record {
+      stores_alone = calm.keeps_apart.stores_alone;
+      unseen = unseen;
+      loads_alone = λ id other address at bytes label next differs is_asked inside.
+          calm.loads_alone id other address label next differs (is_loading is_asked address inside);
+    }
+      where
+        unseen : (id other : ThreadId) (address : ℕ) (q : Request)
+            → ¬ (other ≡ id)
+            → holds_unordered now.memory id address ≡ true
+            → Asks other q
+            → loads_from q address ≡ false
+        unseen id other address q differs waits (asks start log is_task it) =
+            by_test (loads_from q address) λ inside.
+              differs (
+                calm.keeps_apart.unseen id other address start log waits is_task
+                  (loads_there it address inside))
+
+        is_loading : {id : ThreadId} {at bytes : ℕ}
+            → Asks id (load plain at bytes)
+            → (address : ℕ) → in_range (range at bytes) address ≡ true
+            → IsLoading host now id address
+        is_loading (asks start log is_task it) address inside =
+            in_instruction start log is_task (loads_plainly it address inside)
