@@ -111,6 +111,7 @@ VARIANTS = [
      "eqb (distance place target % 4) 0 && reaches", "reaches", LABELS),
     ("x24 counts as 0, so that a function may change it", CHIP, "unnamed_of s X24 = s.x 24 % 2 ^ 64", "unnamed_of s X24 = 0", KEPT),
     ("v9 stands for v8", CHIP, "unnamed_of s V8 = s.v 8 ", "unnamed_of s V8 = s.v 9 ", KEPT),
+    ("a value may be kept in x18, which macOS changes", "Aarch64/Registers.antt", "leb n 17)", "leb n 18)"),
     ("CASAL's address doesn't depend on what it compares with", CODE,
      "eor (reg 9) (reg 0) (reg 0) lsl 0)", "eor (reg 9) (reg 17) (reg 17) lsl 0)", WAITS),
     ("CASAL's address depends on the new value instead", CODE,
