@@ -6,9 +6,9 @@
     refused.py FILE FOLDER [NAME]
 
 FILE is one that `check.py run` wrote. A wrong contract must refuse a recorded call, or allow a changed
-one, or make Proofs/Answers.antt fail. A wrong process, start or rule must make a proof fail. A wrong file format must not give the bytes of the tiny file, or
-else macOS must refuse to run what files.py makes with it, so this needs a Mac. ANTT names the `antt`
-program. FOLDER gets a changed copy of the model. With NAME only that change is tried."""
+one, or make Proofs/Answers.antt fail. A wrong process, start or rule must make a proof fail. A wrong
+file format must not give the bytes of the tiny file, or else macOS must refuse to run what files.py
+makes with it, so this needs a Mac. ANTT names the `antt` program. FOLDER gets a changed copy of the model. With NAME only that change is tried."""
 
 import os
 import re
@@ -109,6 +109,7 @@ MACHINE = {
     "udf is a trap": ("Machine/Step.antt", "(crashed SIGILL)", "(crashed SIGTRAP)"),
     "an answer that the row forbids": ("Machine/Step.antt", "  pub is_allowed : allows row asked.arguments reply ≡ true\n", ""),
     "an old descriptor": ("Machine/Step.antt", "are_all_new now.is_open (new_descriptors asked.function asked.arguments reply) ≡ true", "are_all_new now.is_open (new_descriptors asked.function asked.arguments reply) ≡ are_all_new now.is_open (new_descriptors asked.function asked.arguments reply)"),
+    "a number is freed with the reply": ("Machine/Step.antt", "            (set_environment now id (after_answer asked reply now.environment))\n    show", "            now\n    show"),
     "any file is loaded": ("Start.antt", "        → byte (at + offset) ≡ get_or bytes offset 0\n", "        → byte (at + offset) ≡ byte (at + offset)\n"),
     "argc is wrong": ("Start.antt", "registers.x 0 % 2 ^ 32 ≡ length launch.arguments", "registers.x 0 ≡ length launch.arguments"),
     "argc is in x1": ("Start.antt", "registers.x 0 % 2 ^ 32 ≡ length launch.arguments", "registers.x 1 % 2 ^ 32 ≡ length launch.arguments"),
@@ -147,7 +148,8 @@ def main(file, folder, only):
         shutil.rmtree(folder / "changed", ignore_errors=True)
         for part in ("macos/antt", "macos/tests", "a64/antt"):
             shutil.copytree(HERE / "../.." / part, copy / part, ignore=shutil.ignore_patterns("__pycache__"))
-        (folder / "changed/antt").symlink_to((HERE / "../../../antt").resolve())
+        for other in ("antt", "x86-model"):
+            (folder / "changed" / other).symlink_to((HERE / "../../.." / other).resolve())
         target = copy / "macos/antt/MacOS" / path
         text = target.read_text()
         if text.count(old) != 1:
