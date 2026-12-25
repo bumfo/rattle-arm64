@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+
+"""code.py TREE WORK: checks that the contracts of the Mac's routines refuse wrong code. It changes one place of each
+routine in a copy of the crate runtime, proves the crate, and requires that the proof about each of them fails. TREE is
+a folder that bootstrap/proof-a64/tree.sh made, or one with this repository for x86-64, and WORK a folder of prove.py in
+which the crate is proved. RATTLE and ANTT are set as for prove.py. It puts TREE's files back."""
+
+import os, re, subprocess, sys
+
+TREE, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+CRATE = 'compiler/backend/runtime'
+
+# The file, the function, its text, and the wrong text.
+VARIANTS = [
+    ('system_library.rt', 'enter', 'Alu(Sub, Rsp, Imm(8 + room))', 'Alu(Sub, Rsp, Imm(room))'),
+    ('system_library.rt', 'leave', 'Alu(Add, Rsp, Imm(8 + room))', 'Alu(Add, Rsp, Imm(room))'),
+    ('system_library.rt', 'call', 'ZeroExtend(Rax, Width::Bits32));\n    }\n    call_slot',
+     'SignExtend(Rax, Width::Bits32));\n    }\n    call_slot'),
+    ('system_library.rt', 'take_error', 'Condition::NotEqual', 'Condition::Equal'),
+    ('system_library.rt', 'pass_arguments', 'Mov(Rax, Reg(Rdi))', 'Mov(Rax, Reg(Rcx))'),
+    ('system_library.rt', 'call_slot', 'start + 8 * slot as u64', 'start + 4 * slot as u64'),
+    ('system_library.rt', 'call_at', 'offset as i32', '8 + offset as i32'),
+    ('macos/library.rt', 'call', 'function as usize', 'function as usize + 1'),
+    ('macos/pages.rt', 'map', 'Mov(Rsi, Imm(1))', 'Mov(Rsi, Imm(0))'),
+    ('macos/pages.rt', 'wish_for_segment', 'ShiftOp::Shl', 'ShiftOp::Shr'),
+    ('macos/pages.rt', 'unmap', 'Condition::Equal', 'Condition::NotEqual'),
+    ('macos/pages.rt', 'remap', 'Condition::Above)', 'Condition::Below)'),
+    ('macos/pages.rt', 'call_mmap', 'Mov(Rdi, Imm(0))', 'Mov(Rsi, Imm(0))'),
+    ('macos/pages.rt', 'call_mmap_at', 'Imm(PROT_READ_WRITE)', 'Imm(1)'),
+    ('macos/pages.rt', 'round_up_to_pages', 'PAGE_BYTES - 1', 'PAGE_BYTES'),
+    ('macos.rt', 'wait', 'Imm(CLOCK)', 'Imm(0)'),
+    ('macos.rt', 'wake', 'Function::WakeAll', 'Function::WakeOne'),
+    ('macos.rt', 'report', 'MovAbs(Rdi, REPORT_DESCRIPTOR)', 'MovAbs(Rdi, 2)'),
+]
+
+def changed(text, function, old, new):
+    """The text with the first `old` in the body of `function` replaced."""
+    start = re.search(r'^(?:pub )?fn %s\(' % function, text, flags=re.M).start()
+    end = text.index('\n}\n', start)
+    assert old in text[start:end], (function, old)
+    return text[:start] + text[start:end].replace(old, new, 1) + text[end:]
+
+def main():
+    source, right = os.path.join(TREE, 'rattle', CRATE, 'src'), {}
+    for file in {it[0] for it in VARIANTS}:
+        with open(os.path.join(source, file)) as f:
+            right[os.path.join(source, file)] = f.read()
+    wrong = dict(right)
+    for file, function, old, new in VARIANTS:
+        path = os.path.join(source, file)
+        wrong[path] = changed(wrong[path], function, old, new)
+    log = os.path.join(WORK, CRATE, 'runtime.theorem.log')
+    if os.path.exists(log):
+        os.remove(log)
+    try:
+        for path, text in wrong.items():
+            with open(path, 'w') as f:
+                f.write(text)
+        subprocess.run([sys.executable, TREE + '/rattle/bootstrap/darwin/prove.py', '--work', WORK, '//' + CRATE],
+                       stdout=subprocess.DEVNULL, cwd=TREE + '/rattle')
+    finally:
+        for path, text in right.items():
+            with open(path, 'w') as f:
+                f.write(text)
+    if not os.path.exists(log):
+        with open(log.replace('theorem', 'contracts')) as f:
+            sys.exit('the changed code is no program: ' + f.read()[:1000])
+    with open(log) as f:
+        said = f.read()
+    refused = set(re.findall(r'^error: `([\w-]+)` has goals', said, flags=re.M))
+    # The log names the place of a written proof, and the proof's name is the last above it.
+    for file, line in re.findall(r'(proofs/[\w/]+\.antt):(\d+):', said):
+        with open(os.path.join(TREE, 'rattle', CRATE, file)) as f:
+            names = re.findall(r'^(?:pub )?([\w-]+) :', ''.join(f.readlines()[:int(line)]), flags=re.M)
+        refused.update(names[-1:])
+    kept = []
+    for file, function, old, new in VARIANTS:
+        name = file[:-3].replace('/', '-') + '-' + function
+        if not any(it == name or it.startswith(name + '-') for it in refused):
+            kept.append(name)
+    print('%d of %d changed routines are refused' % (len(VARIANTS) - len(kept), len(VARIANTS)))
+    if kept:
+        print('not refused: ' + ', '.join(kept))
+        print(said[-3000:])
+    sys.exit(1 if kept else 0)
+
+if __name__ == '__main__':
+    main()
