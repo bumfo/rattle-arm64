@@ -1,0 +1,203 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The order of memory on Arm for threads that run instructions of A64. A thread does one instruction of
+-- the small language in `../bytes` at a time: `execute` there says when a load may read, which promise a
+-- store may keep, and what the thread knows afterwards. This file says which one it is.
+--
+-- - The start of an instruction is a `jump`: later stores wait for the registers that addresses come
+--   from. They would after the first access, too.
+-- - Each request of the instruction's tree is a load, a store, an update or a fence. The values come from
+--   the tree, and what they depend on from `A64.Meaning.Uses`.
+-- - The end is a `finish`, in which each register gets the views of what it was computed from.
+--
+-- So all values are those of the tree, and an operand here is the value itself with a list of registers
+-- whose views count. What the threads' own registers in `Views` hold is of no matter, but for the answer
+-- to a load, which `execute` puts there.
+--
+-- What isn't there: how processors see each other's changes to code (accesses to code aren't requests),
+-- and what an ISB orders. Without it the model allows more.
+
+from A64.Machine.Program use
+    LoadKind, Program, Request, StoreKind, acquires, acquires_pc, ask, barrier, exit, load, plain,
+    releases, ret, store, update
+from A64.Machine.State use Flags, State
+from A64.Meaning.Uses use Stored, counted
+from A64.Syntax.Integer use Barrier, all, instructions, loads, stores
+from A64Order.Code use
+    Code, Item, Needs, Phase, Put, began, calls, chosen_by, inside, item_at, needs, ready, runs,
+    went_on
+from A64Order.Registers use answer_to, content, contents, number, numbers
+use ByteOrder.Language as Small
+from ByteOrder.Language use Operand, Result, ThreadId, call, called, fence, finish, jump, set
+from ByteOrder.Promising use Memory, Message, Views, execute, with_message
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from std.Bool use cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## One instruction of the small language for each step
+
+-- This value, which depends on these registers.
+abbrev pub known_from : List ℕ → (value : ℕ) → Operand
+known_from uses value = record { uses = uses; gives = λ _. value }
+
+abbrev pub order_of : LoadKind → Small.LoadKind
+order_of plain = Small.plain
+order_of acquires = Small.acquires
+order_of acquires_pc = Small.acquires_pc
+
+abbrev pub order_of_store : StoreKind → Small.StoreKind
+order_of_store plain = Small.plain
+order_of_store releases = Small.releases
+
+-- What decides whether the store with this number is done, and what its value comes from.
+abbrev pub deciding : List Stored → (place : ℕ) → List ℕ
+deciding [] _ = []
+deciding (it ∷ rest) zero = numbers it.picked_by
+deciding (it ∷ rest) (suc place) = deciding rest place
+
+abbrev pub storing : List Stored → (place : ℕ) → List ℕ
+storing [] _ = []
+storing (it ∷ rest) zero = numbers it.from
+storing (it ∷ rest) (suc place) = storing rest place
+
+-- Nothing happens. ISB does no more here.
+abbrev pub nothing : Small.Instruction
+nothing = finish [] (known_from [] 0) []
+
+abbrev pub fence_of : Barrier → Small.Instruction
+fence_of all = fence Small.full
+fence_of loads = fence Small.loads
+fence_of stores = fence Small.stores
+fence_of instructions = nothing
+
+abbrev pub asking : Needs → (loaded stored : ℕ) → Request → Small.Instruction
+asking it loaded stored (load kind address bytes) =
+    Small.load (order_of kind) (answer_to loaded) bytes (known_from (numbers it.address) address)
+asking it loaded stored (store kind address bytes value) =
+    Small.store (order_of_store kind) bytes (known_from (numbers it.address) address)
+      (known_from (deciding it.stored stored ++ storing it.stored stored) value)
+asking it loaded stored (update address bytes new) =
+    Small.update (answer_to loaded) bytes (known_from (numbers it.address) address)
+      (deciding it.stored stored ++ storing it.stored stored) λ found _. new found
+asking it loaded stored (barrier kind) = fence_of kind
+
+-- The registers that `it` was computed from, with the flags from before the instruction.
+abbrev pub sources : Flags → Put → List ℕ
+sources flags it = numbers (counted flags it.written.from) ++ map answer_to it.written.loaded
+
+abbrev pub result : Flags → (after : State) → Put → Result
+result flags after it = record {
+  into = number it.written.to;
+  by = known_from (cond it.carries (numbers (chosen_by it.written)) []) 0;
+  from = λ _. known_from (cond it.carries (sources flags it) []) (content after it.written.to);
+}
+
+abbrev pub ending : Needs → (start after : State) → Small.Instruction
+ending it start after =
+    finish (map (result start.flags after) it.puts) (known_from (numbers it.target) 0)
+      (numbers it.control)
+
+abbrev pub beginning : Item → State → Small.Instruction
+beginning (runs i) s = jump (known_from (numbers (needs (runs i)).address) 0)
+beginning (calls it) s =
+    call (answer_to 0) (known_from (numbers it.asks) (it.asked (contents s it.asks))) it.is_drained
+      it.allows
+
+abbrev pub going_on :
+    Needs → (start : State) (loaded stored : ℕ) → Program State → Option Small.Instruction
+going_on it start loaded stored (ret after) = some (ending it start after)
+going_on it start loaded stored (exit why) = none
+going_on it start loaded stored (ask asked rest) = some (asking it loaded stored asked)
+
+abbrev pub next : Code → ThreadId → Phase → Option Small.Instruction
+next code id (ready s) = elim (item_at code id s.pc) [
+  | some it ↦ some (beginning it s)
+  | none ↦ none
+]
+next code id (inside start loaded stored rest) = elim (item_at code id start.pc) [
+  | some it ↦ going_on (needs it) start loaded stored rest
+  | none ↦ none
+]
+
+-- Where the answer of that step is, if it has one.
+abbrev pub answered_in : Phase → ℕ
+answered_in (ready _) = answer_to 0
+answered_in (inside _ loaded _ _) = answer_to loaded
+
+abbrev pub moved : Code → ThreadId → Phase → (answer : ℕ) → Phase
+moved code id (ready s) answer = elim (item_at code id s.pc) [
+  | some it ↦ began it s answer
+  | none ↦ ready s
+]
+moved code id (inside start loaded stored rest) answer = went_on start loaded stored rest answer
+
+-- ## Runs
+
+pub record Runner : Type 0 where
+  pub phase : Phase
+  pub views : Views
+
+pub record Arm : Type 0 where
+  pub memory : Memory
+  pub threads : ThreadId → Runner
+
+abbrev pub first_runner : Code → ThreadId → Runner
+first_runner code id = record {
+  phase = ready (code.states id);
+  views = record {
+    own = record { pc = 0; registers = λ _. 0 };
+    known = λ _. 0;
+    rests = λ _. 0;
+    coherent = λ _. 0;
+    read = 0;
+    written = 0;
+    control = 0;
+    acquired = 0;
+    released = 0;
+    stored = 0;
+    forward_time = λ _. 0;
+    forward_view = λ _. 0;
+    forward_rests = λ _. 0;
+    made = λ _. false;
+  };
+}
+
+abbrev pub arm_start : Code → Arm
+arm_start code = record {
+  memory = record {
+    length = 0;
+    message = λ _. record { by = 0; write = called 0 0 };
+    start = code.memory;
+  };
+  threads = first_runner code;
+}
+
+abbrev pub goes_on : Code → ThreadId → Runner → (after : Views) → Runner
+goes_on code id it after = record {
+  phase = moved code id it.phase (after.own.registers (answered_in it.phase));
+  views = after;
+}
+
+mod _ (code : Code) where
+  pub data ArmStep (now : Arm) : Arm → Type 0 where
+    promises : (new : Message) → ArmStep now (record now { memory = with_message now.memory new })
+    executes : (id : ThreadId) {instruction : Small.Instruction} (choice : ℕ → ℕ) {after : Views}
+        → next code id (now.threads id).phase ≡ some instruction
+        → execute now.memory id (now.threads id).views instruction choice ≡ some after
+        → ArmStep now
+            (record now { threads = set now.threads id (goes_on code id (now.threads id) after) })
+
+  pub data ArmReaches : Arm → Type 0 where
+    starts : ArmReaches (arm_start code)
+    then_step : {before after : Arm} → ArmReaches before → ArmStep before after → ArmReaches after
+
+-- Every promise is kept.
+abbrev pub IsSettled : Arm → Type 0
+IsSettled now =
+    (time : ℕ)
+    → 1 ≤ time
+    → time ≤ now.memory.length
+    → (now.threads (now.memory.message time).by).views.made time ≡ true
