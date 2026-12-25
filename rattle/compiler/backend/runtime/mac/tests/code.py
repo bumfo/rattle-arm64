@@ -57,15 +57,22 @@ VARIANTS = [
     ('macos/threads.rt', 'save_c', '19 + 2 * i, 20 + 2 * i', '20 + 2 * i, 19 + 2 * i'),
     ('macos/threads.rt', 'restore_c', 'a::wait_for(30)', 'a::wait_for(29)'),
     ('macos/start.rt', 'start', 'thread::fill_in_pointers(&mut asm);', ''),
+    ('macos/start.rt', 'start', 'asm.jump(Jump, ready.label());', ''),
+    ('macos/start.rt', 'start', 'last.refer(Call, main);', ''),
+    ('fills.rt', 'impl-Fills-finish_between', 'self.make_tables(&mut rest);', ''),
+    ('fills.rt', 'impl-Fills-finish_between', 'rest.append(&last.finish_short());', ''),
+    ('fills.rt', 'start_all', 'start(asm, *id);', ''),
+    ('fills.rt', 'fill_all', 'hole.fill(asm);', ''),
     ('macos/start.rt', 'enter_region', 'Mov(R12, Reg(R11))', 'Mov(R11, Reg(R12))'),
     ('macos/start.rt', 'copy_strings', 'Mov(R10, Reg(R11))', 'Mov(R10, Reg(Rsi))'),
     ('macos/start.rt', 'ignore_broken_pipes', 'a::DMB_ISH', 'a::DMB_ISHST'),
 ]
 
 def changed(text, function, old, new):
-    """The text with the first `old` in the body of `function` replaced."""
-    start = re.search(r'^(?:pub(?:.crate.)? )?fn %s\(' % function, text, flags=re.M).start()
-    end = text.index('\n}\n', start)
+    """The text with the first `old` in the body of `function` replaced. A method's name is as in the proofs."""
+    found = re.search(r'^( *)(?:pub(?:.crate.)? )?fn %s(?:<[^>]*>)?\(' % function.split('-')[-1], text, flags=re.M)
+    start = found.start()
+    end = text.index('\n%s}\n' % found[1], start)
     assert old in text[start:end], (function, old)
     return text[:start] + text[start:end].replace(old, new, 1) + text[end:]
 

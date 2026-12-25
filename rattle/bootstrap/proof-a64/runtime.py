@@ -85,12 +85,12 @@ def settles(count):
 def main():
     # The assembler's functions end for A64 code too, but nothing says so. The tables' crate has the same two lines.
     edit('src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
-    # At most 1,000 tables in statics, whose code has 504,000 bytes. A label is at most 2^19 bytes away.
+    # At most 2^22 tables in statics, whose code has at most this many bytes, less than 2^31.
     edit('src/fills.rt', ('(64 * length ids.now)', '(216 * length ids.now)'),
-         ('(64 * length holes.now)', '(288 * length holes.now)'), ('(2 ^ 30)', '504000'))
+         ('(64 * length holes.now)', '(288 * length holes.now)'), ('(2 ^ 30)', '%d' % (504 << 22)))
     edit('proofs/Invariants/Fills.antt', ('(64 * hole-index)', '(288 * hole-index)'), ('(64 * id-index)', '(216 * id-index)'))
     edit('specs/Routines.antt', ('AreFew ids holes = (length ids ≤ 2 ^ 23) × (length holes ≤ 2 ^ 23)',
-                                 'AreFew ids holes = (length ids ≤ 1000) × (length holes ≤ 1000)'))
+                                 'AreFew ids holes = (length ids ≤ 2 ^ 22) × (length holes ≤ 2 ^ 22)'))
     # `object` calls the Mac's function alone, whose goal Mac.antt answers.
     os.remove(CRATE + '/proofs/Answers/Root/WithStart.antt')
     path = CRATE + '/proofs/Answers/Root.antt'
