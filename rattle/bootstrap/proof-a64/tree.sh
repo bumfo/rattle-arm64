@@ -41,6 +41,8 @@ put('bootstrap/proof-a64/object', 'compiler/backend/object')
 put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
+# The crate with the theorem about compiled functions.
+shutil.copyfile('bootstrap/proof-a64/functions/BUILD.a64', 'bootstrap/proof-a64/functions/BUILD.bazel')
 # The words of A64 may be refused, and then the compiler doesn't end.
 edit(a + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
 # Lemmas about x86-64's bytes.
