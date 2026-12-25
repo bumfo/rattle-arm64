@@ -1,0 +1,264 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The trees of A64's instructions are short: one either stops the thread at once, or makes at most four requests, each
+-- for some byte, and ends.
+
+from A64.Machine.Program use
+    Answer, Exit, Program, Request, ask, bind, exit, misaligned, ret, stuck, unpredictable
+from A64.Machine.State use State, get_sp, next, set_vector
+from A64.Meaning.Float use float_step
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use integer_step
+from A64.Meaning.Lanes use with_fpcr
+from A64.Meaning.Memory use
+    Access, VectorAccess, access, address_in, are_equal, are_equal_vectors, bytes_of, fetch_with,
+    is_aligned_base, is_load, is_same, literal_access, load_vector, loads, loads_signed,
+    memory_step, move_one, move_vector, pair_access, store_vector, stores, vector_access,
+    vector_literal_bytes, vector_pair_access, with_atomic, with_base, write_back, writes_back
+from A64.Meaning.Vector use vector_step
+from A64.Syntax.Float use Float
+from A64.Syntax.Instruction use Instruction, float, integer, memory, vector
+from A64.Syntax.Integer use Integer, barrier
+from A64.Syntax.Memory use
+    Literal, Memory, Mode, Move, MovePair, VectorLiteral, VectorMove, VectorPair, compare_swap, fetch,
+    indexed, indexed_vector, literal, literal_vector, load_all_lanes, load_lane, load_ordered, near,
+    near_vector, pair, pair_vector, prefetch, prefetch_indexed, prefetch_near, scaled, scaled_vector,
+    store_lane, store_release, swap
+from A64.Syntax.Operand use Lane, Reg, RegSp, VReg, b8, d64, h16, lane_log, reg, s32, x64, zr
+from A64.Syntax.Vector use Vector
+from A64.Word use truncate
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+from RattleWhole.Alike use HasBytes, Takes, asks, exits, returns
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+-- At most so many requests, and then it has ended.
+pub data Goes : (left : ℕ) → Program State → Type 0 where
+  ends : {left : ℕ} {last : State} → Goes left (ret last)
+  goes : {left : ℕ} {q : Request} {rest : Answer q → Program State}
+      → HasBytes q
+      → ((given : Answer q) → Goes left (rest given))
+      → Goes (suc left) (ask q rest)
+
+pub data IsShort (tree : Program State) : Type 0 where
+  goes_on : Goes 4 tree → IsShort tree
+  stops : (why : Exit) → tree ≡ exit why → IsShort tree
+
+pub takes : {left : ℕ} {tree : Program State} → Goes left tree → Takes left tree
+takes ends = returns
+takes (goes has rest) = asks has λ given. takes (rest given)
+
+if_short : (b : Bool) (yes no : Program State) → IsShort yes → IsShort no → IsShort (cond b yes no)
+if_short true _ _ it _ = it
+if_short false _ _ _ it = it
+
+if_goes : {left : ℕ} (b : Bool) {yes no : Program State} → Goes left yes → Goes left no → Goes left (cond b yes no)
+if_goes true it _ = it
+if_goes false _ it = it
+
+-- ## Registers only
+
+abbrev asks_nothing : Program State → Bool
+asks_nothing (ask _ _) = false
+asks_nothing _ = true
+
+is_over : (tree : Program State) → asks_nothing tree ≡ true → IsShort tree
+is_over (ret _) _ = goes_on ends
+is_over (exit why) _ = stops why refl
+is_over (ask _ _) never = absurd (false≢true never)
+
+vectors : (i : Vector) (s : State) → asks_nothing (vector_step i s) ≡ true
+unfolding vector_step with_fpcr
+vectors i s = grind
+
+floats : (i : Float) (s : State) → asks_nothing (float_step i s) ≡ true
+unfolding float_step with_fpcr
+floats i s = grind
+
+integers : (i : Integer) (s : State) → IsShort (integer_step i s)
+unfolding integer_step
+integers (barrier _) _ = goes_on (goes tt λ _. ends)
+integers i s = is_over (integer_step i s) others
+  where
+    others : asks_nothing (integer_step i s) ≡ true
+    others = grind
+
+-- ## Memory
+
+some_bytes : (a : Move) → 1 ≤ bytes_of (access a)
+some_bytes a = grind
+
+some_literal : (a : Literal) → 1 ≤ bytes_of (literal_access a)
+some_literal a = grind
+
+some_pair : (a : MovePair) → 1 ≤ bytes_of (pair_access a)
+some_pair a = grind
+
+some_vector : (a : VectorMove) → 1 ≤ (vector_access a).bytes
+some_vector a = grind
+
+some_vector_literal : (a : VectorLiteral) → 1 ≤ vector_literal_bytes a
+some_vector_literal a = grind
+
+some_vector_pair : (a : VectorPair) → 1 ≤ (vector_pair_access a).bytes
+some_vector_pair a = grind
+
+some_lane : (width : Lane) → 1 ≤ 2 ^ lane_log width
+some_lane b8 = omega
+some_lane h16 = omega
+some_lane s32 = omega
+some_lane d64 = omega
+
+moves : (a : Access) (t : Reg) (address : ℕ) (old s : State) → 1 ≤ bytes_of a → Goes 1 (move_one a t address old s)
+unfolding move_one
+moves (stores _) _ _ _ _ has = goes has λ _. ends
+moves (loads _ _) _ _ _ _ has = goes has λ _. ends
+moves (loads_signed _ _) _ _ _ _ has = goes has λ _. ends
+
+more : {left : ℕ} {tree : Program State} → Goes left tree → Goes (suc left) tree
+more ends = ends
+more (goes has rest) = goes has λ given. more (rest given)
+
+loads_vector : (address bytes : ℕ) (k : ℕ → State) → 1 ≤ bytes → Goes 2 (load_vector address bytes k)
+unfolding load_vector
+loads_vector _ bytes _ has = if_goes (eqb bytes 16) (goes omega λ _. goes omega λ _. ends) (goes has λ _. ends)
+
+moves_vector : (a : VectorAccess) (t : VReg) (address : ℕ) (old s : State)
+    → 1 ≤ a.bytes
+    → Goes 2 (move_vector a t address old s)
+unfolding move_vector store_vector
+moves_vector a t address _ s has =
+    if_goes a.fills (loads_vector address a.bytes (λ value. set_vector t value s) has)
+      (if_goes (eqb a.bytes 16) (goes omega λ _. goes omega λ _. ends) (goes has λ _. ends))
+
+-- The sum, by clauses.
+abbrev joint : ℕ → ℕ → ℕ
+joint zero other = other
+joint (suc one) other = suc (joint one other)
+
+then_goes : (one : ℕ) {left : ℕ} {tree : Program State} {rest : State → Program State}
+    → Goes one tree
+    → ((s : State) → Goes left (rest s))
+    → Goes (joint one left) (bind tree rest)
+unfolding bind
+then_goes zero (ends {last}) then_ = then_ last
+then_goes (suc one) (ends {last}) then_ = more (then_goes one (ends {left = one} {last = last}) then_)
+then_goes (suc one) (goes has rest) then_ = goes has λ given. then_goes one (rest given) then_
+
+from_base : (base : RegSp) (s : State) (k : ℕ → Program State)
+    → ((address : ℕ) → Goes 4 (k address))
+    → IsShort (with_base base s k)
+unfolding with_base
+from_base base s k it =
+    if_short (is_aligned_base base s) (k (get_sp s x64 base)) (exit (stuck misaligned)) (goes_on (it _))
+      (stops _ refl)
+
+atomically : (width : Lane) (base : RegSp) (s : State) (k : (address bytes : ℕ) → Program State)
+    → ((address : ℕ) → Goes 4 (k address (2 ^ lane_log width)))
+    → IsShort (with_atomic width base s k)
+unfolding with_atomic with_base
+atomically width base s k it =
+    let address = get_sp s x64 base in
+    let bytes = 2 ^ lane_log width in
+    let is_multiple = eqb (address % bytes) 0 in
+    let none = exit (stuck misaligned) in
+    if_short (is_aligned_base base s) (cond is_multiple (k address bytes) none) none
+      (if_short is_multiple (k address bytes) none (goes_on (it _)) (stops _ refl)) (stops _ refl)
+
+fetches : (f : (old operand : ℕ) → ℕ) (width : Lane) (r t : Reg) (base : RegSp) (s : State)
+    → IsShort (fetch_with f width r t base s)
+unfolding fetch_with
+fetches _ _ _ zr _ _ = stops _ refl
+fetches _ width _ (reg _) base s = atomically width base s _ λ _. goes (some_lane width) λ _. ends
+
+four_of_one : {tree : Program State} → Goes 1 tree → Goes 4 tree
+four_of_one it = more (more (more it))
+
+four_of_two : {tree : Program State} → Goes 2 tree → Goes 4 tree
+four_of_two it = more (more it)
+
+memories : (i : Memory) (s : State) → IsShort (memory_step i s)
+unfolding memory_step
+memories (scaled move t base _) s =
+    from_base base s _ λ _. four_of_one (moves (access move) t _ s (next s) (some_bytes move))
+memories (scaled_vector move t base _) s =
+    from_base base s _ λ _. four_of_two (moves_vector (vector_access move) t _ s (next s) (some_vector move))
+memories (near move mode t base bytes) s =
+    if_short (writes_back mode && is_same base t) (exit (stuck unpredictable))
+      (with_base base s λ b.
+        move_one (access move) t (address_in mode b bytes) s (write_back mode base b bytes (next s)))
+      (stops _ refl)
+      (from_base base s _ λ _. four_of_one (moves (access move) t _ s _ (some_bytes move)))
+memories (near_vector move mode t base bytes) s =
+    from_base base s _ λ _. four_of_two (moves_vector (vector_access move) t _ s _ (some_vector move))
+memories (indexed move t base _ _ _) s =
+    from_base base s _ λ _. four_of_one (moves (access move) t _ s (next s) (some_bytes move))
+memories (indexed_vector move t base _ _ _) s =
+    from_base base s _ λ _. four_of_two (moves_vector (vector_access move) t _ s (next s) (some_vector move))
+memories (literal move t _) s =
+    goes_on (four_of_one (moves (literal_access move) t _ s (next s) (some_literal move)))
+memories (literal_vector move t _) s =
+    goes_on (four_of_two (loads_vector _ _ _ (some_vector_literal move)))
+memories (pair move mode t u base units) s =
+    let a = pair_access move in
+    let offset = units * bytes_of a in
+    if_short ((is_load a && are_equal t u) || (writes_back mode && (is_same base t || is_same base u)))
+      (exit (stuck unpredictable))
+      (with_base base s λ b.
+        let address = address_in mode b offset in
+        bind (move_one a t address s (write_back mode base b offset (next s)))
+          (move_one a u (truncate 64 (address + bytes_of a)) s))
+      (stops _ refl)
+      (from_base base s _ λ _.
+        four_of_two (then_goes 1 (moves a t _ s _ (some_pair move)) λ after. moves a u _ s after (some_pair move)))
+memories (pair_vector move mode t u base units) s =
+    let a = vector_pair_access move in
+    let offset = units * a.bytes in
+    if_short (a.fills && are_equal_vectors t u) (exit (stuck unpredictable))
+      (with_base base s λ b.
+        let address = address_in mode b offset in
+        bind (move_vector a t address s (write_back mode base b offset (next s)))
+          (move_vector a u (truncate 64 (address + a.bytes)) s))
+      (stops _ refl)
+      (from_base base s _ λ _.
+        then_goes 2 (moves_vector a t _ s _ (some_vector_pair move))
+          λ after. moves_vector a u _ s after (some_vector_pair move))
+memories (prefetch _ _ _) _ = goes_on ends
+memories (prefetch_near _ _ _) _ = goes_on ends
+memories (prefetch_indexed _ _ _ _ _) _ = goes_on ends
+memories (load_ordered _ width _ base) s = atomically width base s _ λ _. goes (some_lane width) λ _. ends
+memories (store_release width _ base) s = atomically width base s _ λ _. goes (some_lane width) λ _. ends
+memories (compare_swap _ zr _ _) _ = stops _ refl
+memories (compare_swap width (reg _) _ base) s = atomically width base s _ λ _. goes (some_lane width) λ _. ends
+memories (swap width r t base) s = fetches _ width r t base s
+memories (fetch _ width r t base) s = fetches _ width r t base s
+memories (load_all_lanes lane _ base) s = from_base base s _ λ _. goes (some_lane lane) λ _. ends
+memories (load_lane lane _ _ base) s = from_base base s _ λ _. goes (some_lane lane) λ _. ends
+memories (store_lane lane _ _ base) s = from_base base s _ λ _. goes (some_lane lane) λ _. ends
+
+-- ## All instructions
+
+pub each_is_short : (i : Instruction) (s : State) → IsShort (step i s)
+unfolding step
+each_is_short (integer i) s = integers i s
+each_is_short (memory i) s = memories i s
+each_is_short (vector i) s = is_over (vector_step i s) (vectors i s)
+each_is_short (float i) s = is_over (float_step i s) (floats i s)
+
+pub short_takes : {tree : Program State} → IsShort tree → Takes 4 tree
+short_takes (goes_on it) = takes it
+short_takes (stops why same) = subst⁻¹ (Takes 4) same exits
+
+pub each_takes : (i : Instruction) (s : State) → Takes 4 (step i s)
+each_takes i s = short_takes (each_is_short i s)
+
+pub takes_more : {few : ℕ} (many : ℕ) {tree : Program State}
+    → few ≤ many
+    → Takes few tree
+    → Takes many tree
+takes_more _ _ returns = returns
+takes_more _ _ exits = exits
+takes_more zero never (asks _ _) = absurd (omega only never)
+takes_more (suc many) fits (asks has rest) = asks has λ given. takes_more many (omega only fits) (rest given)
