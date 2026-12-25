@@ -1,0 +1,698 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start code's calls of libSystem, as steps of `Prepares`. The first `mmap` asks the kernel for the main stack. The
+-- other functions up to `sigaction` ask for nothing, and the chip has one step for each.
+
+from A64.Machine.State use State
+use MacOS.Function.{Function}
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, mmap, mprotect, sigaction, sysconf
+from MacOS.Machine.Process use IsKept, is_kept
+from MacOS.Numbers use
+    PROT_NONE, PTHREAD_CREATE_DETACHED, SIGPIPE, _SC_PAGESIZE, attribute_bytes, page_bytes, room
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip, code_only, register_of
+from Rattle.assembler.specs.Aarch64.Registers use is_sp, x_number
+from Rattle.assembler.specs.Assembler use Fragment, Is, IsWord, Placement, ◌▹◌
+from Rattle.assembler.specs.Follows use HasCode, Shows
+from Rattle.assembler.specs.Instructions use
+    CallIndirect, R11, R8, Rax, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, leave_return, unknown_flags
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleFunction.Processor use Cpu, plain
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Machine use Host, code_bytes, stack_above, with_bytes
+from RattleThreads.Start use
+    AreFree, Prepares, asks_for_stack, has_prepared, no_pages, prepares_more, prepares_within, rights_with
+from RattleWhole.Convention use SameNotes, has_its_region, same_notes, then_same
+from RattleWhole.Host use
+    Loading, PlaceOf, first_service, has_code_bytes, ignores, later_service, mac_host, resumed
+from RattleWhole.InWords use InWords
+use RattleWhole.Libsystem
+from RattleWhole.Libsystem use
+    FindsAfter, Ghost, Home, IsBack, Quiet, back_with, comes_back, detached, detaches, in_code, is_at_code, is_outside, low, mac_chip, made,
+    makes_attribute, may_call, may_change, none_yet, of_first_thread, of_other_thread, protects, refused, returns, sizes_pages, unmade, notes, quiet_at, quiet_call, room_of,
+    runs_at_code
+from RattleWhole.Runtime.Registers use in_link, in_sp, in_x
+from RattleWhole.Runtime.Start.Bridge use AreBytes, From, Task
+from RattleWhole.Runtime.Start.Fenced use calls_after_fence
+use RattleWhole.Runtime.Start.Rules
+from RattleWhole.Runtime.Start.Rules use fences
+from RattleThreads.Kernel use claims_stack, sets_up
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, get_or, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What the file, the loader and the place of the first region give all of the start code.
+pub record Setting : Type 1 where
+  pub loading : Loading
+  pub abi : Abi (mac_chip loading.fixed)
+  pub place : PlaceOf loading
+  pub at : Placement
+  pub has_code : HasCode loading.fixed.image at.image
+  pub has_bytes : (address n : ℕ) → loading.fixed.image.bytes address ≡ some n → n < 256
+  pub writable_is_loaded :
+      (address : ℕ) → loading.is_loaded_writable address ≡ true → loading.is_loaded address ≡ true
+  pub code_is_loaded : (address : ℕ)
+      → is_some (code_bytes loading.fixed.image address) ≡ true
+      → loading.is_loaded address ≡ true
+
+  -- dyld gives addresses of functions that aren't the file's.
+  pub functions_apart : (address : ℕ) (function : Function)
+      → loading.fixed.entries address ≡ some function
+      → IsUserAddress address × ((code_only loading.fixed.image).bytes address ≡ none)
+
+-- What the functions leave to the code after them. `errno` may be another afterwards, and something may have been stored.
+pub record Returned (before after : Core) : Type 0 where
+  pub keeps : (r : Register) → is_sp r || is_kept (x_number r) ≡ true → after.register r ≡ before.register r
+  pub keeps_bytes : (address : ℕ)
+      → in_range (range (before.register Rsp - room) room) address ≡ false
+      → after.bytes address ≡ before.bytes address
+
+abbrev core_of : Registers → (bytes : ℕ → ℕ) → Core
+core_of registers bytes = record {
+  register = register_of registers.state;
+  xmm = a64_chip.xmm registers;
+  wide = a64_chip.wide registers;
+  link = a64_chip.link registers;
+  unnamed = a64_chip.unnamed registers;
+  flags = unknown_flags;
+  bytes = bytes;
+}
+
+shows_itself : (registers : Registers) (bytes : ℕ → ℕ)
+    → Shows a64_chip registers registers.state.pc (core_of registers bytes)
+shows_itself registers bytes = record {
+  is_at = refl;
+  register = refl;
+  xmm = refl;
+  wide = refl;
+  link = refl;
+  unnamed = refl;
+  flags = λ _ never. absurd (cc only never);
+}
+
+still_words : {before after : Registers} → IsBack before after → InWords before.state → InWords after.state
+still_words {before} {after} back words = record {
+  general = λ n low isnt_x18. by_kept n low isnt_x18 (is_kept n) refl;
+  stack = subst⁻¹ (λ sp. sp < 2 ^ 64) back.keeps.stack words.stack;
+}
+  where
+    by_kept : (n : ℕ)
+        → n < 31
+        → ¬ (n ≡ 18)
+        → (kept : Bool) → is_kept n ≡ kept → after.state.x n < 2 ^ 64
+    by_kept n low isnt_x18 true is =
+        subst⁻¹ (λ word. word < 2 ^ 64) (back.keeps.registers n (grind only is) (grind only is))
+          (words.general n low isnt_x18)
+    by_kept n low _ false isnt = back.are_words n low isnt
+
+keeps_named : {before after : Registers}
+    → IsBack before after
+    → (r : Register)
+    → is_sp r || is_kept (x_number r) ≡ true
+    → register_of after.state r ≡ register_of before.state r
+keeps_named back r is =
+    let kept = back.keeps.registers (x_number r) in
+    grind only (is, kept, back.keeps.stack)
+
+is_itself : (n : ℕ) → eqb n n ≡ true
+is_itself n = grind
+
+mod _ (setting : Setting) (Then : Range → Cpu (Registers × Ghost) → Type 0) where
+  abbrev loading : Loading
+  loading = setting.loading
+
+  abbrev host : Host (processor_of (mac_chip setting.loading.fixed) setting.abi)
+  host = mac_host setting.loading setting.abi setting.place
+
+  abbrev pub Prepared : Option Range → Registers → Ghost → (bytes : ℕ → ℕ) → Type 0
+  Prepared given registers ghost bytes =
+      Prepares host Then given (record { registers = (registers, ghost); bytes = bytes })
+
+  -- The start code's own instructions. `given` is the main stack, once macOS has granted it.
+  abbrev pub task_of : (given : Option Range) → Task
+  task_of given = record {
+    image = loading.fixed.image;
+    at = setting.at;
+    has_code = setting.has_code;
+    has_bytes = setting.has_bytes;
+    readable = λ address. loading.is_loaded address || in_range (get_or given no_pages) address;
+    writable =
+        λ address. loading.is_loaded_writable address || in_range (get_or given no_pages) address;
+    Safe = Prepared given;
+    before_step = λ cpu ghost may then.
+        let code = runs_at_code loading.fixed.image _ cpu may in
+        prepares_more (inl (code, may)) λ after step. elim step [
+          | inl (_, noted, own) ↦
+              subst⁻¹ (λ later. Prepared given after.registers.0 later after.bytes) noted
+                (then (record { registers = after.registers.0; bytes = after.bytes }) own)
+          | inr (never, _) ↦ absurd (false≢true (sym never ∙ code))
+        ];
+  }
+
+  -- One step of the chip where a function of macOS is.
+  quietly : {given : Option Range} (what : Quiet) (cpu : Cpu (Registers × Ghost))
+      → is_at_code loading.fixed.image cpu.registers.0 ≡ false
+      → quiet_at loading.fixed cpu.registers.0.state cpu.registers.1 ≡ some what
+      → AreBytes cpu.bytes
+      → ((address : ℕ)
+          → may_change what cpu.registers.0.state address ≡ true
+          → (task_of given).writable address ≡ true)
+      → ((last : Cpu (Registers × Ghost))
+          → Libsystem.Goes what cpu.registers last.registers
+          → AreBytes last.bytes
+          → ((address : ℕ)
+              → may_change what cpu.registers.0.state address ≡ false
+              → last.bytes address ≡ cpu.bytes address)
+          → Prepares host Then given last)
+      → Prepares host Then given cpu
+  quietly {given} what cpu no_code is are_bytes may_write then =
+      prepares_within (rights_with host given)
+        (record {
+          reads = λ _ it. it;
+          writes = λ _ it. it;
+          reads_enough = λ address _ is. enough address (in_range (get_or given no_pages) address) is;
+        })
+        (inr (no_code, (what, is, tt, may_write)))
+        λ after step only_these. elim step [
+          | inl (never, _, _) ↦ absurd (false≢true (sym no_code ∙ never))
+          | inr (_, (other, is_other, goes, keeps)) ↦
+              let same : other ≡ what = some-injective _ _ (sym is_other ∙ is) in
+              then after (subst (λ it. Libsystem.Goes it cpu.registers after.registers) same goes)
+                (λ address. elim (only_these address) [
+                  | inl unchanged ↦ rw unchanged (are_bytes address)
+                  | inr new ↦ new.1
+                ])
+                (subst
+                  (λ it. (address : ℕ)
+                    → may_change it cpu.registers.0.state address ≡ false
+                    → after.bytes address ≡ cpu.bytes address)
+                  same keeps)
+        ]
+    where
+      enough : (address : ℕ) (in_pages : Bool)
+          → (loading.is_loaded_writable address || in_pages)
+              || is_some (code_bytes loading.fixed.image address)
+            ≡ true
+          → loading.is_loaded address || in_pages ≡ true
+      enough address in_pages is =
+          grind only (setting.writable_is_loaded address, setting.code_is_loaded address, is)
+
+  -- By this step the function comes back to its caller.
+  comes_home : {given : Option Range} {s : Core} {pc back : ℕ}
+      (what : Quiet) (registers : Registers) (ghost : Ghost)
+      → Shows a64_chip registers pc (leave_return back s)
+      → InWords registers.state
+      → AreBytes s.bytes
+      → is_at_code loading.fixed.image registers ≡ false
+      → quiet_at loading.fixed registers.state ghost ≡ some what
+      → ((address : ℕ) → may_change what registers.state address ≡ in_range (room_of registers.state) address)
+      → ((address : ℕ)
+          → in_range (range (s.register Rsp - room) room) address ≡ true
+          → (task_of given).writable address ≡ true)
+      → ((last : Registers) (later : Ghost)
+          → Libsystem.Goes what (registers, ghost) (last, later)
+          → IsBack registers last)
+      → ((last : Registers) (later : Ghost)
+          → Libsystem.Goes what (registers, ghost) (last, later)
+          → (after : Core)
+          → Returned s after
+          → after.register Rax ≡ last.state.x 0
+          → From (task_of given) later back after)
+      → Prepared given registers ghost s.bytes
+  comes_home {given} {s} {pc} {back} what registers ghost shows words are_bytes no_code is only_room
+        may_write is_back then =
+      quietly what (record { registers = (registers, ghost); bytes = s.bytes }) no_code is are_bytes
+        (λ address inside. may_write address (sym (in_room address) ∙ sym (only_room address) ∙ inside))
+        λ last goes still_bytes keeps.
+          let back_home = is_back last.registers.0 last.registers.1 goes in
+          let words = still_words back_home words in
+          then last.registers.0 last.registers.1 goes (core_of last.registers.0 last.bytes)
+            (record {
+              keeps = λ r is_named. keeps_named back_home r is_named ∙ ap (λ (f : Register → ℕ). f r) shows.register;
+              keeps_bytes = λ address outside. keeps address (only_room address ∙ in_room address ∙ outside);
+            })
+            (omega only (words.general 0 omega omega))
+            still_bytes last.registers.0 last.registers.1
+            (subst (λ at. Shows a64_chip last.registers.0 at (core_of last.registers.0 last.bytes))
+              (back_home.at_caller ∙ in_link shows words_before)
+              (shows_itself last.registers.0 last.bytes))
+            words (same_notes last.registers.1)
+    where
+      words_before : InWords registers.state
+      words_before = words
+
+      in_room : (address : ℕ)
+          → in_range (room_of registers.state) address
+            ≡ in_range (range (s.register Rsp - room) room) address
+      in_room address = ap (λ sp. in_range (range (sp - room) room) address) (in_sp shows words_before)
+
+  -- ## Calls
+
+  abbrev pub CallsNow : Fragment → Fragment
+  CallsNow Rest =
+      IsWord 0xD503_3BBF ▹ Is (CallIndirect R11) ▹ IsWord 0xD503_3BBF ▹ Rest
+
+  -- What every function asks of its caller.
+  pub record IsCallable (given : Option Range) (s : Core) (function : Function) : Type 0 where
+    pub is_there : loading.fixed.entries (s.register R11) ≡ some function
+    pub is_aligned : s.register Rsp % 16 ≡ 0
+    pub has_room : room ≤ s.register Rsp
+    pub may_write : (address : ℕ)
+        → in_range (range (s.register Rsp - room) room) address ≡ true
+        → (task_of given).writable address ≡ true
+
+  -- Its registers are those of the core.
+  pub record HasArguments (s : Core) (state : State) : Type 0 where
+    pub first : state.x 0 ≡ s.register Rax
+    pub second : state.x 1 ≡ s.register Rcx
+    pub third : state.x 2 ≡ s.register Rdx
+    pub fourth : state.x 3 ≡ s.register Rsi
+    pub fifth : state.x 4 ≡ s.register Rdi
+    pub sixth : state.x 5 ≡ s.register R8
+    pub stack : state.sp ≡ s.register Rsp
+
+  has_arguments : {registers : Registers} {pc back : ℕ} {s : Core}
+      → Shows a64_chip registers pc (leave_return back s)
+      → InWords registers.state
+      → HasArguments s registers.state
+  has_arguments shows words = record {
+    first = in_x shows words Rax refl;
+    second = in_x shows words Rcx refl;
+    third = in_x shows words Rdx refl;
+    fourth = in_x shows words Rsi refl;
+    fifth = in_x shows words Rdi refl;
+    sixth = in_x shows words R8 refl;
+    stack = in_sp shows words;
+  }
+
+  may_call_here : {given : Option Range} {s : Core} {function : Function} {state : State}
+      → IsCallable given s function
+      → HasArguments s state
+      → may_call state ≡ true
+  may_call_here callable has = grind only (callable.is_aligned, callable.has_room, has.stack)
+
+  -- What the function uses isn't in the room below `sp`.
+  abbrev pub IsApart : (s : Core) (start size : ℕ) → Type 0
+  IsApart s start size = (start + size ≤ s.register Rsp - room) ⊎ (s.register Rsp ≤ start)
+
+  outside : {s : Core} {state : State} (start size : ℕ)
+      → HasArguments s state
+      → IsApart s start size
+      → is_outside state (range start size) ≡ true
+  outside start size has (inl below) = grind only (has.stack, below)
+  outside start size has (inr above) = grind only (has.stack, above)
+
+  -- The notes after a call are those before it.
+  noted_again : {noted ghost later : Ghost}
+      → noted.doing ≡ in_code
+      → SameNotes noted ghost
+      → later ≡ back_with ghost later.errno
+      → SameNotes noted later
+  noted_again runs same is = record {
+    doing = ap (λ (it : Ghost). it.doing) is ∙ sym runs;
+    home = ap (λ (it : Ghost). it.home) is ∙ same.home;
+    c_stack = ap (λ (it : Ghost). it.c_stack) is ∙ same.c_stack;
+    attribute = ap (λ (it : Ghost). it.attribute) is ∙ same.attribute;
+  }
+
+  goes_with : {task : Task} {Rest : Fragment} {s : Core} {noted later : Ghost}
+      → SameNotes noted later
+      → Rules.Goes task noted Rest s
+      → Rules.Goes task later Rest s
+  goes_with same it = record {
+    from = λ code are_bytes registers ghost shows words again.
+        it.from code are_bytes registers ghost shows words (then_same same again);
+  }
+
+  mod _ {Rest : Fragment} {given : Option Range} {s : Core} {noted : Ghost} (function : Function)
+      (callable : IsCallable given s function) (in_code_now : noted.doing ≡ in_code) where
+    -- The function is at its first address.
+    reaches :
+        ((registers : Registers) (ghost : Ghost) (back : ℕ)
+          → Shows a64_chip registers (s.register R11) (leave_return back s)
+          → InWords registers.state
+          → AreBytes s.bytes
+          → SameNotes noted ghost
+          → ghost.is_clean ≡ true
+          → ((now : Option Range) (later : Ghost) (after : Core)
+              → Rules.Goes (task_of now) later Rest after
+              → From (task_of now) later back after)
+          → Prepared given registers ghost s.bytes)
+        → Rules.Goes (task_of given) noted (CallsNow Rest) s
+    reaches then = record {
+      from = λ code are_bytes.
+          let (is_low, no_code) = setting.functions_apart _ function callable.is_there in
+          calls_after_fence (task_of given) code.first code.rest.first is_low
+            (omega only callable.has_room) no_code
+            (λ registers ghost shows words same clean.
+              then registers ghost _ shows words are_bytes same clean λ _ _ _ next.
+                (fences next).from code.rest.rest)
+            are_bytes;
+    }
+
+    -- A function for which the chip has one step from here.
+    calls_quietly : (what : Quiet)
+        → ((state : State) (ghost : Ghost)
+            → HasArguments s state
+            → SameNotes noted ghost
+            → quiet_call loading.fixed state ghost function ≡ some what)
+        → ((state : State) (address : ℕ) → may_change what state address ≡ in_range (room_of state) address)
+        → ((first last : Registers) (ghost later : Ghost)
+            → Libsystem.Goes what (first, ghost) (last, later)
+            → IsBack first last)
+        → ((first last : Registers) (ghost later : Ghost) (after : Core)
+            → SameNotes noted ghost
+            → Libsystem.Goes what (first, ghost) (last, later)
+            → Returned s after
+            → after.register Rax ≡ last.state.x 0
+            → Rules.Goes (task_of given) later Rest after)
+        → Rules.Goes (task_of given) noted (CallsNow Rest) s
+    calls_quietly what is only_room is_back then = reaches
+        λ registers ghost back shows words are_bytes same _ goes_on.
+          let has = has_arguments shows words in
+          let runs : ghost.doing ≡ in_code = same.doing ∙ in_code_now in
+          let is_there : loading.fixed.entries registers.state.pc ≡ some function =
+            ap loading.fixed.entries shows.is_at ∙ callable.is_there in
+          let no_code : (code_only loading.fixed.image).bytes registers.state.pc ≡ none =
+            ap (code_only loading.fixed.image).bytes shows.is_at
+            ∙ (setting.functions_apart _ function callable.is_there).1 in
+          comes_home {given = given} {s = s} {back = back} what registers ghost shows words are_bytes
+            (ap is_some no_code)
+            (rw (is_there, runs, may_call_here callable has) (is registers.state ghost has same))
+            (only_room registers.state) callable.may_write (λ last. is_back registers last ghost)
+            λ last later goes after returned result.
+              goes_on given later after
+                (then registers last ghost later after same goes returned result)
+
+  mod _ {Rest : Fragment} {given : Option Range} {s : Core} {noted : Ghost}
+      (in_code_now : noted.doing ≡ in_code) where
+    -- `sysconf(_SC_PAGESIZE)`. Nothing is known of the answer.
+    pub asks_for_page_size :
+        IsCallable given s sysconf
+        → low (s.register Rax) ≡ _SC_PAGESIZE
+        → ((after : Core) → Returned s after → Rules.Goes (task_of given) noted Rest after)
+        → Rules.Goes (task_of given) noted (CallsNow Rest) s
+    asks_for_page_size callable is_size then = calls_quietly sysconf callable in_code_now sizes_pages
+        (λ _ _ has _. rw (has.first, is_size) refl) (λ _ _. refl) (λ _ _ _ _ goes. goes.0)
+        λ _ _ _ _ after same goes returned _.
+          goes_with (noted_again in_code_now same goes.1) (then after returned)
+
+    -- `mprotect` of the first page of the thread's region.
+    pub protects_page : {start : ℕ}
+        → IsCallable given s mprotect
+        → noted.home ≡ of_first_thread start
+        → s.register Rax ≡ start
+        → s.register Rcx ≡ page_bytes
+        → low (s.register Rdx) ≡ PROT_NONE
+        → IsApart s start page_bytes
+        → ((after : Core) → Returned s after → Rules.Goes (task_of given) noted Rest after)
+        → Rules.Goes (task_of given) noted (CallsNow Rest) s
+    protects_page {start} callable at_home is_start is_page is_none is_apart then =
+        calls_quietly mprotect callable in_code_now protects
+          (λ state ghost has same.
+            rw (same.home ∙ at_home, has.first ∙ is_start, has.second ∙ is_page, has.third, is_none,
+                outside start page_bytes has is_apart,
+                is_itself start)
+              refl)
+          (λ _ _. refl) (λ _ _ _ _ goes. goes.0)
+          λ _ _ _ _ after same goes returned _.
+            goes_with (noted_again in_code_now same goes.1) (then after returned)
+
+    pub makes_the_attribute :
+        IsCallable given s attribute_init
+        → noted.attribute ≡ unmade
+        → s.register Rax ≡ loading.fixed.attribute_at
+        → IsApart s (s.register Rax) attribute_bytes
+        → ((after : Core)
+            → Returned s after
+            → low (after.register Rax) ≡ 0
+            → Rules.Goes (task_of given) (record noted { attribute = made }) Rest after)
+        → ((after : Core)
+            → Returned s after
+            → ¬ (low (after.register Rax) ≡ 0)
+            → Rules.Goes (task_of given) noted Rest after)
+        → Rules.Goes (task_of given) noted (CallsNow Rest) s
+    makes_the_attribute callable is_unmade is_there is_apart then otherwise =
+        calls_quietly attribute_init callable in_code_now makes_attribute
+          (λ state ghost has same.
+            rw (same.attribute ∙ is_unmade, has.first,
+                outside (s.register Rax) attribute_bytes has is_apart,
+                is_there, is_itself loading.fixed.attribute_at)
+              refl)
+          (λ _ _. refl) (λ _ _ _ _ goes. goes.0)
+          λ _ _ _ later after same goes returned result. elim goes.1 [
+            | inl (is_zero, is) ↦
+                goes_with
+                  (record {
+                    doing = ap (λ (it : Ghost). it.doing) is ∙ sym in_code_now;
+                    home = ap (λ (it : Ghost). it.home) is ∙ same.home;
+                    c_stack = ap (λ (it : Ghost). it.c_stack) is ∙ same.c_stack;
+                    attribute = ap (λ (it : Ghost). it.attribute) is;
+                  })
+                  (then after returned (ap low result ∙ is_zero))
+            | inr (isnt_zero, is) ↦
+                goes_with (noted_again in_code_now same is)
+                  (otherwise after returned λ zero. isnt_zero (sym (ap low result) ∙ zero))
+          ]
+
+    pub detaches_threads :
+        IsCallable given s attribute_set_detached
+        → noted.attribute ≡ made
+        → s.register Rax ≡ loading.fixed.attribute_at
+        → low (s.register Rcx) ≡ PTHREAD_CREATE_DETACHED
+        → IsApart s (s.register Rax) attribute_bytes
+        → ((after : Core)
+            → Returned s after
+            → low (after.register Rax) ≡ 0
+            → Rules.Goes (task_of given) (record noted { attribute = detached }) Rest after)
+        → Rules.Goes (task_of given) noted (CallsNow Rest) s
+    detaches_threads callable is_made is_there is_detached is_apart then =
+        calls_quietly attribute_set_detached callable in_code_now detaches
+          (λ state ghost has same.
+            rw (same.attribute ∙ is_made, has.first, has.second, is_detached,
+                outside (s.register Rax) attribute_bytes has is_apart,
+                is_there, is_itself loading.fixed.attribute_at)
+              refl)
+          (λ _ _. refl) (λ _ _ _ _ goes. goes.0)
+          λ _ _ _ later after same goes returned result.
+            goes_with
+              (record {
+                doing = ap (λ (it : Ghost). it.doing) goes.2 ∙ sym in_code_now;
+                home = ap (λ (it : Ghost). it.home) goes.2 ∙ same.home;
+                c_stack = ap (λ (it : Ghost). it.c_stack) goes.2 ∙ same.c_stack;
+                attribute = ap (λ (it : Ghost). it.attribute) goes.2;
+              })
+              (then after returned (ap low result ∙ goes.1))
+
+  -- ## The main stack
+
+  -- Where it is, once macOS has granted it.
+  abbrev pub main_pages : Range
+  main_pages = stack_above host setting.place.start
+
+  pub record MapsMemory (s : Core) : Type 0 where
+    pub allows : low (s.register Rdx) ≡ 3
+    pub is_private : low (s.register Rsi) ≡ 0x1002
+    pub has_no_file : low (s.register Rdi) ≡ 2 ^ 32 - 1
+    pub from_zero : s.register R8 ≡ 0
+    pub size : s.register Rcx ≡ loading.fixed.region_size
+
+  claims : {s : Core} {state : State}
+      → HasArguments s state
+      → MapsMemory s
+      → 8 ≤ loading.fixed.region_size
+      → first_service loading.fixed setting.place.start state mmap ≡ some (claims_stack setting.place.start)
+  claims {s} {state} has maps is_large =
+      let size : state.x 1 ≡ loading.fixed.region_size = has.second ∙ maps.size in
+      let some : ltb 0 loading.fixed.region_size ≡ true = grind only is_large in
+      rw (has.third, has.fourth, has.fifth, maps.allows, maps.is_private, maps.has_no_file, size,
+          has.sixth ∙ maps.from_zero, some, is_itself loading.fixed.region_size)
+        refl
+
+  -- The registers say nothing of memory.
+  with_other_bytes : {registers : Registers} {pc back : ℕ} {s : Core} (bytes : ℕ → ℕ)
+      → Shows a64_chip registers pc (leave_return back s)
+      → Shows a64_chip registers pc (leave_return back (record s { bytes = bytes }))
+  with_other_bytes _ shows = record {
+    is_at = shows.is_at;
+    register = shows.register;
+    xmm = shows.xmm;
+    wide = shows.wide;
+    link = shows.link;
+    unnamed = shows.unnamed;
+    flags = shows.flags;
+  }
+
+  -- `mmap` comes back, after the kernel has answered.
+  mmap_comes_back : {Rest : Fragment} {given : Option Range} {s : Core} {noted : Ghost} {back : ℕ}
+      (answer : ℤ) (home : Home) (registers : Registers) (ghost : Ghost)
+      → Shows a64_chip registers (s.register R11) (leave_return back s)
+      → InWords registers.state
+      → AreBytes s.bytes
+      → SameNotes noted ghost
+      → noted.doing ≡ in_code
+      → IsCallable given s mmap
+      → ((later : Ghost) (after : Core)
+          → Rules.Goes (task_of given) later Rest after
+          → From (task_of given) later back after)
+      → ((x0 errno : ℕ)
+          → (after : Core)
+          → FindsAfter mmap registers.state answer x0 errno
+          → Returned s after
+          → after.register Rax ≡ x0
+          → Rules.Goes (task_of given) (record noted { home = home }) Rest after)
+      → Prepared given registers
+          (record ghost { doing = returns answer; home = home })
+          s.bytes
+  mmap_comes_back {given = given} {s = s} answer home registers ghost shows words are_bytes same runs callable
+        goes_on then =
+      let is_there : loading.fixed.entries registers.state.pc ≡ some mmap =
+        ap loading.fixed.entries shows.is_at ∙ callable.is_there in
+      let no_code : (code_only loading.fixed.image).bytes registers.state.pc ≡ none =
+        ap (code_only loading.fixed.image).bytes shows.is_at
+        ∙ (setting.functions_apart _ mmap callable.is_there).1 in
+      comes_home {given = given} {s = s} (comes_back mmap answer) registers _ shows words are_bytes
+        (ap is_some no_code) (rw is_there refl) (λ _. refl) callable.may_write (λ _ _ goes. goes.0)
+        λ last later goes after returned result.
+          goes_on later after
+            (goes_with
+              (record {
+                doing = ap (λ (it : Ghost). it.doing) goes.1 ∙ sym runs;
+                home = ap (λ (it : Ghost). it.home) goes.1;
+                c_stack = ap (λ (it : Ghost). it.c_stack) goes.1 ∙ same.c_stack;
+                attribute = ap (λ (it : Ghost). it.attribute) goes.1 ∙ same.attribute;
+              })
+              (then (last.state.x 0) later.errno after goes.2 returned result))
+
+  pub asks_for_region : {Rest : Fragment} {s : Core} {noted : Ghost}
+      → noted.doing ≡ in_code
+      → noted.home ≡ none_yet
+      → IsCallable none s mmap
+      → MapsMemory s
+      → 8 ≤ loading.fixed.region_size
+      → ((after : Core)
+          → Returned s after
+          → after.register Rax ≡ 2 ^ 64 - 1
+          → Rules.Goes (task_of none) (record noted { home = refused }) Rest after)
+      → ((fresh : ℕ → ℕ) (after : Core)
+          → AreFree host main_pages fresh
+          → Returned (record s { bytes = with_bytes main_pages fresh s.bytes }) after
+          → after.register Rax ≡ setting.place.start
+          → Rules.Goes (task_of (some main_pages))
+              (record noted { home = of_first_thread setting.place.start })
+              Rest after)
+      → Rules.Goes (task_of none) noted (CallsNow Rest) s
+  asks_for_region {s} {noted} in_code_now has_none callable maps is_large otherwise then =
+      reaches mmap callable in_code_now λ registers ghost back shows words are_bytes same _ goes_on.
+        let runs : ghost.doing ≡ in_code = same.doing ∙ in_code_now in
+        let at_home : ghost.home ≡ none_yet = same.home ∙ has_none in
+        let is_there : loading.fixed.entries registers.state.pc ≡ some mmap =
+          ap loading.fixed.entries shows.is_at ∙ callable.is_there in
+        let has = has_arguments shows words in
+        asks_for_stack setting.place.start
+          (rw (is_there, runs, may_call_here callable has, at_home) (claims has maps is_large))
+          (grind only is_large)
+          (λ later resumes.
+            subst⁻¹ (λ (it : Registers × Ghost). Prepared none it.0 it.1 s.bytes)
+              (asks_again registers ghost later resumes (rw (is_there, at_home) refl))
+              (mmap_comes_back (negsuc 0) refused registers ghost shows words are_bytes same
+                in_code_now callable (goes_on none)
+                λ _ _ after is returned result. otherwise after returned (result ∙ is)))
+          λ fresh later are_free resumes.
+            let bytes = with_bytes main_pages fresh s.bytes in
+            subst⁻¹ (λ (it : Registers × Ghost). Prepared (some main_pages) it.0 it.1 bytes)
+              (asks_again registers ghost later resumes (rw (is_there, at_home) refl))
+              (mmap_comes_back {s = record s { bytes = bytes }} (pos setting.place.start)
+                (of_first_thread setting.place.start) registers ghost
+                (with_other_bytes {back = back} {s = s} bytes shows) words (fresh_bytes are_free are_bytes) same in_code_now (still_callable callable)
+                (goes_on (some main_pages))
+                λ _ _ after is returned result. then fresh after are_free returned (result ∙ is))
+    where
+      fresh_bytes : {fresh : ℕ → ℕ}
+          → AreFree host main_pages fresh
+          → AreBytes s.bytes
+          → AreBytes (with_bytes main_pages fresh s.bytes)
+      fresh_bytes are_free are_bytes address = grind only (are_free address, are_bytes address)
+
+      asks_again : (registers : Registers) (ghost : Ghost) {given : Ghost} (later : Registers × Ghost)
+          → {answer : ℤ} → host.kernel.Resumes (registers, ghost) answer later
+          → resumed loading.fixed setting.place.start registers.state ghost answer ≡ given
+          → later ≡ (registers, given)
+      asks_again _ _ _ resumes is = ap₂ (λ one other. (one, other)) resumes.0 (resumes.1 ∙ is)
+
+      still_callable : {bytes : ℕ → ℕ} → IsCallable none s mmap → IsCallable (some main_pages) (record s { bytes = bytes }) mmap
+      still_callable callable = record {
+        is_there = callable.is_there;
+        is_aligned = callable.is_aligned;
+        has_room = callable.has_room;
+        may_write = λ address inside.
+            let may : loading.is_loaded_writable address || in_range no_pages address ≡ true =
+              callable.may_write address inside in
+            grind only may;
+      }
+
+  -- ## The end of the start
+
+  -- A thread that has a region asks for every service but its first `mmap`.
+  with_region : (state : State) (ghost : Ghost) (function : Function) (home : Home)
+      → has_its_region home ≡ true
+      → elim home [
+          | none_yet ↦ first_service loading.fixed setting.place.start state function
+          | refused ↦ none
+          | _ ↦ later_service loading.fixed setting.place.start state ghost function
+        ]
+        ≡ later_service loading.fixed setting.place.start state ghost function
+  with_region _ _ _ none_yet never = absurd (false≢true never)
+  with_region _ _ _ refused never = absurd (false≢true never)
+  with_region _ _ _ (of_first_thread _) _ = refl
+  with_region _ _ _ of_other_thread _ = refl
+
+  -- With `sigaction` the main stack becomes part of the executable. `SIGPIPE` gets `SIG_IGN`.
+  pub sets_action : {Rest : Fragment} {pages : Range} {s : Core} {noted : Ghost}
+      → noted.doing ≡ in_code
+      → has_its_region noted.home ≡ true
+      → IsCallable (some pages) s sigaction
+      → low (s.register Rax) ≡ SIGPIPE
+      → has_code_bytes loading.fixed.image (s.register Rcx) ignores ≡ true
+      → s.register Rdx ≡ 0
+      → IsApart s (s.register Rcx) 16
+      → ((address : ℕ)
+          → in_range (range (s.register Rcx) 16) address ≡ true
+          → loading.is_loaded address ≡ true)
+      → ((registers : Registers) (ghost : Ghost) (back : ℕ)
+          → Shows a64_chip registers (s.register R11) (leave_return back s)
+          → InWords registers.state
+          → AreBytes s.bytes
+          → SameNotes noted ghost
+          → Then pages (record {
+            registers = (registers, record ghost { doing = returns (pos 0) });
+            bytes = s.bytes;
+          }))
+      → Rules.Goes (task_of (some pages)) noted (CallsNow Rest) s
+  sets_action {pages = pages} {s} {noted} in_code_now has_region callable is_signal ignores_it no_old is_apart
+        is_loaded then =
+      reaches sigaction callable in_code_now λ registers ghost back shows words are_bytes same clean _.
+        let runs : ghost.doing ≡ in_code = same.doing ∙ in_code_now in
+        let is_there : loading.fixed.entries registers.state.pc ≡ some sigaction =
+          ap loading.fixed.entries shows.is_at ∙ callable.is_there in
+        let has : HasArguments s registers.state = has_arguments shows words in
+        has_prepared (range (s.register Rcx) 16) is_loaded
+          (rw (is_there, runs, may_call_here callable has)
+            (with_region registers.state ghost sigaction ghost.home
+              (ap has_its_region same.home ∙ has_region)
+              ∙ rw (clean, has.first, has.second, has.third, is_signal, no_old, ignores_it,
+                    outside (s.register Rcx) 16 has is_apart)
+                  refl))
+          λ later resumes. inl (refl,
+            subst⁻¹
+              (λ (it : Registers × Ghost). Then pages (record { registers = it; bytes = s.bytes }))
+              (ap₂ (λ one other. (one, other)) resumes.0 (resumes.1 ∙ rw is_there refl))
+              (then registers ghost back shows words are_bytes same))
