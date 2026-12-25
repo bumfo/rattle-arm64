@@ -1,0 +1,259 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The registers hold words before a function of macOS if they do as the process starts. The chip shows of a register
+-- only what is below 2 ^ 64, and the kernel's part looks at the whole number. Every instruction leaves words, but
+-- macOS may leave anything in x18.
+
+from A64.Machine.Program use Answer, Exit, Program, Request, ask, bind, exit, ret
+from A64.Machine.State use State, change, get_sp, next, set, set_sp, set_vector
+from A64.Meaning.Float use float_step
+from A64.Meaning.Instruction use step as runs_word
+from A64.Meaning.Integer use integer_step
+from A64.Meaning.Lanes use with_fpcr
+from A64.Meaning.Memory use
+    Access, VectorAccess, access, address_in, are_equal, are_equal_vectors, bytes_of, fetch_with,
+    is_aligned_base, is_load, is_same, literal_access, load_vector, loads, loads_signed,
+    memory_step, move_one, move_vector, pair_access, store_vector, stores, vector_access,
+    vector_pair_access, with_atomic, with_base, write_back, writes_back
+from A64.Meaning.Vector use vector_step
+from A64.Syntax.Float use
+    Float, compare_if, fmov, from_byte, from_word, high_from_word, high_to_word, one, select,
+    to_word
+from A64.Syntax.Instruction use Instruction, float, integer, memory, vector
+from A64.Syntax.Integer use Integer
+from A64.Syntax.Memory use
+    Memory, Mode, compare_swap, fetch, indexed, indexed_vector, literal, literal_vector,
+    load_all_lanes, load_lane, load_ordered, near, near_vector, pair, pair_vector, prefetch,
+    prefetch_indexed, prefetch_near, scaled, scaled_vector, store_lane, store_release, swap
+from A64.Syntax.Operand use Lane, Reg, RegSp, Size, VReg, reg, reg_sp, sp, vec, w32, x64, zr
+from A64.Syntax.Vector use Vector
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use
+    Outcome, Registers, Step, a64_chip, but_x18, outcome, register_of
+from Rattle.assembler.specs.Aarch64.Registers use is_sp, x_number
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Instructions use Register, Rsp
+from Rattle.assembler.specs.Lemmas.Aarch64.World use is_place
+from Rattle.assembler.specs.Machine use Core
+from RattleFunction.Processor use Cpu, Image, Rights
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌≡◌
+
+-- In every register but x18.
+abbrev pub HasWords : State → Type 0
+HasWords s = ((n : ℕ) → eqb n 18 ≡ false → s.x n < 2 ^ 64) × (s.sp < 2 ^ 64)
+
+-- However the requests are answered.
+unfoldable Leaves : Program State → Type 0
+Leaves (ret s) = HasWords s
+Leaves (exit _) = Unit
+Leaves (ask q rest) = (given : Answer q) → Leaves (rest given)
+
+returns : {s : State} → HasWords s → Leaves (ret s)
+unfolding Leaves
+returns has = has
+
+exits : (why : Exit) → Leaves (exit why)
+unfolding Leaves
+exits _ = tt
+
+asks : {q : Request} {rest : Answer q → Program State}
+    → ((given : Answer q) → Leaves (rest given))
+    → Leaves (ask q rest)
+unfolding Leaves
+asks has = has
+
+mod _ {s : State} (has : HasWords s) where
+  sets : (size : Size) (r : Reg) (value : ℕ) → HasWords (set size r value s)
+  sets w32 (reg m) value = (λ n isnt. grind_qf only (has.0 n isnt), has.1)
+  sets x64 (reg m) value = (λ n isnt. grind_qf only (has.0 n isnt), has.1)
+  sets _ zr _ = has
+
+  sets_sp : (size : Size) (r : RegSp) (value : ℕ) → HasWords (set_sp size r value s)
+  sets_sp w32 (reg_sp m) value = (λ n isnt. grind_qf only (has.0 n isnt), has.1)
+  sets_sp x64 (reg_sp m) value = (λ n isnt. grind_qf only (has.0 n isnt), has.1)
+  sets_sp w32 sp value = (has.0, omega only)
+  sets_sp x64 sp value = (has.0, omega only)
+
+  writes_back_words :
+      (mode : Mode) (base : RegSp) (b bytes : ℕ) → HasWords (write_back mode base b bytes s)
+  writes_back_words mode base b bytes = go (writes_back mode)
+    where
+      go : (test : Bool) → HasWords (cond test (set_sp x64 base (b + bytes) s) s)
+      go true = sets_sp x64 base (b + bytes)
+      go false = has
+
+if_leaves : (test : Bool) {one other : Program State}
+    → Leaves one
+    → Leaves other
+    → Leaves (cond test one other)
+if_leaves true it _ = it
+if_leaves false _ it = it
+
+-- ## Registers only
+
+vectors : (i : Vector) (s : State) → HasWords s → Leaves (vector_step i s)
+unfolding vector_step with_fpcr Leaves
+vectors i s has = grind only (has, sets has)
+
+floats : (i : Float) (s : State) → HasWords s → Leaves (float_step i s)
+unfolding float_step with_fpcr Leaves
+floats i s has = grind only (has, sets has)
+
+integers : (i : Integer) (s : State) → HasWords s → Leaves (integer_step i s)
+unfolding integer_step Leaves
+integers i s has = grind only (has, sets has, sets_sp has)
+
+-- ## Memory
+
+moves : (a : Access) (t : Reg) (address : ℕ) (old s : State)
+    → HasWords s
+    → Leaves (move_one a t address old s)
+unfolding move_one
+moves (stores _) _ _ _ _ has = asks λ _. returns has
+moves (loads size _) t _ _ _ has = asks λ _. returns (sets has size t _)
+moves (loads_signed size _) t _ _ _ has = asks λ _. returns (sets has size t _)
+
+loads_vector : (address bytes : ℕ) (k : ℕ → State)
+    → ((value : ℕ) → HasWords (k value))
+    → Leaves (load_vector address bytes k)
+unfolding load_vector
+loads_vector _ bytes _ has =
+    if_leaves (eqb bytes 16) (asks λ _. asks λ _. returns (has _)) (asks λ _. returns (has _))
+
+moves_vector : (a : VectorAccess) (t : VReg) (address : ℕ) (old s : State)
+    → HasWords s
+    → Leaves (move_vector a t address old s)
+unfolding move_vector store_vector
+moves_vector a (vec _) _ _ _ has =
+    if_leaves a.fills (loads_vector _ a.bytes _ λ _. has)
+      (if_leaves (eqb a.bytes 16) (asks λ _. asks λ _. returns has) (asks λ _. returns has))
+
+then_leaves : (tree : Program State) {rest : State → Program State}
+    → Leaves tree
+    → ((s : State) → HasWords s → Leaves (rest s))
+    → Leaves (bind tree rest)
+unfolding bind Leaves
+then_leaves (ret s) has then = then s has
+then_leaves (exit _) _ _ = tt
+then_leaves (ask _ rest) has then = λ given. then_leaves (rest given) (has given) then
+
+from_base : (base : RegSp) (s : State) (k : ℕ → Program State)
+    → ((address : ℕ) → Leaves (k address))
+    → Leaves (with_base base s k)
+unfolding with_base
+from_base base s _ it = if_leaves (is_aligned_base base s) (it _) (exits _)
+
+atomically : (width : Lane) (base : RegSp) (s : State) (k : (address bytes : ℕ) → Program State)
+    → ((address bytes : ℕ) → Leaves (k address bytes))
+    → Leaves (with_atomic width base s k)
+unfolding with_atomic
+atomically _ base s _ it = from_base base s _ λ _. if_leaves _ (it _ _) (exits _)
+
+fetches : (f : (old operand : ℕ) → ℕ) (width : Lane) (r t : Reg) (base : RegSp) (s : State)
+    → HasWords s
+    → Leaves (fetch_with f width r t base s)
+unfolding fetch_with
+fetches _ _ _ zr _ _ _ = exits _
+fetches _ width _ (reg n) base s has =
+    atomically width base s _ λ _ _. asks λ _. returns (sets {s = next s} has x64 (reg n) _)
+
+memories : (i : Memory) (s : State) → HasWords s → Leaves (memory_step i s)
+unfolding memory_step
+memories (scaled _ t base _) s has = from_base base s _ λ _. moves _ t _ s (next s) has
+memories (scaled_vector _ t base _) s has =
+    from_base base s _ λ _. moves_vector _ t _ s (next s) has
+memories (near _ mode t base _) s has =
+    if_leaves _ (exits _)
+      (from_base base s _ λ _. moves _ t _ s _ (writes_back_words {s = next s} has mode base _ _))
+memories (near_vector _ mode t base _) s has =
+    from_base base s _
+      λ _. moves_vector _ t _ s _ (writes_back_words {s = next s} has mode base _ _)
+memories (indexed _ t base _ _ _) s has = from_base base s _ λ _. moves _ t _ s (next s) has
+memories (indexed_vector _ t base _ _ _) s has =
+    from_base base s _ λ _. moves_vector _ t _ s (next s) has
+memories (literal _ t _) s has = moves _ t _ s (next s) has
+memories (literal_vector _ (vec _) _) s has = loads_vector _ _ _ λ _. has
+memories (pair _ mode t u base _) s has = if_leaves _ (exits _) (
+    from_base base s _ λ _.
+      then_leaves _ (moves _ t _ s _ (writes_back_words {s = next s} has mode base _ _))
+        λ after. moves _ u _ s after)
+memories (pair_vector _ mode t u base _) s has = if_leaves _ (exits _) (
+    from_base base s _ λ _.
+      then_leaves _ (moves_vector _ t _ s _ (writes_back_words {s = next s} has mode base _ _))
+        λ after. moves_vector _ u _ s after)
+memories (prefetch _ _ _) _ has = returns has
+memories (prefetch_near _ _ _) _ has = returns has
+memories (prefetch_indexed _ _ _ _ _) _ has = returns has
+memories (load_ordered _ width t base) s has =
+    atomically width base s _ λ _ _. asks λ _. returns (sets {s = next s} has x64 t _)
+memories (store_release width _ base) s has = atomically width base s _ λ _ _. asks λ _. returns has
+memories (compare_swap _ zr _ _) _ _ = exits _
+memories (compare_swap width (reg r) _ base) s has =
+    atomically width base s _ λ _ _. asks λ _. returns (sets {s = next s} has x64 (reg r) _)
+memories (swap width r t base) s has = fetches _ width r t base s has
+memories (fetch _ width r t base) s has = fetches _ width r t base s has
+memories (load_all_lanes _ (vec _) base) s has = from_base base s _ λ _. asks λ _. returns has
+memories (load_lane _ _ (vec _) base) s has = from_base base s _ λ _. asks λ _. returns has
+memories (store_lane _ _ _ base) s has = from_base base s _ λ _. asks λ _. returns has
+
+-- ## Steps
+
+each_leaves : (i : Instruction) (s : State) → HasWords s → Leaves (runs_word i s)
+unfolding runs_word
+each_leaves (integer i) = integers i
+each_leaves (memory i) = memories i
+each_leaves (vector i) = vectors i
+each_leaves (float i) = floats i
+
+ends_with : (tree : Program State) (memory : ℕ → ℕ) (last : Outcome)
+    → Leaves tree
+    → outcome tree memory ≡ some last
+    → HasWords last.state
+unfolding outcome Leaves
+ends_with (ret _) _ _ has is =
+    subst (λ (it : Outcome). HasWords it.state) (some-injective _ _ is) has
+ends_with (exit _) _ _ _ never = absurd (none-ne-some _ never)
+ends_with (ask _ rest) _ last has is = ends_with (rest _) _ last (has _) is
+
+but_x18_has : {s : State} (value : ℕ) → HasWords s → HasWords (but_x18 value s)
+but_x18_has _ has = (λ n isnt. grind_qf only (has.0 n isnt, isnt), has.1)
+
+pub step_has_words : {image : Image} {rights : Rights} {before after : Cpu Registers}
+    → Step image rights before after
+    → HasWords before.registers.state
+    → HasWords after.registers.state
+step_has_words {before} it has = subst⁻¹ HasWords it.same_but_x18 (
+    but_x18_has {s = it.left} it.x18
+      (ends_with _ _ _ (each_leaves it.instruction before.registers.state has) it.ends))
+
+-- ## What the shared machine's registers are
+
+-- `sp` is no x register here.
+pub in_x : {registers : Registers} {pc : ℕ} {s : Core}
+    → Shows a64_chip registers pc s
+    → HasWords registers.state
+    → (r : Register) → is_sp r ≡ false
+    → registers.state.x (x_number r) ≡ s.register r
+in_x {registers} {s} shows has r isnt_sp =
+    let shown : register_of registers.state r ≡ s.register r =
+      ap (λ (f : Register → ℕ). f r) shows.register in
+    grind_qf only (shown, has.0 (x_number r) (is_place r).not_x18, isnt_sp)
+
+pub in_sp : {registers : Registers} {pc : ℕ} {s : Core}
+    → Shows a64_chip registers pc s
+    → HasWords registers.state
+    → registers.state.sp ≡ s.register Rsp
+in_sp {registers} {s} shows has =
+    let shown : register_of registers.state Rsp ≡ s.register Rsp =
+      ap (λ (f : Register → ℕ). f Rsp) shows.register in
+    omega only (shown, has.1)
+
+pub in_link : {registers : Registers} {pc : ℕ} {s : Core}
+    → Shows a64_chip registers pc s
+    → HasWords registers.state
+    → registers.state.x 30 ≡ s.link
+in_link shows has = omega only (shows.link, has.0 30 refl)
