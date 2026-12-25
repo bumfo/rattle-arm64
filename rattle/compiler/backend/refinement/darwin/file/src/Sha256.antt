@@ -1,0 +1,707 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The digest of the crate sha256 is SHA-256 of the model of macOS.
+
+from MacOS.Bytes use are_bytes, big_bytes_of, repeat
+use MacOS.File.Sha256
+from MacOS.File.Sha256 use add_block, hash_from, next_schedule, next_working, sha256, word_from_end
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.sha256.specs.Digest use
+    Ch, K, Maj, add_words, big_bytes, blocks_of, bytes_of, compress, compress_all, digest, extended,
+    first_words, initial, next_word, padding, round, rounds, schedule, word_at, Σ₀, Σ₁, σ₀, σ₁
+from native.Bool use ltb
+from native.List use
+    drop, drop-append, drop-drop, drop-eq-get_or-cons, get_or, get_or-append, get_or-append_right,
+    get_or-drop, length, length-append, length-drop, length-replicate, length-take_of_le, replicate,
+    take, take-add, take-append-drop, take_of_length-le
+from native.Nat use div-div-eq-div-mul, mod-lt, pow-add
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists of words as one number
+
+-- The first word is the highest.
+abbrev join : (before : ℕ) → List ℕ → ℕ
+join before [] = before
+join before (word ∷ words) = join (before * 2 ^ 32 + word) words
+
+abbrev AreWords : List ℕ → Type 0
+AreWords [] = Unit {0}
+AreWords (word ∷ words) = (word < 2 ^ 32) × AreWords words
+
+abbrev IsState : List ℕ → Type 0
+IsState words = (length words ≡ 8) × AreWords words
+
+abbrev IsWindow : List ℕ → Type 0
+IsWindow words = (length words ≡ 16) × AreWords words
+
+join-end : (before : ℕ) (words : List ℕ) (last : ℕ)
+    → join before (words ++ [ last ]) ≡ join before words * 2 ^ 32 + last
+join-end before [] last = refl
+join-end before (word ∷ words) last = join-end (before * 2 ^ 32 + word) words last
+
+words-end :
+    (words : List ℕ) (last : ℕ) → AreWords words → last < 2 ^ 32 → AreWords (words ++ [ last ])
+words-end [] last _ small = (small, tt)
+words-end (word ∷ words) last known small = (known.0, words-end words last known.1 small)
+
+words-drop : (count : ℕ) (words : List ℕ) → AreWords words → AreWords (drop count words)
+words-drop zero words known = known
+words-drop (suc count) [] known = known
+words-drop (suc count) (word ∷ words) known = words-drop count words known.1
+
+of_eight : (P : List ℕ → Type 0)
+    → ((a b c d e f g h : ℕ) → P [ a, b, c, d, e, f, g, h ])
+    → (words : List ℕ) → length words ≡ 8
+    → P words
+of_eight P each [ a, b, c, d, e, f, g, h ] _ = each a b c d e f g h
+of_eight P each [] few = absurd omega
+of_eight P each [ a ] few = absurd omega
+of_eight P each [ a, b ] few = absurd omega
+of_eight P each [ a, b, c ] few = absurd omega
+of_eight P each [ a, b, c, d ] few = absurd omega
+of_eight P each [ a, b, c, d, e ] few = absurd omega
+of_eight P each [ a, b, c, d, e, f ] few = absurd omega
+of_eight P each [ a, b, c, d, e, f, g ] few = absurd omega
+of_eight P each (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ more) few = absurd omega
+
+of_sixteen : (P : List ℕ → Type 0)
+    → ((a b c d e f g h i j k l m n o p : ℕ) → P [ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ])
+    → (words : List ℕ) → length words ≡ 16
+    → P words
+of_sixteen P each (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) few =
+    of_eight (λ rest. P (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest)) (each a b c d e f g h) rest omega
+of_sixteen P each [] few = absurd omega
+of_sixteen P each [ a ] few = absurd omega
+of_sixteen P each [ a, b ] few = absurd omega
+of_sixteen P each [ a, b, c ] few = absurd omega
+of_sixteen P each [ a, b, c, d ] few = absurd omega
+of_sixteen P each [ a, b, c, d, e ] few = absurd omega
+of_sixteen P each [ a, b, c, d, e, f ] few = absurd omega
+of_sixteen P each [ a, b, c, d, e, f, g ] few = absurd omega
+
+-- ## The message schedule
+
+-- The model keeps the last sixteen words, and `extended` all of them.
+schedule-step : (words : List ℕ)
+    → IsWindow words
+    → next_schedule (join 0 words) ≡ join 0 (drop 1 words ++ [ next_word words ])
+schedule-step words known =
+    of_sixteen
+      (λ words.
+        AreWords words
+        → next_schedule (join 0 words) ≡ join 0 (drop 1 words ++ [ next_word words ]))
+      concrete words known.0 known.1
+  where
+    concrete : (a b c d e f g h i j k l m n o p : ℕ)
+        → AreWords [ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ]
+        → next_schedule (join 0 [ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ])
+          ≡ join 0 (
+              drop 1 [ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ]
+              ++ [ next_word [ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ] ])
+    concrete a b c d e f g h i j k l m n o p known =
+        let all = join 0 [ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ] in
+        let at_1 : word_from_end 1 all ≡ o = omega in
+        let at_6 : word_from_end 6 all ≡ j = omega in
+        let at_14 : word_from_end 14 all ≡ b = omega in
+        let at_15 : word_from_end 15 all ≡ a = omega in
+        let new = λ (o j b a : ℕ). (σ₁ o + j + σ₀ b + a) % 2 ^ 32 in
+        let same : new (word_from_end 1 all) (word_from_end 6 all) (word_from_end 14 all)
+              (word_from_end 15 all)
+            ≡ new o j b a =
+          ap (λ o. new o (word_from_end 6 all) (word_from_end 14 all) (word_from_end 15 all)) at_1
+          ∙ ap (λ j. new o j (word_from_end 14 all) (word_from_end 15 all)) at_6
+          ∙ ap (λ b. new o j b (word_from_end 15 all)) at_14
+          ∙ ap (new o j b) at_15 in
+        let rest : all % 2 ^ 480 ≡ join 0 [ b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ] = omega in
+        ap (λ last. all % 2 ^ 480 * 2 ^ 32 + last) same
+        ∙ ap (λ kept. kept * 2 ^ 32 + new o j b a) rest
+
+-- What `next_word` reads is in the last sixteen words.
+next_word-back :
+    (front window : List ℕ) → length window ≡ 16 → next_word (front ++ window) ≡ next_word window
+next_word-back front window size =
+    let at : (back : ℕ)
+        → 0 < back
+        → back ≤ 16
+        → get_or (front ++ window) (length (front ++ window) - back) 0
+          ≡ get_or window (length window - back) 0 =
+      λ back some few.
+        get_or-append_right front window 0 (length (front ++ window) - back)
+          (omega (length-append front window))
+        ∙ ap (λ n. get_or window n 0) (omega (length-append front window)) in
+    ap
+      (λ a.
+        (σ₁ a
+          + get_or (front ++ window) (length (front ++ window) - 7) 0
+          + σ₀ (get_or (front ++ window) (length (front ++ window) - 15) 0)
+          + get_or (front ++ window) (length (front ++ window) - 16) 0)
+        % 2 ^ 32)
+      (at 2 omega omega)
+    ∙ ap
+        (λ b.
+          (σ₁ (get_or window (length window - 2) 0)
+            + b
+            + σ₀ (get_or (front ++ window) (length (front ++ window) - 15) 0)
+            + get_or (front ++ window) (length (front ++ window) - 16) 0)
+          % 2 ^ 32)
+        (at 7 omega omega)
+    ∙ ap
+        (λ c.
+          (σ₁ (get_or window (length window - 2) 0)
+            + get_or window (length window - 7) 0
+            + σ₀ c
+            + get_or (front ++ window) (length (front ++ window) - 16) 0)
+          % 2 ^ 32)
+        (at 15 omega omega)
+    ∙ ap
+        (λ d.
+          (σ₁ (get_or window (length window - 2) 0)
+            + get_or window (length window - 7) 0
+            + σ₀ (get_or window (length window - 15) 0)
+            + d)
+          % 2 ^ 32)
+        (at 16 omega omega)
+
+length-extended :
+    (count : ℕ) (words : List ℕ) → length (extended count words) ≡ length words + count
+unfolding extended
+length-extended zero words = omega
+length-extended (suc count) words =
+    length-append (extended count words) [ next_word (extended count words) ]
+    ∙ omega (length-extended count words)
+
+-- The sixteen words that round `count` starts with.
+abbrev window : (count : ℕ) (words : List ℕ) → List ℕ
+window count words = drop count (extended count words)
+
+length-window : (count : ℕ) (words : List ℕ) → length words ≡ 16 → length (window count words) ≡ 16
+length-window count words size =
+    length-drop count (extended count words) ∙ omega (length-extended count words)
+
+window-step : (count : ℕ) (words : List ℕ)
+    → length words ≡ 16
+    → window (suc count) words ≡ drop 1 (window count words) ++ [ next_word (window count words) ]
+unfolding extended
+window-step count words size =
+    let all = extended count words in
+    let long : suc count ≤ length all = omega (length-extended count words) in
+    let whole : next_word all ≡ next_word (window count words) =
+      ap next_word (sym (take-append-drop count all))
+      ∙ next_word-back (take count all) (window count words) (length-window count words size) in
+    drop-append (suc count) all [ next_word all ]
+    ∙ ap (λ n. drop (suc count) all ++ drop n [ next_word all ]) {x = suc count - length all}
+        {y = 0} (omega long)
+    ∙ ap (λ kept. kept ++ [ next_word all ])
+        (ap (λ n. drop n all) {x = suc count} {y = count + 1} omega ∙ sym (drop-drop 1 count all))
+    ∙ ap (λ last. drop 1 (window count words) ++ [ last ]) whole
+
+is-window : (count : ℕ) (words : List ℕ) → IsWindow words → IsWindow (window count words)
+unfolding extended
+is-window zero words known = known
+is-window (suc count) words known =
+    let before = is-window count words known in
+    (length-window (suc count) words known.0,
+      rw (window-step count words known.0) (
+        words-end (drop 1 (window count words)) (next_word (window count words))
+          (words-drop 1 (window count words) before.1) (mod-lt _ omega)))
+
+-- Words that are there stay.
+extended-at : (more count : ℕ) (words : List ℕ) (index : ℕ)
+    → index < length words + count
+    → get_or (extended (more + count) words) index 0 ≡ get_or (extended count words) index 0
+unfolding extended
+extended-at zero count words index few =
+    ap (λ n. get_or (extended n words) index 0) {x = zero + count} {y = count} omega
+extended-at (suc more) count words index few =
+    ap (λ n. get_or (extended n words) index 0) {x = suc more + count} {y = suc (more + count)}
+      omega
+    ∙ get_or-append (extended (more + count) words) [ next_word (extended (more + count) words) ] 0
+        index (omega (length-extended (more + count) words))
+    ∙ extended-at more count words index few
+
+-- ## The rounds
+
+moved : (a b c d e f g h T₁ T₂ : ℕ)
+    → AreWords [ a, b, c, d, e, f, g, h ]
+    → next_working T₁ T₂ (join 0 [ a, b, c, d, e, f, g, h ])
+      ≡ join 0 [ (T₁ + T₂) % 2 ^ 32, a, b, c, (d + T₁) % 2 ^ 32, e, f, g ]
+moved a b c d e f g h T₁ T₂ known = omega
+
+round-step : (constant word : ℕ) (working : List ℕ)
+    → IsState working
+    → MacOS.File.Sha256.round constant word (join 0 working) ≡ join 0 (round constant word working)
+unfolding round
+round-step constant word working known =
+    of_eight
+      (λ working.
+        AreWords working
+        → MacOS.File.Sha256.round constant word (join 0 working)
+          ≡ join 0 (round constant word working))
+      concrete working known.0 known.1
+  where
+    concrete : (a b c d e f g h : ℕ)
+        → AreWords [ a, b, c, d, e, f, g, h ]
+        → MacOS.File.Sha256.round constant word (join 0 [ a, b, c, d, e, f, g, h ])
+          ≡ join 0 (round constant word [ a, b, c, d, e, f, g, h ])
+    concrete a b c d e f g h known =
+        let all = join 0 [ a, b, c, d, e, f, g, h ] in
+        let at_0 : word_from_end 0 all ≡ h = omega in
+        let at_1 : word_from_end 1 all ≡ g = omega in
+        let at_2 : word_from_end 2 all ≡ f = omega in
+        let at_3 : word_from_end 3 all ≡ e = omega in
+        let at_5 : word_from_end 5 all ≡ c = omega in
+        let at_6 : word_from_end 6 all ≡ b = omega in
+        let at_7 : word_from_end 7 all ≡ a = omega in
+        let first = λ (e f g h : ℕ). h + Σ₁ e + Ch e f g + constant + word in
+        let second = λ (a b c : ℕ). Σ₀ a + Maj a b c in
+        let same_first : first (word_from_end 3 all) (word_from_end 2 all) (word_from_end 1 all)
+              (word_from_end 0 all)
+            ≡ first e f g h =
+          ap (λ e. first e (word_from_end 2 all) (word_from_end 1 all) (word_from_end 0 all)) at_3
+          ∙ ap (λ f. first e f (word_from_end 1 all) (word_from_end 0 all)) at_2
+          ∙ ap (λ g. first e f g (word_from_end 0 all)) at_1
+          ∙ ap (first e f g) at_0 in
+        let same_second : second (word_from_end 7 all) (word_from_end 6 all) (word_from_end 5 all)
+            ≡ second a b c =
+          ap (λ a. second a (word_from_end 6 all) (word_from_end 5 all)) at_7
+          ∙ ap (λ b. second a b (word_from_end 5 all)) at_6
+          ∙ ap (second a b) at_5 in
+        ap
+          (λ T₁.
+            next_working T₁
+              (second (word_from_end 7 all) (word_from_end 6 all) (word_from_end 5 all)) all)
+          same_first
+        ∙ ap (λ T₂. next_working (first e f g h) T₂ all) same_second
+        ∙ moved a b c d e f g h (first e f g h) (second a b c) known
+
+is-state-round :
+    (constant word : ℕ) (working : List ℕ) → IsState working → IsState (round constant word working)
+unfolding round
+is-state-round constant word working known =
+    of_eight (λ working. AreWords working → IsState (round constant word working))
+      (λ a b c d e f g h known. (refl, (mod-lt _ omega, (known.0, (known.1.0, (known.1.1.0,
+        (mod-lt _ omega, (known.1.1.1.1.0, (known.1.1.1.1.1.0, (known.1.1.1.1.1.1.0, tt))))))))))
+      working known.0 known.1
+
+rounds-suc : (count : ℕ) (words hash : List ℕ)
+    → round (get_or K count 0) (get_or words count 0) (rounds count words hash)
+      ≡ rounds (suc count) words hash
+unfolding rounds
+rounds-suc count words hash = refl
+
+is-state-rounds :
+    (count : ℕ) (words hash : List ℕ) → IsState hash → IsState (rounds count words hash)
+unfolding rounds
+is-state-rounds zero words hash known = known
+is-state-rounds (suc count) words hash known =
+    is-state-round (get_or K count 0) (get_or words count 0) (rounds count words hash)
+      (is-state-rounds count words hash known)
+
+-- The first word of a window is the word of its round.
+first-of-window :
+    (words : List ℕ) → IsWindow words → word_from_end 15 (join 0 words) ≡ get_or words 0 0
+first-of-window words known =
+    of_sixteen (λ words. AreWords words → word_from_end 15 (join 0 words) ≡ get_or words 0 0)
+      (λ a b c d e f g h i j k l m n o p known. omega) words known.0 known.1
+
+word-of-round : (count : ℕ) (first : List ℕ)
+    → IsWindow first
+    → count < 64
+    → word_from_end 15 (join 0 (window count first)) ≡ get_or (extended 48 first) count 0
+word-of-round count first known few =
+    let cases : (count ≤ 48) ⊎ (48 < count) = omega in
+    first-of-window (window count first) (is-window count first known)
+    ∙ get_or-drop count (extended count first) 0 0
+    ∙ ap (λ n. get_or (extended count first) n 0) {y = count} omega
+    ∙ elim cases [
+      | inl le ↦
+          sym (extended-at (48 - count) count first count (omega known.0))
+          ∙ ap (λ n. get_or (extended n first) count 0) {y = 48} omega
+      | inr gt ↦
+          ap (λ n. get_or (extended n first) count 0) {y = count - 48 + 48} (omega gt)
+          ∙ extended-at (count - 48) 48 first count (omega known.0)
+    ]
+
+rounds-same : (left count : ℕ) (first hash : List ℕ)
+    → IsWindow first
+    → IsState hash
+    → left + count ≡ 64
+    → MacOS.File.Sha256.rounds
+        (drop count K)
+        (join 0 (window count first))
+        (join 0 (rounds count (extended 48 first) hash))
+      ≡ join 0 (rounds (left + count) (extended 48 first) hash)
+unfolding MacOS.File.Sha256.rounds
+rounds-same zero count first hash known state sum =
+    let all = extended 48 first in
+    ap
+      (λ rest.
+        MacOS.File.Sha256.rounds rest (join 0 (window count first))
+          (join 0 (rounds count all hash)))
+      (ap (λ n. drop n K) {x = count} {y = 64} (omega sum))
+    ∙ ap (λ n. join 0 (rounds n all hash)) {x = count} {y = zero + count} omega
+rounds-same (suc left) count first hash known state sum =
+    let all = extended 48 first in
+    let now = rounds count all hash in
+    let model = MacOS.File.Sha256.rounds in
+    let words = join 0 (window count first) in
+    ap (λ rest. model rest words (join 0 now)) (drop-eq-get_or-cons K count 0 (omega sum))
+    ∙ ap
+        (λ word.
+          model (drop (suc count) K) (next_schedule words)
+            (MacOS.File.Sha256.round (get_or K count 0) word (join 0 now)))
+        (word-of-round count first known (omega sum))
+    ∙ ap (λ next. model (drop (suc count) K) (next_schedule words) next)
+        (round-step (get_or K count 0) (get_or all count 0) now
+          (is-state-rounds count all hash state))
+    ∙ ap
+        (λ next.
+          model (drop (suc count) K) next
+            (join 0 (round (get_or K count 0) (get_or all count 0) now)))
+        (schedule-step (window count first) (is-window count first known)
+          ∙ ap (join 0) (sym (window-step count first known.0)))
+    ∙ ap (λ next. model (drop (suc count) K) (join 0 (window (suc count) first)) (join 0 next))
+        (rounds-suc count all hash)
+    ∙ rounds-same left (suc count) first hash known state (omega sum)
+    ∙ ap (λ n. join 0 (rounds n all hash)) {x = left + suc count} {y = suc left + count} omega
+
+-- ## One block
+
+add-step : (count x y word other : ℕ)
+    → word < 2 ^ 32
+    → other < 2 ^ 32
+    → MacOS.File.Sha256.add_words (suc count) (x * 2 ^ 32 + word) (y * 2 ^ 32 + other)
+      ≡ MacOS.File.Sha256.add_words count x y * 2 ^ 32 + (other + word) % 2 ^ 32
+unfolding MacOS.File.Sha256.add_words
+add-step count x y word other small also_small =
+    let one : (x * 2 ^ 32 + word) / 2 ^ 32 ≡ x = omega in
+    let two : (y * 2 ^ 32 + other) / 2 ^ 32 ≡ y = omega in
+    let more = MacOS.File.Sha256.add_words count in
+    let last = ((x * 2 ^ 32 + word) % 2 ^ 32 + (y * 2 ^ 32 + other) % 2 ^ 32) % 2 ^ 32 in
+    let same : last ≡ (other + word) % 2 ^ 32 = omega in
+    ap (λ x. last + more x ((y * 2 ^ 32 + other) / 2 ^ 32) * 2 ^ 32) one
+    ∙ ap (λ y. last + more x y * 2 ^ 32) two
+    ∙ ap (λ last. last + more x y * 2 ^ 32) same
+    ∙ omega
+
+add-lists : (words others : List ℕ) (count x y : ℕ)
+    → AreWords words
+    → AreWords others
+    → length words ≡ length others
+    → MacOS.File.Sha256.add_words (length words + count) (join x words) (join y others)
+      ≡ join (MacOS.File.Sha256.add_words count x y) (add_words others words)
+add-lists [] [] count x y _ _ _ =
+    ap (λ n. MacOS.File.Sha256.add_words n x y) {x = 0 + count} {y = count} omega
+add-lists [] (other ∷ others) count x y _ _ size = absurd (omega size)
+add-lists (word ∷ words) [] count x y _ _ size = absurd (omega size)
+add-lists (word ∷ words) (other ∷ others) count x y known also size =
+    ap
+      (λ n.
+        MacOS.File.Sha256.add_words n (join (x * 2 ^ 32 + word) words)
+          (join (y * 2 ^ 32 + other) others))
+      {x = suc (length words) + count} {y = length words + suc count} omega
+    ∙ add-lists words others (suc count) (x * 2 ^ 32 + word) (y * 2 ^ 32 + other) known.1 also.1
+        (omega size)
+    ∙ ap (λ before. join before (add_words others words))
+        (add-step count x y word other known.0 also.0)
+
+add-none : MacOS.File.Sha256.add_words 0 0 0 ≡ 0
+unfolding MacOS.File.Sha256.add_words
+add-none = refl
+
+add-same : (hash worked : List ℕ)
+    → IsState hash
+    → IsState worked
+    → MacOS.File.Sha256.add_words 8 (join 0 worked) (join 0 hash) ≡ join 0 (add_words hash worked)
+add-same hash worked known state =
+    ap (λ n. MacOS.File.Sha256.add_words n (join 0 worked) (join 0 hash)) {x = 8}
+      {y = length worked + 0} (omega state.0)
+    ∙ add-lists worked hash 0 0 0 state.1 known.1 (omega (state.0, known.0))
+    ∙ ap (λ before. join before (add_words hash worked)) add-none
+
+is-state-sum :
+    (hash worked : List ℕ) → length hash ≡ 8 → length worked ≡ 8 → IsState (add_words hash worked)
+is-state-sum hash worked eight also_eight =
+    of_eight (λ hash. (worked : List ℕ) → length worked ≡ 8 → IsState (add_words hash worked))
+      (λ a b c d e f g h worked size.
+        of_eight (λ worked. IsState (add_words [ a, b, c, d, e, f, g, h ] worked))
+          (λ i j k l m n o p. (refl, (mod-lt _ omega, (mod-lt _ omega, (mod-lt _ omega,
+            (mod-lt _ omega, (mod-lt _ omega, (mod-lt _ omega, (mod-lt _ omega, (mod-lt _ omega,
+            tt))))))))))
+          worked size)
+      hash eight worked also_eight
+
+is-state-compress : (hash block : List ℕ) → IsState hash → IsState (compress hash block)
+unfolding compress
+is-state-compress hash block known =
+    let worked = rounds 64 (schedule block) hash in
+    is-state-sum hash worked known.0 (is-state-rounds 64 (schedule block) hash known).0
+
+compress-same : (hash block : List ℕ)
+    → IsState hash
+    → IsWindow (first_words 16 block)
+    → add_block (join 0 (first_words 16 block)) (join 0 hash) ≡ join 0 (compress hash block)
+unfolding compress extended rounds
+compress-same hash block known first =
+    ap (λ worked. MacOS.File.Sha256.add_words 8 worked (join 0 hash))
+      (rounds-same 64 0 (first_words 16 block) hash first known refl)
+    ∙ add-same hash (rounds 64 (schedule block) hash) known
+        (is-state-rounds 64 (schedule block) hash known)
+
+-- ## Bytes
+
+abbrev joined : (before : ℕ) → List ℕ → ℕ
+joined before [] = before
+joined before (byte ∷ bytes) = joined (before * 256 + byte) bytes
+
+joined-append : (before : ℕ) (front back : List ℕ)
+    → joined before (front ++ back) ≡ joined (joined before front) back
+joined-append before [] back = refl
+joined-append before (byte ∷ front) back = joined-append (before * 256 + byte) front back
+
+-- The model takes a message a byte at a time.
+hash-block : (byte : ℕ) (front rest : List ℕ) (so_far hash : ℕ)
+    → hash_from ((byte ∷ front) ++ rest) (suc (length front)) so_far hash
+      ≡ hash_from rest 64 0 (add_block (joined so_far (byte ∷ front)) hash)
+unfolding hash_from
+hash-block byte [] rest so_far hash = refl
+hash-block byte (next ∷ front) rest so_far hash =
+    hash-block next front rest (so_far * 256 + byte) hash
+
+first-four : (bytes : List ℕ)
+    → 4 ≤ length bytes
+    → take 4 bytes ≡ [ get_or bytes 0 0, get_or bytes 1 0, get_or bytes 2 0, get_or bytes 3 0 ]
+first-four (a ∷ b ∷ c ∷ d ∷ rest) long = refl
+first-four [] long = absurd omega
+first-four [ a ] long = absurd omega
+first-four [ a, b ] long = absurd omega
+first-four [ a, b, c ] long = absurd omega
+
+four-at : (bytes : List ℕ) (at : ℕ)
+    → 4 + at ≤ length bytes
+    → take 4 (drop at bytes) ≡ [ get_or bytes at 0, get_or bytes (at + 1) 0,
+        get_or bytes (at + 2) 0, get_or bytes (at + 3) 0 ]
+four-at bytes at long =
+    let rest = drop at bytes in
+    let moved : (index : ℕ) → get_or rest index 0 ≡ get_or bytes (at + index) 0 =
+      λ index. get_or-drop at bytes index 0 in
+    first-four rest (omega (length-drop at bytes, long))
+    ∙ ap (λ a. [ a, get_or rest 1 0, get_or rest 2 0, get_or rest 3 0 ])
+        (moved 0 ∙ ap (λ n. get_or bytes n 0) {x = at + 0} {y = at} omega)
+    ∙ ap (λ b. [ get_or bytes at 0, b, get_or rest 2 0, get_or rest 3 0 ]) (moved 1)
+    ∙ ap (λ c. [ get_or bytes at 0, get_or bytes (at + 1) 0, c, get_or rest 3 0 ]) (moved 2)
+    ∙ ap (λ d. [ get_or bytes at 0, get_or bytes (at + 1) 0, get_or bytes (at + 2) 0, d ]) (moved 3)
+
+words-of-bytes : (count : ℕ) (block : List ℕ)
+    → 4 * count ≤ length block
+    → joined 0 (take (4 * count) block) ≡ join 0 (first_words count block)
+unfolding first_words
+words-of-bytes zero block long = refl
+words-of-bytes (suc count) block long =
+    ap (λ n. joined 0 (take n block)) {x = 4 * suc count} {y = 4 * count + 4} omega
+    ∙ ap (joined 0) (take-add (4 * count) 4 block)
+    ∙ joined-append 0 (take (4 * count) block) (take 4 (drop (4 * count) block))
+    ∙ ap (joined (joined 0 (take (4 * count) block))) (four-at block (4 * count) (omega long))
+    ∙ ap
+        (λ before. joined before [ get_or block (4 * count) 0, get_or block (4 * count + 1) 0,
+          get_or block (4 * count + 2) 0, get_or block (4 * count + 3) 0 ])
+        (words-of-bytes count block (omega long))
+    ∙ omega
+    ∙ sym (join-end 0 (first_words count block) (word_at block count))
+
+abbrev AreBytes : List ℕ → Type 0
+AreBytes [] = Unit {0}
+AreBytes (byte ∷ bytes) = (byte < 256) × AreBytes bytes
+
+byte-at : (bytes : List ℕ) (index : ℕ) → AreBytes bytes → get_or bytes index 0 < 256
+byte-at [] index known = omega
+byte-at (byte ∷ bytes) zero known = known.0
+byte-at (byte ∷ bytes) (suc index) known = byte-at bytes index known.1
+
+bytes-append : (front back : List ℕ) → AreBytes front → AreBytes back → AreBytes (front ++ back)
+bytes-append [] back _ known = known
+bytes-append (byte ∷ front) back known also = (known.0, bytes-append front back known.1 also)
+
+bytes-take : (count : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (take count bytes)
+bytes-take zero bytes known = tt
+bytes-take (suc count) [] known = tt
+bytes-take (suc count) (byte ∷ bytes) known = (known.0, bytes-take count bytes known.1)
+
+bytes-drop : (count : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (drop count bytes)
+bytes-drop zero bytes known = known
+bytes-drop (suc count) [] known = tt
+bytes-drop (suc count) (byte ∷ bytes) known = bytes-drop count bytes known.1
+
+are-first-words : (count : ℕ) (block : List ℕ)
+    → AreBytes block
+    → (length (first_words count block) ≡ count) × AreWords (first_words count block)
+unfolding first_words
+are-first-words zero block known = (refl, tt)
+are-first-words (suc count) block known =
+    let before = are-first-words count block known in
+    let at = λ (index : ℕ). byte-at block index known in
+    (length-append (first_words count block) [ word_at block count ] ∙ omega before.0,
+      words-end (first_words count block) (word_at block count) before.1
+        (omega (at (4 * count), at (4 * count + 1), at (4 * count + 2), at (4 * count + 3))))
+
+-- ## Messages
+
+message-same : (count : ℕ) (message hash : List ℕ)
+    → AreBytes message
+    → length message ≡ 64 * count
+    → IsState hash
+    → hash_from message 64 0 (join 0 hash) ≡ join 0 (compress_all (blocks_of count message) hash)
+unfolding hash_from
+message-same zero [] hash bytes size known = refl
+message-same zero (byte ∷ message) hash bytes size known = absurd omega
+message-same (suc count) message hash bytes size known =
+    let front = take 64 message in
+    let rest = drop 64 message in
+    let whole : length front ≡ 64 = length-take_of_le 64 message (omega size) in
+    let words = are-first-words 16 front (bytes-take 64 message bytes) in
+    ap (λ all. hash_from all 64 0 (join 0 hash)) (sym (take-append-drop 64 message))
+    ∙ one-block front rest hash whole
+    ∙ ap (λ block. hash_from rest 64 0 (add_block block (join 0 hash)))
+        (ap (joined 0) (sym (take_of_length-le front {i = 64} (omega whole)))
+          ∙ words-of-bytes 16 front (omega whole))
+    ∙ ap (hash_from rest 64 0) (compress-same hash front known words)
+    ∙ message-same count rest (compress hash front) (bytes-drop 64 message bytes)
+        (length-drop 64 message ∙ omega size) (is-state-compress hash front known)
+  where
+    one-block : (front rest hash : List ℕ)
+        → length front ≡ 64
+        → hash_from (front ++ rest) 64 0 (join 0 hash)
+          ≡ hash_from rest 64 0 (add_block (joined 0 front) (join 0 hash))
+    one-block [] rest hash whole = absurd (omega whole)
+    one-block (byte ∷ front) rest hash whole =
+        ap (λ n. hash_from ((byte ∷ front) ++ rest) n 0 (join 0 hash)) {x = 64}
+          {y = suc (length front)} (omega whole)
+        ∙ hash-block byte front rest 0 (join 0 hash)
+
+repeat-same : (count byte : ℕ) → repeat count byte ≡ replicate count byte
+unfolding replicate
+repeat-same zero byte = refl
+repeat-same (suc count) byte = ap (λ rest. byte ∷ rest) (repeat-same count byte)
+
+big-end : (count number : ℕ)
+    → big_bytes (suc count) number ≡ big_bytes count (number / 256) ++ [ number % 256 ]
+big-end zero number = ap (λ n. [ n ]) omega
+big-end (suc count) number =
+    ap (λ first. first % 256 ∷ big_bytes (suc count) number)
+      (ap (λ unit. number / unit)
+          (ap (λ n. 2 ^ n) {y = 8 + 8 * count} omega ∙ pow-add 2 8 (8 * count))
+        ∙ sym (div-div-eq-div-mul number 256 (2 ^ (8 * count))))
+    ∙ ap (λ rest. number / 256 / 2 ^ (8 * count) % 256 ∷ rest) (big-end count number)
+
+big-same : (count number : ℕ) → big_bytes_of count number ≡ big_bytes count number
+big-same zero number = refl
+big-same (suc count) number =
+    ap (λ front. front ++ [ number % 256 ]) (big-same count (number / 256))
+    ∙ sym (big-end count number)
+
+padding-same : (size : ℕ) → MacOS.File.Sha256.padding size ≡ padding size
+padding-same size =
+    let zeros = (119 - size % 64) % 64 in
+    ap (λ front. 128 ∷ front ++ big_bytes_of 8 (8 * size)) (repeat-same zeros 0)
+    ∙ ap (λ back. 128 ∷ replicate zeros 0 ++ back) (big-same 8 (8 * size))
+
+four-more : (count before word : ℕ)
+    → word < 2 ^ 32
+    → big_bytes_of (suc (suc (suc (suc count)))) (before * 2 ^ 32 + word)
+      ≡ big_bytes_of count before ++ big_bytes 4 word
+four-more count before word small =
+    let all = before * 2 ^ 32 + word in
+    let front = big_bytes_of count in
+    let rest : all / 256 / 256 / 256 / 256 ≡ before = omega in
+    let one : all / 256 / 256 / 256 % 256 ≡ word / 2 ^ 24 % 256 = omega in
+    let two : all / 256 / 256 % 256 ≡ word / 2 ^ 16 % 256 = omega in
+    let three : all / 256 % 256 ≡ word / 2 ^ 8 % 256 = omega in
+    let four : all % 256 ≡ word / 2 ^ 0 % 256 = omega in
+    let list = λ (front : List ℕ) (a b c d : ℕ). ((front ++ [ a ]) ++ [ b ]) ++ [ c ] ++ [ d ] in
+    append_assoc
+      ((front (all / 256 / 256 / 256 / 256) ++ [ all / 256 / 256 / 256 % 256 ])
+        ++ [ all / 256 / 256 % 256 ])
+      [ all / 256 % 256 ] [ all % 256 ]
+    ∙ append_assoc (front (all / 256 / 256 / 256 / 256) ++ [ all / 256 / 256 / 256 % 256 ])
+        [ all / 256 / 256 % 256 ] [ all / 256 % 256, all % 256 ]
+    ∙ append_assoc (front (all / 256 / 256 / 256 / 256)) [ all / 256 / 256 / 256 % 256 ]
+        [ all / 256 / 256 % 256, all / 256 % 256, all % 256 ]
+    ∙ ap
+        (λ x.
+          front x
+          ++ [ all / 256 / 256 / 256 % 256, all / 256 / 256 % 256, all / 256 % 256, all % 256 ])
+        rest
+    ∙ ap (λ a. front before ++ [ a, all / 256 / 256 % 256, all / 256 % 256, all % 256 ]) one
+    ∙ ap (λ b. front before ++ [ word / 2 ^ 24 % 256, b, all / 256 % 256, all % 256 ]) two
+    ∙ ap (λ c. front before ++ [ word / 2 ^ 24 % 256, word / 2 ^ 16 % 256, c, all % 256 ]) three
+    ∙ ap (λ d. front before ++ [ word / 2 ^ 24 % 256, word / 2 ^ 16 % 256, word / 2 ^ 8 % 256, d ])
+        four
+
+output-same : (words : List ℕ) (count before : ℕ)
+    → AreWords words
+    → big_bytes_of (4 * length words + count) (join before words)
+      ≡ big_bytes_of count before ++ bytes_of words
+output-same [] count before _ =
+    ap (λ n. big_bytes_of n before) {x = 4 * 0 + count} {y = count} omega
+    ∙ sym (append-nil (big_bytes_of count before))
+output-same (word ∷ words) count before known =
+    ap (λ n. big_bytes_of n (join (before * 2 ^ 32 + word) words))
+      {x = 4 * suc (length words) + count} {y = 4 * length words + suc (suc (suc (suc count)))}
+      omega
+    ∙ output-same words (suc (suc (suc (suc count)))) (before * 2 ^ 32 + word) known.1
+    ∙ ap (λ front. front ++ bytes_of words) (four-more count before word known.0)
+    ∙ append_assoc (big_bytes_of count before) (big_bytes 4 word) (bytes_of words)
+
+big-are-bytes : (count number : ℕ) → AreBytes (big_bytes count number)
+big-are-bytes zero number = tt
+big-are-bytes (suc count) number = (mod-lt _ omega, big-are-bytes count number)
+
+zeros-are-bytes : (count : ℕ) → AreBytes (replicate count 0)
+unfolding replicate
+zeros-are-bytes zero = tt
+zeros-are-bytes (suc count) = (omega, zeros-are-bytes count)
+
+is-state-all :
+    (blocks : List (List ℕ)) (hash : List ℕ) → IsState hash → IsState (compress_all blocks hash)
+is-state-all [] hash known = known
+is-state-all (block ∷ blocks) hash known =
+    is-state-all blocks (compress hash block) (is-state-compress hash block known)
+
+is-state-initial : IsState initial
+is-state-initial =
+    (refl, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt)))))))))
+
+read-bytes : (bytes : List ℕ) → are_bytes bytes ≡ true → AreBytes bytes
+read-bytes [] _ = tt
+read-bytes (byte ∷ bytes) known =
+    let parts : (ltb byte 256 ≡ true) × (are_bytes bytes ≡ true) = grind known in
+    (grind parts.0, read-bytes bytes parts.1)
+
+-- The two are the same function of a list of bytes.
+pub digest-is-sha256 : (bytes : List ℕ) → are_bytes bytes ≡ true → digest bytes ≡ sha256 bytes
+unfolding digest
+digest-is-sha256 bytes known =
+    let size = length bytes in
+    let message = bytes ++ padding size in
+    let zeros = (119 - size % 64) % 64 in
+    let long : length message ≡ size + (1 + (zeros + 8)) =
+      length-append bytes (padding size)
+      ∙ omega (length-append (replicate zeros 0) (big_bytes 8 (8 * size)),
+          length-replicate {A = ℕ} zeros 0) in
+    let whole : length message ≡ 64 * (length message / 64) = omega long in
+    let are : AreBytes message = bytes-append bytes (padding size) (read-bytes bytes known) (omega,
+      bytes-append (replicate zeros 0) (big_bytes 8 (8 * size)) (zeros-are-bytes zeros)
+        (big-are-bytes 8 (8 * size))) in
+    let last = compress_all (blocks_of (length message / 64) message) initial in
+    let state : IsState last =
+      is-state-all (blocks_of (length message / 64) message) initial is-state-initial in
+    sym (
+      ap (λ n. big_bytes_of n (join 0 last)) {x = 32} {y = 4 * length last + 0} (omega state.0)
+      ∙ output-same last 0 0 state.1)
+    ∙ ap (big_bytes_of 32) (
+        sym (message-same (length message / 64) message initial are whole is-state-initial)
+        ∙ ap (λ back. hash_from (bytes ++ back) 64 0 (join 0 initial)) (sym (padding-same size)))
