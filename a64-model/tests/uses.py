@@ -83,6 +83,12 @@ def flat(term, count):
     return *parts, term
 
 
+def plain(uses):
+    """The four parts of what `uses_of` gives for a word, without the term's marks for pairs."""
+    address, stored, results, target = uses
+    return address, [flat(d, 2) for d in stored], [flat(w, 4) for w in results], target
+
+
 def read(m, register):
     name, *number = register
     if name == "general":
@@ -219,8 +225,7 @@ def make(folder, r, some_forms, each):
         if not hardware.prepare(r, m, term):
             continue
         have[form] += 1
-        address, stored, results, target = uses
-        uses = address, [flat(d, 2) for d in stored], [flat(w, 4) for w in results], target
+        uses = plain(uses)
         reads = {x for _, registers, _ in lists(uses) for x in registers}
         cases.append(m)
         what.append((form, term, uses, None, distinct))
