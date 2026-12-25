@@ -1,0 +1,603 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread is where it was after a step of another thread, or after one of its own stores has landed.
+
+from A64.Machine.Program use Exit, Program
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at
+from MacOS.Function use Function, errno_address
+from MacOS.Machine.Environment use Sleeper, page_of
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use IsKept, Pin, Thread
+use MacOS.Machine.Service as Mac
+from MacOS.Numbers use attribute_bytes, room
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleThreads.Buffers use Log
+from RattleThreads.Kernel use Service, in_ranges, kernel_reads, kernel_writes, transfers, whole_pages
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, Task, executing, in_kernel
+from RattleWhole.Alike use comes_to
+from RattleWhole.Calls use
+    HasPages, IsQuiet, IsServed, PinFits, Walks, filled_by
+from RattleWhole.Finding use Found, contents, transfer_from
+from RattleWhole.Frames use
+    LeavesAlone, SameBytes, attribute_fits_still, has_saved_there, or_left, or_right, owns_stays, same_bytes,
+    same_part, usual_stays, uses_always
+from RattleWhole.Host use saved_bytes
+from RattleWhole.Libsystem use
+    Attribute, Fixed, Ghost, detached, is_outside, mac_chip, made, may_call, of_other_thread, room_of,
+    unmade
+from RattleWhole.Positions use
+    AfterInstruction, AtTrap, Beginning, ComingBack, Ending, Exiting, InCall, InCode, InInstruction,
+    InQuietCall, LoadingErrno, Position
+from RattleWhole.Services use gives_errno_at, to_request
+from RattleWhole.Undisturbed use Agree, SameEnd, comes_same
+from RattleWhole.World use AttributeFits, IsUsual, Owns, World
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Reading and storing
+
+mod _ (uses : ℕ → Bool) {now later : ℕ → ℕ}
+    (same : (address : ℕ) → uses address ≡ true → later address ≡ now address) where
+  part_stays : (start size : ℕ)
+      → ((address : ℕ) → in_range (range start size) address ≡ true → uses address ≡ true)
+      → bytes_at later start size ≡ bytes_at now start size
+  part_stays start size inside =
+      same_bytes start size λ address is. same address (inside address is)
+
+  pub walks_stay : {MayHold : Pin → Type 0} {goal : Mac.Service} {steps : ℕ} {rest : Mac.Service}
+      → ((pin : Pin) → MayHold pin
+          → (address : ℕ) → in_range (range pin.address pin.size) address ≡ true
+          → uses address ≡ true)
+      → Walks now MayHold goal steps rest
+      → Walks later MayHold goal steps rest
+  walks_stay _ Walks.is_there = Walks.is_there
+  walks_stay {MayHold} {goal} held (Walks.reads {steps} {address} {size} {rest} may more) =
+      Walks.reads may
+        (subst⁻¹ (λ bytes. Walks later MayHold goal steps (rest bytes))
+          (part_stays address size (held _ may)) (walks_stay held more))
+  walks_stay held (Walks.reads_string {address} bytes is there may more) =
+      Walks.reads_string bytes is (part_stays address (suc (length bytes)) (held _ may) ∙ there) may
+        (walks_stay held more)
+  walks_stay held (Walks.lends may more) = Walks.lends may (walks_stay held more)
+
+  pub contents_stay : (parts : List Range)
+      → ((address : ℕ) → in_ranges parts address ≡ true → uses address ≡ true)
+      → map (contents later) parts ≡ map (contents now) parts
+  contents_stay [] _ = refl
+  contents_stay (first ∷ rest) inside = λ i.
+      part_stays first.start first.size
+          (λ address is. inside address (or_left (in_range first address) is)) i
+      ∷ contents_stay rest
+          (λ address is. inside address (or_right (in_range first address) is)) i
+
+pub filled_stays : (places : List ℕ) (all : List (List ℕ)) (one other : ℕ → ℕ) (address : ℕ)
+    → other address ≡ one address
+    → filled_by places all other address ≡ filled_by places all one address
+filled_stays [] _ _ _ _ same = same
+filled_stays (_ ∷ _) [] _ _ _ same = same
+filled_stays (place ∷ places) (bytes ∷ more) one other address same =
+    filled_stays places more _ _ address
+      (ap
+        (cond (in_range (range place (length bytes)) address) (get_or bytes (address - place) 0))
+        same)
+
+among_more : (first second : List Range) (address : ℕ)
+    → in_ranges second address ≡ true
+    → in_ranges (first ++ second) address ≡ true
+among_more [] _ _ is = is
+among_more (part ∷ first) second address is =
+    or_right (in_range part address) (among_more first second address is)
+
+-- ## In a call
+
+mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) where
+  abbrev pub uses_in_call : World → Ghost → Service → (address : ℕ) → Bool
+  uses_in_call w ghost service address =
+      uses_always fixed.attribute_at region_start id w ghost address
+      || (kernel_reads service address || kernel_writes service address)
+
+  mod _ {w later : World} (ghost : Ghost) (service : Service)
+      (same : LeavesAlone (uses_in_call w ghost service) w later) where
+    -- What the thread uses wherever it is.
+    pub always_same :
+        LeavesAlone (uses_always fixed.attribute_at region_start id w ghost) w later
+    always_same = record {
+      errno_at = same.errno_at;
+      first_registers = same.first_registers;
+      attribute = same.attribute;
+      is_alone = same.is_alone;
+      is_chosen = same.is_chosen;
+      sleepers = same.sleepers;
+      opens = same.opens;
+      no_stores = same.no_stores;
+      bytes = λ address is.
+          same.bytes address
+            (or_left (uses_always fixed.attribute_at region_start id w ghost address) is);
+    }
+
+    attribute_bytes_stay :
+        bytes_at later.sees fixed.attribute_at attribute_bytes
+        ≡ bytes_at w.sees fixed.attribute_at attribute_bytes
+    attribute_bytes_stay =
+        same_bytes fixed.attribute_at attribute_bytes λ address inside.
+          always_same.bytes address
+            (or_right (in_range (range w.errno_at 4) address)
+              (or_left (in_range (range fixed.attribute_at attribute_bytes) address) inside))
+
+    -- A buffer that the function reads isn't in the room below `sp`. So the kernel's part or the attribute has it.
+    is_used : (registers : State) (pin : Pin)
+        → may_call registers ≡ true
+        → PinFits fixed registers (kernel_reads service) (kernel_writes service) pin
+        → is_outside registers (range pin.address pin.size) ≡ true
+        → (address : ℕ) → in_range (range pin.address pin.size) address ≡ true
+        → uses_in_call w ghost service address ≡ true
+    is_used registers pin may fits outside address inside =
+        let isnt_room : in_range (room_of registers) address ≡ false =
+          grind only (may, outside, inside) in
+        by_parts (in_range (room_of registers) address)
+          (in_range (range fixed.attribute_at attribute_bytes) address)
+          (kernel_writes service address) (not pin.is_lent) (kernel_reads service address)
+          (in_range (range w.errno_at 4) address) isnt_room (fits address inside)
+      where
+        by_parts : (in_room attribute writes is_read reads errno : Bool) {other : Bool}
+            → in_room ≡ false
+            → in_room || attribute || writes || is_read && reads ≡ true
+            → (errno || (attribute || other)) || (reads || writes) ≡ true
+        by_parts true _ _ _ _ _ never _ = absurd (false≢true (sym never))
+        by_parts false _ _ _ _ true _ _ = refl
+        by_parts false true _ _ _ false _ _ = refl
+        by_parts false false true _ reads false {other} _ _ = or_right other (or_right reads refl)
+        by_parts false false false true true false {other} _ _ = or_right other refl
+        by_parts false false false false _ false _ never = absurd (false≢true never)
+        by_parts false false false true false false _ never = absurd (false≢true never)
+
+    has_pages_stay : {start size : ℕ}
+        → HasPages region_start w service start size
+        → HasPages region_start later service start size
+    has_pages_stay has = record {
+      is_aligned = has.is_aligned;
+      is_high = has.is_high;
+      is_low = has.is_low;
+      are_own = λ address inside.
+          let (opens, zero_there) = has.are_own address inside in
+          (same.opens (page_of address) opens,
+            always_same.bytes address
+              (or_right (in_range (range w.errno_at 4) address)
+                (or_right (in_range (range fixed.attribute_at attribute_bytes) address)
+                  (or_right
+                    (has_saved_there ghost.home && in_range (range ghost.c_stack saved_bytes) address)
+                    opens)))
+            ∙ zero_there);
+      is_place = has.is_place;
+    }
+
+  -- ### The functions
+
+  mod _ {w later : World} (ghost : Ghost) {s registers : State} where
+    pub served_stays :
+        {function : Function} {left : ℕ} {has_place : Bool} {asleep : List Sleeper}
+        {rest : Mac.Service} {service : Service} {phase : Phase}
+        → LeavesAlone (uses_in_call w ghost service) w later
+        → may_call registers ≡ true
+        → IsServed fixed region_start id w ghost s registers function left has_place asleep rest
+            service phase
+        → IsServed fixed region_start id later ghost s registers function left has_place asleep rest
+            service phase
+    served_stays same may (IsServed.takes {steps} it answers possible shown walks left) =
+        IsServed.takes it answers possible
+            (contents_stay (uses_in_call w ghost (transfers (transfer_from it))) same.bytes it.shown
+              (λ address inside.
+                or_right (uses_always fixed.attribute_at region_start id w ghost address)
+                  (or_left (in_ranges (it.hidden ++ it.shown) address)
+                    (among_more it.hidden it.shown address inside)))
+              ∙ shown)
+            (walks_stay (uses_in_call w ghost (transfers (transfer_from it))) same.bytes
+              (λ pin holds address inside.
+                is_used ghost (transfers (transfer_from it)) same registers pin may holds.0 holds.1
+                  address inside)
+              walks)
+            left
+    served_stays same may (IsServed.has_sent it sent answers is left) =
+        IsServed.has_sent it sent answers is left
+    served_stays same may (IsServed.has_answer it sent reply answers is allowed left) =
+        IsServed.has_answer it sent reply answers is allowed left
+    served_stays same may (IsServed.fills it reply places all wanted answers allowed within filled left) =
+        IsServed.fills it reply places all wanted answers allowed within
+            (λ address inside.
+              filled_stays places all w.sees later.sees address (same.bytes address
+                  (or_right (uses_always fixed.attribute_at region_start id w ghost address)
+                    (or_right (in_ranges (it.hidden ++ it.shown) address) inside)))
+              ∙ filled address inside)
+            left
+    served_stays same may (IsServed.maps_next left) = IsServed.maps_next left
+    served_stays same may (IsServed.maps_nothing left) = IsServed.maps_nothing left
+    served_stays same may (IsServed.lends_name left) = IsServed.lends_name left
+    served_stays same may (IsServed.reads_attribute left) = IsServed.reads_attribute left
+    served_stays same may (IsServed.spawns_next left) = IsServed.spawns_next left
+    served_stays same may (IsServed.has_spawned left) = IsServed.has_spawned left
+    served_stays same may (IsServed.spawns_nothing left) = IsServed.spawns_nothing left
+    served_stays same may (IsServed.has_refused left) = IsServed.has_refused left
+    served_stays same may (IsServed.wakes_one left) = IsServed.wakes_one left
+    served_stays same may (IsServed.wakes_all left) = IsServed.wakes_all left
+    served_stays same may (IsServed.has_mapped {service} start pages left) =
+        IsServed.has_mapped start (has_pages_stay ghost service same pages) left
+    served_stays same may (IsServed.has_told {service} start pages left) =
+        IsServed.has_told start (has_pages_stay ghost service same pages) left
+    served_stays same may (IsServed.decides_unmapping none_waits left) =
+        IsServed.decides_unmapping (same.no_stores none_waits) left
+    served_stays same may (IsServed.unmaps_next none_waits left) =
+        IsServed.unmaps_next (same.no_stores none_waits) left
+    served_stays same may (IsServed.reads_action none_waits left) =
+        IsServed.reads_action (same.no_stores none_waits) left
+    served_stays same may (IsServed.ignores_next none_waits left) =
+        IsServed.ignores_next (same.no_stores none_waits) left
+    served_stays same may (IsServed.ignores none_waits left) =
+        IsServed.ignores (same.no_stores none_waits) left
+    served_stays same may (IsServed.has_unmapped result left) =
+        IsServed.has_unmapped result left
+    served_stays same may (IsServed.has_read_attribute {service} bytes is left) =
+        IsServed.has_read_attribute bytes (is ∙ sym (attribute_bytes_stay ghost service same)) left
+    served_stays same may (IsServed.has_named name left) = IsServed.has_named name left
+    served_stays same may (IsServed.has_named_none name left) =
+        IsServed.has_named_none name left
+    served_stays same may (IsServed.decides_sleeping which left) =
+        IsServed.decides_sleeping which left
+    served_stays same may (IsServed.sleeps_next which left) = IsServed.sleeps_next which left
+    served_stays same may (IsServed.is_asleep which left) = IsServed.is_asleep which left
+    served_stays same may (IsServed.is_awake which left) = IsServed.is_awake which left
+    served_stays same may (IsServed.is_going goes left) = IsServed.is_going goes left
+
+    attribute_there : LeavesAlone (uses_always fixed.attribute_at region_start id w ghost) w later
+        → bytes_at later.sees fixed.attribute_at attribute_bytes
+          ≡ bytes_at w.sees fixed.attribute_at attribute_bytes
+    attribute_there same =
+        same_bytes fixed.attribute_at attribute_bytes λ address inside.
+          same.bytes address
+            (or_right (in_range (range w.errno_at 4) address)
+              (or_left (in_range (range fixed.attribute_at attribute_bytes) address) inside))
+
+    pub quiet_stays :
+        {function : Function} {left : ℕ} {keeps_attribute : Bool} {rest : Mac.Service}
+        → (same : LeavesAlone (uses_always fixed.attribute_at region_start id w ghost) w later)
+        → IsQuiet fixed region_start id w ghost s registers function left keeps_attribute rest
+        → IsQuiet fixed region_start id later ghost s registers function left keeps_attribute rest
+    quiet_stays same (IsQuiet.takes_name it is sizes none_filled walks left) =
+        IsQuiet.takes_name it is sizes none_filled
+            (walks_stay (uses_always fixed.attribute_at region_start id w ghost) same.bytes
+              (λ _ never _ _. absurd never) walks)
+            left
+    quiet_stays same (IsQuiet.asks_size it is sizes none_filled left) =
+        IsQuiet.asks_size it is sizes none_filled left
+    quiet_stays same (IsQuiet.has_size it reply is sizes none_filled left) =
+        IsQuiet.has_size it reply is sizes none_filled left
+    quiet_stays same (IsQuiet.decides_protecting left) = IsQuiet.decides_protecting left
+    quiet_stays same (IsQuiet.protects_next left) = IsQuiet.protects_next left
+    quiet_stays same (IsQuiet.has_protected left) = IsQuiet.has_protected left
+    quiet_stays same (IsQuiet.lends_attribute left) = IsQuiet.lends_attribute left
+    quiet_stays same (IsQuiet.decides_making left) = IsQuiet.decides_making left
+    quiet_stays same (IsQuiet.lends_made left) = IsQuiet.lends_made left
+    quiet_stays same (IsQuiet.reads_made left) = IsQuiet.reads_made left
+    quiet_stays same (IsQuiet.asks_errno left) = IsQuiet.asks_errno left
+    quiet_stays same (IsQuiet.protects_nothing error is left) =
+        IsQuiet.protects_nothing error is left
+    quiet_stays same (IsQuiet.makes_nothing error is left) =
+        IsQuiet.makes_nothing error is left
+    quiet_stays same (IsQuiet.has_read_made bytes is left) =
+        IsQuiet.has_read_made bytes (is ∙ sym (attribute_there same)) left
+    quiet_stays same (IsQuiet.chooses_bytes is_detached which left) =
+        IsQuiet.chooses_bytes is_detached which left
+    quiet_stays same (IsQuiet.stores_bytes is_detached content which left) =
+        IsQuiet.stores_bytes is_detached content which left
+    quiet_stays same (IsQuiet.notes_bytes is_detached content which are left) =
+        IsQuiet.notes_bytes is_detached content which (attribute_there same ∙ are) left
+    quiet_stays same (IsQuiet.has_noted is_detached which has left) =
+        IsQuiet.has_noted is_detached which
+            (attribute_fits_still fixed.attribute_at region_start id ghost same
+              (cond is_detached detached made) has)
+            left
+    quiet_stays same (IsQuiet.has_errno {left} is) =
+        subst⁻¹ (λ at. IsQuiet fixed region_start id later ghost s registers errno_address left true
+              (gives_errno_at s at)) (sym same.errno_at) (IsQuiet.has_errno is)
+    quiet_stays same (IsQuiet.leaves which goes left) = IsQuiet.leaves which goes left
+
+-- ## Wherever the thread is
+
+mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed)) (region_start : ℕ) (id : ThreadId) where
+  -- The bytes that a thread relies on in this task of the machine beside. The thread library proves that no other
+  -- thread's store reaches what the kernel reads or writes for it, and no other thread has the others.
+  abbrev pub uses_at : World → Task (processor_of (mac_chip fixed) abi) → (address : ℕ) → Bool
+  uses_at w (Middle.ready registers) = uses_always fixed.attribute_at region_start id w registers.1
+  uses_at w (executing registers _) = uses_always fixed.attribute_at region_start id w registers.1
+  uses_at w (in_kernel registers service _) =
+      uses_in_call fixed region_start id w registers.1 service
+  uses_at _ Middle.absent = λ _. false
+
+  mod _ {w later : World} (ghost : Ghost)
+      (same : LeavesAlone (uses_always fixed.attribute_at region_start id w ghost) w later) where
+    abbrev uses : (address : ℕ) → Bool
+    uses = uses_always fixed.attribute_at region_start id w ghost
+
+    owns_still : {has_place : Bool} {asleep : List Sleeper}
+        → Owns fixed.attribute_at region_start id w ghost has_place asleep
+        → Owns fixed.attribute_at region_start id later ghost has_place asleep
+    owns_still = owns_stays fixed.attribute_at region_start id ghost same
+
+    fits_still : (attribute : Attribute)
+        → AttributeFits fixed.attribute_at region_start id w attribute
+        → AttributeFits fixed.attribute_at region_start id later attribute
+    fits_still = attribute_fits_still fixed.attribute_at region_start id ghost same
+
+    usual_still : IsUsual fixed.attribute_at region_start id w ghost
+        → IsUsual fixed.attribute_at region_start id later ghost
+    usual_still = usual_stays fixed.attribute_at region_start id ghost same
+
+    -- C's registers, which a thread that isn't the first one has on its first stack.
+    saved_same : ghost.home ≡ of_other_thread
+        → Agree (range ghost.c_stack saved_bytes) w.sees later.sees
+    saved_same is address inside =
+        same.bytes address
+          (or_right (in_range (range w.errno_at 4) address)
+            (or_right (in_range (range fixed.attribute_at attribute_bytes) address)
+              (or_left (has_saved_there ghost.home && in_range (range ghost.c_stack saved_bytes) address)
+                (ap (λ home. has_saved_there home && in_range (range ghost.c_stack saved_bytes) address)
+                  is
+                ∙ inside))))
+
+    -- The same step, seen after the thread's own instructions.
+    after_them : (part : Range) (last : Outcome) {found : Option Outcome}
+        → (end : SameEnd part w.sees later.sees last found)
+        → LeavesAlone uses (record w { sees = last.memory }) (record later { sees = end.after })
+    after_them part last end = record {
+      errno_at = same.errno_at;
+      first_registers = same.first_registers;
+      attribute = same.attribute;
+      is_alone = same.is_alone;
+      is_chosen = same.is_chosen;
+      sleepers = same.sleepers;
+      opens = same.opens;
+      no_stores = same.no_stores;
+      bytes = λ address is. by_part address is (in_range part address) refl;
+    }
+      where
+        by_part : (address : ℕ) → uses address ≡ true
+            → (test : Bool) → in_range part address ≡ test
+            → end.after address ≡ last.memory address
+        by_part address _ true inside = end.agree address inside
+        by_part address is false outside =
+            (end.keeps address outside).1 ∙ same.bytes address is ∙ sym (end.keeps address outside).0
+
+    pub code_stays : {left : ℕ} {s : State} {registers : Registers}
+        → InCode fixed region_start id w left s registers ghost
+        → InCode fixed region_start id later left s registers ghost
+    code_stays at = record {
+      alike = at.alike;
+      runs = at.runs;
+      usual = usual_still at.usual;
+      has_left = at.has_left;
+    }
+
+    pub instruction_stays :
+        {left : ℕ} {rest : Program State} {registers : Registers} {log : Log}
+        → InInstruction fixed region_start id w left rest registers ghost log
+        → InInstruction fixed region_start id later left rest registers ghost log
+    instruction_stays at = record {
+      instruction = at.instruction;
+      is_there = at.is_there;
+      runs = at.runs;
+      tree = at.tree;
+      has_made = at.has_made;
+      twins = at.twins;
+      has_left = at.has_left;
+      owns = owns_still at.owns;
+      attribute = fits_still ghost.attribute at.attribute;
+      is_clean = λ is. elim (at.is_clean is) [
+        | inl none_waits ↦ inl (same.no_stores none_waits)
+        | inr waits ↦ inr waits
+      ];
+    }
+
+    pub after_stays : {left : ℕ} {after : State} {registers : Registers}
+        → AfterInstruction fixed region_start id w left after registers ghost
+        → AfterInstruction fixed region_start id later left after registers ghost
+    after_stays at = record {
+      alike = at.alike;
+      runs = at.runs;
+      usual = usual_still at.usual;
+      has_left = at.has_left;
+    }
+
+    pub trap_stays : {why : Exit} {registers : Registers}
+        → AtTrap fixed region_start id w why registers ghost
+        → AtTrap fixed region_start id later why registers ghost
+    trap_stays at = record {
+      status = at.status;
+      service = at.service;
+      ends_as = at.ends_as;
+      owns = owns_still at.owns;
+    }
+
+    pub quiet_call_stays :
+        {left : ℕ} {function : Function} {s : State} {pins : List Pin} {rest : Mac.Service}
+        {registers : Registers}
+        → InQuietCall fixed region_start id w left function s pins rest registers ghost
+        → InQuietCall fixed region_start id later left function s pins rest registers ghost
+    quiet_call_stays at = record {
+      in_function = at.in_function;
+      runs = at.runs;
+      what = at.what;
+      is_quiet = at.is_quiet;
+      pins_fit = at.pins_fit;
+      keeps_attribute = at.keeps_attribute;
+      goes_on = quiet_stays fixed region_start id ghost same at.goes_on;
+      owns = owns_still at.owns;
+      attribute = fits_still (cond at.keeps_attribute ghost.attribute unmade) at.attribute;
+    }
+
+    pub coming_back_stays :
+        {left : ℕ} {function : Function} {s : State} {pins : List Pin} {rest : Mac.Service}
+        {registers : Registers} {log : Log}
+        → ComingBack fixed region_start id w left function s pins rest registers ghost log
+        → ComingBack fixed region_start id later left function s pins rest registers ghost log
+    coming_back_stays at = record {
+      in_function = at.in_function;
+      result = at.result;
+      returns_it = at.returns_it;
+      pins_fit = at.pins_fit;
+      has_stored = at.has_stored;
+      steps = at.steps;
+      goes_on = at.goes_on;
+      has_left = at.has_left;
+      owns = owns_still at.owns;
+      attribute = fits_still ghost.attribute at.attribute;
+    }
+
+    pub exiting_stays : {code : ℕ} {s : State} {pins : List Pin} {registers : Registers}
+        → Exiting fixed region_start id w code s pins registers ghost
+        → Exiting fixed region_start id later code s pins registers ghost
+    exiting_stays at = record {
+      in_function = at.in_function;
+      runs = at.runs;
+      is_code = at.is_code;
+      pins_fit = at.pins_fit;
+      owns = owns_still at.owns;
+    }
+
+    pub beginning_stays : {left : ℕ} {thread : Thread} {registers : Registers}
+        → Beginning fixed region_start id w left thread registers ghost
+        → Beginning fixed region_start id later left thread registers ghost
+    beginning_stays {thread} at =
+        let end = comes_same (range ghost.c_stack saved_bytes) fixed.image at.count thread w.sees
+            later.sees at.last (saved_same at.is_other) at.ends_in in
+        record {
+          count = at.count;
+          has_left = at.has_left;
+          last = record { state = at.last.state; memory = end.after };
+          ends_in = end.is_found;
+          alike = at.alike;
+          runs = at.runs;
+          may_be_unclean = at.may_be_unclean;
+          is_other = at.is_other;
+          usual = usual_stays fixed.attribute_at region_start id ghost
+              (after_them (range ghost.c_stack saved_bytes) at.last end) at.usual;
+        }
+
+    pub ending_stays : {left : ℕ} {thread : Thread}
+        → Ending fixed region_start id w left thread ghost
+        → Ending fixed region_start id later left thread ghost
+    ending_stays {thread} at =
+        let end = comes_same (range ghost.c_stack saved_bytes) fixed.image at.count thread w.sees
+            later.sees at.last (saved_same at.is_other) at.ends_in in
+        record {
+          runs = at.runs;
+          isnt_first = at.isnt_first;
+          is_other = at.is_other;
+          count = at.count;
+          has_left = at.has_left;
+          last = record { state = at.last.state; memory = end.after };
+          ends_in = end.is_found;
+          goes_back = at.goes_back ∙ sym (ap (λ (it : State). it.x 30) same.first_registers);
+          keeps = subst⁻¹ (λ first. IsKept first at.last.state) same.first_registers at.keeps;
+          awake = same.sleepers ∙ at.awake;
+        }
+
+    pub loading_stays : {left : ℕ} {thread : Thread} {registers : Registers} {log : Log}
+        → LoadingErrno fixed region_start id w left thread registers ghost log
+        → LoadingErrno fixed region_start id later left thread registers ghost log
+    loading_stays {thread} at =
+        let end = comes_same (range w.errno_at 4) fixed.image at.count thread w.sees later.sees
+            (record { state = at.last; memory = w.sees })
+            (λ address inside.
+              same.bytes address (or_left (in_range (range w.errno_at 4) address) inside))
+            at.ends_in in
+        let whole : end.after ≡ later.sees =
+          fun_ext λ address. by_part end address (in_range (range w.errno_at 4) address) refl in
+        record {
+      may_call = at.may_call;
+      is_quiet = at.is_quiet;
+      has_stored = at.has_stored;
+      count = at.count;
+      has_left = at.has_left;
+      last = at.last;
+      ends_in =
+          ap (λ at. comes_to (range at 4) fixed.image _ thread later.sees) same.errno_at
+          ∙ end.is_found
+          ∙ ap (λ memory. some (record { state = _; memory = memory })) whole;
+      at_next = at.at_next;
+      keeps = at.keeps;
+      loads = at.loads;
+      owns = owns_still at.owns;
+      attribute = fits_still ghost.attribute at.attribute;
+    }
+      where
+        by_part : {count : ℕ} {last : State}
+            (end : SameEnd (range w.errno_at 4) w.sees later.sees
+              (record { state = last; memory = w.sees })
+              (comes_to (range w.errno_at 4) fixed.image count thread later.sees))
+            (address : ℕ)
+            → (test : Bool) → in_range (range w.errno_at 4) address ≡ test
+            → end.after address ≡ later.sees address
+        by_part end address true inside =
+            end.agree address inside
+            ∙ sym (same.bytes address (or_left (in_range (range w.errno_at 4) address) inside))
+        by_part end address false outside = (end.keeps address outside).1
+
+  call_stays :
+      {w later : World} {left : ℕ} {function : Function} {s : State} {pins : List Pin}
+      {rest : Mac.Service} {registers : Registers} (ghost : Ghost) {service : Service}
+      {phase : Phase}
+      → LeavesAlone (uses_in_call fixed region_start id w ghost service) w later
+      → InCall fixed region_start id w left function s pins rest registers ghost service phase
+      → InCall fixed region_start id later left function s pins rest registers ghost service phase
+  call_stays ghost {service} same at =
+      let always = always_same fixed region_start id ghost service same in
+      record {
+        in_function = at.in_function;
+        runs = at.runs;
+        asked = at.asked;
+        asks = at.asks;
+        is_asked = at.is_asked;
+        pins_fit = at.pins_fit;
+        has_place = at.has_place;
+        asleep = at.asleep;
+        is_served = served_stays fixed region_start id ghost same at.in_function.may_call at.is_served;
+        owns = owns_still ghost always at.owns;
+        attribute = fits_still ghost always ghost.attribute at.attribute;
+      }
+
+  -- The lemma that every step needs, for the threads that don't take it.
+  pub position_stays :
+      {w later : World} {left : ℕ} {thread : Thread}
+      {task : Task (processor_of (mac_chip fixed) abi)}
+      → Position fixed abi region_start id w left thread task
+      → LeavesAlone (uses_at w task) w later
+      → Position fixed abi region_start id later left thread task
+  position_stays (Position.isnt_there awake) same = Position.isnt_there (same.sleepers ∙ awake)
+  position_stays (Position.has_ended awake) same = Position.has_ended (same.sleepers ∙ awake)
+  position_stays (Position.in_code {ghost} at) same = Position.in_code (code_stays ghost same at)
+  position_stays (Position.in_instruction {ghost} at) same =
+      Position.in_instruction (instruction_stays ghost same at)
+  position_stays (Position.after_instruction {ghost} at) same =
+      Position.after_instruction (after_stays ghost same at)
+  position_stays (Position.at_trap {ghost} at) same = Position.at_trap (trap_stays ghost same at)
+  position_stays (Position.in_call {ghost} at) same = Position.in_call (call_stays ghost same at)
+  position_stays (Position.in_quiet_call {ghost} at) same =
+      Position.in_quiet_call (quiet_call_stays ghost same at)
+  position_stays (Position.coming_back {ghost} at) same =
+      Position.coming_back (coming_back_stays ghost same at)
+  position_stays (Position.exiting {ghost} at) same = Position.exiting (exiting_stays ghost same at)
+  position_stays (Position.loading_errno {ghost} at) same =
+      Position.loading_errno (loading_stays ghost same at)
+  position_stays (Position.beginning {ghost} at) same =
+      Position.beginning (beginning_stays ghost same at)
+  position_stays (Position.ending {ghost} at) same = Position.ending (ending_stays ghost same at)
