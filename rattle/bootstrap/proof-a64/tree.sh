@@ -76,7 +76,7 @@ cut(pruned + '/specs/Pruned.antt', '-- Before or after the other passes.')
 edit(pruned + '/lemmas/Crates.antt', ('from Rattle.pruned.specs.Lemmas.Theorem use pruned_build\n', ''), ('PruningBuilds, ', ''))
 cut(pruned + '/lemmas/Crates.antt', 'pub pruning_builds')
 # The crate with the theorem about compiled functions, a program that uses it, and the build of a whole program.
-for folder in ('functions', 'functions/example', 'program', 'program/run'):
+for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random'):
     folder = 'bootstrap/proof-a64/' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
 # The words of A64 may be refused, and then the compiler doesn't end.
