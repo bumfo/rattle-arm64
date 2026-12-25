@@ -1,5 +1,6 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-25
 
 -- Fences and atomic instructions.
 
@@ -8,7 +9,8 @@ from RattleDenotation.Operations use
     AtomicAnswer, AtomicOp, Request, RequestAnswer, atomic, fence, on_world
 from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, is_private, is_real
 from RattleFunction.Operations use
-    IsAtomic, at_builtin, atomic_access, is_atomic, is_fence, perform_atomic, resumed
+    IsAtomic, StoresNothing, at_builtin, atomic_access, is_atomic, is_fence, perform_atomic,
+    resumed
 from RattleFunction.Processor use Access, Processor, Rights, Setting, atomic, in_cache, updates
 from RattleFunction.Proofs.Blocks use by_test, when_done
 from RattleFunction.Simulation use HoldsTables
@@ -20,12 +22,14 @@ from RattleLanguage.Value use BlockId, Pointer, Provenance
 from RattleMachine.History use after_fence
 from RattleMachine.Thread use Caller, Computation, Thread
 from RattleMachine.World use World, atomic_answer, may_write, needs_a_number, written
-from RattleMemory.Memory use Memory, ThreadId, store_bytes
-from RattleMemory.Result use done
+from RattleMemory.Memory use Memory, ThreadId, load_bytes, store_bytes
+from RattleMemory.Result use Result, done
 from RattleThreads.Buffers use
     Action, CanAct, Covers, Holds, IsLocked, Patch, Permits, after_action, lets_read, lets_write,
     locks, patched, seen_by, written_by
 from RattleThreads.Build use Build, setting_of
+use RattleThreads.Proofs.Failing
+from RattleThreads.Proofs.Failing use Makes
 from RattleThreads.Proofs.Foresight use Tags
 from RattleThreads.Proofs.Landing.Laws use
     Lands, calm_sees_flat, lands_atomically, lands_fenced, others_still_miss
@@ -114,7 +118,10 @@ mod _ {processor : Processor} (build : Build processor) where
             → lets_read (atomic kind) address ≡ true
             → seen_by whole.real id address ≡ before.bytes address)
         × ((action : Action) (tags : Tags)
-            → Permits (atomic kind) action
+            → Makes
+                (atomic kind)
+                (StoresNothing (at_builtin (on_world request) next callers) before.memory)
+                action
             → CanAct whole.real id action
             → RetagsFor build whole id action tags
             → let after = record (renewed build before) {
@@ -181,7 +188,9 @@ mod _ {processor : Processor} (build : Build processor) where
             calm_sees_flat g.real g.tags (ledger_of build g) core.landing id address (
               load_is_calm build first shared.core address id
                 (from_private (private address inside))),
-          λ action tags permits can retags _.
+          λ action tags makes can retags _.
+            let permits : Permits (atomic (updates (range start 1))) action =
+              elim makes [ inl it ↦ it | inr (never, _) ↦ absurd never ] in
             let allowed : (address : ℕ)
                 → is_some (written_by action address) ≡ true
                 → MayStore build g id address
@@ -428,7 +437,7 @@ mod _ {processor : Processor} (build : Build processor) where
                     absurd (false≢true (sym is_load ∙ (is_written address allowed).0))
           ]
 
-          mod _ (action : Action) (tags : Tags) (permits : Permits rights action)
+          mod _ (action : Action) (tags : Tags) (makes : Makes rights (wrote ≡ none) action)
               (can : CanAct g.real id action)
               (agree : Agree Describes memory (patched (written_by action) bytes)) where
             abbrev patch : Patch
@@ -436,16 +445,31 @@ mod _ {processor : Processor} (build : Build processor) where
 
             is_allowed :
                 (address : ℕ) → is_some (patch address) ≡ true → lets_write rights address ≡ true
-            is_allowed address is_new =
-                sym
-                  (writes_all (atomic_access setting order o is_locked word) action permits address)
-                ∙ is_new
+            is_allowed address is_new = elim makes [
+              | inl permits ↦
+                  sym
+                    (writes_all (atomic_access setting order o is_locked word) action permits
+                      address)
+                  ∙ is_new
+              | inr (_, only_loads) ↦
+                  Failing.by_load
+                    (λ it.
+                      is_some (written_by it address) ≡ true → lets_write rights address ≡ true)
+                    rights action only_loads (λ _ _ never. absurd (false≢true never)) is_new
+            ]
 
-            covers_word : may_write o ≡ true → Covers patch word
-            covers_word is_write address =
-                writes_all (atomic_access setting order o is_locked word) action permits address
-                ∙ (access_fits setting order o is_locked word).write address
-                ∙ ap (λ it. it && in_range word address) is_write
+            had_to_write : (new : Bytes) → wrote ≡ some new → may_write o ≡ true
+            had_to_write _ something =
+                (access_fits setting order o is_locked word).wrote old (ap is_some something)
+
+            covers_word : (new : Bytes) → wrote ≡ some new → Covers patch word
+            covers_word new something address = elim makes [
+              | inl permits ↦
+                  writes_all (atomic_access setting order o is_locked word) action permits address
+                  ∙ (access_fits setting order o is_locked word).write address
+                  ∙ ap (λ it. it && in_range word address) (had_to_write new something)
+              | inr (nothing, _) ↦ absurd (none-ne-some new (sym nothing ∙ something))
+            ]
 
             unwritten : (flat : ℕ → ℕ) (address : ℕ)
                 → in_range word address ≡ false
@@ -463,17 +487,13 @@ mod _ {processor : Processor} (build : Build processor) where
                     (is_allowed address (ap is_some is_n)))
                 ∙ rw is_n
 
-            had_to_write : (new : Bytes) → wrote ≡ some new → may_write o ≡ true
-            had_to_write _ something =
-                (access_fits setting order o is_locked word).wrote old (ap is_some something)
-
             writes_new : (new : Bytes)
                 → wrote ≡ some new
                 → MeansAt (ledger_of build g) word new (patched patch g.flat)
             writes_new new something address inside =
                 subst (Encodes Describes g.memory (new (address - pointer.address)))
                   (patched_alike patch bytes g.flat address
-                    (covers_word (had_to_write new something) address ∙ inside))
+                    (covers_word new something address ∙ inside))
                   (new_means (patched patch bytes) agree something address inside)
 
             sources : (other : ThreadId) (address : ℕ)
@@ -573,7 +593,7 @@ mod _ {processor : Processor} (build : Build processor) where
                       world.history (after_action g.real id action) tags
                       (subst (IsClear build whole id own shared found agrees aims real) did_write
                         clear)
-                      (covers_word is_write) (writable is_write) (writes_new new something)
+                      (covers_word new something) (writable is_write) (writes_new new something)
                       can.writes_bytes
                       (subst
                         (λ it.
@@ -591,8 +611,9 @@ mod _ {processor : Processor} (build : Build processor) where
                   (at_builtin (on_world (atomic order o pointer size)) next callers)
                   before
                 ≡ done (resumed (next (atomic_answer o old)) callers, memory)
+              → load_bytes before pointer size size ≡ done old
               → ((action : Action) (tags : Tags)
-                  → Permits rights action
+                  → Makes rights (wrote ≡ none) action
                   → CanAct g.real id action
                   → RetagsFor build whole id action tags
                   → (wrote ≡ none → Holds (seen_by g.real id) (written_by action))
@@ -611,7 +632,7 @@ mod _ {processor : Processor} (build : Build processor) where
                   (atomic order o pointer size)
                   next callers
                   (atomic_access setting order o is_locked word)
-          access_law _ _ is_done on_action =
+          access_law _ _ is_done finds on_action =
               (record {
                 memory = before;
                 bytes = bytes;
@@ -636,12 +657,17 @@ mod _ {processor : Processor} (build : Build processor) where
                 λ address allowed. sym (
                   is_seen address
                     ((access_fits setting order o is_locked word).read address allowed)),
-                λ action tags permits can retags agree.
+                λ action tags made can retags agree.
+                  let makes : Makes rights (wrote ≡ none) action =
+                    elim made [
+                      | inl permits ↦ inl permits
+                      | inr (nothing, only_loads) ↦ inr (nothing old finds, only_loads)
+                    ] in
                   let it =
-                    on_action action tags permits can retags
-                      (writes_back action tags permits can agree)
-                      (writes_new action tags permits can agree) in
-                  (it.0, it.1, renewed_after action tags permits can agree it.0 it.2 it.3))
+                    on_action action tags makes can retags
+                      (writes_back action tags makes can agree)
+                      (writes_new action tags makes can agree) in
+                  (it.0, it.1, renewed_after action tags makes can agree it.0 it.2 it.3))
 
     on_access :
         (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ)
@@ -671,15 +697,15 @@ mod _ {processor : Processor} (build : Build processor) where
         let alike =
           before_is_alike order o pointer size is_locked block old aims real clear given.0 is_number
             writable in
+        let has_old =
+          ap (word_in part) (rewritten_here (aims_alike aims picture_is_alike) old)
+          ∙ word_in_overwritten part old (block_at picture block).contents beyond in
         let step =
           picture_step (aims_alike aims alike) (alike_real alike block real) order o next callers
-            old
-            (ap (word_in part) (rewritten_here (aims_alike aims picture_is_alike) old)
-              ∙ word_in_overwritten part old (block_at picture block).contents beyond)
-            is_number λ is_write. (alike.shape block).writable ∙ writable is_write in
+            old has_old is_number λ is_write. (alike.shape block).writable ∙ writable is_write in
         access_law order o pointer size is_locked block old aims real clear given.0 is_number
           writable step.after (alike_then alike step.alike) step.has_word next callers step.is_done
-          given.1
+          (load_aimed (aims_alike aims alike) ∙ ap {B = Result Bytes} done has_old) given.1
 
     pub shared_on_atomic :
         (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
