@@ -1,0 +1,265 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread that takes no step stays where it is.
+from MacOSOrder.Endless.Along use Any
+from MacOSOrder.Runs.Chained use Steps, goes_first, ends_here
+from MacOSOrder.Buffers use buffers
+from MacOS.Machine.Environment use change as change_at
+from std.Option use Option, some, none
+from MacOS.Machine.Service use Ask, Gives, Service
+from std.List use List
+from MacOSOrder.Runs.Parting use kind_of, Kind, is_silent, is_read, is_fill, is_shared, is_map, is_sleep, is_spawn
+from MacOS.Function use Function
+from Prim.Native.Nat use suc, ℕ
+from MacOSOrder.Runs.Changing use Changed, for_all, is_set
+from std.Logic use ◌⊎◌, inr, inl
+from MacOS.Machine.Step use Label, progress, RawStep, access, commit, fault, fault_at_code, illegal, enter, serve, set_thread, pins_after, leave, lose_x18, kill, add_event, Step, takes
+from native.Bool use ltb, eqb, eqb-eq-true_iff
+from MacOS.Machine.Interface use ThreadId, Event, Request
+from MacOS.Machine.Memory use MemoryModel
+from std.Bool use true, true≢false, Bool, false
+from MacOSOrder.Runs.Beside use is_there
+from A64.Machine.State use State
+from std.Path use ◌≡◌, ◌∙◌, sym, ap, subst, refl
+from MacOS.Machine.Process use Thread, ready, Process, Pin, calling
+
+pub data Kept (one two : Thread) : Type 0 where
+  unchanged : two ≡ one → Kept one two
+  -- x18 may change at any time.
+  lost_x18 : {s t : State} → one ≡ ready s → two ≡ ready t → t.pc ≡ s.pc → Kept one two
+
+ready_in : Thread → ℕ
+ready_in (ready s) = s.pc
+ready_in _ = 0
+
+pub same_pc : {thread : Thread} {s t : State} → thread ≡ ready s → thread ≡ ready t → t.pc ≡ s.pc
+unfolding ready_in
+same_pc one two = ap ready_in (sym two ∙ one)
+
+pub kept_then : {one two three : Thread} → Kept one two → Kept two three → Kept one three
+kept_then (unchanged first) (unchanged second) = unchanged (second ∙ first)
+kept_then (unchanged first) (lost_x18 two three at_pc) = lost_x18 (sym first ∙ two) three at_pc
+kept_then (lost_x18 one two at_pc) (unchanged second) = lost_x18 one (second ∙ two) at_pc
+kept_then (lost_x18 one two at_pc) (lost_x18 two' three later) =
+    lost_x18 one three (later ∙ same_pc two two' ∙ at_pc)
+
+pub kept_there : {one two : Thread} → Kept one two → is_there one ≡ true → is_there two ≡ true
+kept_there (unchanged same) there = ap is_there same ∙ there
+kept_there (lost_x18 _ two _) _ = ap is_there two
+
+abbrev pub Alive : {M : MemoryModel} → Process M → Type 0
+Alive now = (u : ThreadId) → is_there (now.threads u) ≡ true → ltb u now.thread_count ≡ true
+
+mod _ {M : MemoryModel} where
+  pub record Leaves_be (now : Process M) (label : Label) (after : Process M) : Type 0 where
+    pub alive : Alive after
+    pub kept : (u : ThreadId)
+        → is_there (now.threads u) ≡ true
+        → (label.activity ≡ progress u) ⊎ Kept (now.threads u) (after.threads u)
+
+  mod _ {now : Process M} (alive : Alive now) where
+    -- A step that changes one thread's state only.
+    by_one : {id : ThreadId} {thread : Thread} {label : Label} {after : Process M}
+        → is_there (now.threads id) ≡ true
+        → (label.activity ≡ progress id) ⊎ Kept (now.threads id) thread
+        → Changed now.threads id thread after.threads
+        → after.thread_count ≡ now.thread_count
+        → Leaves_be now label after
+    by_one {id} {thread} {label} {after} is_here how changes count = record {
+      alive =
+          for_all (λ u. is_there (after.threads u) ≡ true → ltb u after.thread_count ≡ true) id
+            (λ _. ap (ltb id) count ∙ alive id is_here)
+            λ u other here.
+              ap (ltb u) count ∙ alive u (ap is_there (sym (changes.others u other)) ∙ here);
+      kept =
+          for_all
+            (λ u.
+              is_there (now.threads u) ≡ true
+              → (label.activity ≡ progress u) ⊎ Kept (now.threads u) (after.threads u))
+            id
+            (λ _. elim how [
+              | inl its ↦ inl its
+              | inr kept ↦ inr (subst (Kept (now.threads id)) (sym changes.here) kept)
+            ])
+            λ u other _. inr (unchanged (changes.others u other));
+    }
+
+    nothing_changes : {label : Label} {after : Process M}
+        → after.threads ≡ now.threads
+        → after.thread_count ≡ now.thread_count
+        → Leaves_be now label after
+    nothing_changes same count = record {
+      alive = λ u here.
+          ap (ltb u) count ∙ alive u (ap (λ (threads : ThreadId → Thread). is_there (threads u)) (sym same) ∙ here);
+      kept = λ u _. inr (unchanged (ap (λ (threads : ThreadId → Thread). threads u) same));
+    }
+
+    -- A thread that starts another.
+    with_child :
+        {id : ThreadId} {first thread : Thread} {label : Label} {after : Process M}
+        → is_there (now.threads id) ≡ true
+        → label.activity ≡ progress id
+        → Changed (change_at now.threads now.thread_count first) id thread after.threads
+        → after.thread_count ≡ suc now.thread_count
+        → Leaves_be now label after
+    with_child {id} {first} {thread} {label} {after} is_here its changes count = record {
+      alive =
+          for_all (λ u. is_there (after.threads u) ≡ true → ltb u after.thread_count ≡ true) id
+            (λ _. ap (ltb id) count ∙ grind (alive id is_here))
+            λ u other here.
+              child (λ u. is_there (after.threads u) ≡ true → ltb u after.thread_count ≡ true) u
+                (λ _. ap (ltb now.thread_count) count ∙ grind)
+                (λ apart here.
+                  ap (ltb u) count
+                  ∙ grind (alive u (ap is_there (sym (changes.others u other ∙ (new).others u apart)) ∙ here)))
+                here;
+      kept =
+          for_all
+            (λ u.
+              is_there (now.threads u) ≡ true
+              → (label.activity ≡ progress u) ⊎ Kept (now.threads u) (after.threads u))
+            id (λ _. inl its)
+            λ u other here.
+              inr (unchanged (
+                changes.others u other
+                ∙ new.others u (elim (eqb u now.thread_count) as (λ same. eqb u now.thread_count ≡ same → eqb u now.thread_count ≡ false) [
+                    | true ↦ λ same. absurd (true≢false (sym (alive u here) ∙ grind same))
+                    | false ↦ λ apart. apart
+                  ] refl)));
+    }
+      where
+        new : Changed now.threads now.thread_count first (change_at now.threads now.thread_count first)
+        new = is_set
+
+        child : (P : ThreadId → Type 0) (u : ThreadId)
+            → P now.thread_count
+            → (eqb u now.thread_count ≡ false → P u)
+            → P u
+        child P u here others = go (eqb u now.thread_count) refl
+          where
+            go : (same : Bool) → eqb u now.thread_count ≡ same → P u
+            go true same = subst P (sym ((eqb-eq-true_iff _ _).0 same)) here
+            go false apart = others apart
+
+    pub leaves_be : {label : Label} {after : Process M} → RawStep now label after → Leaves_be now label after
+    leaves_be (RawStep.start is_it _) = by_one (ap is_there is_it) (inl refl) is_set refl
+    leaves_be (access is_it _ _) = by_one (ap is_there is_it) (inl refl) is_set refl
+    leaves_be (commit is_it) = by_one (ap is_there is_it) (inl refl) is_set refl
+    leaves_be (fault _ _ _) = nothing_changes refl refl
+    leaves_be (fault_at_code _ _ _) = nothing_changes refl refl
+    leaves_be (RawStep.trap _) = nothing_changes refl refl
+    leaves_be (illegal _) = nothing_changes refl refl
+    leaves_be (enter is_it _) = by_one (ap is_there is_it) (inl refl) is_set refl
+    leaves_be (serve {id} is_it step) = serving is_it (kind_of now id step)
+      where
+        serving :
+            {id : ThreadId} {function : Function} {s : State} {pins : List Pin} {asked : Ask}
+            {rest : Gives asked → Service} {given : Gives asked} {event : Option Event}
+            {served : Process M}
+            → now.threads id ≡ calling function s pins (Service.ask asked rest)
+            → Kind now id asked given event served
+            → Leaves_be now
+                (record { activity = progress id; event = event })
+                (set_thread served id (calling function s (pins_after asked given pins) (rest given)))
+        serving is_it (is_silent _) = by_one (ap is_there is_it) (inl refl) is_set refl
+        serving is_it (is_read _ _) = by_one (ap is_there is_it) (inl refl) is_set refl
+        serving is_it (is_fill _) = by_one (ap is_there is_it) (inl refl) is_set refl
+        serving is_it (is_shared _ _) = by_one (ap is_there is_it) (inl refl) is_set refl
+        serving is_it (is_map _ _ _) = by_one (ap is_there is_it) (inl refl) is_set refl
+        serving is_it (is_sleep _ _ _) = by_one (ap is_there is_it) (inl refl) is_set refl
+        serving is_it (is_spawn _ _ _ _ _) = with_child (ap is_there is_it) refl is_set refl
+    leaves_be (leave is_it _ _ _ _) = by_one (ap is_there is_it) (inl refl) is_set refl
+    leaves_be (RawStep.finish is_it _ _) = by_one (ap is_there is_it) (inl refl) is_set refl
+    leaves_be (RawStep.exit _) = nothing_changes refl refl
+    leaves_be (lose_x18 is_it _) = by_one (ap is_there is_it) (inr (lost_x18 is_it refl refl)) is_set refl
+    leaves_be (RawStep.memory _) = nothing_changes refl refl
+    leaves_be (kill _) = nothing_changes refl refl
+
+-- ## A chain of steps
+
+-- One of the steps is the thread's.
+unfoldable pub Moves : {now after : Process buffers} (u : ThreadId) → Steps Any now after → Type 0
+Moves _ ends_here = ⊥
+Moves u (goes_first (label, _) rest) = (label.activity ≡ progress u) ⊎ Moves u rest
+
+pub event_keeps : {M : MemoryModel} (event : Option Event) (after : Process M)
+    → ((add_event event after).threads ≡ after.threads) × ((add_event event after).thread_count ≡ after.thread_count)
+event_keeps (some _) _ = (refl, refl)
+event_keeps none _ = (refl, refl)
+
+pub step_leaves_be : {M : MemoryModel} {now : Process M} {label : Label} {after : Process M}
+    → Alive now
+    → Step now label after
+    → Leaves_be now label after
+step_leaves_be {now = now} alive (takes {label} {after} _ raw _) =
+    let it = leaves_be alive raw in
+    let (threads, count) = event_keeps label.event after in
+    record {
+      alive = λ u here.
+          ap (ltb u) count ∙ it.alive u (ap (λ (threads : ThreadId → Thread). is_there (threads u)) (sym threads) ∙ here);
+      kept = λ u here.
+          elim (it.kept u here) [
+            | inl its ↦ inl its
+            | inr kept ↦ inr (subst (Kept (now.threads u)) (sym (ap (λ (threads : ThreadId → Thread). threads u) threads)) kept)
+          ];
+    }
+
+pub record Chain_leaves_be {now after : Process buffers} (chain : Steps Any now after) : Type 0 where
+  pub alive : Alive after
+  pub kept : (u : ThreadId)
+      → is_there (now.threads u) ≡ true
+      → Moves u chain ⊎ Kept (now.threads u) (after.threads u)
+
+pub chain_leaves_be : {now after : Process buffers} (chain : Steps Any now after)
+    → Alive now
+    → Chain_leaves_be chain
+unfolding Moves
+chain_leaves_be ends_here alive = record { alive = alive; kept = λ _ _. inr (unchanged refl) }
+chain_leaves_be {now} (goes_first (label, step) rest) alive =
+    let first = step_leaves_be alive step in
+    let more = chain_leaves_be rest first.alive in
+    record {
+      alive = more.alive;
+      kept = λ u here.
+          elim (first.kept u here) [
+            | inl its ↦ inl (inl its)
+            | inr kept ↦ elim (more.kept u (kept_there kept here)) [
+              | inl moves ↦ inl (inr moves)
+              | inr later ↦ inr (kept_then kept later)
+            ]
+          ];
+    }
+
+-- ## No loops
+
+-- It comes after some of the tree's steps.
+unfoldable pub Part : Service → Service → Type 0
+Part part (Service.ask asked rest) = (given : Gives asked) × ((part ≡ rest given) ⊎ Part part (rest given))
+Part _ _ = ⊥
+
+part_then : (one two three : Service) → Part one two → Part two three → Part one three
+unfolding Part
+part_then one two (Service.ask asked rest) first (given, inl same) = (given, inr (subst (Part one) same first))
+part_then one two (Service.ask asked rest) first (given, inr more) =
+    (given, inr (part_then one two (rest given) first more))
+part_then _ _ (Service.give _ _ _) _ nope = absurd nope
+part_then _ _ (Service.exit _) _ nope = absurd nope
+part_then _ _ Service.undefined _ nope = absurd nope
+
+pub no_loop : (tree : Service) → Part tree tree → ⊥
+unfolding Part
+no_loop (Service.ask asked rest) (given, inl same) =
+    no_loop (rest given) (subst (Part (rest given)) same (given, inl refl))
+no_loop (Service.ask asked rest) (given, inr more) =
+    no_loop (rest given)
+      (part_then (rest given) (Service.ask asked rest) (rest given) (given, inl refl) more)
+no_loop (Service.give _ _ _) nope = nope
+no_loop (Service.exit _) nope = nope
+no_loop Service.undefined nope = nope
+
+pub next_is_part : (asked : Ask) (rest : Gives asked → Service) (given : Gives asked)
+    → ¬ (Service.ask asked rest ≡ rest given)
+unfolding Part
+next_is_part asked rest given same =
+    no_loop (rest given) (subst (Part (rest given)) same (given, inl refl))
