@@ -1,0 +1,263 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread that may wait forever on the Mac is one that may stay where it is beside.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use fill_all
+from MacOS.Function use Function, wait_on, wait_on_with_timeout
+from MacOS.Machine.Environment use Sleeper, any_sleeper, is_sleeper
+from MacOS.Machine.Interface use ThreadId
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Pin, Process, Thread, calling
+from MacOS.Machine.Run use may_wait, waits_in
+use MacOS.Machine.Interface as MacInterface
+use MacOS.Machine.Service as MacService
+from MacOS.Machine.Service use Ask, Service
+from MacOS.Machine.Memory use MemoryModel
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from Prim.Native.String use String
+from RattleDarwin.Executable use may_wait as may_wait_for
+from RattleFunction.Processor use Image, Processor
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use only_if
+use RattleThreads.Kernel as Kernel
+from RattleThreads.Machine use Phase, Task, absent, answered, asking, asleep, in_kernel
+from RattleThreads.Runs use is_stuck, may_stay
+from RattleWhole.Asking use asked_so, if_asked
+from RattleWhole.Calls use IsGoing, IsQuiet, IsServed, Walks, has_limit
+from RattleWhole.Alike use comes_to
+from RattleDarwin.Observe use sizes_pages
+from RattleDenotation.Platform use SystemRequest
+from RattleWhole.Finding use transfer_from
+from RattleWhole.Host use call_service
+from RattleWhole.Libsystem use Fixed, Ghost, mac_chip
+from RattleWhole.Positions use IsAsked, Position
+from RattleWhole.Services use to_wait
+from RattleWhole.World use World, sleepers_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev is_done : ThreadId → Sleeper → Bool
+is_done id it = is_sleeper id it && it.is_woken
+
+among_own : (id : ThreadId) (all : List Sleeper)
+    → any_sleeper (is_done id) all ≡ any_sleeper (is_done id) (sleepers_of id all)
+among_own _ [] = refl
+among_own id (first ∷ rest) =
+    by_test (among_own id rest) (is_sleeper id first) refl
+  where
+    by_test :
+        any_sleeper (is_done id) rest ≡ any_sleeper (is_done id) (sleepers_of id rest)
+        → (test : Bool) → is_sleeper id first ≡ test
+        → (test && first.is_woken) || any_sleeper (is_done id) rest
+          ≡ any_sleeper (is_done id) (cond test (first ∷ sleepers_of id rest) (sleepers_of id rest))
+    by_test others true is = rw is (ap (first.is_woken ||◌) others)
+    by_test others false _ = others
+
+-- Why a thread of the thread library's machine may stay where it is.
+pub data MayStay {P : Processor} (may_hang : HangingCalls) : Task P → Type 0 where
+  isnt_there : MayStay may_hang absent
+  waits_forever : {registers : P.Registers} {address expected : ℕ}
+      → MayStay may_hang (in_kernel registers (Kernel.waits address expected none) (asleep false))
+  hangs : {registers : P.Registers} {it : Kernel.Transfer} {sent : List (List ℕ)}
+      → may_hang it.name it.arguments ≡ true
+      → MayStay may_hang (in_kernel registers (Kernel.transfers it) (asking sent))
+
+pub it_may_stay : {P : Processor} {may_hang : HangingCalls} {task : Task P}
+    → MayStay may_hang task
+    → may_stay may_hang task ≡ true
+it_may_stay isnt_there = refl
+it_may_stay waits_forever = refl
+it_may_stay (hangs may) = may
+
+-- If the outside always answers.
+pub it_is_stuck : {P : Processor} {task : Task P}
+    → MayStay (λ _ _. false) task
+    → is_stuck task ≡ true
+it_is_stuck isnt_there = refl
+it_is_stuck waits_forever = refl
+it_is_stuck (hangs never) = absurd (false≢true never)
+
+-- The same question of a thread that needn't be the process's.
+mod _ {M : MemoryModel} (now : Process M) (id : ThreadId) (may_hang : HangingCalls) where
+  abbrev waits_there : Service → Bool
+  waits_there rest = waits_in {M = M} now id (may_wait_for may_hang) rest
+
+  abbrev pub may_wait_as : Thread → Bool
+  may_wait_as thread = elim thread [
+    | Mac.absent ↦ true
+    | Mac.ended ↦ true
+    | calling _ _ _ rest ↦ waits_there rest
+    | _ ↦ false
+  ]
+
+  going_goes : {errno : ℕ} {IsRight : (x0 errno : ℕ) → Type 0} {steps : ℕ} {rest : Service}
+      → IsGoing errno IsRight steps rest
+      → waits_there rest ≡ false
+  going_goes (IsGoing.gives _) = refl
+  going_goes (IsGoing.chooses _) = refl
+
+  comes_nowhere : (part : Range) (image : Image) (count : ℕ) {last : Outcome} (thread : Thread)
+      {sees : ℕ → ℕ}
+      → comes_to part image count thread sees ≡ some last
+      → may_wait_as thread ≡ true
+      → ⊥
+  comes_nowhere _ _ _ Mac.absent never _ = none-ne-some _ never
+  comes_nowhere _ _ _ Mac.ended never _ = none-ne-some _ never
+  comes_nowhere _ _ _ (Mac.ready _) _ never = false≢true never
+  comes_nowhere _ _ _ (Mac.running _ _) _ never = false≢true never
+  comes_nowhere _ _ _ (calling _ _ _ _) never _ = none-ne-some _ never
+
+  mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed)) (region_start : ℕ) (w : World)
+      (same : w.sleepers ≡ sleepers_of id now.environment.sleepers) where
+    abbrev P : Processor
+    P = processor_of (mac_chip fixed) abi
+
+    -- The outside may leave both unanswered.
+    moves_over : (is_size : Bool) (name : String) (arguments : List ℕ) {asked : SystemRequest}
+        {sent : List (List ℕ)}
+        → asked ≡ record { name = name; arguments = arguments; sent = sent }
+        → not is_size && may_hang asked.name asked.arguments ≡ true
+        → may_hang name arguments ≡ true
+    moves_over true _ _ _ never = absurd (false≢true never)
+    moves_over false _ _ same waits =
+        ap (λ (it : SystemRequest). may_hang it.name it.arguments) (sym same) ∙ waits
+
+    is_woken : (s : State) (has_limit : Bool)
+        → w.sleepers ≡ [ record { thread = id; address = s.x 0; is_woken = true } ]
+        → waits_there (to_wait s has_limit) ≡ true
+        → ⊥
+    is_woken _ true _ never = false≢true never
+    is_woken s false sleeps waits =
+        let it : any_sleeper (is_done id) now.environment.sleepers ≡ true =
+          among_own id now.environment.sleepers
+          ∙ ap (any_sleeper (is_done id)) (sym same ∙ sleeps)
+          ∙ rw (let own : eqb id id ≡ true = grind in own) refl in
+        false≢true (ap not (sym it) ∙ waits)
+
+    fills_on : (s : State) {result : ℕ} {is_int : Bool} {kind : MacService.Errno} (function : Function)
+        (places : List ℕ) (contents : List (List ℕ))
+        → waits_there (fill_all function s places contents (Service.give is_int result kind)) ≡ false
+    fills_on _ _ [] _ = refl
+    fills_on _ _ (_ ∷ _) [] = refl
+    fills_on _ _ (_ ∷ _) (_ ∷ _) = refl
+
+    walks_on : {MayHold : Pin → Type 0} {sees : ℕ → ℕ} {request : MacInterface.Request} {more : _ → Service} {steps : ℕ} {rest : Service}
+        → Walks sees MayHold (Service.ask (MacService.request request) more) steps rest
+        → waits_there rest ≡ false
+    walks_on Walks.is_there = refl
+    walks_on (Walks.reads _ _) = refl
+    walks_on (Walks.reads_string _ _ _ _ _) = refl
+    walks_on (Walks.lends _ _) = refl
+
+    quiet_goes :
+        {s registers : State} {ghost : Ghost} {function : Function} {left : ℕ}
+        {keeps_attribute : Bool} {rest : Service}
+        → IsQuiet fixed region_start id w ghost s registers function left keeps_attribute rest
+        → waits_there rest ≡ false
+    quiet_goes (IsQuiet.takes_name _ _ _ _ walks _) = walks_on walks
+    quiet_goes (IsQuiet.asks_size _ _ sizes _ _) = rw sizes refl
+    quiet_goes (IsQuiet.has_size _ _ _ sizes _ _) = rw sizes refl
+    quiet_goes (IsQuiet.decides_protecting _) = refl
+    quiet_goes (IsQuiet.protects_next _) = refl
+    quiet_goes (IsQuiet.has_protected _) = refl
+    quiet_goes (IsQuiet.protects_nothing _ _ _) = refl
+    quiet_goes (IsQuiet.lends_attribute _) = refl
+    quiet_goes (IsQuiet.decides_making _) = refl
+    quiet_goes (IsQuiet.makes_nothing _ _ _) = refl
+    quiet_goes (IsQuiet.lends_made _) = refl
+    quiet_goes (IsQuiet.reads_made _) = refl
+    quiet_goes (IsQuiet.has_read_made _ _ _) = refl
+    quiet_goes (IsQuiet.chooses_bytes _ _ _) = refl
+    quiet_goes (IsQuiet.stores_bytes _ _ _ _) = refl
+    quiet_goes (IsQuiet.notes_bytes _ _ _ _ _) = refl
+    quiet_goes (IsQuiet.has_noted _ _ _ _) = refl
+    quiet_goes (IsQuiet.asks_errno _) = refl
+    quiet_goes (IsQuiet.has_errno _) = refl
+    quiet_goes (IsQuiet.leaves _ goes _) = going_goes goes
+    served_too :
+        (s : State) (registers : Registers) (ghost : Ghost) (function : Function) {left : ℕ}
+        {has_place : Bool} {asleep : List Sleeper} {rest : Service} {service asked : Kernel.Service}
+        {phase : Phase}
+        → call_service fixed region_start registers.state ghost function ≡ some asked
+        → IsAsked asked service
+        → w.sleepers ≡ asleep
+        → IsServed fixed region_start id w ghost s registers.state function left has_place asleep
+            rest service phase
+        → waits_there rest ≡ true
+        → MayStay {P = P} may_hang (in_kernel (registers, ghost) service phase)
+    served_too _ _ _ _ _ _ _ (IsServed.takes _ _ _ _ walks _) waits =
+        absurd (false≢true (sym (walks_on walks) ∙ waits))
+    served_too _ _ _ _ _ _ _ (IsServed.has_sent it _ _ is _) waits =
+        hangs (moves_over (sizes_pages it.request) (transfer_from it).name (transfer_from it).arguments (sym is) waits)
+    served_too _ _ _ _ _ _ _ (IsServed.has_answer it _ _ _ is _ _) waits =
+        hangs (moves_over (sizes_pages it.request) (transfer_from it).name (transfer_from it).arguments (sym is) waits)
+    served_too s _ _ function _ _ _ (IsServed.fills _ _ places all _ _ _ _ _ _) waits =
+        absurd (false≢true (sym (fills_on s function places all) ∙ waits))
+    served_too _ _ _ _ _ _ _ (IsServed.maps_next _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_mapped _ _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_told _ _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.maps_nothing _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.decides_unmapping _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.unmaps_next _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_unmapped _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.lends_name _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.reads_attribute _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_read_attribute _ _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.spawns_next _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_spawned _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_named _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.spawns_nothing _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_refused _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.has_named_none _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.decides_sleeping _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.sleeps_next _ _) never = absurd (false≢true never)
+    served_too s registers ghost function {service = service} asks is _ (IsServed.is_asleep which _) waits = elim which [
+      | inl same ↦
+          let asks = subst (λ function. call_service fixed region_start registers.state ghost function ≡ some _) same asks in
+          elim (asked_so fixed region_start registers.state ghost wait_on asks) [
+            | inl (_, never, _) ↦ absurd (false≢true never)
+            | inr (_, later) ↦
+                subst⁻¹
+                  (λ service. MayStay {P = P} may_hang (in_kernel (registers, ghost) service (asleep false)))
+                  (subst⁻¹ (λ asked. IsAsked asked service) (if_asked _ later).1 is) waits_forever
+          ]
+      | inr same ↦ absurd (false≢true (sym (ap (λ function. waits_there (to_wait s (has_limit function))) same) ∙ waits))
+    ]
+    served_too s registers ghost function _ _ sleeps (IsServed.is_awake _ _) waits =
+        absurd (is_woken s (has_limit function) sleeps waits)
+    served_too _ _ _ _ _ _ _ (IsServed.wakes_one _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.wakes_all _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.reads_action _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.ignores_next _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.ignores _ _) never = absurd (false≢true never)
+    served_too _ _ _ _ _ _ _ (IsServed.is_going goes _) waits =
+        absurd (false≢true (sym (going_goes goes) ∙ waits))
+
+    pub may_stay_too :
+        {left : ℕ} {thread : Thread} {task : Task (processor_of (mac_chip fixed) abi)}
+        → Position fixed abi region_start id w left thread task
+        → may_wait_as thread ≡ true
+        → MayStay may_hang task
+    may_stay_too (Position.isnt_there _) _ = isnt_there
+    may_stay_too (Position.has_ended _) _ = isnt_there
+    may_stay_too (Position.in_code _) never = absurd (false≢true never)
+    may_stay_too (Position.in_instruction _) never = absurd (false≢true never)
+    may_stay_too (Position.after_instruction _) never = absurd (false≢true never)
+    may_stay_too (Position.at_trap _) never = absurd (false≢true never)
+    may_stay_too (Position.in_call {registers} at) waits =
+        served_too _ registers _ _ at.asks at.is_asked at.owns.sleeps at.is_served waits
+    may_stay_too (Position.in_quiet_call at) waits = absurd (false≢true (sym (quiet_goes at.goes_on) ∙ waits))
+    may_stay_too (Position.coming_back at) waits = absurd (false≢true (sym (going_goes at.goes_on) ∙ waits))
+    may_stay_too (Position.exiting _) never = absurd (false≢true never)
+    may_stay_too (Position.loading_errno at) waits = absurd (comes_nowhere _ _ _ _ at.ends_in waits)
+    may_stay_too (Position.beginning at) waits = absurd (comes_nowhere _ _ _ _ at.ends_in waits)
+    may_stay_too (Position.ending at) waits = absurd (comes_nowhere _ _ _ _ at.ends_in waits)
