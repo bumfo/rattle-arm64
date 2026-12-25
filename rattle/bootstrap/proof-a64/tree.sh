@@ -13,7 +13,8 @@
 # below it, abi/ffi/{foreign,adapters,hosted}; codegen/baseline/refinement and codegen/baseline; codegen/common/{linking,
 # interface,graph}; codegen, whose theorem is about a linked program; and passes/prune, the baseline's only pass.
 # bootstrap/proof-a64/{functions,program} exist only there: the theorem about a function on its own, and the baseline's
-# build of a whole program with an example. These aren't: codegen/quick, codegen/optimizing and the crates of
+# build of a whole program with an example. So do the crates that whole.py makes of the proofs about whole runs, and
+# mac_program, whose contract is about whole runs of the file. These aren't: codegen/quick, codegen/optimizing and the crates of
 # codegen/common that only they need, the other passes, and build, whose theorems are about Linux and about O3.
 
 set -euo pipefail
@@ -76,7 +77,7 @@ cut(pruned + '/specs/Pruned.antt', '-- Before or after the other passes.')
 edit(pruned + '/lemmas/Crates.antt', ('from Rattle.pruned.specs.Lemmas.Theorem use pruned_build\n', ''), ('PruningBuilds, ', ''))
 cut(pruned + '/lemmas/Crates.antt', 'pub pruning_builds')
 # The crate with the theorem about compiled functions, a program that uses it, and the build of a whole program.
-for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random'):
+for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random', 'mac_program'):
     folder = 'bootstrap/proof-a64/' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
 # The words of A64 may be refused, and then the compiler doesn't end.
