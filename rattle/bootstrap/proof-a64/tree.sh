@@ -7,11 +7,14 @@
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
 # The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt and
-# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. These crates are
-# proved in full there: aarch64, object and assembler; abi/layout, abi/tables/{recipes,linking},
-# abi/ffi/{foreign,adapters}, codegen/baseline/refinement and codegen/baseline; and bootstrap/proof-a64/functions, which
-# exists only there and has the theorem about the functions that the baseline compiles. These aren't: the rest of
-# abi/tables, abi/ffi/hosted, runtime, and the crates of codegen/common, which need O3's crates for x86-64.
+# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. link/a64/tree.py gives
+# the tree the Mac's linker, and runtime.py the contracts of the Mac's runtime. These crates are proved in full there:
+# aarch64, object, assembler, limits and runtime; link and the crates below it; abi/layout, abi/tables and the crates
+# below it, abi/ffi/{foreign,adapters,hosted}; codegen/baseline/refinement and codegen/baseline; codegen/common/{linking,
+# interface,graph}; and codegen, whose theorem is about a linked program. bootstrap/proof-a64/{functions,program} exist
+# only there: the theorem about a function on its own, and an example of a linked program. These aren't: codegen/quick,
+# codegen/optimizing and the crates of codegen/common that only they need, passes, and build, whose theorems are about
+# Linux and about O3.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd)
