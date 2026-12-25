@@ -124,7 +124,7 @@ These weren't in the plan, and are assumed too:
 | The arguments and variables have less than 2 GiB together | `IsLaunch.are_short`. macOS allows 1 MiB |
 | A new thread has 256 KiB of stack, and its `errno` lies above its first `sp` in the same new pages | `Birth.has_stack`, `Birth.has_errno` |
 | `sigaction` can't fail if it ignores SIGPIPE | `ignore_signal` in `M/Contracts/Contract` |
-| Nothing is ever mapped below 4 GiB, and none of the program's pages lies above 2^47 | `refuses_byte` and `IsFree` in `M/Machine/Environment`, `Loaded.are_low` |
+| Nothing is ever mapped below 4 GiB, and none of the program's pages lies above 2^47 | `refuses_byte` and `IsFree` in `M/Machine/Environment`, `Loaded.are_low` and `are_high` |
 | A wait compares and falls asleep in one step, as to wakes at its address, and sees what those threads had done that woke others there before | `sleep` of `Serves` in `M/Machine/Step` |
 | A wake fails only if nobody sleeps there | `wake_there` in `M/Contracts/Contract` |
 | The program can't read libSystem's code | `HasFile.are_outside`. A read there is undefined, so this only takes programs away |
