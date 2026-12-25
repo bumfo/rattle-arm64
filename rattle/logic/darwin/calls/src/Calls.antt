@@ -1,0 +1,327 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The functions of libSystem that a program may call, as MIR sees them. It is to macOS what
+-- `RattleLinux.SystemCalls` is to Linux. Each call's meaning follows from its row in the model's
+-- table, so that MIR expects no more than the model allows.
+--
+-- The operands are the function's, and then the size of each path, which the function doesn't take. A
+-- variable argument is always passed, and is 0 if the function wouldn't read it.
+
+use MacOS.Contracts.Param.{Param, Result}
+from MacOS.Contracts.Param use
+    Extent, Param, Result, any_int, any_long, filled, fixed, flag, input, int, items, named,
+    optional, output, path, same_as, small, stacked, stored, update, used, zero_or_told
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use
+    Function, chdir, chmod, chown, clock_gettime, close, executable_path, exit, fchmod, fchown,
+    fcntl, flock, fstat, fstatat, fsync, ftruncate, futimens, getcwd, getdirentries, getentropy,
+    getpid, getuid, isatty, lchown, linkat, lseek, mkdirat, nanosleep, openat, pipe, pread, preadv,
+    pwrite, pwritev, read, readlink, readv, recvmsg, renameat, rmdir, sendmsg, symbol, symlink,
+    sysconf, unlinkat, write, writev
+from MacOS.Numbers use
+    F_DUPFD_CLOEXEC, F_FULLFSYNC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_CREAT, _SC_PAGESIZE,
+    may_receive_with, may_send_with
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+use RattleCallTable.Linux.External.Signature as Linux
+from RattleDarwinCalls.Messages use message
+from RattleDenotation.Platform use Exchange, Footprint, SystemCall, SystemRequest
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use bind, find
+from RattleLanguage.Syntax use i32, u8
+from RattleLanguage.Value use Value, fits, int
+from RattleLinux.SystemCalls use same_name
+use RattleLinux.Translation.{Kind}
+from RattleLinux.Translation use Kind, allows_counts, call_with, no_load, size_of_room
+from RattleLinux.Vectored use Position, at_cursor, at_offset, vectored
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ## Names
+
+-- A name is the function's in C. `fcntl` has one for each command, as on Linux, since commands differ
+-- in what they do to the table of descriptors.
+abbrev pub Entry : Type 0
+Entry = String × Function
+
+abbrev pub allowed : List Entry
+allowed = [
+  ("read", read),
+  ("write", write),
+  ("pread", pread),
+  ("pwrite", pwrite),
+  ("readv", readv),
+  ("writev", writev),
+  ("preadv", preadv),
+  ("pwritev", pwritev),
+  ("openat", openat),
+  ("close", close),
+  ("fstat", fstat),
+  ("fstatat", fstatat),
+  ("fsync", fsync),
+  ("fcntl_getfd", fcntl),
+  ("fcntl_setfd", fcntl),
+  ("fcntl_getfl", fcntl),
+  ("fcntl_setfl", fcntl),
+  ("fcntl_fullfsync", fcntl),
+  ("fcntl_dupfd_cloexec", fcntl),
+  ("ftruncate", ftruncate),
+  ("lseek", lseek),
+  ("renameat", renameat),
+  ("unlinkat", unlinkat),
+  ("mkdirat", mkdirat),
+  ("__getdirentries64", getdirentries),
+  ("recvmsg", recvmsg),
+  ("sendmsg", sendmsg),
+  ("rmdir", rmdir),
+  ("linkat", linkat),
+  ("symlink", symlink),
+  ("readlink", readlink),
+  ("chmod", chmod),
+  ("fchmod", fchmod),
+  ("chown", chown),
+  ("fchown", fchown),
+  ("lchown", lchown),
+  ("flock", flock),
+  ("futimens", futimens),
+  ("getcwd", getcwd),
+  ("chdir", chdir),
+  ("_NSGetExecutablePath", executable_path),
+  ("isatty", isatty),
+  ("pipe", pipe),
+  ("clock_gettime", clock_gettime),
+  ("nanosleep", nanosleep),
+  ("getentropy", getentropy),
+  ("sysconf", sysconf),
+  ("_exit", exit),
+  ("getpid", getpid),
+  ("getuid", getuid),
+]
+
+abbrev pub command_of : (name : String) → Option ℕ
+command_of name =
+    elim (find (λ (it : String × ℕ). same_name it.0 name) [
+      ("fcntl_getfd", F_GETFD),
+      ("fcntl_setfd", F_SETFD),
+      ("fcntl_getfl", F_GETFL),
+      ("fcntl_setfl", F_SETFL),
+      ("fcntl_fullfsync", F_FULLFSYNC),
+      ("fcntl_dupfd_cloexec", F_DUPFD_CLOEXEC),
+    ]) [ some it ↦ some it.1 | none ↦ none ]
+
+abbrev is_function : Function → Function → Bool
+is_function a b = same_name (symbol a) (symbol b)
+
+abbrev has_command : (name : String) (second_argument : ℕ) → Bool
+has_command name second = elim (command_of name) [ some own ↦ eqb own second | none ↦ true ]
+
+-- The name of a call that the process made.
+abbrev pub name_for : Function → (second_argument : ℕ) → Option String
+name_for function second =
+    bind (find (λ (it : Entry). is_function it.1 function && has_command it.0 second) allowed)
+      λ it. some it.0
+
+-- ## From rows to kinds of operands
+
+-- `_NSGetExecutablePath` reads its buffer's size from memory. In MIR that has to be this.
+abbrev pub path_room : ℕ
+path_room = 1024
+
+abbrev extent_of : Extent → Linux.Extent
+extent_of (fixed size) = Linux.Extent.fixed size
+extent_of (items argument size) = Linux.Extent.items argument size
+extent_of (stored _) = Linux.Extent.fixed path_room
+
+abbrev is_stored : Extent → Bool
+is_stored (stored _) = true
+is_stored _ = false
+
+abbrev kind_of_optional : Param → Kind
+kind_of_optional (input extent) = Kind.input (extent_of extent) false
+kind_of_optional (output extent) = Kind.output (extent_of extent) false
+kind_of_optional _ = Kind.unknown
+
+-- A kind that is counted can't be null, and a success has used as much of it as the result says, or
+-- all if its size is fixed.
+abbrev pub kind_of : Param → Kind
+kind_of int = Kind.narrow
+kind_of Param.long = Kind.wide
+kind_of path = Kind.path
+kind_of (input extent) = Kind.input (extent_of extent) true
+kind_of (output extent) = Kind.output (extent_of extent) true
+kind_of (filled extent) = Kind.output (extent_of extent) true
+kind_of (named extent) = Kind.output (extent_of extent) (not (is_stored extent))
+kind_of (update extent) = Kind.updated (extent_of extent) (size_of_room path_room)
+kind_of (optional param) = kind_of_optional param
+kind_of stacked = Kind.narrow
+kind_of _ = Kind.unknown
+
+abbrev pub kinds_of : List Param → List Kind
+kinds_of [] = []
+kinds_of (first ∷ rest) = kind_of first ∷ kinds_of rest
+
+-- ## Answers
+
+-- What a success may be. A word that isn't negative is below 2 ^ 63.
+abbrev pub allows_success : Result → (result : ℕ) → Bool
+allows_success Result.zero result = eqb result 0
+allows_success zero_or_told result = eqb result 0
+allows_success small result = ltb result (2 ^ 31)
+allows_success (same_as _) result = eqb result 1
+allows_success flag result = leb result 1
+allows_success any_int result = ltb result (2 ^ 32)
+allows_success any_long _ = true
+allows_success _ result = ltb result (2 ^ 63)
+
+-- The negative number that stands for a failure is minus the error's number.
+abbrev pub allows_failure : Result → (error_less_one : ℕ) → Bool
+allows_failure zero_or_told error = eqb error 0
+allows_failure flag _ = false
+allows_failure any_int _ = false
+allows_failure any_long _ = true
+allows_failure _ error = ltb error 4095
+
+-- These have nothing to count.
+abbrev is_mere_number : Result → Bool
+is_mere_number flag = true
+is_mere_number any_int = true
+is_mere_number any_long = true
+is_mere_number _ = false
+
+abbrev pub allows_answer : Result → List Kind → Exchange → Bool
+allows_answer kind kinds call = elim call.result [
+  | pos result ↦
+      allows_success kind result && (is_mere_number kind || allows_counts call result kinds)
+  | negsuc error ↦ allows_failure kind error
+]
+
+-- An answer that a call can always get.
+abbrev usual_answer : Result → ℤ
+usual_answer flag = pos 0
+usual_answer any_int = pos 0
+usual_answer _ = negsuc 0
+
+unfoldable pub usual_fits : (kind : Result) → fits i32 (usual_answer kind) ≡ true
+usual_fits = elim [
+  | Result.zero ↦ refl
+  | zero_or_told ↦ refl
+  | small ↦ refl
+  | Result.long ↦ refl
+  | used _ ↦ refl
+  | same_as _ ↦ refl
+  | flag ↦ refl
+  | any_int ↦ refl
+  | any_long ↦ refl
+]
+
+unfoldable pub usual_is_allowed : (kind : Result) (kinds : List Kind) (request : SystemRequest)
+    → allows_answer kind kinds
+        (record { request = request; received = []; result = usual_answer kind })
+      ≡ true
+usual_is_allowed = elim [
+  | Result.zero ↦ λ _ _. refl
+  | zero_or_told ↦ λ _ _. refl
+  | small ↦ λ _ _. refl
+  | Result.long ↦ λ _ _. refl
+  | used _ ↦ λ _ _. refl
+  | same_as _ ↦ λ _ _. refl
+  | flag ↦ λ _ _. refl
+  | any_int ↦ λ _ _. refl
+  | any_long ↦ λ _ _. refl
+]
+
+-- ## Arguments
+
+abbrev has_bit : (value bit : ℕ) → Bool
+has_bit value bit = eqb (value / bit % 2) 1
+
+-- O_ASYNC in sys/fcntl.h asks for signals.
+abbrev O_ASYNC : ℕ
+O_ASYNC = 0x40
+
+-- A call with other arguments is undefined, since the model says nothing of it, or since the trace
+-- wouldn't show what it does.
+abbrev pub may_pass : (name : String) → Function → (arguments : List ℕ) → Bool
+may_pass _ openat [ _, flags, mode ] =
+    (has_bit flags O_CREAT || eqb mode 0) && not (has_bit flags O_ASYNC)
+may_pass name fcntl [ _, command, argument ] = elim (command_of name) [
+  | some own ↦
+      eqb command own
+      && (eqb own F_DUPFD_CLOEXEC
+          || eqb own F_SETFD
+          || eqb argument 0
+          || eqb own F_SETFL && not (has_bit argument O_ASYNC))
+  | none ↦ false
+]
+may_pass _ executable_path [ has_buffer ] = eqb has_buffer 1
+-- The runtime asks for the page's size itself, and that isn't in the trace.
+may_pass _ sysconf [ name ] = not (eqb name _SC_PAGESIZE)
+may_pass _ openat _ = false
+may_pass _ fcntl _ = false
+may_pass _ executable_path _ = false
+may_pass _ sysconf _ = false
+may_pass _ _ _ = true
+
+-- ## Calls
+
+abbrev pub by_row : Entry → Row → SystemCall
+by_row (name, function) row =
+    let kinds = kinds_of row.params in
+    record (call_with (may_pass name function) Linux.Result.wide kinds) {
+      allows = λ _. allows_answer row.result kinds;
+      can_answer = λ _ request. (usual_answer row.result, usual_fits row.result,
+          usual_is_allowed row.result kinds request);
+    }
+
+-- The length of a list of buffers is an `int` in C. MIR passes a word, as on Linux, and Linux's meaning
+-- allows no more than 1024. So the register's lower half, which the function reads, has all of it.
+abbrev pub with_list : (fills : Bool) → Position → SystemCall
+with_list = vectored
+
+-- `_exit`. Only the low 8 bits of its argument reach the parent, so MIR passes no more, as on Linux.
+abbrev pub exit_operands : List Value → Option Footprint
+exit_operands [ int u8 (pos code) ] = some (record { arguments = [ code ]; sent = []; filled = [] })
+exit_operands _ = none
+
+abbrev pub exit_call : SystemCall
+exit_call = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. exit_operands;
+  accepts = λ _. true;
+  exits = true;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub meaning : Entry → Option SystemCall
+meaning (_, exit) = some exit_call
+meaning (_, readv) = some (with_list true at_cursor)
+meaning (_, writev) = some (with_list false at_cursor)
+meaning (_, preadv) = some (with_list true at_offset)
+meaning (_, pwritev) = some (with_list false at_offset)
+meaning (_, sendmsg) = some (message false may_send_with)
+meaning (_, recvmsg) = some (message true may_receive_with)
+meaning it = bind (row_of it.1) λ row. some (by_row it row)
+
+-- It sends a panic's message, and is like `write` with no descriptor. The process does it by a `write`
+-- to descriptor 2 with a mark, which no call of the program has.
+abbrev pub report : SystemCall
+report =
+    call_with (λ _. true) Linux.Result.wide [ Kind.input (Linux.Extent.items 1 1) true, Kind.wide ]
+
+abbrev pub darwin_calls : (name : String) → Option SystemCall
+darwin_calls name =
+    cond (same_name "report" name) (some report)
+      (bind (find (λ (it : Entry). same_name it.0 name) allowed) meaning)
+
+abbrev pub kinds_named : (name : String) → List Kind
+kinds_named name =
+    elim (bind (find (λ (it : Entry). same_name it.0 name) allowed) λ it. row_of it.1) [
+      | some row ↦ kinds_of row.params
+      | none ↦ []
+    ]

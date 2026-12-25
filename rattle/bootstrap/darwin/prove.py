@@ -2,16 +2,24 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# prove.py [OPTION..] [TARGET..]: checks proofs of this repository's crates for x86-64 Linux on this Mac,
+# prove.py [OPTION..] [TARGET..]: checks proofs of this repository's crates on this Mac, for x86-64 Linux,
 # with the native compiler and without Bazel. A TARGET is a crate, a theorem_test or a test_suite, like
 # //library/core or //compiler:proved. The last is the default: the theorems of all the compiler's crates.
 #
 #   --tree DIR     the `rattle` folder whose crates to prove, if not this one: upstream's, for example
 #   --work DIR     where the results go, by default build/proofs
+#   --target aarch64-darwin
+#                  prove them for macOS. std is then the one that library/darwin/make-std.sh writes, less the proofs
+#                  that library/darwin/std/unproved.txt names, and a verdict's executable is for macOS. No theorem
+#                  covers that file yet: the verdict is about the program's MIR
+#   --threads N    how many threads each step may take, 12 by default
+#   --cpus N       how many processors all the steps may take, by default the machine's
 #   --list         print the crates and stop
 #   --contracts    stop at each crate's contracts
 #   --verdicts     get the verdict of each program too, which a TARGET may then name. Its executable is a baseline
-#                  build for x86-64 Linux
+#                  build
+#   --theorems     prove the theorem of each program too, without its verdict. That is all that this script can do for one
+#                  that takes the contracts of foreign code as axioms, such as //compiler/cli/rattle
 #   --caches       keep antt's cache beside each output, for bootstrap/recheck. A verdict's step then lists those that
 #                  recheck.sh takes for it in NAME.verdict.caches
 #
@@ -24,7 +32,7 @@
 # what reads its output. Each step's output from the compiler is in its .log, and its time and memory in
 # WORK/times.tsv.
 #
-# Without --verdicts it names the tests that it leaves out.
+# Without --verdicts or --theorems it names the tests that it leaves out.
 
 import builtins, collections, hashlib, json, os, pathlib, re, shutil, subprocess, sys, threading, time
 
@@ -32,7 +40,7 @@ here = os.path.dirname(os.path.realpath(__file__))
 own = os.path.realpath(os.path.join(here, '..', '..'))
 
 def usage():
-    sys.exit('usage: prove.py [--tree DIR] [--work DIR] [--list] [--contracts | --verdicts] [--caches] [TARGET..]')
+    sys.exit('usage: prove.py [--tree DIR] [--work DIR] [--target aarch64-darwin] [--threads N] [--cpus N] [--list] [--contracts | --verdicts | --theorems] [--caches] [TARGET..]')
 
 options, targets = {'tree': own, 'work': os.path.join(own, 'build/proofs')}, []
 words = sys.argv[1:]
@@ -40,7 +48,11 @@ while words:
     word = words.pop(0)
     if word in ('--tree', '--work') and words:
         options[word[2:]] = os.path.realpath(words.pop(0))
-    elif word in ('--list', '--contracts', '--verdicts', '--caches'):
+    elif word in ('--threads', '--cpus') and words:
+        options[word[2:]] = int(words.pop(0))
+    elif word == '--target' and words[:1] == ['aarch64-darwin']:
+        options['target'] = words.pop(0)
+    elif word in ('--list', '--contracts', '--verdicts', '--theorems', '--caches'):
         options[word[2:]] = True
     elif word.startswith('-'):
         usage()
@@ -52,6 +64,8 @@ antt = os.path.realpath(os.environ.get('ANTT') or os.path.join(own, 'build/cargo
 tree, work = options['tree'], options['work']
 os.makedirs(work, exist_ok=True)
 os.chdir(tree)
+for_mac, most_threads = 'target' in options, options.get('threads', 12)
+target_words = ['--target', options['target']] if for_mac else []
 
 # ---- The build files
 
@@ -184,7 +198,7 @@ def logic_of(label, package=''):
     with open(listed, 'w') as f:
         f.write(hashes)
     checked = output_of(at, name, 'checked')
-    words = [rattle, 'logic', '--crate-name', name, '--output', checked, '--threads', '12']
+    words = [rattle, 'logic', '--crate-name', name, '--output', checked, '--threads', str(most_threads)]
     words += [word for axiom in rule.get('axioms', []) for word in ['--axiom', axiom]]
     words += ['--logic-hashes', listed] + [word for known, folder in folders.items() for word in ['--logic', '%s=%s' % (known, folder)]]
     if base:
@@ -253,7 +267,7 @@ def crate_of(label, package=''):
     if not rule and name.endswith('.tests'):
         rule, kept = rules_of(at).get(name[:-len('.tests')]), True
     printed = rule and rule['kind'] == 'printed_crate'
-    is_program = bool(rule) and rule['kind'] in PROGRAMS and options.get('verdicts', False)
+    is_program = bool(rule) and rule['kind'] in PROGRAMS and bool(options.get('verdicts') or options.get('theorems'))
     if printed:
         rule = dict(rule, const_eval=True)
     elif not rule or rule['kind'] != 'rattle_library' and not is_program:
@@ -265,11 +279,17 @@ def crate_of(label, package=''):
         raise SystemExit('error: %s has no proofs' % key)
 
     short = name.partition('.')[0]
+    # The Mac's std has the same rule, and other sources and proofs.
+    label_at = at
+    if for_mac and key == '//library/std:std':
+        at = 'build/library/darwin/std'
+        listed = open('library/darwin/std/unproved.txt').read().splitlines()
+        rule = dict(rule, unproved=rule['unproved'] + [line for line in listed if line and line[0] != '#'])
     deps = (['//library/core'] if rule.get('uses_core', True) else []) + rule.get('deps', []) + (rule.get('test_deps', []) if kept else [])
-    deps = [crate_of(dep, at) for dep in deps]
-    is_library = at == 'library/' + short
+    deps = [crate_of(dep, label_at) for dep in deps]
+    is_library = label_at == 'library/' + short
 
-    if printed or rules_of(at).get(rule.get('root')):
+    if printed or rules_of(label_at).get(rule.get('root')):
         root = generated(at, name)
         sources = [root]
     else:
@@ -298,11 +318,11 @@ def crate_of(label, package=''):
     def each(option, values):
         return [word for value in values for word in [option, value]]
 
-    interface, layouts = output_of(at, name, 'rti'), output_of(at, name, 'rtc')
+    interface, layouts = output_of(label_at, name, 'rti'), output_of(label_at, name, 'rtc')
     interfaces, codegen_interfaces = [dep.interface for dep in deps], [dep.codegen_interface for dep in deps]
     threads = str(rule.get('threads', 1))
     compiled = add_step(key + ' interface',
-        [rattle, 'interface', *named(itself), '--threads', threads, '--output', interface, *each('--interface', interfaces),
+        [rattle, 'interface', *target_words, *named(itself), '--threads', threads, '--output', interface, *each('--interface', interfaces),
          *each('--codegen-interface', codegen_interfaces), '--codegen-output', layouts, root],
         sources + interfaces + codegen_interfaces, [interface, layouts], 1, 1000, [dep.compiled for dep in deps])
 
@@ -310,8 +330,10 @@ def crate_of(label, package=''):
     library = {it: crate for dep in deps for it, crate in dep.library.items()}
     direct = list({crate.contracts: crate for crate in [*library.values(), *deps]}.values())
     below = list({crate.contracts: crate for dep in deps for crate in dep.below}.values())
+    # Only a verdict takes a name with no dot, which is a crate's with foreign functions.
+    axioms = [it for it in rule.get('axioms', []) if '.' in it]
     for_constants = codegen_interfaces if rule.get('const_eval') else []
-    contracts = output_of(at, name, 'contracts')
+    contracts = output_of(label_at, name, 'contracts')
     beside = [contracts + '.below', contracts + '.layouts', contracts + '.records']
 
     def antt_name(folder, file):
@@ -325,8 +347,8 @@ def crate_of(label, package=''):
     # Contracts and theorems both hold from the crate's own depth up.
     def proving(step, output, more, others, needs, weight, outputs=(), libraries=()):
         depth = rule.get('needs_type_depth', -1)
-        words = [rattle, step, *named(list(libraries) + itself), '--output', output, '--threads', str(max(int(threads), 12)),
-                 *each('--axiom', rule.get('axioms', [])), '--logic-hashes', logic.hashes,
+        words = [rattle, step, *target_words, *named(list(libraries) + itself), '--output', output, '--threads', str(max(int(threads), 12) if most_threads == 12 else most_threads),
+                 *each('--axiom', axioms), '--logic-hashes', logic.hashes,
                  *each('--logic', ['%s=%s' % it for it in logic.folders.items()]), '--checked-logic', logic.checked,
                  *(['--max-type-depth', str(depth)] if depth >= 0 and step != 'typing' else []), *more]
         return add_step('%s %s' % (key, step), words, [logic.hashes, *others], [output, *outputs], {'theorem': 5, 'verdict': 5}.get(step, 2),
@@ -344,7 +366,7 @@ def crate_of(label, package=''):
     selection = each('--processor', [rule['processor']] if rule.get('processor') else [])
     selection += each('--unproved-module', rule.get('unproved', []) + (rule.get('unproved_tests', []) if kept else []))
     selection += antt_files('--antt', 'proofs', proofs)
-    theorem = output_of(at, name, 'theorem')
+    theorem = output_of(label_at, name, 'theorem')
     weight = size_of(sources + specs + proofs) * 3
     if kept or is_program:
         proof = proving('theorem', theorem, source_words(given) + selection + antt_files('--spec', 'specs', specs + impls) + ['--untracked', root],
@@ -354,13 +376,13 @@ def crate_of(label, package=''):
         sliced = ['--sliced'] if rule.get('sliced') else []
         untyped = proving('theorem', theorem, source_words(given + [contracts]) + selection + sliced + ['--untracked', root],
                           source_inputs + [contracts, contracts + '.below', contracts + '.records'] + proofs, [*source_needs, stated], weight)
-        proof = proving('typing', output_of(at, name, 'typing'), each('--contracts', [crate.contracts for crate in below]) + [theorem] + sliced,
+        proof = proving('typing', output_of(label_at, name, 'typing'), each('--contracts', [crate.contracts for crate in below]) + [theorem] + sliced,
                         [theorem] + [path for crate in below for path in [crate.contracts, crate.contracts + '.layouts']],
                         [untyped, *[crate.stated for crate in below]], size_of(sources))
         # A verdict checks the types of what it takes of a sliced crate.
-        linked, links = (theorem, untyped) if sliced else (output_of(at, name, 'typing'), proof)
+        linked, links = (theorem, untyped) if sliced else (output_of(label_at, name, 'typing'), proof)
 
-    if is_program:
+    if is_program and options.get('verdicts'):
         proof = verdict_of(at, name, rule, short, below, theorem, links)
     crate = Crate(key, short, is_library, interface, layouts, contracts, [], library, compiled, stated, proof, linked, links, logic)
     crate.below.extend([*below, crate])
@@ -371,14 +393,14 @@ def crate_of(label, package=''):
 
 # The step that checks the whole program and compiles what was proved. BELOW are its crates, each after those that it uses.
 def verdict_of(at, name, rule, short, below, theorem, links):
-    own, linux = logic_of(rule.get('logic', '//bazel:checked_logic'), at), logic_of('//bazel:checked_linux_logic')
+    own, linux = logic_of(rule.get('logic', '//bazel:checked_logic'), at), logic_of('//bazel:checked_darwin_logic' if for_mac else '//bazel:checked_linux_logic')
     base = own
     while base and base.hashes != linux.hashes:
         base = base.bases
     logic = own if base else linux
     output = output_of(at, name, 'verdict')
     linked = [crate.linked for crate in below] + [theorem]
-    words = [rattle, 'verdict', '--crate-name', short, '--output', output, '--threads', str(max(rule.get('threads', 1), 12)),
+    words = [rattle, 'verdict', *target_words, '--crate-name', short, '--output', output, '--threads', str(max(rule.get('threads', 1), 12) if most_threads == 12 else most_threads),
              *[word for axiom in rule.get('axioms', []) for word in ['--axiom', axiom]], '--logic-hashes', logic.hashes,
              *[word for it in logic.folders.items() for word in ['--logic', '%s=%s' % it]], '--checked-logic', logic.checked, '--baseline',
              *(['--processor', rule['processor']] if rule.get('processor') else []), *linked]
@@ -399,6 +421,9 @@ def verdict_of(at, name, rule, short, below, theorem, links):
     caches = [path + '.cache' for crate in below for path in dict.fromkeys([crate.contracts, os.path.splitext(crate.linked)[0] + '.theorem', crate.linked])]
     with open(output + '.caches', 'w') as f:
         f.write(''.join(path + '\n' for path in [*checked, *caches, theorem + '.cache', output + '.cache']))
+    # bootstrap/darwin/tests/platforms.py runs these again with changes.
+    with open(output + '.words', 'w') as f:
+        f.write(''.join(word + '\n' for word in words))
     return step
 
 # The crates whose theorems TARGET checks.
@@ -411,9 +436,9 @@ def proved_by(label, package=''):
         return [crate for test in rule['tests'] for crate in proved_by(test, at)]
     if kind == 'theorem_test':
         return proved_by(rule['crate'], at)
-    if kind == 'verdict_test' and options.get('verdicts'):
+    if kind == 'verdict_test' and (options.get('verdicts') or options.get('theorems')):
         return proved_by(rule['program'], at)
-    if kind in PROGRAMS and options.get('verdicts'):
+    if kind in PROGRAMS and (options.get('verdicts') or options.get('theorems')):
         return [crate_of(label, package)]
     if kind in ('verdict_test', 'sh_test', *PROGRAMS):
         left_out.append('//%s:%s' % (at, name))
@@ -438,7 +463,9 @@ def digest_of(path):
 names = {work: '<work>', tree: '<tree>'}
 places = re.compile('(?:%s)(?=/|$)' % '|'.join(re.escape(it) for it in sorted(names, key=len, reverse=True)))
 def key_of(step, keys):
-    text = [digest_of(rattle), *step.words[1:], *['%s %s' % (path, digest_of(path)) for path in step.inputs]]
+    # How many threads a step has doesn't change its result.
+    own = [word for word, before in zip(step.words[1:], step.words) if '--threads' not in (word, before)]
+    text = [digest_of(rattle), *own, *['%s %s' % (path, digest_of(path)) for path in step.inputs]]
     text = [re.sub(places, lambda it: names[it.group()], word) for word in text]
     # A checked logic is a folder that only its own step writes.
     text += [keys[need] for need in step.needs if need in keys and ' ' not in need]
@@ -498,7 +525,7 @@ def run_all(wanted):
     for name in reversed(order):
         height[name] = steps[name].weight + max([height[it] for it in readers[name]], default=0)
 
-    free = {'cpus': os.cpu_count(), 'megabytes': os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // 2**20 * 3 // 4}
+    free = {'cpus': max(options.get('cpus', os.cpu_count()), 8), 'megabytes': os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // 2**20 * 3 // 4}
     waiting, state, keys, changed = sorted(order, key=lambda it: -height[it]), {}, {}, threading.Condition()
     times = open(os.path.join(work, 'times.tsv'), 'a')
     begin = time.time()

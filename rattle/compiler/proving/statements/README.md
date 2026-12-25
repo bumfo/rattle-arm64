@@ -101,6 +101,7 @@ A function then does only what its bounds' methods do, at any arguments, and wha
 - A call has no new goal if its callee, and every method of every impl that it is given, has an allowance that is no larger. Otherwise it has the goal `-effects`. A call through a pointer or a `dyn`, or in a function with `limited_to`, has `-allowed`.
 - The dialect's checked operators count as doing anything when they fail.
 - A callee whose own limit is just `call_named` or `call_on` needs that name in the caller's list.
+- The prelude's `call_named` and `calls_named` check a name against Linux's table. A program for macOS takes those of `RattleDarwinGlue.Names`, which has the functions of libSystem.
 - A trait's generic method does what its impl's allowance and its own bounds do. Through a bound, it may do anything if no mark counts it.
 - A closure has its function's or its constant's allowance, unless it has a spec or is a function's path. An inherited default has the least that includes the default's and those that it rests on, with all their calls. Its impl's entry doesn't count.
 - The table passes over `main`, and any function that is foreign or `async`, or has an IO contract (even beside plain clauses), only rows, or a whole `spec` of its own or its trait's. It also passes over a generic default body with no mark, a closure in a static, the methods of a `dyn`, and an `async` block. So a limited function may return a block, but can't poll or drop it.

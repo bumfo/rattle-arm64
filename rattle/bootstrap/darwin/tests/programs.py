@@ -134,6 +134,7 @@ def root_of(test, package):
 # These can't pass with std for macOS. m3s.rt has what they test, with macOS's numbers.
 for_linux = {
     'library/std/tests/system/refused_flags:refused_flags': "has Linux's numbers for flags",
+    'tests/buffer_lists:buffer_lists': 'wants 0 for a list of no buffers, which macOS refuses',
     'tests/buffer_lists/offsets:offsets': 'writes with flags that macOS lacks',
     'tests/ffi/environment:cleared': 'calls clearenv, which macOS lacks',
     'tests/ffi/environment:replaced': 'calls clearenv, which macOS lacks',
