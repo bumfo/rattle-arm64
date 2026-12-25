@@ -616,6 +616,7 @@ static int fails(const char *name, _Atomic int *count) {
 #define REPLACE(name) __asm__("_" #name) PUBLIC
 
 static _Atomic long mapped;
+static _Atomic int asked;
 
 PUBLIC void *my_mmap(void *at, size_t size, int rights, int flags, int file, off_t offset) REPLACE(mmap);
 PUBLIC int my_munmap(void *at, size_t size) REPLACE(munmap);
@@ -638,6 +639,7 @@ PUBLIC void my_exit(int status) REPLACE(_exit);
 
 void *my_mmap(void *at, size_t size, int rights, int flags, int file, off_t offset) {
     FAILS(mmap);
+    atomic_fetch_add(&asked, 1);
     if (error) { errno = error; return MAP_FAILED; }
     const char *largest = getenv("LARGEST");
     // The first is the main thread's stack.
@@ -751,7 +753,8 @@ int my_wait_for(void *at, uint64_t value, size_t size, uint32_t flags, uint32_t 
 void my_exit(int status) {
     if (getenv("COUNTS")) {
         usleep(100000);
-        fprintf(stderr, "kept %d, lost %d, mapped %ld\\n", atomic_load(&kept), atomic_load(&lost), atomic_load(&mapped));
+        fprintf(stderr, "kept %d, lost %d, mapped %ld, asked %d\\n", atomic_load(&kept), atomic_load(&lost), atomic_load(&mapped),
+                atomic_load(&asked));
     }
     (REAL(_exit))(status);
 }
@@ -851,10 +854,15 @@ fn main() {
             println!("{:?} {:?} {:?}", error.raw_os_error(), error.kind(), std::fs::read_dir("/dev/null").map(|_| ()).unwrap_err().raw_os_error());
         }
         "places" => {
-            // The heap counts on segments of 2 MiB, so all large lists start equally far into one.
+            // Each has a mapping of its own, which starts with a page, and they start equally far into that.
             let all: Vec<Vec<u8>> = (0..40usize).map(|i| Vec::with_capacity((2 << 20) + i * 77_777)).collect();
-            let first = all[0].as_ptr() as usize % (2 << 20);
-            println!("{} {}", first < 16384, all.iter().filter(|it| it.as_ptr() as usize % (2 << 20) != first).count());
+            let first = all[0].as_ptr() as usize % 16384;
+            println!("{}", all.iter().filter(|it| it.as_ptr() as usize % 16384 != first).count());
+        }
+        "segments" => {
+            // Small lists that fill about 30 segments of 2 MiB.
+            let all: Vec<Vec<u8>> = (0..16_000usize).map(|i| vec![i as u8; 3900]).collect();
+            println!("{}", all.iter().map(|it| it.iter().map(|x| *x as usize).sum::<usize>()).sum::<usize>());
         }
         "sizes" => {
             // Around a page, a segment and more, and each is given back.
@@ -921,7 +929,14 @@ def failures():
     says((0, '%d\n' % total, ''), 'growing where the place is taken', 'grows', ELSEWHERE='1')
     says((0, '72\n', ''), 'mappings of many sizes', 'sizes', '3')
     says((0, '72\n', ''), 'unmapping fails', 'sizes', '3', FAIL='munmap:1' + always + '12')
-    says((0, 'true 0\n', ''), 'the places of large lists', 'places')
+    says((0, '0\n', ''), 'the places of large lists', 'places')
+    # A segment that starts at a multiple of its size takes one mapping, and the runtime asks macOS for such places. The heap
+    # works without them too, and then asks more often.
+    total = 3900 * sum(i % 256 for i in range(16000))
+    asked = [int(re.search(r'asked (\d+)', says(lambda it: it[:2] == (0, '%d\n' % total), 'segments', 'segments', COUNTS='1', **more)[2]).group(1))
+             for more in ({}, {'ELSEWHERE': '1'})]
+    check(30 <= asked[0] <= 45 < asked[1], 'mappings for about 30 segments: %r' % asked)
+    print('mappings for about 30 segments: %d, and %d where macOS chooses the places' % tuple(asked))
     says((0, 'true true\n', ''), 'growing in place', 'one')
     says((0, 'Some(2) NotFound Some(20)\n', ''), 'errno', 'errors')
     # More rounds leave no more pages behind. When lists grow, the heap may keep a few.
