@@ -8,8 +8,8 @@
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
 # The files in assembler and tree take the place of those with the same path, and the assembler's a64.rt is the one
-# that Mac builds use. The answers about x86-64's encoder are left out. The crate isn't proved in full yet: what
-# is missing is in assembler.rt, about labels, references and how the image is loaded.
+# that Mac builds use. The answers about x86-64's encoder are left out. The crate isn't proved in full yet: `refer`,
+# `jump`, `finish` and `field_for` in assembler.rt still have goals, about the fields that hold A64's distances.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd) out=$1
@@ -36,9 +36,7 @@ def edit(p, *pairs):
     open(p, 'w').write(s)
 put('bootstrap/proof-a64/assembler', a)
 shutil.copyfile('bootstrap/darwin/overlay/' + a + '/src/a64.rt', a + '/src/a64.rt')
-for it in ('Answers/Assembler', 'Answers/Encode.antt', 'Answers/Assembler.antt'):
-    it = a + '/proofs/' + it
-    shutil.rmtree(it) if os.path.isdir(it) else os.remove(it)
+os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
 # The words of A64 may be refused, and then the compiler doesn't end.
 edit(a + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
