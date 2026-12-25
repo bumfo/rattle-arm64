@@ -26,7 +26,7 @@ VARIANTS = [
     ('macos/pages.rt', 'map', 'Mov(Rsi, Imm(1))', 'Mov(Rsi, Imm(0))'),
     ('macos/pages.rt', 'wish_for_segment', 'ShiftOp::Shl', 'ShiftOp::Shr'),
     ('macos/pages.rt', 'unmap', 'Condition::Equal', 'Condition::NotEqual'),
-    ('macos/pages.rt', 'remap', 'Condition::Above)', 'Condition::Below)'),
+    ('macos/pages.rt', 'remap', 'Mov(Rax, Imm(0))', 'Mov(Rax, Imm(1))'),
     ('macos/pages.rt', 'call_mmap', 'Mov(Rdi, Imm(0))', 'Mov(Rsi, Imm(0))'),
     ('macos/pages.rt', 'call_mmap_at', 'Imm(PROT_READ_WRITE)', 'Imm(1)'),
     ('macos/pages.rt', 'round_up_to_pages', 'PAGE_BYTES - 1', 'PAGE_BYTES'),
