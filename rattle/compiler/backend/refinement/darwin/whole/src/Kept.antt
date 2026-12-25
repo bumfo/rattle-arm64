@@ -1,0 +1,565 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A state of both machines in which the relation holds and the machine beside stays sound and free from races,
+-- whatever its threads do. So the premises of the pieces C to I can hold together. Two threads are about to run `brk`,
+-- by which the runtime says that a stack is full. Each has a store on its way, and the second also has those of
+-- `save_c`, which only the Mac has. No thread here is inside an instruction: of `IsSound.instruction` this says nothing.
+
+from A64.Machine.Program use Exit, exit
+from A64.Machine.State use State
+from A64.Syntax.Instruction use integer
+from A64.Syntax.Integer use breakpoint
+use ByteOrder.Buffers as Small
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Process, Thread
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use but_x18, instruction_at
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use Abi
+from RattleBehavior.Behavior use overflowed
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some
+use RattleRaces.Races
+from RattleThreads.Buffers use IsWithin, Log, Store, assigned, no_patch, seen_by
+from RattleThreads.Kernel use
+    Service, changes_pages, claims_stack, discards, ends_process, ends_thread, found_in, remaps,
+    transfers
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Label, ProcessStep, Task, UserStep, entered, in_kernel
+from RattleThreads.Runs use
+    IsSound, ProcessSteps, is_being_filled, is_buffered, is_leaving, is_pinned, is_unmapping,
+    is_waiting_on, service_of, stays, then_steps
+from RattleWhole.Examples use
+    P, a_store, first_ghost, first_state, here, in_regions, other_c_stack, other_ghost, other_state,
+    registers_with, saved_there, saves, saves_are_own, stage_with, takes, there, words_have_bytes
+from RattleWhole.Frames use keeps_saved, or_right, through_after, written_elsewhere
+from RattleWhole.Host use mac_host
+from RattleWhole.Lands use Mirrors, nothing_left, store_of
+from RattleWhole.Libsystem use mac_chip
+from RattleWhole.Memory use hidden_before
+from RattleWhole.Positions use Position
+from RattleWhole.Saved use saved_words
+from RattleWhole.Scene use
+    code_at, data_at, first_bytes, fixed, image, loading, other_region, place, region_at,
+    region_bytes, registers_at_start
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.Stores use plain_store
+from RattleWhole.World use HasSaved, world_of
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (abi : Abi (mac_chip fixed)) where
+  abbrev pub host : Middle.Host (P abi)
+  host = mac_host loading abi place
+
+  abbrev trap_at : ℕ
+  trap_at = code_at + 48
+
+  abbrev first : State
+  first = record first_state { pc = trap_at }
+
+  abbrev other : State
+  other = record other_state { pc = trap_at }
+
+  -- ## The two threads
+
+  -- Where the stores that a thread still has may go.
+  abbrev pub frame_of : ThreadId → ℕ → Bool
+  frame_of zero = in_range (range (region_at + region_bytes - 32) 8)
+  frame_of (suc zero) = in_range (range (other_region + 64) 8)
+  frame_of (suc (suc _)) = λ _. false
+
+  pub data Is : ThreadId → Task (P abi) → Type 0 where
+    is_ready : {id : ThreadId} {registers : (P abi).Registers}
+        → host.kernel.service_at registers ≡ some (ends_process overflowed)
+        → Is id (Middle.ready registers)
+    has_trapped : {id : ThreadId} {registers : (P abi).Registers}
+        → Is id (in_kernel registers (ends_process overflowed) entered)
+    isnt_there : {id : ThreadId} → Is (suc (suc id)) Middle.absent
+
+  abbrev pub AreIn : (area : ℕ → Bool) → List Store → Type 0
+  AreIn _ [] = Unit
+  AreIn area (it ∷ rest) = IsWithin it.patch area × AreIn area rest
+
+  pub record Near (now : Middle.Process (P abi)) : Type 0 where
+    pub tasks : (id : ThreadId) → Is id (now.tasks id)
+    pub mapped : now.mapped ≡ in_regions
+    pub stores : (id : ThreadId) → AreIn (frame_of id) (now.memory.buffers id)
+
+  -- ## What the threads don't do
+
+  abbrev is_executing : Task (P abi) → Bool
+  is_executing (Middle.executing _ _) = true
+  is_executing _ = false
+
+  abbrev is_entered : Middle.Phase → Bool
+  is_entered entered = true
+  is_entered _ = false
+
+  abbrev is_process_end : Service → Bool
+  is_process_end service = elim service [ ends_process _ ↦ true | _ ↦ false ]
+
+  abbrev just_ends : Service → Bool
+  just_ends service = elim service [ ends_process _ ↦ true | ends_thread ↦ true | _ ↦ false ]
+
+  isnt_executing : {id : ThreadId} {task : Task (P abi)} → Is id task → is_executing task ≡ false
+  isnt_executing (is_ready _) = refl
+  isnt_executing has_trapped = refl
+  isnt_executing isnt_there = refl
+
+  ends_only :
+      {id : ThreadId} {task : Task (P abi)} → Is id task → just_ends (service_of task) ≡ true
+  ends_only (is_ready _) = refl
+  ends_only has_trapped = refl
+  ends_only isnt_there = refl
+
+  record UsesNothing (task : Task (P abi)) (address : ℕ) : Type 0 where
+    pinned : is_pinned task address ≡ false
+    filled : is_being_filled task address ≡ false
+    waited_on : is_waiting_on task address ≡ false
+    unmapped : is_unmapping task address ≡ false
+    new : Middle.is_new task address ≡ false
+
+  uses_nothing :
+      {id : ThreadId} {task : Task (P abi)} → Is id task → (address : ℕ) → UsesNothing task address
+  uses_nothing (is_ready _) _ = record {
+    pinned = refl;
+    filled = refl;
+    waited_on = refl;
+    unmapped = refl;
+    new = refl;
+  }
+  uses_nothing has_trapped _ = record {
+    pinned = refl;
+    filled = refl;
+    waited_on = refl;
+    unmapped = refl;
+    new = refl;
+  }
+  uses_nothing isnt_there _ = record {
+    pinned = refl;
+    filled = refl;
+    waited_on = refl;
+    unmapped = refl;
+    new = refl;
+  }
+
+  changes_none :
+      {id : ThreadId} {task : Task (P abi)} → Is id task → changes_pages (service_of task) ≡ false
+  changes_none (is_ready _) = refl
+  changes_none has_trapped = refl
+  changes_none isnt_there = refl
+
+  stays_there :
+      {id : ThreadId} {task : Task (P abi)} → Is id task → id ≡ 0 → is_leaving task ≡ false
+  stays_there (is_ready _) _ = refl
+  stays_there has_trapped _ = refl
+  stays_there isnt_there never = absurd (omega only never)
+
+  asks : {id : ThreadId} {registers : (P abi).Registers}
+      → Is id (Middle.ready registers)
+      → host.kernel.service_at registers ≡ some (ends_process overflowed)
+  asks (is_ready is) = is
+
+  in_trap :
+      {id : ThreadId} {registers : (P abi).Registers} {service : Service} {phase : Middle.Phase}
+      → Is id (in_kernel registers service phase)
+      → (service ≡ ends_process overflowed) × (phase ≡ entered)
+  in_trap has_trapped = (refl, refl)
+
+  -- ## Their stores
+
+  is_in : {area : ℕ → Bool} (all : List Store) {address : ℕ}
+      → AreIn area all
+      → any (λ (it : Store). is_some (it.patch address)) all ≡ true
+      → area address ≡ true
+  is_in [] _ = λ never. absurd (false≢true never)
+  is_in {area} (it ∷ rest) {address} (one, others) =
+      by_test (is_some (it.patch address)) refl (is_in rest others)
+    where
+      by_test : (test : Bool)
+          → is_some (it.patch address) ≡ test
+          → (any (λ (it : Store). is_some (it.patch address)) rest ≡ true → area address ≡ true)
+          → test || any (λ (it : Store). is_some (it.patch address)) rest ≡ true
+          → area address ≡ true
+      by_test true is _ _ = one address is
+      by_test false _ others is = others is
+
+  -- One in the middle is replaced.
+  with_other : {area : ℕ → Bool} (older : List Store) {old new : Store} {newer : List Store}
+      → (IsWithin old.patch area → IsWithin new.patch area)
+      → AreIn area (older ++ old ∷ newer)
+      → AreIn area (older ++ new ∷ newer)
+  with_other [] change (one, rest) = (change one, rest)
+  with_other (_ ∷ older) change (its, rest) = (its, with_other older change rest)
+
+  for_each :
+      {A : Type 0} (Holds : ThreadId → A → Type 0) (table : ThreadId → A) (id : ThreadId) (new : A)
+      → ((other : ThreadId) → Holds other (table other))
+      → Holds id new
+      → (other : ThreadId) → Holds other (assigned table id new other)
+  for_each Holds table id new all one other = by_test (eqb other id) refl
+    where
+      by_test : (test : Bool) → eqb other id ≡ test → Holds other (cond test new (table other))
+      by_test true is = let same : id ≡ other = grind only is in subst (λ id. Holds id new) same one
+      by_test false _ = all other
+
+  is_mapped : (id : ThreadId) (address : ℕ) → frame_of id address ≡ true → in_regions address ≡ true
+  is_mapped zero address is = grind only is
+  is_mapped (suc zero) address is = grind only is
+  is_mapped (suc (suc _)) _ never = absurd (false≢true never)
+
+  are_apart : (id other : ThreadId) (address : ℕ)
+      → frame_of id address ≡ true
+      → frame_of other address ≡ true
+      → other ≡ id
+  are_apart zero zero _ _ _ = refl
+  are_apart (suc zero) (suc zero) _ _ _ = refl
+  are_apart zero (suc zero) address one two = absurd (grind only (one, two))
+  are_apart (suc zero) zero address one two = absurd (grind only (one, two))
+  are_apart (suc (suc _)) _ _ never _ = absurd (false≢true never)
+  are_apart _ (suc (suc _)) _ _ never = absurd (false≢true never)
+
+  mod _ {now : Middle.Process (P abi)} (near : Near now) (id : ThreadId) where
+    not_running :
+        {start : (P abi).Registers} {log : Log} → ¬ (now.tasks id ≡ Middle.executing start log)
+    not_running is = false≢true (sym (isnt_executing (near.tasks id)) ∙ ap is_executing is)
+
+    asks_other :
+        (service : Service) → just_ends service ≡ false → ¬ (service_of (now.tasks id) ≡ service)
+    asks_other _ isnt is = false≢true (sym isnt ∙ sym (ap just_ends is) ∙ ends_only (near.tasks id))
+
+    in_kernel_asks : {registers : (P abi).Registers} {service : Service} {phase : Middle.Phase}
+        → now.tasks id ≡ in_kernel registers service phase
+        → service_of (now.tasks id) ≡ service
+    in_kernel_asks is = ap service_of is
+
+    its_store :
+        (address : ℕ) → is_buffered now.memory id address ≡ true → frame_of id address ≡ true
+    its_store address = is_in (now.memory.buffers id) (near.stores id)
+
+  -- ## Every state is sound and calm
+
+  is_sound : {now : Middle.Process (P abi)} → Near now → (id : ThreadId) → IsSound host now id
+  is_sound {now} near id = record {
+    instruction = λ _ _ is. absurd (not_running near id is);
+    update = λ _ _ _ _ _ is. absurd (not_running near id is);
+    is_set_up = λ it is. absurd (asks_other near id (transfers it) refl is);
+    has_stack = λ is. absurd (false≢true (sym (changes_none (near.tasks id)) ∙ is));
+    claims_once = λ _ probe is.
+        absurd (asks_other near id (claims_stack probe) refl (in_kernel_asks near id is));
+    main_stays = stays_there (near.tasks id);
+    buffer = λ address is. record {
+      is_mapped = or_right (loading.is_loaded_writable address) (
+          ap (λ (it : ℕ → Bool). it address) near.mapped
+          ∙ is_mapped id address (its_store near id address is));
+      no_race = λ other pins.
+          absurd (false≢true (sym (uses_nothing (near.tasks other) address).pinned ∙ pins));
+    };
+    pins =
+        λ address is. absurd (false≢true (sym (uses_nothing (near.tasks id) address).pinned ∙ is));
+    fills =
+        λ address is. absurd (false≢true (sym (uses_nothing (near.tasks id) address).filled ∙ is));
+    is_found =
+        λ _ it _ is. absurd (asks_other near id (transfers it) refl (in_kernel_asks near id is));
+    lends = λ _ it is. absurd (asks_other near id (transfers it) refl (in_kernel_asks near id is));
+    gathered =
+        λ _ it _ is. absurd (asks_other near id (transfers it) refl (in_kernel_asks near id is));
+    futex = λ address is.
+        absurd (false≢true (sym (uses_nothing (near.tasks id) address).waited_on ∙ is));
+    unmapping = λ address is.
+        absurd (false≢true (sym (uses_nothing (near.tasks id) address).unmapped ∙ is));
+    discarding =
+        λ _ part _ is. absurd (asks_other near id (discards part) refl (in_kernel_asks near id is));
+    still_leaving =
+        λ _ part _ is. absurd (asks_other near id (discards part) refl (in_kernel_asks near id is));
+    remapping = λ _ part size is.
+        absurd (asks_other near id (remaps part size) refl (in_kernel_asks near id is));
+    uses_delivered = λ address is other new.
+        absurd (false≢true (sym (uses_nothing (near.tasks other) address).new ∙ new));
+    claims_alone = λ probe _ is. absurd (asks_other near id (claims_stack probe) refl is);
+  }
+
+  its_loose : (all : List Store) {address : ℕ}
+      → any (λ (it : Store). it.is_unordered && is_some (it.patch address)) all ≡ true
+      → any (λ (it : Store). is_some (it.patch address)) all ≡ true
+  its_loose [] = λ never. never
+  its_loose (it ∷ rest) {address} =
+      by_test it.is_unordered (is_some (it.patch address)) (its_loose rest)
+    where
+      by_test : (loose here : Bool)
+          → (any (λ (it : Store). it.is_unordered && is_some (it.patch address)) rest ≡ true
+              → any (λ (it : Store). is_some (it.patch address)) rest ≡ true)
+          → loose && here
+              || any (λ (it : Store). it.is_unordered && is_some (it.patch address)) rest
+            ≡ true
+          → here || any (λ (it : Store). is_some (it.patch address)) rest ≡ true
+      by_test _ true _ _ = refl
+      by_test true false others is = others is
+      by_test false false others is = others is
+
+  is_calm : {now : Middle.Process (P abi)} → Near now → Races.IsCalm host now
+  is_calm {now} near = record {
+    keeps_apart = record {
+      stores_alone = λ id other address loose is.
+          are_apart id other address
+            (its_store near id address (its_loose (now.memory.buffers id) loose))
+            (its_store near other address is);
+      unseen = λ _ other _ _ _ _ is. absurd (not_running near other is);
+      unseen_by_waits = λ _ other address _ is.
+          absurd (false≢true (sym (uses_nothing (near.tasks other) address).waited_on ∙ is));
+      plainly_apart = λ id _ _ _ _ is. absurd (not_running near id is);
+      locks_nothing = λ id _ _ _ _ _ _ _ _ is. absurd (not_running near id is);
+      remaps_apart = λ id _ _ _ _ _ _ _ is. absurd (not_running near id is);
+    };
+    unseen_before = λ _ other _ _ _ is asks_none. absurd (is_asked other is asks_none);
+    loads_alone = λ id _ _ _ _ _ loading. absurd (isnt_loading id loading);
+  }
+    where
+      is_asked : (id : ThreadId) {start : (P abi).Registers}
+          → now.tasks id ≡ Middle.ready start
+          → ¬ (host.kernel.service_at start ≡ none)
+      is_asked id is isnt = none-ne-some _ (sym isnt ∙ asks (subst (Is id) is (near.tasks id)))
+
+      isnt_loading : (id : ThreadId) {address : ℕ} → ¬ (Races.IsLoading host now id address)
+      isnt_loading id (Races.IsLoading.in_instruction _ _ is _) = not_running near id is
+      isnt_loading id (Races.IsLoading.before_it _ is isnt _) = is_asked id is isnt
+
+  -- ## Every step ends the process or keeps it so
+
+  only_ends :
+      {now after : Middle.Process (P abi)} {id : ThreadId} {registers : (P abi).Registers}
+      {next : Middle.Phase}
+      → Middle.KernelStep host now id registers (ends_process overflowed) entered next after
+      → is_some after.ended ≡ true
+  only_ends Middle.KernelStep.ends = refl
+
+  by_task :
+      {now : Middle.Process (P abi)} {id : ThreadId} {next : Middle.Process (P abi)}
+      {task : Task (P abi)} {label : Label}
+      → UserStep host now id task label next
+      → Near now
+      → Is id task
+      → Near next
+  by_task (UserStep.begins isnt) _ it = absurd (none-ne-some _ (sym isnt ∙ asks it))
+  by_task (UserStep.acts _ _ _) _ it = absurd (false≢true (sym (isnt_executing it)))
+  by_task (UserStep.retires _ _ _ _) _ it = absurd (false≢true (sym (isnt_executing it)))
+  by_task (UserStep.fails _ _ _ _ _) _ it = absurd (false≢true (sym (isnt_executing it)))
+  by_task {now} {id} (UserStep.enters {registers} {service} found) near it =
+      subst
+        (λ service. Near (
+          Middle.with_task now id
+            (in_kernel registers (found_in (seen_by now.memory id) service) entered)))
+        (some-injective _ _ (sym (asks it) ∙ found))
+        (record {
+          tasks = for_each Is now.tasks id _ near.tasks has_trapped;
+          mapped = near.mapped;
+          stores = near.stores;
+        })
+  by_task (UserStep.resumes _) _ it = absurd (false≢true (ap is_entered (in_trap it).1))
+  by_task UserStep.leaves _ it = absurd (false≢true (ap is_process_end (in_trap it).0))
+
+  next_near :
+      {now : Middle.Process (P abi)} {id : ThreadId} {next : Middle.Process (P abi)} {label : Label}
+      → Near now
+      → ProcessStep host now id label next
+      → next.ended ≡ none
+      → Near next
+  next_near {id} near (ProcessStep.by_user is step) _ =
+      by_task step near (subst (Is id) is (near.tasks id))
+  next_near {now} {id} near (ProcessStep.by_kernel {registers} {after} is step) runs =
+      let (service_is, phase_is) = in_trap (subst (Is id) is (near.tasks id)) in
+      absurd (false≢true (sym (ap is_some runs) ∙ ended service_is phase_is step))
+    where
+      ended : {service : Service} {phase next : Middle.Phase}
+          → service ≡ ends_process overflowed
+          → phase ≡ entered
+          → Middle.KernelStep host now id registers service phase next after
+          → is_some after.ended ≡ true
+      ended {phase} {next} service_is phase_is step = only_ends (
+          subst
+            (λ phase.
+              Middle.KernelStep host now id registers (ends_process overflowed) phase next after)
+            phase_is
+            (subst (λ service. Middle.KernelStep host now id registers service phase next after)
+              service_is step))
+  next_near {now} {id} near (ProcessStep.flushes oldest rest is) _ = record {
+    tasks = near.tasks;
+    mapped = near.mapped;
+    stores =
+        for_each (λ id. AreIn (frame_of id)) now.memory.buffers id rest near.stores
+          (subst (AreIn (frame_of id)) is (near.stores id)).1;
+  }
+  next_near {now} {id} near (ProcessStep.flushes_early older patch newer left is _) _ = record {
+    tasks = near.tasks;
+    mapped = near.mapped;
+    stores =
+        for_each (λ id. AreIn (frame_of id)) now.memory.buffers id _ near.stores
+          (with_other older (either left) (subst (AreIn (frame_of id)) is (near.stores id)));
+  }
+    where
+      either : (left : Bool)
+          → IsWithin patch (frame_of id)
+          → IsWithin (cond left patch no_patch) (frame_of id)
+      either true within _ is = within _ is
+      either false _ _ never = absurd (false≢true never)
+
+  stays_near : {now last : Middle.Process (P abi)} {labels : List Label}
+      → Near now
+      → ProcessSteps host now labels last
+      → last.ended ≡ none
+      → Near last
+  stays_near near stays _ = near
+  stays_near near (then_steps _ _ step more) runs =
+      stays_near (next_near near step (still more runs)) more runs
+    where
+      still : {next last : Middle.Process (P abi)} {labels : List Label}
+          → ProcessSteps host next labels last
+          → last.ended ≡ none
+          → next.ended ≡ none
+      still stays is = is
+      still (then_steps _ is _ _) _ = is
+
+  pub keeps_near : {now : Middle.Process (P abi)} → Near now → Keeps host now
+  keeps_near near = record {
+    stays_sound = λ _ _ steps runs. is_sound (stays_near near steps runs);
+    stays_calm = λ _ _ steps runs. is_calm (stays_near near steps runs);
+  }
+
+  -- ## The state
+
+  abbrev its_store_ : Small.Store
+  its_store_ = plain_store (other_region + 64) 8 3
+
+  abbrev other_view : Buffer
+  other_view = saves ++ [ its_store_ ]
+
+  -- The first thread is about to begin the instruction. The second has begun it, which only the Mac shows.
+  abbrev one_thread : Thread
+  one_thread = Mac.ready (but_x18 7 first)
+
+  abbrev two_thread : Thread
+  two_thread = Mac.running (but_x18 9 other) (exit (Exit.trap 1))
+
+  abbrev one_task : Task (P abi)
+  one_task = Middle.ready (registers_with first refl, first_ghost)
+
+  abbrev two_task : Task (P abi)
+  two_task = Middle.ready (registers_with other refl, other_ghost)
+
+  abbrev on_the_mac : Process buffers
+  on_the_mac = there [] [] one_thread two_thread [ a_store ] other_view
+
+  abbrev beside : Middle.Process (P abi)
+  beside =
+      here [] abi one_task two_task [ store_of a_store, nothing_left ]
+        [ store_of its_store_, nothing_left ]
+
+  still_saved : HasSaved (world_of data_at true on_the_mac 1) other_c_stack
+  unfolding Small.through
+  still_saved =
+      keeps_saved
+        {w = record (world_of data_at true on_the_mac 1) { sees = Small.through saves first_bytes }}
+        refl
+        (λ address inside.
+          ap (λ (it : ℕ → ℕ). it address) (through_after saves [ its_store_ ] first_bytes)
+          ∙ written_elsewhere (other_region + 64) 8 3 (Small.through saves first_bytes) address
+              (grind only inside))
+        (saved_there _ first_bytes refl refl)
+
+  is_a_trap : instruction_at image trap_at ≡ some (integer (breakpoint 1))
+  unfolding Rattle.assembler.specs.Aarch64.Chip.word_at A64.Encoding.Instruction.decode
+      A64.Encoding.Part.decode_among A64.Encoding.Layout.read A64.Encoding.Field.read_item
+  is_a_trap = refl
+
+  traps : (registers : (P abi).Registers)
+      → registers.0.state.pc ≡ trap_at
+      → host.kernel.service_at registers ≡ some (ends_process overflowed)
+  traps registers same = rw (same, is_a_trap) refl
+
+  pub are_alike : Stage loading abi takes true place on_the_mac beside
+  unfolding load Small.through ByteOrder.Language.covers ByteOrder.Language.in_part
+      ByteOrder.Language.byte replicate
+  are_alike =
+      stage_with [] abi [] (λ _. 100) (λ _. refl)
+        (Position.in_code (record {
+          alike = (7, refl);
+          runs = refl;
+          usual = record {
+            owns = record { errno = refl; home = (refl, refl, refl); place = tt; sleeps = refl };
+            attribute = record { known = replicate 64 0; is_noted = refl; is_there = refl };
+            is_clean = λ never. absurd (false≢true never);
+          };
+          has_left = omega;
+        }))
+        (Position.at_trap (record {
+          status = overflowed;
+          service = traps (registers_with other refl, other_ghost) refl;
+          ends_as = refl;
+          owns = record {
+            errno = refl;
+            home = (omega, refl, still_saved);
+            place = tt;
+            sleeps = refl;
+          };
+        }))
+        (Mirrors.both a_store (Mirrors.only_here Mirrors.nothing))
+        (hidden_before (saves_are_own [] [] one_thread two_thread [ a_store ] other_view refl)
+          (Mirrors.both its_store_ (Mirrors.only_here Mirrors.nothing)))
+        (omega, tt)
+        (words_have_bytes abi other_c_stack (saved_words (registers_at_start 1)) [ its_store_ ]
+          (omega, tt))
+        refl (refl, refl) λ _. refl
+
+  -- Whatever the two threads do beside.
+  pub stays_so : Keeps host beside
+  unfolding ByteOrder.Language.covers ByteOrder.Language.in_part
+  stays_so = keeps_near (record {
+    tasks = elim [
+      | zero ↦ is_ready (traps one_registers refl)
+      | suc zero ↦ is_ready (traps two_registers refl)
+      | suc (suc _) ↦ isnt_there
+    ];
+    mapped = refl;
+    stores = elim [
+      | zero ↦ (first_within, (nothing_within, tt))
+      | suc zero ↦ (other_within, (nothing_within, tt))
+      | suc (suc _) ↦ tt
+    ];
+  })
+    where
+      one_registers : (P abi).Registers
+      one_registers = (registers_with first refl, first_ghost)
+
+      two_registers : (P abi).Registers
+      two_registers = (registers_with other refl, other_ghost)
+
+      nothing_within : {area : ℕ → Bool} → IsWithin no_patch area
+      nothing_within _ never = absurd (false≢true never)
+
+      first_within : IsWithin (store_of a_store).patch (frame_of 0)
+      first_within address is = grind only is
+
+      other_within : IsWithin (store_of its_store_).patch (frame_of 1)
+      other_within address is = grind only is
+
+  -- If the second thread's store were to the first one's bytes, that would be a race, and no such state is kept.
+  pub two_to_one_byte :
+      ¬ (Keeps host (here [] abi one_task two_task [ store_of a_store ] [ store_of a_store ]))
+  unfolding ByteOrder.Language.covers ByteOrder.Language.in_part
+  two_to_one_byte keeps = isnt_zero (
+      (keeps.stays_calm [] _ stays refl).keeps_apart.stores_alone 0 1
+        (region_at + region_bytes - 32) refl refl)
+    where
+      isnt_zero : ¬ (◌≡◌ {A = ℕ} 1 0)
+      isnt_zero same = absurd (omega only same)
