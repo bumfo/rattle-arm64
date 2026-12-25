@@ -1,0 +1,246 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What two threads of a small file share at each stage of a run, and that each step of either keeps it. The
+-- file is `MacOS.Proofs.Threaded`'s: its page of data has an attribute, a thread's name and the word where the first
+-- thread waits. The model of memory is the simple one, for which nothing is claimed about a real processor.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at, bytes_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Environment, Page, Sleeper, is_in, is_of_thread, is_thread, of_thread, open_pages, opened,
+    page_of, read_write
+from MacOS.Machine.Interface use Event, noticed, thread_ended, thread_refused, thread_started
+from MacOS.Machine.Process use Process
+from MacOS.Numbers use address_end, page_bytes, thread_stack
+from MacOS.Proofs.Placed use HoldsTo, Stays, base, shape
+from MacOS.Proofs.Simple use Bytes, simple
+from MacOS.Start use Launch, Loaded
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleDarwinTests.Threads use Shared
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The stages
+
+-- What the first thread's maker keeps of the second.
+pub record Born : Type 0 where
+  pub registers : State
+  pub first : ℕ
+  pub count : ℕ
+  pub errno : ℕ
+
+pub data Progress : Type 0 where
+  early stored woke : Progress
+
+-- The second thread.
+pub data Other : Type 0 where
+  unborn : Other
+  alive : Born → Progress → Other
+  over : Other
+
+-- The first one, by what it has done to the attribute, and whether it sleeps.
+pub data Mine : Type 0 where
+  fresh : Mine
+  filled : (content : ℕ) → Mine
+  made : (content : ℕ) (is_detached : Bool) → Mine
+  refused idle asleep : Mine
+
+abbrev pub is_woke : Other → Bool
+is_woke (alive _ woke) = true
+is_woke over = true
+is_woke _ = false
+
+abbrev pub has_stored : Other → Bool
+has_stored (alive _ stored) = true
+has_stored (alive _ woke) = true
+has_stored over = true
+has_stored _ = false
+
+abbrev pub is_its : Born → (page : ℕ) → Bool
+is_its born = is_in born.first born.count
+
+-- Before the second thread the first has the attribute, and after that it needn't know it any more.
+abbrev pub Fits : Other → Mine → Type 0
+Fits unborn idle = ⊥
+Fits unborn asleep = ⊥
+Fits unborn _ = Unit
+Fits _ idle = Unit
+Fits _ asleep = Unit
+Fits _ _ = ⊥
+
+abbrev pub events_of : Other → Mine → List Event
+events_of unborn refused = [ noticed 0 thread_refused ]
+events_of unborn _ = []
+events_of (alive _ _) _ = [ noticed 0 (thread_started 1) ]
+events_of over _ = [ noticed 0 (thread_started 1), noticed 1 thread_ended ]
+
+-- The offsets of what this proof follows.
+abbrev pub attribute_at : ℕ
+attribute_at = 0x4800
+
+abbrev pub name_at : ℕ
+name_at = 0x4900
+
+abbrev pub word_at : ℕ
+word_at = 0x4a00
+
+abbrev pub IsUsed : (offset : ℕ) → Type 0
+IsUsed offset = (offset < 0x4840) ⊎ (offset ≡ word_at)
+
+mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launch}
+    {initial : Process simple}
+    (loaded : Loaded {M = simple} (shape imports entry) bytes launch initial) where
+  abbrev there : Environment
+  there = initial.environment
+
+  -- Of the second thread, whatever has happened since.
+  pub record IsBorn (born : Born) : Type 0 where
+    pub is_new : (page : ℕ) → is_its born page ≡ true → there.pages page ≡ none
+    pub is_low : (born.first + born.count) * page_bytes ≤ address_end
+    pub is_aligned : born.registers.sp % 16 ≡ 0
+    pub has_stack : born.first * page_bytes + thread_stack ≤ born.registers.sp
+    pub has_errno :
+        (born.registers.sp ≤ born.errno) × (born.errno + 4 ≤ (born.first + born.count) * page_bytes)
+    pub no_page : there.pages (page_of (born.registers.x 30)) ≡ none
+    pub no_function : there.entries (born.registers.x 30) ≡ none
+
+  abbrev its_page : Page
+  its_page = record { owner = of_thread 1; rights = read_write; opened_by = none }
+
+  abbrev pub HasNone : Environment → Type 0
+  HasNone now = (page : ℕ) (it : Page) → now.pages page ≡ some it → is_of_thread 1 it.owner ≡ false
+
+  pub record Has (born : Born) (now : Environment) : Type 0 where
+    pub is_born : IsBorn born
+    pub first_registers : now.first_registers 1 ≡ born.registers
+    pub stack_from : now.stack_from 1 ≡ born.first * page_bytes
+    pub errno_at : now.errno_at 1 ≡ born.errno
+    pub pages : (page : ℕ) → is_its born page ≡ true → now.pages page ≡ some its_page
+    pub no_others : (page : ℕ) (it : Page)
+        → now.pages page ≡ some it
+        → is_of_thread 1 it.owner ≡ true
+        → is_its born page ≡ true
+
+  abbrev pub OnOther : Other → Environment → Type 0
+  OnOther (alive born _) now = Has born now
+  OnOther _ now = HasNone now
+
+  abbrev pub sleepers_of : Other → Mine → List Sleeper
+  sleepers_of other asleep =
+      [ record { thread = 0; address = base loaded + word_at; is_woken = is_woke other } ]
+  sleepers_of _ _ = []
+
+  abbrev pub Attribute : Mine → Shared → Type 0
+  Attribute (filled content) now =
+      bytes_at now.memory (base loaded + attribute_at) 64 ≡ bytes_of 64 content
+  Attribute (made content is_detached) now =
+      (bytes_at now.memory (base loaded + attribute_at) 64 ≡ bytes_of 64 content)
+      × (now.environment.attributes (base loaded + attribute_at)
+          ≡ some (bytes_of 64 content, is_detached))
+  Attribute _ _ = Unit
+
+  pub record Share (other : Other) (mine : Mine) (now : Shared) : Type 0 where
+    pub fits : Fits other mine
+    pub stays : Stays loaded now.environment
+    pub none_open :
+        (page : ℕ) (it : Page) → now.environment.pages page ≡ some it → it.opened_by ≡ none
+    pub on_other : OnOther other now.environment
+    pub sleepers : now.environment.sleepers ≡ sleepers_of other mine
+    pub holds : HoldsTo loaded 0x4800 now.memory
+    pub word : has_stored other ≡ true → now.memory (base loaded + word_at) ≡ 1
+    pub attribute : Attribute mine now
+    pub trace : now.trace ≡ events_of other mine
+
+  -- ## What each step leaves of it
+
+  abbrev pub SameFile : (before after : Bytes) → Type 0
+  SameFile before after =
+      (offset : ℕ) → IsUsed offset → after (base loaded + offset) ≡ before (base loaded + offset)
+
+  pub same_bytes : {before after : Bytes} (size offset : ℕ)
+      → ((k : ℕ) → k < size → after (offset + k) ≡ before (offset + k))
+      → bytes_at after offset size ≡ bytes_at before offset size
+  same_bytes zero _ _ = refl
+  same_bytes {before} {after} (suc size) offset each = λ i.
+      (ap after (let e : offset ≡ offset + 0 = omega in e)
+          ∙ each 0 omega
+          ∙ ap before let e : offset + 0 ≡ offset = omega in e)
+        i
+      ∷ same_bytes {before = before} {after = after} size (suc offset)
+          (λ k less.
+            ap after (let e : suc offset + k ≡ offset + suc k = omega in e)
+            ∙ each (suc k) omega
+            ∙ ap before let e : offset + suc k ≡ suc offset + k = omega in e)
+          i
+
+  same_attribute : {before after : Bytes}
+      → SameFile before after
+      → bytes_at after (base loaded + attribute_at) 64
+        ≡ bytes_at before (base loaded + attribute_at) 64
+  same_attribute {before} {after} same =
+      same_bytes {before = before} {after = after} 64 (base loaded + attribute_at) λ k less.
+        ap after
+          (let e : base loaded + attribute_at + k ≡ base loaded + (attribute_at + k) = omega in e)
+        ∙ same (attribute_at + k) (inl omega)
+        ∙ ap before
+            let e : base loaded + (attribute_at + k) ≡ base loaded + attribute_at + k = omega in e
+
+  mod _ {other : Other} {mine : Mine} {now : Shared} (it : Share other mine now) where
+    pub after_memory : (memory : Bytes)
+        → SameFile now.memory memory
+        → Share other mine (record now { memory = memory })
+    after_memory memory same = record {
+      fits = it.fits;
+      stays = it.stays;
+      none_open = it.none_open;
+      on_other = it.on_other;
+      sleepers = it.sleepers;
+      holds = λ offset small. same offset (inl omega) ∙ it.holds offset small;
+      word = λ has. same word_at (inr refl) ∙ it.word has;
+      attribute = by_kind mine it.attribute;
+      trace = it.trace;
+    }
+      where
+        by_kind :
+            (mine : Mine) → Attribute mine now → Attribute mine (record now { memory = memory })
+        by_kind (filled _) known =
+            same_attribute {before = now.memory} {after = memory} same ∙ known
+        by_kind (made _ _) known =
+            (same_attribute {before = now.memory} {after = memory} same ∙ known.0, known.1)
+        by_kind fresh _ = tt
+        by_kind refused _ = tt
+        by_kind idle _ = tt
+        by_kind asleep _ = tt
+
+    -- No call that has made pages is still going on, so the end of a call opens none.
+    nothing_to_open : (id : ℕ) → open_pages id now.environment ≡ now.environment
+    nothing_to_open id = λ i. record now.environment {
+      pages = λ page. by_page page (now.environment.pages page) refl i;
+    }
+      where
+        by_page : (page : ℕ) (found : Option Page)
+            → now.environment.pages page ≡ found
+            → opened id (now.environment.pages page) ≡ now.environment.pages page
+        by_page page none same = ap (opened id) same ∙ sym same
+        by_page page (some own) same =
+            let closed = it.none_open page own same in
+            ap (opened id) same
+            ∙ (λ i.
+                some (record own { opened_by = cond (is_thread (closed i) id) none (closed i) }))
+            ∙ (λ i. some (record own { opened_by = sym closed i }))
+            ∙ sym same
+
+    pub after_opening : (id : ℕ) (memory : Bytes)
+        → SameFile now.memory memory
+        → Share other mine
+            (record now { environment = open_pages id now.environment; memory = memory })
+    after_opening id memory same =
+        subst
+          (λ environment.
+            Share other mine (record now { environment = environment; memory = memory }))
+          (sym (nothing_to_open id)) (after_memory memory same)
