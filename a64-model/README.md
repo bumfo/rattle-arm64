@@ -36,7 +36,7 @@ An instruction can end in `stuck`, which means that the model makes no claim:
 
 Left to whoever puts processors and memory together:
 
-- The order between instructions and between processors. A request has its kind (plain, acquire, release, barrier), and `uses` says which registers an address or a value came from. Where Arm sees no dependency, an order that adds one allows too little. So each flag is a register by itself, and after CSEL and the like only the register counts that the condition chooses, which `counted` gives. `picked_by` is Arm's pick dependency, which orders only later stores. `control` has the registers for which the stores after an instruction wait. It is empty for `br`, `blr` and `ret`: herd7 orders the stores after these, but the manual gives control dependencies to conditional branches only.
+- The order between instructions and between processors. A request has its kind (plain, acquire, release, barrier), and `uses` says which registers an address or a value came from. Where Arm sees no dependency, an order that adds one allows too little. An order that leaves one out allows more, which is safe. So each flag is a register by itself, and after CSEL and the like only the register counts that the condition chooses, which `counted` gives. `picked_by` is Arm's pick dependency, which orders only later stores. `control` has the registers for which the stores after an instruction wait. It is empty for `br`, `blr` and `ret`: herd7 orders the stores after these, but the manual gives control dependencies to conditional branches only.
 - Which addresses have memory, that the system ignores an address's top byte, and that code has to lie at a multiple of 4.
 - What macOS does at an exception. x18 is a register like the others here, but macOS doesn't keep it.
 
@@ -69,17 +69,24 @@ herd7 can't read 541 forms. For these the lists rest on reading alone. `reading.
 | `ccmp`, `ccmn`, `fccmp` | 10 | `if ConditionHolds(condition)`, the flags come from the operands, and else from the word. `uses` has the condition's flags in `picked_by` |
 | `smulh`, `umulh`, `sdiv`, `udiv`, `clz`, `cls` | 10 | The operands |
 | `bfm` | 2 | The operand and the old `X(d)` |
-| `setf8`, `setf16`, `rmif` | 3 | The flags that they write come from `X(n)` |
+| `setf8`, `setf16`, `rmif` | 3 | The flags that they write come from `X(n)`. `setf8` and `setf16` only test it for Z, as `cmp` does |
 | `cfinv`, `axflag` | 2 | C from C. In `axflag`, Z from Z and V, C from C and V, and N and V from nothing |
 | `adr`, `adrp`, and `ldr` and `ldrsw` of a literal | 8 | `PC64()` and the word, so no register |
 | `fcmp` | 4 | The flags come from the operands |
 | `fcsel` | 2 | The operand that the condition chooses. The manual spells this out for `csel`, and says that conditional selection makes a choice inside the instruction |
 | The others on floats | 82 | The operands. `fmov` to the upper half also has the old `V(d)`. The others read `V(d)` only `if IsMerging(FPCR())`, which is false with FPCR 0 |
-| Comparisons of vectors, with `cmtst` | 42 | The operands are only tested, in `if test_passed then Ones() else Zeros()` or the like. The manual names conditional selection and compare-and-swap as instructions with a choice inside, and not these. So `uses` has data here |
+| Comparisons of vectors, with `cmtst` | 42 | The operands are only tested, in `if test_passed then Ones() else Zeros()` or the like. The manual names conditional selection and compare-and-swap as instructions with a choice inside, and not these. Arm's code makes Z, C and V of `cmp` in the same way, and there herd7 has data. So `uses` has data here |
 | `mla`, `fmla`, `sdot`, `bsl`, `tbx`, `sli`, `ssra`, `uadalp`, `xtn2` and their like | 76 | The operands and the old `V(d)` |
 | The others on vectors | 296 | The operands. Constants have none |
 
-Three more points rest on reading, although herd7 reads the forms. herd7 7.59 loses an `sp` that the load or store of a vector register writes back, and any base that `ldp` and `stp` of Q registers write back. For `casal`, `uses` has the loaded number as data of the result, while the manual has only a pick dependency if the comparison succeeds. That makes no difference, since `casal` acquires, but it would for a `cas` that doesn't. And herd7 has the flags one by one, as `uses` does, where the manual's text has NZCV as one.
+Four more points rest on reading, although herd7 reads the forms:
+
+- herd7 7.59 loses an `sp` that the load or store of a vector register writes back.
+- For `casal`, `uses` has the loaded number as data of the result, while the manual lets that be only a pick dependency if the comparison succeeds. That makes no difference, since `casal` acquires, but it would for a `cas` that doesn't.
+- The manual counts NZCV as one register, where herd7 and `uses` have four. So `uses` mostly lists less than the manual gives. But after `setf8`, `setf16` and `rmif`, a flag that they leave alone still rests on what it came from. Arm's code for them doesn't read the old flags, so the manual may not promise that.
+- The manual's list of registers that carry dependencies (B2.3.1) has x0 to x30, the vector registers, NZCV, and system and special-purpose registers that an instruction reads or writes directly. It doesn't name `sp` as the base of an address or as an operand. herd7 treats `sp` like x0, and so does `uses`.
+
+An order can leave out the dependencies through `sp` and those of the flags that `setf8`, `setf16` and `rmif` leave alone, unless a proof needs them.
 
 `Proofs` needs no trust. It uses no axiom, only AnTT's native numbers (`"native-extensions": ["nat"]`), whose results AnTT doesn't check.
 
@@ -98,8 +105,8 @@ Check the proofs with `antt check --no-cache A64` in `a64/antt`. For the tests, 
 | `hardware.py compare ... wrong` | the same with one thing changed in each result | Every change is found, on 89,900 cases |
 | `mutants.py` | copies of the model with one mistake each | All 163 mistakes are found, 110 of them in lanes and floats |
 | `uses.py` | what differs on the processor after one register is changed, with `uses` | 1,139,559 changes in 13,166 words. No difference that the lists don't allow. Of their 2,990 entries, all but 4 made a difference: a word of 32 bits that becomes a double is never inexact, so FPSR doesn't depend on it |
-| `order.py` | the dependencies in `uses` with herd7 7.59, which has a control dependency for each entry of `target`, also for jumps: litmus tests with an instruction between a load and another access, or in place of one | 38,393 tests of 2,031 instructions of 347 forms. herd7 allows none of the 17,436 outcomes that the lists forbid. It has more only from the operands of `ands` and `bics` to C and V, which these set to 0, and from a stored vector register to the base that is written back. If one entry were missing or one too many, a test would show it, but for the bases that herd7 loses |
-| `kinds.py` | the kinds of requests with herd7: all final states of small programs | 4,352 programs with two accesses in one of two threads, and 3,860 random ones of up to four threads: the same states in all. herd7 took too long for 140 more. All 19 mistakes in the kinds are found |
+| `order.py` | the dependencies in `uses` with herd7 7.59, which has a control dependency for each entry of `target`, also for jumps: litmus tests with an instruction between a load and another access, or in place of one | 65,530 tests of 3,846 instructions of 347 forms, some with the zero register or one register twice. herd7 allows none of the 30,273 outcomes that the lists forbid. It has more only from the operands of `ands` and `bics` to C and V, which these set to 0, and from a stored vector register to the base that is written back. The script fails if herd7 has less than the lists, or anything else more. If one entry were missing or one too many, a test would show it, but for an `sp` that herd7 loses |
+| `kinds.py` | the kinds of requests with herd7: all final states of small programs | 4,352 programs with two accesses in one of two threads, 312 with a third access between them, among these loads into the zero register, and 3,865 random ones of up to four threads: the same states in all. herd7 took too long for 135 more. All 19 mistakes in the kinds are found |
 | `python3 -I reading.py` | `uses` with the pseudocode in Arm's A64 instruction set (XML), 2026-06 | 13,812 words of 897 forms. No list has a register that the pseudocode doesn't read for that result. The other two are `mrs` and `msr` of NZCV, whose pseudocode calls a function that isn't there |
 | `features.py` | the processor features in `macos/antt/MacOS/Host.antt` with what clang needs beyond Armv8.0 | 2,697 instructions of all 899 forms need the 7 features that are listed, and no other |
 
