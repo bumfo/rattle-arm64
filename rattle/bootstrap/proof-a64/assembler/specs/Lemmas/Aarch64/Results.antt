@@ -1,0 +1,687 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that make no access and give one or two registers a value.
+
+from A64.Encoding.Instruction use IsValid
+from A64.Machine.Program use ret
+from A64.Machine.State use Flags as Status, State, get, next, set
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use
+    add_or_sub, bitfield_result, holds, integer_step, logic, multiply_high_result,
+    one_source_result, same, select_other, shifted, two_sources_result
+from A64.Syntax.Instruction use Instruction as Word, integer
+from A64.Syntax.Integer use
+    Bitfield, OneSource, TwoSources, asrv, bfm, bitfield, clz, csinc, extract, lslv, lsrv,
+    multiply_high, one_source, rbit, sbfm, sdiv, select, two_sources, ubfm
+from A64.Syntax.Operand use lsl, reg, unsigned, w32, x64, zr
+from A64.Word use field, replace, reverse
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Registers use IsNotRsp, Spot, at_spot, named, spare, x_number
+from Rattle.assembler.specs.Aarch64.Sequences use
+    bits_moved, choose, choose_next, condition, last_bit, multiply, opposite, shifted_by_register,
+    take_product, zero_extend
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Below, BelowOrEqual, Bits, Bits16, Bits32, Bits64, Bits8, Cmov, Condition,
+    Cqo, Equal, Greater, GreaterOrEqual, Idiv, Instruction, Less, LessOrEqual, Lzcnt, Mul, NoParity,
+    NotEqual, Parity, Rax, Rcx, Rdx, Register, Rorx, Sar, Set, Shift, ShiftImm, ShiftOp, Shl, Shr,
+    SignExtend, Tzcnt, Width, ZeroExtend
+from Rattle.assembler.specs.Lemmas.Aarch64.Acting use with_spares
+from Rattle.assembler.specs.Lemmas.Aarch64.Goes use
+    Goes, fits_plain, goes_on, goes_set, goes_set_low
+from Rattle.assembler.specs.Lemmas.Aarch64.Moves use Does, copy_goes, gives_there, leads_there
+from Rattle.assembler.specs.Lemmas.Aarch64.Reaching use either
+from Rattle.assembler.specs.Lemmas.Aarch64.Running use runs_so
+from Rattle.assembler.specs.Lemmas.Aarch64.Words use
+    cqo_is, divided_is, leading_64, left_is, quotient_is_word, reversed_fits, rotated_is,
+    shift_left_is, shift_right_is, shift_signed_is, trailing_64
+from Rattle.assembler.specs.Lemmas.Aarch64.World use
+    IsPlain, World, forget_flags, get_is_read, get_low_half, put, put_flags, read
+from Rattle.assembler.specs.Loaded use rotate_right, sign_extend
+from Rattle.assembler.specs.Machine use
+    Core, bit, bit_count, execute, is_known, set_flags, set_register, signed_div, signed_rem,
+    signed_shr, test, unknown_flags
+from RattleLemmas.Bits use count_leading_zeros, count_trailing_zeros
+from RattleLemmas.Proofs.Bits.Counting use count_leading_zeros-le, count_trailing_zeros-le
+from native.Bits use zero-bit_or
+from native.Bool use leb
+from native.Nat use div-le_self, lt_of_le_of_lt, mod-eq_of_lt, mul-le-mul
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- ## Words that compute from one register, or from two
+
+mod _ {i : Word} {w : World} (valid : IsValid i) (d n : Spot) (value : ℕ) (d_plain : IsPlain d)
+    (n_plain : IsPlain n) where
+  pub on_one : (compute : ℕ → ℕ)
+      → ((t : State)
+          → step i t ≡ ret (next (set x64 (at_spot d) (compute (get t x64 (at_spot n))) t)))
+      → compute (read w n) % 2 ^ 64 ≡ value
+      → Goes [ i ] w (put d value w)
+  on_one compute steps_to is_value =
+      goes_set valid d value (λ t. compute (get t x64 (at_spot n))) d_plain steps_to
+        λ t pc shown. ap (λ a. compute a % 2 ^ 64) (get_is_read shown n n_plain) ∙ is_value
+
+  pub on_two : (m : Spot) (compute : (a b : ℕ) → ℕ)
+      → IsPlain m
+      → ((t : State)
+          → step i t
+            ≡ ret (next
+                (set x64 (at_spot d) (compute (get t x64 (at_spot n)) (get t x64 (at_spot m))) t)))
+      → compute (read w n) (read w m) % 2 ^ 64 ≡ value
+      → Goes [ i ] w (put d value w)
+  on_two m compute m_plain steps_to is_value =
+      goes_set valid d value (λ t. compute (get t x64 (at_spot n)) (get t x64 (at_spot m))) d_plain
+        steps_to
+        λ t pc shown.
+          ap (λ a. compute a (get t x64 (at_spot m)) % 2 ^ 64) (get_is_read shown n n_plain)
+          ∙ ap (λ b. compute (read w n) b % 2 ^ 64) (get_is_read shown m m_plain)
+          ∙ is_value
+
+pub goes_forget : {code : List Word} {w after : World}
+    → Goes code w after
+    → Goes code w (put_flags unknown_flags after)
+goes_forget goes_there = record {
+  run = λ t pc shown is_low.
+      runs_so (goes_there.run t pc shown is_low) λ last at_end. forget_flags at_end;
+}
+
+-- ## Moves of bits in one register
+
+bits_go : (op : Bitfield) (d n : Spot) (immr imms value : ℕ) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → immr < 64
+    → imms < 64
+    → bitfield_result op 64 (read w d) (read w n) immr imms % 2 ^ 64 ≡ value
+    → Goes [ integer (bitfield x64 op (at_spot d) (at_spot n) immr imms) ] w (put d value w)
+unfolding step integer_step
+bits_go op d n immr imms value w d_plain n_plain immr_fits imms_fits is_value =
+    on_two (refl, (immr_fits, (imms_fits, (fits_plain n n_plain, (fits_plain d d_plain, tt)))), tt)
+      d d value d_plain d_plain n (λ old a. bitfield_result op 64 old a immr imms) n_plain
+      (λ _. refl) is_value
+
+zero_extends : (r : Register) (v : Width) (w : World)
+    → IsNotRsp r
+    → w.core.register r < 2 ^ 64
+    → Goes
+        [ zero_extend v (reg (x_number r)) ]
+        w
+        (put (named r) (w.core.register r % 2 ^ bit_count v) w)
+unfolding step integer_step bitfield_result logic
+zero_extends r Bits8 w is_plain is_word =
+    bits_go ubfm (named r) (named r) 0 7 _ w is_plain is_plain (omega only) (omega only)
+      (omega only)
+zero_extends r Bits16 w is_plain is_word =
+    bits_go ubfm (named r) (named r) 0 15 _ w is_plain is_plain (omega only) (omega only)
+      (omega only)
+zero_extends r Bits32 w is_plain is_word =
+    goes_set_low (refl, (tt, (is_plain, (omega only, (tt, (is_plain, tt))))), tt) (named r) _
+      (λ t. bit_or 0 (shifted lsl 32 (get t w32 (reg (x_number r))) 0)) is_plain (λ _. refl)
+      λ t pc shown.
+        ap (λ a. bit_or 0 (a * 2 ^ 0 % 2 ^ 32) % 2 ^ 32) (get_low_half shown (named r) is_plain)
+        ∙ ap (◌% 2 ^ 32) (zero-bit_or (w.core.register r % 2 ^ 32 * 2 ^ 0 % 2 ^ 32))
+        ∙ omega only
+zero_extends r Bits64 w is_plain is_word =
+    bits_go ubfm (named r) (named r) 0 63 _ w is_plain is_plain (omega only) (omega only)
+      (omega only is_word)
+
+sign_extends : (r : Register) (v : Width) (w : World)
+    → IsNotRsp r
+    → w.core.register r < 2 ^ 64
+    → Goes
+        [ integer (bitfield x64 sbfm (reg (x_number r)) (reg (x_number r)) 0 (last_bit v)) ]
+        w
+        (put (named r) (sign_extend (bit_count v) (w.core.register r)) w)
+unfolding bitfield_result sign_extend
+sign_extends r Bits8 w is_plain is_word =
+    bits_go sbfm (named r) (named r) 0 7 _ w is_plain is_plain (omega only) (omega only)
+      (grind only)
+sign_extends r Bits16 w is_plain is_word =
+    bits_go sbfm (named r) (named r) 0 15 _ w is_plain is_plain (omega only) (omega only)
+      (grind only)
+sign_extends r Bits32 w is_plain is_word =
+    bits_go sbfm (named r) (named r) 0 31 _ w is_plain is_plain (omega only) (omega only)
+      (grind only)
+sign_extends r Bits64 w is_plain is_word =
+    bits_go sbfm (named r) (named r) 0 63 _ w is_plain is_plain (omega only) (omega only)
+      (grind only is_word)
+
+-- ## The other words
+
+pub product_goes : (d n m : Spot) (value : ℕ) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → read w n * read w m % 2 ^ 64 ≡ value
+    → Goes [ multiply (at_spot d) (at_spot n) (at_spot m) ] w (put d value w)
+unfolding step integer_step add_or_sub
+product_goes d n m value w d_plain n_plain m_plain is_value =
+    on_two
+      (refl, (fits_plain m m_plain, (tt, (fits_plain n n_plain, (fits_plain d d_plain, tt)))), tt) d
+      n value d_plain n_plain m (λ a b. (0 + a * b % 2 ^ 64 + 0) % 2 ^ 64) m_plain (λ _. refl)
+      (omega only is_value)
+
+pub high_fits : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → a * b / 2 ^ 64 < 2 ^ 64
+high_fits a b a_word b_word =
+    let below : a * b ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) =
+      mul-le-mul {n₂ = 2 ^ 64 - 1} {m₂ = 2 ^ 64 - 1} (omega only a_word) (omega only b_word) in
+    omega only below
+
+high_goes : (d n m : Spot) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → read w n < 2 ^ 64
+    → read w m < 2 ^ 64
+    → Goes
+        [ integer (multiply_high unsigned (at_spot d) (at_spot n) (at_spot m)) ]
+        w
+        (put d (read w n * read w m / 2 ^ 64) w)
+unfolding step integer_step multiply_high_result
+high_goes d n m w d_plain n_plain m_plain n_word m_word =
+    on_two (refl, (fits_plain m m_plain, (fits_plain n n_plain, (fits_plain d d_plain, tt))), tt) d
+      n _ d_plain n_plain m (λ a b. a * b / 2 ^ 64) m_plain (λ _. refl)
+      (mod-eq_of_lt (high_fits (read w n) (read w m) n_word m_word))
+
+pub left_over_goes : (d n m : Spot) (value : ℕ) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → read w (named Rax) < 2 ^ 64
+    → (read w (named Rax) + 2 ^ 64 - read w n * read w m % 2 ^ 64) % 2 ^ 64 ≡ value
+    → Goes [ take_product (at_spot d) (at_spot n) (at_spot m) (reg 0) ] w (put d value w)
+unfolding step integer_step add_or_sub
+left_over_goes d n m value w d_plain n_plain m_plain a_word is_value =
+    goes_set (refl,
+        (fits_plain m m_plain, (omega only, (fits_plain n n_plain, (fits_plain d d_plain, tt)))),
+        tt)
+      d value
+      (λ t.
+        (get t x64 (reg 0)
+          + (2 ^ 64 - 1 - get t x64 (at_spot n) * get t x64 (at_spot m) % 2 ^ 64)
+          + 1)
+        % 2 ^ 64)
+      d_plain (λ _. refl)
+      λ t pc shown.
+        let a_is = get_is_read shown (named Rax) (omega only) in
+        let n_is = get_is_read shown n n_plain in
+        let m_is = get_is_read shown m m_plain in
+        rw (a_is, n_is, m_is) (omega only (a_word, is_value))
+
+pub two_go : (op : TwoSources) (d n m : Spot) (value : ℕ) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → two_sources_result op 64 (read w n) (read w m) % 2 ^ 64 ≡ value
+    → Goes [ integer (two_sources x64 op (at_spot d) (at_spot n) (at_spot m)) ] w (put d value w)
+unfolding step integer_step
+two_go op d n m value w d_plain n_plain m_plain is_value =
+    on_two (refl, (fits_plain m m_plain, (fits_plain n n_plain, (fits_plain d d_plain, tt))), tt) d
+      n value d_plain n_plain m (two_sources_result op 64) m_plain (λ _. refl) is_value
+
+one_goes : (op : OneSource) (d n : Spot) (value : ℕ) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → one_source_result op 64 (read w n) % 2 ^ 64 ≡ value
+    → Goes [ integer (one_source x64 op (at_spot d) (at_spot n)) ] w (put d value w)
+unfolding step integer_step
+one_goes op d n value w d_plain n_plain is_value =
+    on_one (refl, (fits_plain n n_plain, (fits_plain d d_plain, tt)), tt) d n value d_plain n_plain
+      (one_source_result op 64) (λ _. refl) is_value
+
+turned_goes : (d n : Spot) (count value : ℕ) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → count < 64
+    → field count 64 (read w n * 2 ^ 64 + read w n) % 2 ^ 64 ≡ value
+    → Goes [ integer (extract x64 (at_spot d) (at_spot n) (at_spot n) count) ] w (put d value w)
+unfolding step integer_step
+turned_goes d n count value w d_plain n_plain fits is_value =
+    on_one
+      (refl, (fits_plain n n_plain, (fits, (fits_plain n n_plain, (fits_plain d d_plain, tt)))), tt)
+      d n value d_plain n_plain (λ a. field count 64 (a * 2 ^ 64 + a)) (λ _. refl) is_value
+
+-- ## Conditions
+
+not_not : (b : Bool) → b ≡ not (not b)
+not_not true = refl
+not_not false = refl
+
+pub opposite_holds :
+    (c : Condition) (f : Status) → holds (opposite c) f ≡ not (holds (condition c) f)
+unfolding holds
+opposite_holds Equal f = refl
+opposite_holds NotEqual f = not_not f.z
+opposite_holds Below f = not_not f.c
+opposite_holds AboveOrEqual f = refl
+opposite_holds Above f = refl
+opposite_holds BelowOrEqual f = not_not (f.c && not f.z)
+opposite_holds Less f = not_not (same f.n f.v)
+opposite_holds GreaterOrEqual f = refl
+opposite_holds Greater f = refl
+opposite_holds LessOrEqual f = not_not (same f.n f.v && not f.z)
+opposite_holds Parity f = refl
+opposite_holds NoParity f = not_not f.v
+
+pub choose_goes : (d n m : Spot) (c : Condition) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → read w n < 2 ^ 64
+    → read w m < 2 ^ 64
+    → is_known c w.core.flags ≡ true
+    → Goes
+        [ choose (at_spot d) (at_spot n) (at_spot m) (condition c) ]
+        w
+        (put d (cond (test c w.core.flags) (read w n) (read w m)) w)
+unfolding step integer_step select_other
+choose_goes d n m c w d_plain n_plain m_plain n_word m_word known =
+    goes_set
+      (refl, (fits_plain m m_plain, (tt, (fits_plain n n_plain, (fits_plain d d_plain, tt)))), tt) d
+      _ (λ t. cond (holds (condition c) t.flags) (get t x64 (at_spot n)) (get t x64 (at_spot m)))
+      d_plain (λ _. refl)
+      λ t pc shown.
+        rw (shown.flags c known, get_is_read shown n n_plain, get_is_read shown m m_plain)
+          (either (λ it. it % 2 ^ 64 ≡ it) (test c w.core.flags) (λ _. mod-eq_of_lt n_word)
+            λ _. mod-eq_of_lt m_word)
+
+pub flag_goes : (d : Spot) (c : Condition) (w : World)
+    → IsPlain d
+    → is_known c w.core.flags ≡ true
+    → Goes
+        [ integer (select w32 csinc (at_spot d) zr zr (opposite c)) ]
+        w
+        (put d (bit (test c w.core.flags)) w)
+unfolding step integer_step select_other
+flag_goes d c w d_plain known =
+    goes_set_low (refl, (tt, (tt, (tt, (fits_plain d d_plain, tt)))), tt) d _
+      (λ t. cond (holds (opposite c) t.flags) 0 1) d_plain (λ _. refl)
+      λ t pc shown.
+        rw (opposite_holds c t.flags, shown.flags c known) (is_bit (test c w.core.flags))
+  where
+    is_bit : (b : Bool) → cond (not b) 0 1 % 2 ^ 32 ≡ bit b
+    is_bit true = refl
+    is_bit false = refl
+
+-- `n`, or 1 more than `m`.
+pub choose_next_goes : (d n m : Spot) (c : Condition) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → read w n < 2 ^ 64
+    → read w m + 1 < 2 ^ 64
+    → is_known c w.core.flags ≡ true
+    → Goes
+        [ choose_next (at_spot d) (at_spot n) (at_spot m) (condition c) ]
+        w
+        (put d (cond (test c w.core.flags) (read w n) (read w m + 1)) w)
+unfolding step integer_step select_other
+choose_next_goes d n m c w d_plain n_plain m_plain n_word m_word known =
+    goes_set
+      (refl, (fits_plain m m_plain, (tt, (fits_plain n n_plain, (fits_plain d d_plain, tt)))), tt) d
+      _
+      (λ t.
+        cond (holds (condition c) t.flags) (get t x64 (at_spot n))
+          ((get t x64 (at_spot m) + 1) % 2 ^ 64))
+      d_plain (λ _. refl)
+      λ t pc shown.
+        rw (shown.flags c known, get_is_read shown n n_plain, get_is_read shown m m_plain,
+            mod-eq_of_lt m_word)
+          (either (λ it. it % 2 ^ 64 ≡ it) (test c w.core.flags) (λ _. mod-eq_of_lt n_word)
+            λ _. mod-eq_of_lt m_word)
+
+pub choose_one_goes : (d n : Spot) (c : Condition) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → read w n < 2 ^ 64
+    → is_known c w.core.flags ≡ true
+    → Goes
+        [ choose_next (at_spot d) (at_spot n) zr (condition c) ]
+        w
+        (put d (cond (test c w.core.flags) (read w n) 1) w)
+unfolding step integer_step select_other
+choose_one_goes d n c w d_plain n_plain n_word known =
+    goes_set (refl, (tt, (tt, (fits_plain n n_plain, (fits_plain d d_plain, tt)))), tt) d _
+      (λ t. cond (holds (condition c) t.flags) (get t x64 (at_spot n)) 1) d_plain (λ _. refl)
+      λ t pc shown.
+        rw (shown.flags c known, get_is_read shown n n_plain)
+          (either (λ it. it % 2 ^ 64 ≡ it) (test c w.core.flags) (λ _. mod-eq_of_lt n_word)
+            λ _. omega only)
+
+-- ## Our instructions
+
+two_registers : (high low : ℕ) (s : Core)
+    → set_register Rdx high (set_register Rax low s)
+      ≡ set_register Rax low (set_register Rdx high s)
+two_registers high low s =
+    ap (λ register. record s { register = register }) (fun_ext λ other. grind_qf)
+
+byte_is : (old : ℕ) (b : Bool)
+    → old < 2 ^ 64
+    → replace 0 8 (field 0 8 (bit b)) old % 2 ^ 64 ≡ old / 256 * 256 + bit b
+byte_is old true small = omega only small
+byte_is old false small = omega only small
+
+small_count : (n : ℕ) → n ≤ 64 → n % 2 ^ 64 ≡ n
+small_count n small = omega only small
+
+below_64 : (n : ℕ) → n % 64 < 64
+below_64 n = omega only
+
+quotient_fits : (a b : ℕ) → a < 2 ^ 64 → a / b < 2 ^ 64
+quotient_fits a b a_word = lt_of_le_of_lt (div-le_self a b) a_word
+
+signed_fits : (a c : ℕ) → a < 2 ^ 64 → signed_shr a c < 2 ^ 64
+unfolding signed_shr
+signed_fits a c a_word =
+    either (◌< 2 ^ 64) (leb (2 ^ 63) a) (λ _. omega only) λ _. quotient_fits a (2 ^ c) a_word
+
+shift_value : (op : ShiftOp) (a c : ℕ) → ℕ
+shift_value Shl a c = a * 2 ^ c % 2 ^ 64
+shift_value Shr a c = a / 2 ^ c
+shift_value Sar a c = signed_shr a c
+
+right_is : (a c : ℕ) → a < 2 ^ 64 → c < 64 → bitfield_result ubfm 64 a a c 63 % 2 ^ 64 ≡ a / 2 ^ c
+unfolding bitfield_result
+right_is a c a_word small =
+    let within : leb c 63 ≡ true = grind only small in
+    rw (within, shift_right_is a c a_word small) (mod-eq_of_lt (quotient_fits a (2 ^ c) a_word))
+
+signed_is :
+    (a c : ℕ) → a < 2 ^ 64 → c < 64 → bitfield_result sbfm 64 a a c 63 % 2 ^ 64 ≡ signed_shr a c
+unfolding bitfield_result
+signed_is a c a_word small =
+    let within : leb c 63 ≡ true = grind only small in
+    let size : 63 - c + 1 ≡ 64 - c = omega only small in
+    rw (within, shift_right_is a c a_word small, size, shift_signed_is a c a_word small)
+      (mod-eq_of_lt (signed_fits a c a_word))
+
+left_is_field : (a c : ℕ)
+    → 0 < c
+    → c < 64
+    → bitfield_result ubfm 64 a a ((64 - c) % 64) (63 - c) % 2 ^ 64 ≡ a * 2 ^ c % 2 ^ 64
+unfolding bitfield_result
+left_is_field a c some_c small =
+    let whole : (64 - c) % 64 ≡ 64 - c = omega only (some_c, small) in
+    let above : leb (64 - c) (63 - c) ≡ false = grind only small in
+    rw (whole, above, shift_left_is a c some_c small) (omega only)
+
+left_goes : (d : Spot) (c : ℕ) (w : World)
+    → IsPlain d
+    → c < 64
+    → read w d < 2 ^ 64
+    → Goes [ bits_moved Shl (at_spot d) c ] w (put d (read w d * 2 ^ c % 2 ^ 64) w)
+unfolding bitfield_result
+left_goes d zero w d_plain small a_word =
+    bits_go ubfm d d 0 63 _ w d_plain d_plain (omega only) (omega only) (omega only a_word)
+left_goes d (suc c) w d_plain small a_word =
+    bits_go ubfm d d ((64 - suc c) % 64) (63 - suc c) _ w d_plain d_plain (omega only) (omega only)
+      (left_is_field (read w d) (suc c) (omega only) small)
+
+mod _ (readable writable : (address : ℕ) → Bool) (s : Core) (to : ℕ) where
+  abbrev Gets : Instruction → Type 0
+  Gets i = Does readable writable s to i
+
+  pub zero_extend_does : (r : Register) (v : Width) → Gets (ZeroExtend r v)
+  zero_extend_does r v is_plain =
+      leads_there readable writable s to (ZeroExtend r v) _ (λ _. refl) (λ _. refl) (λ _. refl)
+        (λ _. tt) (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          record { after = _; goes = zero_extends r v now is_plain (words r); same_core = refl }
+
+  pub sign_extend_does : (r : Register) (v : Width) → Gets (SignExtend r v)
+  sign_extend_does r v is_plain =
+      leads_there readable writable s to (SignExtend r v) _ (λ _. refl) (λ _. refl) (λ _. refl)
+        (λ _. tt) (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          record { after = _; goes = sign_extends r v now is_plain (words r); same_core = refl }
+
+  pub cqo_does : Gets Cqo
+  unfolding bitfield_result
+  cqo_does _ =
+      leads_there readable writable s to Cqo _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+        (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let a = s.register Rax in
+          record {
+            after = _;
+            goes =
+                bits_go sbfm (named Rdx) (named Rax) 63 63 (signed_shr a 63) now (omega only)
+                  (omega only) (omega only) (omega only)
+                  (ap (◌% 2 ^ 64) (cqo_is a (words Rax))
+                    ∙ mod-eq_of_lt (signed_fits a 63 (words Rax)));
+            same_core = refl;
+          }
+
+  pub mul_does : (r : Register) → Gets (Mul r)
+  mul_does r is_plain =
+      leads_there readable writable s to (Mul r) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+        (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let high = s.register Rax * s.register r / 2 ^ 64 in
+          let low = s.register Rax * s.register r % 2 ^ 64 in
+          let first = put (spare 16) high now in
+          let second = put (named Rax) low first in
+          record {
+            after = put_flags unknown_flags (put (named Rdx) high second);
+            goes = goes_forget (
+                goes_on
+                  (high_goes (spare 16) (named Rax) (named r) now refl (omega only) is_plain
+                    (words Rax) (words r))
+                  (goes_on
+                    (product_goes (named Rax) (named Rax) (named r) low first (omega only)
+                      (omega only) is_plain refl)
+                    (copy_goes (named Rdx) (spare 16) second (omega only) refl
+                      (high_fits _ _ (words Rax) (words r)))));
+            same_core =
+                ap (set_flags unknown_flags) (two_registers high low (record s { bytes = bytes }));
+          }
+
+  pub idiv_does : (r : Register) → Gets (Idiv r)
+  unfolding two_sources_result
+  idiv_does r is_plain =
+      leads_there readable writable s to (Idiv r) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+        (omega only)
+        λ extra words bytes can_run.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let a = s.register Rax in
+          let b = s.register r in
+          let first = put (spare 16) (signed_div a b) now in
+          let second = put (named Rdx) (signed_rem a b) first in
+          record {
+            after = put_flags unknown_flags (put (named Rax) (signed_div a b) second);
+            goes = goes_forget (
+                goes_on
+                  (two_go sdiv (spare 16) (named Rax) (named r) (signed_div a b) now refl
+                    (omega only) is_plain
+                    (ap (◌% 2 ^ 64) (divided_is a b (words Rax) (words r) can_run.1)
+                      ∙ mod-eq_of_lt (quotient_is_word a b (words Rax) (words r))))
+                  (goes_on
+                    (left_over_goes (named Rdx) (spare 16) (named r) (signed_rem a b) first
+                      (omega only) refl is_plain (words Rax) (left_is a b (words Rax) (words r)))
+                    (copy_goes (named Rax) (spare 16) second (omega only) refl
+                      (quotient_is_word a b (words Rax) (words r)))));
+            same_core = refl;
+          }
+
+  pub shift_does : (op : ShiftOp) (r : Register) → Gets (Shift op r)
+  unfolding two_sources_result shift_value
+  shift_does op r is_plain =
+      leads_there readable writable s to (Shift op r) _ (λ _. refl) (keeps op) (λ _. refl) (λ _. tt)
+        (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let value = shift_value op (s.register r) (s.register Rcx % 64) in
+          record {
+            after = put_flags unknown_flags (put (named r) value now);
+            goes = goes_forget (goes_by op now words);
+            same_core = same op bytes;
+          }
+    where
+      keeps : (op : ShiftOp) (bytes : ℕ → ℕ)
+          → (execute (Shift op r) to 0 (record s { bytes = bytes })).bytes ≡ bytes
+      keeps Shl _ = refl
+      keeps Shr _ = refl
+      keeps Sar _ = refl
+
+      goes_by : (op : ShiftOp) (w : World)
+          → ((r : Register) → w.core.register r < 2 ^ 64)
+          → Goes
+              [ shifted_by_register op (reg (x_number r)) (reg (x_number r)) (reg 1) ]
+              w
+              (put (named r) (shift_value op (w.core.register r) (w.core.register Rcx % 64)) w)
+      goes_by Shl w words =
+          two_go lslv (named r) (named r) (named Rcx) _ w is_plain is_plain (omega only)
+            (omega only)
+      goes_by Shr w words =
+          two_go lsrv (named r) (named r) (named Rcx) _ w is_plain is_plain (omega only)
+            (mod-eq_of_lt (quotient_fits _ _ (words r)))
+      goes_by Sar w words =
+          let count = w.core.register Rcx % 64 in
+          two_go asrv (named r) (named r) (named Rcx) _ w is_plain is_plain (omega only) (
+            ap (◌% 2 ^ 64) (shift_signed_is (w.core.register r) count (words r) (below_64 _))
+            ∙ mod-eq_of_lt (signed_fits (w.core.register r) count (words r)))
+
+      same : (op : ShiftOp) (bytes : ℕ → ℕ)
+          → let now = record s { bytes = bytes } in
+            set_flags unknown_flags
+              (set_register r (shift_value op (s.register r) (s.register Rcx % 64)) now)
+            ≡ execute (Shift op r) to 0 now
+      same Shl _ = refl
+      same Shr _ = refl
+      same Sar _ = refl
+
+  pub shift_by_does : (op : ShiftOp) (r : Register) (count : ℕ) → Gets (ShiftImm op r count)
+  unfolding shift_value
+  shift_by_does op r count (is_plain, _) =
+      leads_there readable writable s to (ShiftImm op r count) _ (λ _. refl) (keeps op) (λ _. refl)
+        (λ _. tt) (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let value = shift_value op (s.register r) (count % 64) in
+          record {
+            after = put_flags unknown_flags (put (named r) value now);
+            goes = goes_forget (goes_by op now words);
+            same_core = same op bytes;
+          }
+    where
+      keeps : (op : ShiftOp) (bytes : ℕ → ℕ)
+          → (execute (ShiftImm op r count) to 0 (record s { bytes = bytes })).bytes ≡ bytes
+      keeps Shl _ = refl
+      keeps Shr _ = refl
+      keeps Sar _ = refl
+
+      goes_by : (op : ShiftOp) (w : World)
+          → ((r : Register) → w.core.register r < 2 ^ 64)
+          → Goes
+              [ bits_moved op (reg (x_number r)) (count % 64) ]
+              w
+              (put (named r) (shift_value op (w.core.register r) (count % 64)) w)
+      goes_by Shl w words = left_goes (named r) (count % 64) w is_plain (below_64 count) (words r)
+      goes_by Shr w words =
+          bits_go ubfm (named r) (named r) (count % 64) 63 _ w is_plain is_plain (below_64 count)
+            (omega only) (right_is (w.core.register r) (count % 64) (words r) (below_64 count))
+      goes_by Sar w words =
+          bits_go sbfm (named r) (named r) (count % 64) 63 _ w is_plain is_plain (below_64 count)
+            (omega only) (signed_is (w.core.register r) (count % 64) (words r) (below_64 count))
+
+      same : (op : ShiftOp) (bytes : ℕ → ℕ)
+          → let now = record s { bytes = bytes } in
+            set_flags unknown_flags
+              (set_register r (shift_value op (s.register r) (count % 64)) now)
+            ≡ execute (ShiftImm op r count) to 0 now
+      same Shl _ = refl
+      same Shr _ = refl
+      same Sar _ = refl
+
+  pub turn_does : (r : Register) (count : ℕ) → Gets (Rorx r count)
+  turn_does r count (is_plain, _) =
+      leads_there readable writable s to (Rorx r count) _ (λ _. refl) (λ _. refl) (λ _. refl)
+        (λ _. tt) (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          record {
+            after = _;
+            goes =
+                turned_goes (named r) (named r) (count % 64) (rotate_right (s.register r) count) now
+                  is_plain is_plain (below_64 count)
+                  (ap (◌% 2 ^ 64) (rotated_is (s.register r) count (words r)) ∙ omega only);
+            same_core = refl;
+          }
+
+  pub set_does : (c : Condition) (r : Register) → Gets (Set c r)
+  unfolding bitfield_result
+  set_does c r is_plain =
+      leads_there readable writable s to (Set c r) _ (λ _. refl) (λ _. refl) (λ _. refl) (λ _. tt)
+        (omega only)
+        λ extra words bytes known.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let answer = test c s.flags in
+          record {
+            after = _;
+            goes = goes_on (flag_goes (spare 16) c now refl known) (
+                bits_go bfm (named r) (spare 16) 0 7 (s.register r / 256 * 256 + bit answer)
+                  (put (spare 16) (bit answer) now) is_plain refl (omega only) (omega only)
+                  (byte_is (s.register r) answer (words r)));
+            same_core = refl;
+          }
+
+  pub cmov_does : (c : Condition) (r from : Register) → Gets (Cmov c r from)
+  cmov_does c r from (is_plain, from_plain) =
+      leads_there readable writable s to (Cmov c r from) _ (λ _. refl) (λ _. refl) (λ _. refl)
+        (λ _. tt) (omega only)
+        λ extra words bytes known.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          record {
+            after = _;
+            goes =
+                choose_goes (named r) (named from) (named r) c now is_plain from_plain is_plain
+                  (words from) (words r) known;
+            same_core = refl;
+          }
+
+  pub leading_does : (r from : Register) → Gets (Bits Lzcnt r from)
+  unfolding one_source_result
+  leading_does r from (is_plain, from_plain) =
+      let a = s.register from in
+      gives_there readable writable s to (Bits Lzcnt r from) (count_leading_zeros 64 a) _
+        (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          record {
+            after = put_flags unknown_flags (put (named r) (count_leading_zeros 64 a) now);
+            goes = goes_forget (
+                one_goes clz (named r) (named from) (count_leading_zeros 64 a) now is_plain
+                  from_plain
+                  (ap (◌% 2 ^ 64) (leading_64 a (words from))
+                    ∙ small_count _ (count_leading_zeros-le 64 a)));
+            same_core = refl;
+          }
+
+  pub trailing_does : (r from : Register) → Gets (Bits Tzcnt r from)
+  unfolding one_source_result
+  trailing_does r from (is_plain, from_plain) =
+      let a = s.register from in
+      gives_there readable writable s to (Bits Tzcnt r from) (count_trailing_zeros 64 a) _
+        (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (omega only)
+        λ extra words bytes _.
+          let now = with_spares (record s { bytes = bytes }) extra in
+          let turned = reverse 64 1 a in
+          record {
+            after = _;
+            goes = goes_forget (
+                goes_on
+                  (one_goes rbit (spare 16) (named from) turned now refl from_plain
+                    (mod-eq_of_lt (reversed_fits 64 a)))
+                  (one_goes clz (named r) (spare 16) (count_trailing_zeros 64 a)
+                    (put (spare 16) turned now) is_plain refl
+                    (ap (◌% 2 ^ 64) (trailing_64 a (words from))
+                      ∙ small_count _ (count_trailing_zeros-le 64 a))));
+            same_core = refl;
+          }

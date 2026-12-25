@@ -1,12 +1,14 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
-// Modified by the rattle-arm64 authors, 2026-12-21
+// Modified by the rattle-arm64 authors, 2026-12-25
 
 //! References from code to addresses that aren't known yet.
 
 ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
 ghost {
-  from Rattle.object.specs.Code use field_value, fill, has_near, is_close, is_near, overwrite, width
+  from Rattle.object.specs.Code use
+    WritesA64, distance, far_field, field_value, fill, gets_there, has_near, is_a64, is_close,
+    is_near, overwrite, reaches, width
 };
 ghost { from Rattle.object.specs.Formats.Relocation use format as format_of_Relocation };
 ghost { from Rattle.object.specs.Formats.RelocationField use format as format_of_Field };
@@ -43,12 +45,12 @@ pub enum Field {
     Call,
     /// AArch64: the same with `br` and `b`.
     Jump,
-    /// AArch64: a `b` or a `bl`, which reaches 128 MiB either way.
-    Branch,
-    /// AArch64: a `b.cond` and a `nop`, or where that doesn't reach, a `b.cond` past a `b`.
-    Branch19,
-    /// AArch64: an `adr`, which reaches 1 MiB either way.
-    Adr,
+    /// AArch64: a `b`, or a `bl` if it is true, which reaches 128 MiB either way.
+    Branch(bool),
+    /// AArch64: a `b.cond` with this condition and a `nop`, or where that doesn't reach, a `b.cond` past a `b`.
+    Branch19(u8),
+    /// AArch64: an `adr` into this register, which reaches 1 MiB either way.
+    Adr(u8),
 }
 
 impl Field {
@@ -66,20 +68,24 @@ impl Field {
         }
     }
 
-    /// Whether only AArch64 code has it. The specs take such a field for a `Near`, since no compiler with a
-    /// theorem makes one.
-    fn is_a64(self) -> bool {
+    /// Whether only AArch64 code has it. No x86-64 compiler makes such a field, and x86-64's specs take it for a
+    /// `Near`.
+    fn is_a64(self) -> bool
+        ensures { result ≡ is_a64 self }
+    {
         matches!(
             self,
-            Field::Page(_) | Field::Call | Field::Jump | Field::Branch | Field::Branch19 | Field::Adr
+            Field::Page(_) | Field::Call | Field::Jump | Field::Branch(_) | Field::Branch19(_) | Field::Adr(_)
         )
     }
 
     fn a64_width(self) -> u32
-        requires { ⊥ }
+        requires writes { WritesA64 }
+        requires is_a64 { is_a64 self ≡ true }
+        ensures { result ≡ width self }
     {
         match self {
-            Field::Page(_) | Field::Branch19 => 8,
+            Field::Page(_) | Field::Branch19(_) => 8,
             Field::Call | Field::Jump => 12,
             _ => 4,
         }
@@ -98,9 +104,9 @@ impl Field {
             | Field::Page(_)
             | Field::Call
             | Field::Jump
-            | Field::Branch
-            | Field::Branch19
-            | Field::Adr => distance.wrapping_sub(4),
+            | Field::Branch(_)
+            | Field::Branch19(_)
+            | Field::Adr(_) => distance.wrapping_sub(4),
             Field::Address(_) | Field::AddressOrStub(_) => distance.wrapping_sub(7),
             Field::FarLow => distance.wrapping_sub(4) % (1 << 31),
             Field::FarHigh => distance.wrapping_add(10) / (1 << 31),
@@ -139,9 +145,18 @@ impl Encode for Field {
             }
             Field::Call => 9u8.encode(out),
             Field::Jump => 10u8.encode(out),
-            Field::Branch => 11u8.encode(out),
-            Field::Branch19 => 12u8.encode(out),
-            Field::Adr => 13u8.encode(out),
+            Field::Branch(calls) => {
+                11u8.encode(out);
+                calls.encode(out);
+            }
+            Field::Branch19(condition) => {
+                12u8.encode(out);
+                condition.encode(out);
+            }
+            Field::Adr(register) => {
+                13u8.encode(out);
+                register.encode(out);
+            }
         }
     }
 
@@ -158,9 +173,9 @@ impl Encode for Field {
             8 => Ok(Field::Page(u8::decode(input)?)),
             9 => Ok(Field::Call),
             10 => Ok(Field::Jump),
-            11 => Ok(Field::Branch),
-            12 => Ok(Field::Branch19),
-            13 => Ok(Field::Adr),
+            11 => Ok(Field::Branch(bool::decode(input)?)),
+            12 => Ok(Field::Branch19(u8::decode(input)?)),
+            13 => Ok(Field::Adr(u8::decode(input)?)),
             _ => Err(input.error(DecodeErrorKind::InvalidValue)),
         }
     }
@@ -294,87 +309,99 @@ fn fill(bytes: &mut [u8], field: Field, offset: usize, place: u64, target: u64)
 
 /// The same for a field that only AArch64 code has.
 fn fill_a64(bytes: &mut [u8], field: Field, offset: usize, place: u64, target: u64)
-    requires { ⊥ }
+    requires writes { WritesA64 }
+    requires is_a64 { is_a64 field ≡ true }
+    requires inside { offset + width field ≤ length bytes.old }
+    ensures { bytes.new ≡ fill field offset place target bytes.old }
 {
-    let distance = low_32(target.wrapping_sub(place));
     match field {
-        Field::Page(_) => fill_page(bytes, offset, place, target),
-        Field::Call => fill_far(bytes, offset, place, target, true),
-        Field::Jump => fill_far(bytes, offset, place, target, false),
-        Field::Branch19 => fill_branch19(bytes, offset, place, target),
-        Field::Adr => {
-            let register = read(bytes, offset) & 0x1F;
-            overwrite(bytes, offset, aarch64::adr(register, distance));
+        Field::Page(register) => {
+            let d = register as u32 % 32;
+            overwrite(bytes, offset, aarch64::adrp(d, pages(place, target)));
+            overwrite(bytes, offset + 4, add_low(d, target));
         }
-        _ => {
-            let opcode = read(bytes, offset) & 0xFC00_0000;
-            overwrite(bytes, offset, opcode | (aarch64::b(distance) & 0x3FF_FFFF));
+        Field::Call => fill_far(bytes, true, offset, place, target),
+        Field::Jump => fill_far(bytes, false, offset, place, target),
+        Field::Branch(calls) => overwrite(bytes, offset, branch(calls, place, target)),
+        Field::Branch19(condition) => {
+            let condition = condition as u32 % 16;
+            if reaches(place, target, 1 << 20) {
+                overwrite(bytes, offset, aarch64::b_cond(condition, distance(place, target)));
+                overwrite(bytes, offset + 4, aarch64::NOP);
+            } else {
+                overwrite(bytes, offset, aarch64::b_cond(aarch64::opposite(condition), 8));
+                overwrite(bytes, offset + 4, branch(false, place.wrapping_add(4), target));
+            }
         }
+        Field::Adr(register) => {
+            overwrite(bytes, offset, aarch64::adr(register as u32 % 32, distance(place, target)))
+        }
+        _ => {}
+    }
+}
+
+/// Three instructions that reach `target` through x16, or two `nop`s and a direct branch.
+fn fill_far(bytes: &mut [u8], calls: bool, offset: usize, place: u64, target: u64)
+    requires writes { WritesA64 }
+    requires inside { offset + 12 ≤ length bytes.old }
+    ensures { bytes.new ≡ fill (far_field calls) offset place target bytes.old }
+{
+    let last = place.wrapping_add(8);
+    if gets_there(last, target) {
+        overwrite(bytes, offset, aarch64::NOP);
+        overwrite(bytes, offset + 4, aarch64::NOP);
+        overwrite(bytes, offset + 8, branch(calls, last, target));
+    } else {
+        overwrite(bytes, offset, aarch64::adrp(16, pages(place, target)));
+        overwrite(bytes, offset + 4, add_low(16, target));
+        overwrite(bytes, offset + 8, if calls { aarch64::blr(16) } else { aarch64::br(16) });
     }
 }
 
 /// The number of 4 KiB pages from the page of `place` to that of `target`.
 fn pages(place: u64, target: u64) -> u32
-    requires { ⊥ }
+    ensures { result ≡ (target / 4096 + 2 ^ 64 - place / 4096) % 2 ^ 32 }
 {
     ((target / 4096).wrapping_sub(place / 4096) % (1 << 32)) as u32
 }
 
-fn low_32(n: u64) -> u32
-    requires { ⊥ }
+/// The `add` of the last 12 bits of `target`, after an `adrp` into the same register.
+fn add_low(d: u32, target: u64) -> u32
+    requires { d < 32 }
+    ensures { result ≡ 0x9100_0000 + target % 4096 * 2 ^ 10 + d * 2 ^ 5 + d }
 {
-    (n % (1 << 32)) as u32
+    aarch64::add_number(d, d, (target % 4096) as u32, false)
 }
 
-/// An `adrp` and an `add` that each name the register that the `adrp` does.
-fn fill_page(bytes: &mut [u8], offset: usize, place: u64, target: u64)
-    requires { ⊥ }
-{
-    let register = read(bytes, offset) & 0x1F;
-    overwrite(bytes, offset, aarch64::adrp(register, pages(place, target)));
-    let low = (target % 4096) as u32;
-    overwrite(bytes, offset + 4, aarch64::add_number(register, register, low, false));
-}
-
-/// Three instructions that reach `target` through x16, or two `nop`s and a direct branch.
-fn fill_far(bytes: &mut [u8], offset: usize, place: u64, target: u64, calls: bool)
-    requires { ⊥ }
-{
-    let distance = target.wrapping_sub(place.wrapping_add(8));
-    if distance.wrapping_add(1 << 27) < 1 << 28 {
-        overwrite(bytes, offset, aarch64::NOP);
-        overwrite(bytes, offset + 4, aarch64::NOP);
-        let branch = if calls { aarch64::bl(low_32(distance)) } else { aarch64::b(low_32(distance)) };
-        overwrite(bytes, offset + 8, branch);
-    } else {
-        overwrite(bytes, offset, aarch64::adrp(16, pages(place, target)));
-        overwrite(bytes, offset + 4, aarch64::add_number(16, 16, (target % 4096) as u32, false));
-        let branch = if calls { aarch64::blr(16) } else { aarch64::br(16) };
-        overwrite(bytes, offset + 8, branch);
+/// A `b`, or a `bl`, at `place`.
+fn branch(calls: bool, place: u64, target: u64) -> u32
+    ensures {
+        result ≡ cond calls 0x9400_0000 0x1400_0000 + distance place target / 4 % 2 ^ 26
     }
+{
+    let distance = distance(place, target);
+    if calls { aarch64::bl(distance) } else { aarch64::b(distance) }
 }
 
-/// A `b.cond` written with a distance of 0, and a `nop` after it.
-fn fill_branch19(bytes: &mut [u8], offset: usize, place: u64, target: u64)
-    requires { ⊥ }
+fn distance(place: u64, target: u64) -> u32
+    ensures { result ≡ distance place target }
 {
-    let condition = read(bytes, offset) & 0xF;
-    let distance = target.wrapping_sub(place);
-    if distance.wrapping_add(1 << 20) < 1 << 21 {
-        overwrite(bytes, offset, aarch64::b_cond(condition, low_32(distance)));
-        overwrite(bytes, offset + 4, aarch64::NOP);
-    } else {
-        overwrite(bytes, offset, aarch64::b_cond(aarch64::opposite(condition), 8));
-        let rest = target.wrapping_sub(place.wrapping_add(4));
-        overwrite(bytes, offset + 4, aarch64::b(low_32(rest)));
-    }
+    (target.wrapping_sub(place) % (1 << 32)) as u32
 }
 
-#[inline(always)]
-fn read(bytes: &[u8], offset: usize) -> u32
-    requires { ⊥ }
+/// Whether a direct branch at `place` can go to `target`, which starts a word.
+fn gets_there(place: u64, target: u64) -> bool
+    ensures { result ≡ gets_there place target }
 {
-    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+    distance(place, target) % 4 == 0 && reaches(place, target, 1 << 27)
+}
+
+/// Whether they are less than `reach` bytes apart, or that many if the target comes first.
+fn reaches(place: u64, target: u64, reach: u64) -> bool
+    requires { reach < 2 ^ 32 }
+    ensures { result ≡ reaches reach place target }
+{
+    target.wrapping_sub(place).wrapping_add(reach) < 2 * reach
 }
 
 fn is_close(place: u64, width: u64, target: u64) -> bool

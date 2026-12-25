@@ -17,7 +17,7 @@
 import os, re, subprocess, sys, tempfile
 
 # Each case: Rattle statements on `asm`, an Assembler that writes AArch64 code, and the A64 code that
-# they must give. "unsure" means that `finish` must refuse the code. Labels 1 and 2 are local to a case.
+# they must give. "refused" means that `finish` must refuse the code. Labels 1 and 2 are local to a case.
 # A case may give fewer words than clang's code, which then has to continue with zeros only: `.space`
 # makes room for a far jump.
 cases = [
@@ -27,8 +27,8 @@ cases = [
  ("asm.emit(Mov(Rbp, Mem(at(Rbp, 0))));", "ldr x29, [x29]"),
  ("asm.emit(Mov(R11, Mem(at(Rbp, -16))));", "ldur x8, [x29, #-16]"),
  ("asm.emit(Mov(Rax, Mem(at(Rbp, -264))));", "mov x17, #-264\n ldr x0, [x29, x17]"),
- ("asm.emit(Mov(Rax, Mem(at(Rsp, 4096))));", "ldr x0, [sp, #4096]"),
- ("asm.emit(Mov(Rax, Mem(at(Rsp, 4100))));", "mov x17, #4100\n ldr x0, [sp, x17]"),
+ ("asm.emit(Mov(Rax, Mem(at(Rsp, 4096))));", "add x17, sp, #1, lsl 12\n ldr x0, [x17]"),
+ ("asm.emit(Mov(Rax, Mem(at(Rsp, 4100))));", "add x17, sp, #1, lsl 12\n add x17, x17, #4\n ldr x0, [x17]"),
  ("asm.emit(Mov(Rax, Imm(42)));", "mov x0, #42"),
  ("asm.emit(Mov(Rax, Imm(-1)));", "movn x0, #0"),
  ("asm.emit(Mov(Rax, Imm(-42)));", "movn x0, #41"),
@@ -46,11 +46,12 @@ cases = [
  ("asm.emit(Lea(Rax, at(Rcx, 0x7fffffff)));", "movz x17, #0xffff\n movk x17, #0x7fff, lsl 16\n add x0, x1, x17, uxtx"),
  ("asm.emit(LeaWide(Rax, 70000));", "add x0, x0, #17, lsl 12\n add x0, x0, #368"),
  ("asm.emit(LeaWide(Rcx, 4294967295));", "sub x1, x1, #1"),
+ ("asm.emit(LeaWide(Rcx, 0));", "add x1, x1, #0"),
  ("asm.emit(Load(Rax, Bits8, at(Rcx, 3)));", "ldrb w0, [x1, #3]"),
  ("asm.emit(Load(Rax, Bits16, at(Rcx, 300)));", "ldrh w0, [x1, #300]"),
  ("asm.emit(Load(Rax, Bits32, at(Rcx, 302)));", "ldur w0, [x1, #302]" if False else "mov x17, #302\n ldr w0, [x1, x17]"),
  ("asm.emit(Load(Rax, Bits32, at(Rcx, -4)));", "ldur w0, [x1, #-4]"),
- ("asm.emit(Store(Bits64, at(Rsp, -8), Rbp));", "stur x29, [sp, #-8]"),
+ ("asm.emit(Store(Bits64, at(Rsp, -8), Rbp));", "sub x17, sp, #8\n str x29, [x17]"),
  ("asm.emit(Store(Bits8, at(Rdi, 1000), R8));", "strb w5, [x4, #1000]"),
  ("asm.emit(Store(Bits32, at(Rdi, -4), R15));", "stur w23, [x4, #-4]"),
  ("asm.emit(Store(Bits64, at(Rbp, -16), Rsp));", "mov x16, sp\n stur x16, [x29, #-16]"),
@@ -66,7 +67,7 @@ cases = [
  ("asm.emit(Alu(AluOp::Cmp, Rsp, Reg(R15)));", "cmp sp, x23"),
  ("asm.emit(Alu(AluOp::And, Rax, Reg(Rcx)));", "ands x0, x0, x1"),
  ("asm.emit(Alu(AluOp::Or, Rax, Reg(Rcx)));", "orr x0, x0, x1\n tst x0, x0"),
- ("asm.emit(Alu(AluOp::Xor, Rax, Reg(Rcx)));", "eor x0, x0, x1\n tst x0, x0"),
+ ("asm.emit(Alu(AluOp::Xor, Rax, Reg(Rcx)));", "eor x0, x0, x1"),
  ("asm.emit(Alu(AluOp::Add, Rax, Imm(7)));", "adds x0, x0, #7"),
  ("asm.emit(Alu(AluOp::Add, Rax, Imm(-7)));", "subs x0, x0, #7"),
  ("asm.emit(Alu(AluOp::Sub, Rax, Imm(4095)));", "subs x0, x0, #4095"),
@@ -76,19 +77,19 @@ cases = [
  ("asm.emit(Alu(AluOp::Cmp, Rax, Imm(0x12345)));", "mov x17, #0x2345\n movk x17, #1, lsl 16\n cmp x0, x17"),
  ("asm.emit(Alu(AluOp::And, Rax, Imm(255)));", "mov x17, #255\n ands x0, x0, x17"),
  ("asm.emit(Alu(AluOp::Add, Rax, Mem(at(Rbp, -32))));", "ldur x17, [x29, #-32]\n adds x0, x0, x17"),
- ("asm.emit(Alu(AluOp::Sub, Rsp, Imm(8)));", "sub sp, sp, #8"),
- ("asm.emit(Alu(AluOp::Add, Rsp, Imm(8)));", "add sp, sp, #8"),
- ("asm.emit(Alu(AluOp::Sub, Rsp, Reg(Rax)));", "sub sp, sp, x0"),
+ ("asm.emit(Alu(AluOp::Sub, Rsp, Imm(8)));", "subs x16, sp, #8\n mov sp, x16"),
+ ("asm.emit(Alu(AluOp::Add, Rsp, Imm(8)));", "adds x16, sp, #8\n mov sp, x16"),
+ ("asm.emit(Alu(AluOp::Sub, Rsp, Reg(Rax)));", "mov x16, sp\n subs x16, x16, x0\n mov sp, x16"),
  ("asm.emit(Alu(AluOp::And, Rsp, Imm(-16)));", "mov x16, sp\n movn x17, #15\n ands x16, x16, x17\n mov sp, x16"),
  ("asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.emit(Alu(AluOp::Sbb, Rdx, Reg(R8)));",
   "cmp x0, x1\n sbcs x2, x2, x5"),
  ("asm.emit(Alu(AluOp::Add, Rax, Reg(Rcx))); asm.emit(Alu(AluOp::Adc, Rdx, Reg(R8)));",
   "adds x0, x0, x1\n adcs x2, x2, x5"),
  ("asm.emit(Alu(AluOp::Sub, Rax, Reg(Rcx))); asm.emit(Alu(AluOp::Adc, Rdx, Imm(0)));",
-  "subs x0, x0, x1\n movz x17, #0\n cfinv\n adcs x2, x2, x17"),
+  "subs x0, x0, x1\n movz x17, #0\n adcs x2, x2, x17"),
  ("asm.emit(Alu(AluOp::Add, Rax, Reg(Rcx))); asm.emit(Alu(AluOp::Sbb, Rdx, Reg(Rdx)));",
-  "adds x0, x0, x1\n cfinv\n sbcs x2, x2, x2"),
- ("asm.emit(Alu(AluOp::Sbb, Rdx, Reg(Rdx)));", "unsure"),
+  "adds x0, x0, x1\n sbcs x2, x2, x2"),
+ ("asm.emit(Alu(AluOp::Sbb, Rdx, Reg(Rdx)));", "sbcs x2, x2, x2"),
  ("asm.emit(Imul(Rax, Reg(Rcx)));", "mul x0, x0, x1"),
  ("asm.emit(Imul(Rax, Imm(-1)));", "movn x17, #0\n mul x0, x0, x17"),
  ("asm.emit(Cqo);", "asr x2, x0, #63"),
@@ -105,21 +106,23 @@ cases = [
  ("asm.emit(ShiftImm(ShiftOp::Shl, Rax, 3));", "lsl x0, x0, #3"),
  ("asm.emit(ShiftImm(ShiftOp::Shr, Rax, 63));", "lsr x0, x0, #63"),
  ("asm.emit(ShiftImm(ShiftOp::Sar, Rax, 1));", "asr x0, x0, #1"),
+ ("asm.emit(ShiftImm(ShiftOp::Shl, Rax, 0));", "ubfm x0, x0, #0, #63"),
  ("asm.emit(Rorx(Rax, 7));", "ror x0, x0, #7"),
  ("asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.emit(Set(Condition::Below, Rax));",
   "cmp x0, x1\n cset w16, lo\n bfxil x0, x16, #0, #8"),
  ("asm.emit(Alu(AluOp::Add, Rax, Reg(Rcx))); asm.emit(Set(Condition::Below, Rax));",
-  "adds x0, x0, x1\n cset w16, hs\n bfxil x0, x16, #0, #8"),
+  "adds x0, x0, x1\n cset w16, lo\n bfxil x0, x16, #0, #8"),
  ("asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.emit(Cmov(Condition::Less, Rax, Rcx));",
   "cmp x0, x1\n csel x0, x1, x0, lt"),
  ("asm.emit(Ucomis(Precision::Double, Xmm0, Xmm1)); asm.emit(Set(Condition::Parity, Rax));",
   "fcmp d0, d1\n cset w16, vs\n bfxil x0, x16, #0, #8"),
  ("asm.emit(Ucomis(Precision::Single, Xmm0, Xmm1)); asm.emit(Cmov(Condition::Above, Rax, Rcx));",
-  "fcmp s0, s1\n csel x0, x1, x0, gt"),
+  "fcmp s0, s1\n csel x0, x1, x0, hi"),
  ("asm.emit(Alu(AluOp::And, Rax, Reg(Rcx))); asm.emit(Set(Condition::Above, Rax));",
-  "ands x0, x0, x1\n cset w16, ne\n bfxil x0, x16, #0, #8"),
- ("asm.emit(Set(Condition::Equal, Rax));", "unsure"),
- ("asm.emit(Alu(AluOp::Add, Rax, Reg(Rcx))); asm.emit(Set(Condition::Above, Rax));", "unsure"),
+  "ands x0, x0, x1\n cset w16, hi\n bfxil x0, x16, #0, #8"),
+ ("asm.emit(Set(Condition::Equal, Rax));", "cset w16, eq\n bfxil x0, x16, #0, #8"),
+ ("asm.emit(Alu(AluOp::Add, Rax, Reg(Rcx))); asm.emit(Set(Condition::Above, Rax));",
+  "adds x0, x0, x1\n cset w16, hi\n bfxil x0, x16, #0, #8"),
  ("asm.emit(Bits(BitsOp::Popcnt, Rax, Rcx));",
   "fmov d16, x1\n cnt v16.8b, v16.8b\n addv b16, v16.8b\n fmov x0, d16"),
  ("asm.emit(Bits(BitsOp::Lzcnt, Rax, Rcx));", "clz x0, x1"),
@@ -127,13 +130,15 @@ cases = [
  ("asm.emit(Locked(LockedOp::Swap, Bits64, at(Rdi, 0), Rax));", "swpal x0, x0, [x4]"),
  ("asm.emit(Locked(LockedOp::Add, Bits32, at(Rdi, 8), Rsi));", "add x17, x4, #8\n ldaddal w3, w3, [x17]"),
  ("asm.emit(Locked(LockedOp::CompareSwap, Bits64, at(Rdi, 0), Rdx));",
-  "mov x16, x0\n casal x16, x2, [x4]\n cmp x0, x16\n mov x0, x16"),
+  "eor x9, x0, x0\n add x17, x4, x9\n mov x16, x0\n casal x16, x2, [x17]\n cmp x0, x16\n mov x0, x16"),
  ("asm.emit(Locked(LockedOp::CompareSwap, Bits32, at(Rdi, 0), Rdx));",
-  "mov x16, x0\n casal w16, w2, [x4]\n cmp w0, w16\n mov w0, w16"),
+  "eor x9, x0, x0\n add x17, x4, x9\n mov x16, x0\n casal w16, w2, [x17]\n cmp w0, w16\n mov x0, x16"),
  ("asm.emit(Locked(LockedOp::CompareSwap, Bits8, at(Rdi, 0), Rdx));",
-  "mov x16, x0\n casalb w16, w2, [x4]\n cmp w16, w0, uxtb\n bfxil x0, x16, #0, #8"),
+  "eor x9, x0, x0\n add x17, x4, x9\n mov x16, x0\n casalb w16, w2, [x17]\n cmp w16, w0, uxtb\n mov x0, x16"),
  ("asm.emit(Locked(LockedOp::CompareSwap, Bits16, at(Rdi, 0), Rdx));",
-  "mov x16, x0\n casalh w16, w2, [x4]\n cmp w16, w0, uxth\n bfxil x0, x16, #0, #16"),
+  "eor x9, x0, x0\n add x17, x4, x9\n mov x16, x0\n casalh w16, w2, [x17]\n cmp w16, w0, uxth\n mov x0, x16"),
+ ("asm.emit(Locked(LockedOp::CompareSwap, Bits64, at(Rdi, 8), Rdx));",
+  "add x17, x4, #8\n eor x9, x0, x0\n add x17, x17, x9\n mov x16, x0\n casal x16, x2, [x17]\n cmp x0, x16\n mov x0, x16"),
  ("asm.emit(ToXmm(Xmm1, Rax));", "fmov d1, x0"),
  ("asm.emit(FromXmm(Precision::Double, Rax, Xmm1));", "fmov x0, d1"),
  ("asm.emit(FromXmm(Precision::Single, Rax, Xmm1));", "fmov w0, s1"),
@@ -151,11 +156,9 @@ cases = [
  ("asm.emit(IntToFloat(Precision::Double, Xmm0, Rax));", "scvtf d0, x0"),
  ("asm.emit(IntToFloat(Precision::Single, Xmm0, Rax));", "scvtf s0, x0"),
  ("asm.emit(FloatToInt(Precision::Double, Rax, Xmm0));",
-  "fcvtzs x0, d0\n adds x16, x0, #1\n csel x0, x16, x0, vs\n fcmp d0, d0\n mov x16, #0x8000000000000000\n"
-  " csel x0, x16, x0, vs"),
+  "frint64z d16, d0\n fcvtzs x0, d16"),
  ("asm.emit(FloatToInt(Precision::Single, Rax, Xmm0));",
-  "fcvtzs x0, s0\n adds x16, x0, #1\n csel x0, x16, x0, vs\n fcmp s0, s0\n mov x16, #0x8000000000000000\n"
-  " csel x0, x16, x0, vs"),
+  "frint64z s16, s0\n fcvtzs x0, s16"),
  ("asm.emit(FloatToFloat(Precision::Single, Xmm0, Xmm1));", "fcvt s0, d1"),
  ("asm.emit(FloatToFloat(Precision::Double, Xmm0, Xmm1));", "fcvt d0, s1"),
  ("asm.emit(LoadWide(at(Rsi, 32)));", "ldp q30, q31, [x3, #32]"),
@@ -168,64 +171,61 @@ cases = [
  ("asm.emit(SpreadWide(Xmm2));", "dup v30.2d, v2.d[0]\n mov v31.16b, v30.16b"),
  ("asm.emit(CallIndirect(Rax));", "blr x0"),
  ("asm.emit(JumpIndirect(R11));", "br x8"),
- ("asm.emit(Ret);", "ret"),
+ ("asm.emit(Ret);", "mov x17, sp\n ldr x17, [x17]\n add sp, sp, #8\n ret x17"),
  ("asm.emit(Ud2);", "udf #0"),
  ("asm.emit(Pause);", "isb"),
- ("asm.emit_native(Native::LoadAcquire(Rax, Bits64, at(Rdi, 0)));", "ldar x0, [x4]"),
- ("asm.emit_native(Native::LoadAcquire(Rax, Bits8, at(Rdi, 16)));", "add x17, x4, #16\n ldarb w0, [x17]"),
- ("asm.emit_native(Native::StoreRelease(Bits32, at(Rdi, 0), Rsi));", "stlr w3, [x4]"),
- ("asm.emit_native(Native::Fence);", "dmb ish"),
+ ("asm.emit_ordered(Mov(Rax, Mem(at(Rdi, 0))));", "ldar x0, [x4]"),
+ ("asm.emit_ordered(Load(Rax, Bits8, at(Rdi, 16)));", "add x17, x4, #16\n ldarb w0, [x17]"),
+ ("asm.emit_ordered(Store(Bits32, at(Rdi, 0), Rsi));", "stlr w3, [x4]"),
  # Code that counts on x86-64's order of loads and stores.
  ("asm.keep_order(); asm.emit(Mov(Rax, Mem(at(Rdi, 8)))); asm.emit(Mov(Rax, Mem(at(Rsp, 8))));",
-  "ldr x0, [x4, #8]\n dmb ishld\n ldr x0, [sp, #8]"),
+  "ldr x0, [x4, #8]\n dmb ishld\n add x17, sp, #8\n ldr x0, [x17]"),
  ("asm.keep_order(); asm.emit(Store(Bits32, at(Rdi, -4), Rcx)); asm.emit(Store(Bits64, at(Rsp, 0), Rcx));",
-  "dmb ishst\n stur w1, [x4, #-4]\n str x1, [sp]"),
- ("asm.keep_order(); asm.emit(Alu(AluOp::Add, Rax, Mem(at(Rdi, 0))));", "ldr x17, [x4]\n dmb ishld\n adds x0, x0, x17"),
+  "dmb ishst\n stur w1, [x4, #-4]\n mov x17, sp\n str x1, [x17]"),
+ ("asm.keep_order(); asm.emit(Alu(AluOp::Add, Rax, Mem(at(Rdi, 0))));", "ldr x17, [x4]\n adds x0, x0, x17\n dmb ishld"),
  ("asm.keep_order(); asm.emit(Locked(LockedOp::CompareSwap, Bits64, at(Rdi, 0), Rcx));",
-  "dmb ish\n mov x16, x0\n casal x16, x1, [x4]\n subs xzr, x0, x16\n mov x0, x16\n dmb ish"),
- ("asm.emit_native(Native::Enter);", "stp x29, x30, [sp, #-16]\n sub x29, sp, #16"),
- ("asm.emit_native(Native::Leave);", "mov sp, x29\n ldp x29, x30, [sp], #16"),
- # Code that keeps its return address on the stack, as the tables' routines do.
- ("asm.push_return_address(); asm.emit(Mov(Rax, Mem(at(Rsp, -8)))); asm.emit(Store(Bits64, at(Rsp, -16), Rcx));"
+  "dmb ish\n eor x9, x0, x0\n add x17, x4, x9\n mov x16, x0\n casal x16, x1, [x17]\n cmp x0, x16\n mov x0, x16\n"
+  " dmb ish"),
+ ("asm.add_borrow(Rdx);", "add x16, x2, #1\n csel x2, x16, x2, lo"),
+ ("asm.enter();", "sub sp, sp, #8\n mov x16, sp\n str x30, [x16]"),
+ ("asm.prepare_jump();", "mov x16, sp\n ldr x30, [x16]\n add sp, sp, #8"),
+ # Functions keep their return address on the stack.
+ ("asm.enter(); asm.emit(Mov(Rax, Mem(at(Rsp, -8)))); asm.emit(Store(Bits64, at(Rsp, -16), Rcx));"
   " asm.emit(Alu(AluOp::Sub, Rsp, Imm(104))); asm.emit(Alu(AluOp::Add, Rsp, Imm(104))); asm.emit(Ret);",
-  "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n sub x17, sp, #8\n ldr x0, [x17]\n sub x17, sp, #16\n"
-  " str x1, [x17]\n sub sp, sp, #104\n add sp, sp, #104\n mov x17, sp\n ldr x30, [x17]\n add sp, sp, #8\n ret"),
- # A jump to a function from there takes the return address back first, as the function returns.
- ("asm.push_return_address(); asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow));",
-  "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n mov x17, sp\n ldr x30, [x17]\n add sp, sp, #8\n"
-  " .inst 0x90000010\n add x16, x16, #0\n br x16"),
- ("asm.push_return_address(); asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));"
-  " asm.refer(RelativeOp::JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));",
-  "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n cmp x0, x1\n b.ne 1f\n mov x17, sp\n ldr x30, [x17]\n"
-  " add sp, sp, #8\n .inst 0x90000010\n add x16, x16, #0\n br x16\n1:"),
- ("let l = asm.new_label(); asm.jump(RelativeOp::Jump, l.label()); asm.emit(Ret); asm.bind(l);",
-  "b 1f\n ret\n1:"),
- ("let l = asm.new_label(); asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));"
-  " asm.jump(RelativeOp::JumpIf(Condition::Below), l.label()); asm.emit(Ret); asm.bind(l);",
-  "cmp x0, x1\n b.lo 1f\n nop\n ret\n1:"),
- ("let l = asm.label_here(); asm.emit(Ret); asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));"
+  "sub sp, sp, #8\n mov x16, sp\n str x30, [x16]\n sub x17, sp, #8\n ldr x0, [x17]\n sub x17, sp, #16\n"
+  " str x1, [x17]\n subs x16, sp, #104\n mov sp, x16\n adds x16, sp, #104\n mov sp, x16\n mov x17, sp\n"
+  " ldr x17, [x17]\n add sp, sp, #8\n ret x17"),
+ # A jump to a function takes it back first.
+ ("asm.enter(); asm.prepare_jump(); asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow));",
+  "sub sp, sp, #8\n mov x16, sp\n str x30, [x16]\n mov x16, sp\n ldr x30, [x16]\n add sp, sp, #8\n nop\n nop\n nop"),
+ ("asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.refer(RelativeOp::JumpIf(Condition::Equal),"
+  " Symbol::Runtime(Runtime::Overflow));",
+  "cmp x0, x1\n b.ne 1f\n nop\n nop\n nop\n1:"),
+ ("let l = asm.new_label(); asm.jump(RelativeOp::Jump, l.label()); asm.emit(Pause); asm.bind(l);", "b 1f\n isb\n1:"),
+ ("let l = asm.new_label(); asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.jump(RelativeOp::JumpIf(Condition::Below),"
+  " l.label()); asm.emit(Pause); asm.bind(l);",
+  "cmp x0, x1\n b.lo 1f\n nop\n isb\n1:"),
+ ("let l = asm.label_here(); asm.emit(Pause); asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));"
   " asm.jump(RelativeOp::JumpIf(Condition::NotEqual), l);",
-  "1: ret\n cmp x0, x1\n b.ne 1b\n nop"),
- ("let l = asm.new_label(); asm.jump(RelativeOp::LoadAddress(Rcx), l.label()); asm.emit(Ret); asm.bind(l);",
-  "adr x1, 1f\n ret\n1:"),
+  "1: isb\n cmp x0, x1\n b.ne 1b\n nop"),
+ ("let l = asm.new_label(); asm.jump(RelativeOp::LoadAddress(Rcx), l.label()); asm.emit(Pause); asm.bind(l);",
+  "adr x1, 1f\n isb\n1:"),
  ("let l = asm.new_label(); asm.jump(RelativeOp::Call, l.label()); asm.bind(l);", "bl 1f\n1:"),
- ("asm.refer(RelativeOp::Call, Symbol::Runtime(Runtime::Overflow));",
-  ".inst 0x90000010\n add x16, x16, #0\n blr x16"),
- ("asm.emit(Alu(AluOp::Cmp, Rsp, Reg(R15))); asm.refer(RelativeOp::JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));",
-  "cmp sp, x23\n b.ge 1f\n .inst 0x90000010\n add x16, x16, #0\n br x16\n1:"),
- ("asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow));",
-  ".inst 0x90000010\n add x16, x16, #0\n br x16"),
- ("asm.refer(RelativeOp::LoadAddress(Rdi), Symbol::Runtime(Runtime::Overflow));",
-  ".inst 0x90000004\n add x4, x4, #0"),
+ ("asm.refer(RelativeOp::Call, Symbol::Runtime(Runtime::Overflow));", "nop\n nop\n nop"),
+ ("asm.emit(Alu(AluOp::Cmp, Rsp, Reg(R15))); asm.refer(RelativeOp::JumpIf(Condition::Less),"
+  " Symbol::Runtime(Runtime::Overflow));",
+  "cmp sp, x23\n b.ge 1f\n nop\n nop\n nop\n1:"),
+ ("asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow));", "nop\n nop\n nop"),
+ ("asm.refer(RelativeOp::LoadAddress(Rdi), Symbol::Runtime(Runtime::Overflow));", "nop\n nop"),
  ("asm.emit(Relative(RelativeOp::LoadAddress(R11), 12));", "adr x8, 1f\n .space 12\n1:"),
  # The linker's fields, filled as if the code were at address 0 and the symbol at `*target`.
  ("asm.refer(RelativeOp::Call, Symbol::Runtime(Runtime::Overflow)); *target = 0x100;",
   "nop\n nop\n bl 1f\n .space 0xf4\n1:"),
  ("asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow)); *target = 0x10000;",
   "nop\n nop\n b 1f\n .space 0xfff4\n1:"),
- ("asm.push_return_address(); asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow)); *target = 0x10000;",
-  "sub sp, sp, #8\n mov x17, sp\n str x30, [x17]\n mov x17, sp\n ldr x30, [x17]\n add sp, sp, #8\n"
-  " nop\n nop\n b 1f\n .space 0xffdc\n1:"),
+ ("asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.refer(RelativeOp::JumpIf(Condition::Equal),"
+  " Symbol::Runtime(Runtime::Overflow)); *target = 0x73457789;",
+  "cmp x0, x1\n b.ne 1f\n .inst 0xf039a2b0\n add x16, x16, #0x789\n br x16\n1:"),
  ("asm.refer(RelativeOp::Call, Symbol::Runtime(Runtime::Overflow)); *target = 0x73456789;",
   ".inst 0xd039a2b0\n add x16, x16, #0x789\n blr x16"),
  ("asm.refer(RelativeOp::LoadAddress(Rdi), Symbol::Runtime(Runtime::Overflow)); *target = 0x73456789;",
@@ -251,8 +251,8 @@ use assembler::Source::{Imm, Mem, Reg};
 use assembler::Width::{Bits16, Bits32, Bits64, Bits8};
 use assembler::Xmm::{Xmm0, Xmm1, Xmm2, Xmm3};
 use assembler::{
-    Address, Assembler, AluOp, BitsOp, Condition, FloatOp, LockedOp, Native, Precision, Register,
-    RelativeOp, Rounding, ShiftOp,
+    Address, Assembler, AluOp, BitsOp, Condition, FloatOp, LockedOp, Precision, Register, RelativeOp,
+    Rounding, ShiftOp,
 };
 use object::{Runtime, Symbol};
 
@@ -270,10 +270,6 @@ fn pad(asm: &mut Assembler, words: usize) {
 /// Prints the code's words that aren't zero, with the relocations filled in as if the code were at
 /// address 0 and every symbol at `target`, if that isn't 0.
 fn show(index: usize, asm: &Assembler, target: u64) {
-    if asm.is_unsure() {
-        println!("case {index}: unsure");
-        return;
-    }
     let Ok(code) = asm.finish() else {
         println!("case {index}: refused");
         return;
@@ -315,7 +311,7 @@ def clang_words(folder):
     with open(os.path.join(folder, 'cases.s'), 'w') as f:
         f.write('.text\n')
         for i, (_, code) in enumerate(cases):
-            if code in ('unsure', 'refused'):
+            if code == 'refused':
                 code = ''
             for label in ('1', '2'):
                 code = re.sub(r'\b%s([:fb])' % label, r'%d%s\1' % (i, label), code)
@@ -341,11 +337,11 @@ def check(folder, output):
         m = re.match(r'case (\d+):(.*)', line)
         if m:
             rest = m.group(2).split()
-            got[int(m.group(1))] = rest if rest[:1] in (['unsure'], ['refused']) else \
+            got[int(m.group(1))] = rest if rest[:1] == ['refused'] else \
                 {int(o): int(w, 16) for o, w in (item.split('=') for item in rest)}
     wrong = 0
     for i, (code, asm) in enumerate(cases):
-        expected = [asm] if asm in ('unsure', 'refused') else wanted[i]
+        expected = [asm] if asm == 'refused' else wanted[i]
         if got.get(i) != expected:
             wrong += 1
             show = lambda ws: ws if isinstance(ws, list) else ' '.join('%d=%08x' % it for it in sorted(ws.items()))

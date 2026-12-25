@@ -1,0 +1,668 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The A64 instructions that stand for one of ours. `src/a64.rt` writes the same.
+--
+-- At most one of them makes an access, and no word is written for what comes before a sequence: the flags are A64's own,
+-- and `Machine.antt` says what each condition means after an addition or a subtraction.
+
+from A64.Encoding.Field use IsSigned
+from A64.Syntax.Float use
+    compare as fcmp, convert, fadd, fdiv, fmadd, fmul, frint64z, frintm, frintn, frintp, frintz,
+    from_integer, from_word, fsqrt, fsub, one, three, to_integer, to_word, two
+from A64.Syntax.Instruction use Instruction as Word, float, integer, memory, vector
+from A64.Syntax.Integer use
+    add_carry, add_extended, add_number, add_shifted, address, adds_extended, adds_number, ands,
+    asrv, barrier, bfm, bitfield, blr, br, branch, branch_if, clz, csel, csinc, eor, extract,
+    instructions, inverted, jump, kept, logic_shifted, lslv, lsrv, move_piece, multiply_add,
+    multiply_high, nop, one_source, orr, rbit, ret, sbfm, sdiv, select, two_sources, ubfm, udiv,
+    undefined, zeroed
+from A64.Syntax.Memory use
+    Memory, Move, add as fetch_add, compare_swap, fetch, indexed, ldp_q, ldr_w, ldr_x, ldrb, ldrh,
+    near, offset, pair_vector, scaled, stp_q, str_w, str_x, strb, strh, swap
+from A64.Syntax.Operand use
+    AddSub, Cond, Lane, Precision as FloatSize, Reg as XReg, Size, VReg, add, b8, d64, double, eq,
+    ge, gt, h16, hi, hs, le, lo, ls, lsl, lt, ne, reg, reg_sp, s32, signed, single, sp, sub,
+    unsigned, uxtb, uxth, uxtx, vc, vec, vs, w32, x64, zr
+from A64.Syntax.Vector use
+    add_across_low, bitwise, cmeq, count_low, orr as orr_bits, repeat_lane, shift_right, three_same,
+    unsigned_word, ushr
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Registers use
+    IsNotRsp, Spot, at_spot, at_spot_or_sp, is_sp, named, spare, x_number, xmm_number
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Adc, Add, Address, Alu, AluOp, And, Below, BelowOrEqual, Bits, Bits16,
+    Bits32, Bits64, Bits8, Call, CallIndirect, ClearHighHalves, Cmov, Cmp, Condition, Cqo, Div,
+    Double, Equal, EqualWide, Float, FloatOp, FloatToFloat, FloatToInt, FromXmm, Greater,
+    GreaterOrEqual, Idiv, Imm, Imul, Instruction, IntToFloat, Jump, JumpIf, JumpIndirect, Lea,
+    LeaWide, Less, LessOrEqual, Load, LoadAddress, LoadWide, Locked, LockedOp, Lzcnt, Mem, Mov,
+    MovAbs, Mul, MulAdd, NoParity, NotEqual, Or, Parity, Pause, Popcnt, Precision, Reg, Register,
+    Relative, RelativeOp, Ret, Rorx, Rsp, Sar, Sbb, Set, Shift, ShiftImm, ShiftOp, Shl, Shr,
+    SignExtend, SignsWide, Single, Source, SpreadWide, Store, StoreWide, Sub, Syscall, TiesEven,
+    ToXmm, TowardNegative, TowardPositive, TowardZero, Tzcnt, Ucomis, Ud2, Width, Xmm, Xor,
+    ZeroExtend
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Widths use FitsSigned, w32 as fixed_32
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## Numbers
+
+-- The first four are those of `Machine.antt`, which uses this file.
+abbrev pub word_of : ℤ → ℕ
+word_of (pos n) = n
+word_of (negsuc n) = 2 ^ 64 - (n + 1)
+
+abbrev pub size_of : ℤ → ℕ
+size_of (pos n) = n
+size_of (negsuc n) = n + 1
+
+abbrev pub is_below_zero : ℤ → Bool
+is_below_zero (pos _) = false
+is_below_zero (negsuc _) = true
+
+-- The number that these 32 bits are in two's complement.
+abbrev pub signed_32 : ℕ → ℤ
+signed_32 n = cond (ltb n (2 ^ 31)) (pos n) (negsuc (2 ^ 32 - 1 - n))
+
+abbrev pub byte_log : Width → ℕ
+byte_log Bits8 = 0
+byte_log Bits16 = 1
+byte_log Bits32 = 2
+byte_log Bits64 = 3
+
+-- 16 bits of a word.
+abbrev pub piece : (value index : ℕ) → ℕ
+piece value index = value / 2 ^ (16 * index) % 2 ^ 16
+
+abbrev pub one_if : Bool → ℕ
+one_if b = cond b 1 0
+
+abbrev pub count_pieces : (which value : ℕ) → ℕ
+count_pieces which value =
+    one_if (eqb (piece value 0) which)
+    + one_if (eqb (piece value 1) which)
+    + one_if (eqb (piece value 2) which)
+    + one_if (eqb (piece value 3) which)
+
+-- Whether MOVN leaves fewer pieces to write than MOVZ.
+abbrev pub starts_with_ones : (value : ℕ) → Bool
+starts_with_ones value = ltb (count_pieces 0 value) (count_pieces 0xFFFF value)
+
+abbrev pub blank : (ones : Bool) → ℕ
+blank ones = cond ones 0xFFFF 0
+
+-- The pieces from `index` on, of which `left` are left.
+unfoldable pub fill : (d : Spot) (ones : Bool) (value index left : ℕ) → List Word
+fill d ones value index zero = []
+fill d ones value index (suc left) =
+    cond (eqb (piece value index) (blank ones)) (fill d ones value (index + 1) left) (
+      integer (move_piece x64 kept (at_spot d) (piece value index) index)
+      ∷ fill d ones value (index + 1) left)
+
+abbrev pub first_piece : (d : Spot) (ones : Bool) (bits index : ℕ) → Word
+first_piece d true bits index = integer (move_piece x64 inverted (at_spot d) (0xFFFF - bits) index)
+first_piece d false bits index = integer (move_piece x64 zeroed (at_spot d) bits index)
+
+unfoldable pub start_filling : (d : Spot) (ones : Bool) (value index left : ℕ) → List Word
+start_filling d ones value index zero = [ first_piece d ones (blank ones) 0 ]
+start_filling d ones value index (suc left) =
+    cond (eqb (piece value index) (blank ones)) (start_filling d ones value (index + 1) left)
+      (first_piece d ones (piece value index) index ∷ fill d ones value (index + 1) left)
+
+-- Puts a word in a register, in one to four instructions.
+unfoldable pub materialize : Spot → (value : ℕ) → List Word
+materialize d value = start_filling d (starts_with_ones value) value 0 4
+
+-- ## Addresses
+
+abbrev pub add_or_take : (takes : Bool) → AddSub
+add_or_take takes = cond takes sub add
+
+abbrev pub move_by : (takes : Bool) (d n : Spot) (number : ℕ) (shifted : Bool) → Word
+move_by takes d n number shifted =
+    integer (add_number x64 (add_or_take takes) (at_spot_or_sp d) (at_spot_or_sp n) number shifted)
+
+-- `d = n + offset`, by x17 if the offset is long. The flags stay.
+unfoldable pub add_offset : (d n : Spot) → ℤ → List Word
+add_offset d n by =
+    let size = size_of by in
+    let takes = is_below_zero by in
+    cond (ltb size 4096) [ move_by takes d n size false ] (
+      cond (ltb size (2 ^ 24))
+        (move_by takes d n (size / 4096) true
+          ∷ cond (eqb (size % 4096) 0) [] [ move_by takes d d (size % 4096) false ])
+        (materialize (spare 17) (word_of by)
+          ++ [ integer
+                (add_extended x64 add (at_spot_or_sp d) (at_spot_or_sp n) (reg 17) uxtx 0) ]))
+
+-- How a load or a store names its address.
+pub data Reach : Type 0 where
+  by_units : (base : Spot) (units : ℕ) → Reach
+  by_bytes : (base : Spot) (bytes : ℕ) → Reach
+  by_x17 : (base : Spot) → Reach
+
+abbrev pub reaching : Reach → Move → XReg → Memory
+reaching (by_units base units) move t = scaled move t (at_spot_or_sp base) units
+reaching (by_bytes base bytes) move t = near move offset t (at_spot_or_sp base) bytes
+reaching (by_x17 base) move t = indexed move t (at_spot_or_sp base) (reg 17) uxtx false
+
+pub record Place : Type 0 where
+  pub before : List Word
+  pub reach : Reach
+
+-- An address for 2 ^ log bytes. One whose base is `sp` goes through x17, since `sp` can be 8 off a multiple of 16.
+unfoldable pub place_from : (log : ℕ) (base : Spot) → ℤ → Place
+place_from log base (pos n) =
+    cond (eqb (n % 2 ^ log) 0 && ltb (n / 2 ^ log) 4096)
+      (record { before = []; reach = by_units base (n / 2 ^ log) })
+      (cond (ltb n 256) (record { before = []; reach = by_bytes base n })
+        (record { before = materialize (spare 17) n; reach = by_x17 base }))
+place_from log base (negsuc n) =
+    cond (ltb n 256) (record { before = []; reach = by_bytes base (word_of (negsuc n)) })
+      (record { before = materialize (spare 17) (word_of (negsuc n)); reach = by_x17 base })
+
+unfoldable pub place_of : (log : ℕ) → Address → Place
+place_of log a =
+    cond (is_sp a.base)
+      (record {
+        before = add_offset (spare 17) (named a.base) a.offset;
+        reach = by_units (spare 17) 0;
+      })
+      (place_from log (named a.base) a.offset)
+
+-- One load or store of `t`, and what follows.
+abbrev pub accessing : (log : ℕ) → Move → XReg → Address → (rest : List Word) → List Word
+accessing log move t a rest =
+    let place = place_of log a in place.before ++ (memory (reaching place.reach move t) ∷ rest)
+
+abbrev pub loads : Width → Move
+loads Bits8 = ldrb
+loads Bits16 = ldrh
+loads Bits32 = ldr_w
+loads Bits64 = ldr_x
+
+abbrev pub stores : Width → Move
+stores Bits8 = strb
+stores Bits16 = strh
+stores Bits32 = str_w
+stores Bits64 = str_x
+
+-- The address as a register alone, for an instruction that takes no offset.
+pub record Based : Type 0 where
+  pub before : List Word
+  pub base : Spot
+
+unfoldable pub base_of : Address → Based
+base_of a =
+    cond (not (is_sp a.base) && eqb (size_of a.offset) 0)
+      (record { before = []; base = named a.base })
+      (record { before = add_offset (spare 17) (named a.base) a.offset; base = spare 17 })
+
+-- ## Operands
+
+abbrev pub copy : (d n : XReg) → Word
+copy d n = integer (logic_shifted x64 orr d zr n lsl 0)
+
+abbrev pub from_sp : (scratch : ℕ) → Word
+from_sp scratch = move_by false (spare scratch) (named Rsp) 0 false
+
+abbrev pub to_sp : (scratch : ℕ) → Word
+to_sp scratch = move_by false (named Rsp) (spare scratch) 0 false
+
+-- A register's value, in one that isn't `sp`.
+abbrev pub reading : Register → (scratch : ℕ) → (Spot → List Word) → List Word
+reading r scratch rest = cond (is_sp r) (from_sp scratch ∷ rest (spare scratch)) (rest (named r))
+
+-- An operand's value.
+abbrev pub with_operand : Source → (scratch : ℕ) → (Spot → List Word) → List Word
+with_operand (Reg r) scratch rest = reading r scratch rest
+with_operand (Imm n) scratch rest = materialize (spare scratch) (word_of n) ++ rest (spare scratch)
+with_operand (Mem a) scratch rest = accessing 3 ldr_x (reg scratch) a (rest (spare scratch))
+
+-- What `write` leaves in `d`, where it must not write `sp`.
+abbrev pub writing : Register → (Spot → List Word) → List Word
+writing r write = cond (is_sp r) (write (spare 16) ++ [ to_sp 16 ]) (write (named r))
+
+-- ## Arithmetic
+
+abbrev pub sum : AddSub → (sets_flags : Bool) (d n m : XReg) → Word
+sum op sets d n m = integer (add_shifted x64 op sets d n m lsl 0)
+
+abbrev pub alu_words : AluOp → (d m : Spot) → List Word
+alu_words Add d m = [ sum add true (at_spot d) (at_spot d) (at_spot m) ]
+alu_words Sub d m = [ sum sub true (at_spot d) (at_spot d) (at_spot m) ]
+alu_words Cmp d m = [ sum sub true zr (at_spot d) (at_spot m) ]
+alu_words Adc d m = [ integer (add_carry x64 add true (at_spot d) (at_spot d) (at_spot m)) ]
+alu_words Sbb d m = [ integer (add_carry x64 sub true (at_spot d) (at_spot d) (at_spot m)) ]
+alu_words And d m = [ integer (logic_shifted x64 ands (at_spot d) (at_spot d) (at_spot m) lsl 0) ]
+alu_words Or d m = [ integer (logic_shifted x64 orr (at_spot d) (at_spot d) (at_spot m) lsl 0),
+    integer (logic_shifted x64 ands zr (at_spot d) (at_spot d) lsl 0) ]
+alu_words Xor d m = [ integer (logic_shifted x64 eor (at_spot d) (at_spot d) (at_spot m) lsl 0) ]
+
+-- A number that ADDS and SUBS have room for.
+abbrev pub is_small : ℤ → Bool
+is_small n = ltb (size_of n) 4096 || (eqb (size_of n % 4096) 0 && ltb (size_of n) (2 ^ 24))
+
+abbrev pub is_shifted : ℤ → Bool
+is_shifted n = not (ltb (size_of n) 4096)
+
+abbrev pub twelve_bits : ℤ → ℕ
+twelve_bits n = cond (is_shifted n) (size_of n / 4096) (size_of n)
+
+-- Whether the operation subtracts, for those that take a small number.
+abbrev pub same_as : Bool → Bool → Bool
+same_as a b = cond a b (not b)
+
+abbrev pub sum_number : (subtracts : Bool) (d : XReg) (n : Spot) → ℤ → Word
+sum_number subtracts d n number = integer (
+    adds_number x64 (add_or_take (not (same_as subtracts (is_below_zero number)))) d
+      (at_spot_or_sp n) (twelve_bits number) (is_shifted number))
+
+-- The result goes to `r`, and for `rsp` first to x16.
+abbrev pub alu_with : AluOp → Register → Source → List Word
+alu_with op r from =
+    cond (is_sp r)
+      (from_sp 16 ∷ with_operand from 17 λ m. alu_words op (spare 16) m ++ [ to_sp 16 ])
+      (with_operand from 17 (alu_words op (named r)))
+
+abbrev pub if_small : Source → (ℤ → List Word) → List Word → List Word
+if_small (Imm n) short long = cond (is_small n) (short n) long
+if_small _ short long = long
+
+abbrev pub compare_sp : Spot → Word
+compare_sp m = integer (adds_extended x64 sub zr sp (at_spot m) uxtx 0)
+
+abbrev pub alu : AluOp → Register → Source → List Word
+alu Add r from =
+    if_small from (λ n. writing r λ d. [ sum_number false (at_spot d) (named r) n ])
+      (alu_with Add r from)
+alu Sub r from =
+    if_small from (λ n. writing r λ d. [ sum_number true (at_spot d) (named r) n ])
+      (alu_with Sub r from)
+alu Cmp r from =
+    if_small from (λ n. [ sum_number true zr (named r) n ])
+      (cond (is_sp r) (with_operand from 17 λ m. [ compare_sp m ])
+        (with_operand from 17 (alu_words Cmp (named r))))
+alu op r from = alu_with op r from
+
+abbrev pub multiply : (d n m : XReg) → Word
+multiply d n m = integer (multiply_add x64 add d n m zr)
+
+-- `d = a - n * m`.
+abbrev pub take_product : (d n m a : XReg) → Word
+take_product d n m a = integer (multiply_add x64 sub d n m a)
+
+abbrev pub choose : (d n m : XReg) → Cond → Word
+choose d n m if = integer (select x64 csel d n m if)
+
+-- `n`, or one more than `m` if the condition fails.
+abbrev pub choose_next : (d n m : XReg) → Cond → Word
+choose_next d n m if = integer (select x64 csinc d n m if)
+
+abbrev pub jump_if : Cond → (distance : ℕ) → Word
+jump_if if distance = integer (branch_if if distance)
+
+abbrev pub is_zero : (n : ℕ) → Word
+is_zero n = integer (adds_number x64 sub zr (reg_sp n) 0 false)
+
+-- rdx:rax by `r`. Where rdx is 0, the first seven words do it. Otherwise 64 turns find a bit of the quotient each: a
+-- turn shifts rdx:rax left, and takes the divisor from rdx if the bits in it, with the one that was shifted out, are
+-- at least the divisor. They are below twice the divisor, so what is left fits in rdx.
+abbrev pub short_division : List Word
+short_division = [ integer (two_sources x64 udiv (reg 16) (reg 0) (reg 9)),
+    take_product (reg 2) (reg 16) (reg 9) (reg 0), copy (reg 0) (reg 16) ]
+
+abbrev pub division_turn : List Word
+division_turn = [ sum add true (reg 0) (reg 0) (reg 0),
+    integer (add_carry x64 add true (reg 2) (reg 2) (reg 2)),
+    integer (select w32 csinc (reg 12) zr zr lo), sum sub true (reg 11) (reg 2) (reg 9),
+    choose_next (reg 12) (reg 12) zr lo, is_zero 12, choose (reg 2) (reg 11) (reg 2) ne,
+    choose_next (reg 0) (reg 0) (reg 0) eq,
+    integer (adds_number x64 sub (reg 10) (reg_sp 10) 1 false) ]
+
+abbrev pub divide : (r : XReg) → List Word
+divide r =
+    copy (reg 9) r
+    ∷ is_zero 2
+    ∷ jump_if ne 20
+    ∷ (short_division
+        ++ (integer (branch false 48)
+            ∷ integer (move_piece x64 zeroed (reg 10) 64 0)
+            ∷ (division_turn ++ [ jump_if ne (2 ^ 64 - 36) ])))
+
+abbrev pub divide_signed : (r : XReg) → List Word
+divide_signed r = [ integer (two_sources x64 sdiv (reg 16) (reg 0) r),
+    take_product (reg 2) (reg 16) r (reg 0), copy (reg 0) (reg 16) ]
+
+-- ## Conditions
+
+-- Of `Parity`, after a comparison of floats.
+abbrev pub condition : Condition → Cond
+condition Equal = eq
+condition NotEqual = ne
+condition Below = lo
+condition AboveOrEqual = hs
+condition Above = hi
+condition BelowOrEqual = ls
+condition Less = lt
+condition GreaterOrEqual = ge
+condition Greater = gt
+condition LessOrEqual = le
+condition Parity = vs
+condition NoParity = vc
+
+abbrev pub opposite : Condition → Cond
+opposite Equal = ne
+opposite NotEqual = eq
+opposite Below = hs
+opposite AboveOrEqual = lo
+opposite Above = ls
+opposite BelowOrEqual = hi
+opposite Less = ge
+opposite GreaterOrEqual = lt
+opposite Greater = le
+opposite LessOrEqual = gt
+opposite Parity = vc
+opposite NoParity = vs
+
+-- ## Shifts and bits
+
+abbrev pub bits_moved : (op : ShiftOp) (d : XReg) (count : ℕ) → Word
+bits_moved Shl d count = integer (bitfield x64 ubfm d d ((64 - count) % 64) (63 - count))
+bits_moved Shr d count = integer (bitfield x64 ubfm d d count 63)
+bits_moved Sar d count = integer (bitfield x64 sbfm d d count 63)
+
+abbrev pub shifted_by_register : ShiftOp → (d n m : XReg) → Word
+shifted_by_register Shl d n m = integer (two_sources x64 lslv d n m)
+shifted_by_register Shr d n m = integer (two_sources x64 lsrv d n m)
+shifted_by_register Sar d n m = integer (two_sources x64 asrv d n m)
+
+abbrev pub last_bit : Width → ℕ
+last_bit Bits8 = 7
+last_bit Bits16 = 15
+last_bit Bits32 = 31
+last_bit Bits64 = 63
+
+abbrev pub zero_extend : Width → (d : XReg) → Word
+zero_extend Bits32 d = integer (logic_shifted w32 orr d zr d lsl 0)
+zero_extend w d = integer (bitfield x64 ubfm d d 0 (last_bit w))
+
+-- ## Atomic operations
+
+abbrev pub lane : Width → Lane
+lane Bits8 = b8
+lane Bits16 = h16
+lane Bits32 = s32
+lane Bits64 = d64
+
+-- Whether the word in x16 is the low bytes of x0. x16 has zeros above its bytes.
+abbrev pub compare_old : Width → Word
+compare_old Bits64 = sum sub true zr (reg 0) (reg 16)
+compare_old Bits32 = integer (add_shifted w32 sub true zr (reg 0) (reg 16) lsl 0)
+compare_old Bits16 = integer (adds_extended w32 sub zr (reg_sp 16) (reg 0) uxth 0)
+compare_old Bits8 = integer (adds_extended w32 sub zr (reg_sp 16) (reg 0) uxtb 0)
+
+-- Arm orders the load of CASAL after what its address was computed from, but not after its compare register. The first
+-- two words add 0 to the address, computed from that register, so that the load comes after the one that gave it.
+abbrev pub exchange : Width → (base : Spot) (r : XReg) → List Word
+exchange w base r =
+    integer (logic_shifted x64 eor (reg 9) (reg 0) (reg 0) lsl 0)
+    ∷ sum add false (reg 17) (at_spot base) (reg 9)
+    ∷ copy (reg 16) (reg 0)
+    ∷ memory (compare_swap (lane w) (reg 16) r (reg_sp 17))
+    ∷ [ compare_old w, copy (reg 0) (reg 16) ]
+
+abbrev pub locked : LockedOp → Width → Address → (r : XReg) → List Word
+locked LockedOp.Swap w a r =
+    let it = base_of a in it.before ++ [ memory (swap (lane w) r r (at_spot_or_sp it.base)) ]
+locked LockedOp.Add w a r =
+    let it = base_of a in
+    it.before ++ [ memory (fetch fetch_add (lane w) r r (at_spot_or_sp it.base)) ]
+locked LockedOp.CompareSwap w a r = let it = base_of a in it.before ++ exchange w it.base r
+
+-- ## 32 bytes, in v30 and v31
+
+pub record PairPlace : Type 0 where
+  pub before : List Word
+  pub base : Spot
+  pub units : ℕ
+
+abbrev pub sixteenths : ℤ → ℕ
+sixteenths (pos n) = n / 16
+sixteenths (negsuc n) = 2 ^ 64 - (n + 1) / 16
+
+unfoldable pub pair_place : Address → PairPlace
+pair_place a =
+    cond (not (is_sp a.base) && (eqb (size_of a.offset % 16) 0 && ltb (size_of a.offset) 1024))
+      (record { before = []; base = named a.base; units = sixteenths a.offset })
+      (record {
+        before = add_offset (spare 17) (named a.base) a.offset;
+        base = spare 17;
+        units = 0;
+      })
+
+abbrev pub v : Xmm → VReg
+v r = vec (xmm_number r)
+
+abbrev pub lanes_equal : (d n m : ℕ) → Word
+lanes_equal d n m = vector (three_same cmeq d64 (vec d) (vec n) (vec m))
+
+-- The top bit of each lane.
+abbrev pub signs_of : (d n : ℕ) → Word
+signs_of d n = vector (shift_right ushr d64 (vec d) (vec n) 63)
+
+abbrev pub from_lane : (d n index : ℕ) → Word
+from_lane d n index = vector (unsigned_word d64 (reg d) (vec n) index)
+
+abbrev pub add_scaled : (d n m : XReg) (shift : ℕ) → Word
+add_scaled d n m shift = integer (add_shifted x64 add false d n m lsl shift)
+
+-- Bit i is the top bit of lane i.
+abbrev pub gather_signs : (d : XReg) → List Word
+gather_signs d = [ signs_of 28 30, signs_of 29 31, from_lane 16 28 0, from_lane 17 28 1,
+    add_scaled (reg 16) (reg 16) (reg 17) 1, from_lane 17 29 0,
+    add_scaled (reg 16) (reg 16) (reg 17) 2, from_lane 17 29 1, add_scaled d (reg 16) (reg 17) 3 ]
+
+-- ## Floats
+
+abbrev pub precision : Precision → FloatSize
+precision Single = single
+precision Double = double
+
+abbrev pub is_double : Precision → Bool
+is_double Single = false
+is_double Double = true
+
+abbrev pub float_word : FloatOp → FloatSize → (d m : VReg) → Word
+float_word FloatOp.Add p d m = float (two fadd p d d m)
+float_word FloatOp.Sub p d m = float (two fsub p d d m)
+float_word FloatOp.Mul p d m = float (two fmul p d d m)
+float_word FloatOp.Div p d m = float (two fdiv p d d m)
+float_word FloatOp.Sqrt p d m = float (one fsqrt p d m)
+float_word (FloatOp.Round TiesEven) p d m = float (one frintn p d m)
+float_word (FloatOp.Round TowardNegative) p d m = float (one frintm p d m)
+float_word (FloatOp.Round TowardPositive) p d m = float (one frintp p d m)
+float_word (FloatOp.Round TowardZero) p d m = float (one frintz p d m)
+
+abbrev pub bits_size : Precision → Size
+bits_size Single = w32
+bits_size Double = x64
+
+-- FRINT64Z gives -2^63 for a NaN and for what doesn't fit, which FCVTZS would give only for what is below it.
+abbrev pub truncated_to_integer : FloatSize → (d : XReg) (n : VReg) → List Word
+truncated_to_integer p d n =
+    [ float (one frint64z p (vec 16) n), float (to_integer signed p x64 d (vec 16)) ]
+
+-- CNT counts the bits of each byte, and ADDV adds the counts.
+abbrev pub count_ones : (d n : XReg) → List Word
+count_ones d n = [ float (from_word x64 (vec 16) n), vector (count_low (vec 16) (vec 16)),
+    vector (add_across_low (vec 16) (vec 16)), float (to_word x64 d (vec 16)) ]
+
+-- ## Distances
+
+-- From the start of `size` bytes, where `distance` counts from their end.
+abbrev pub from_start : (size distance : ℕ) → ℕ
+from_start size distance =
+    (cond (ltb distance (2 ^ 31)) distance (distance + (2 ^ 64 - 2 ^ 32)) + size) % 2 ^ 64
+
+-- Whether a jump that has a condition gets there.
+abbrev pub is_close : (distance : ℕ) → Bool
+is_close distance = ltb distance (2 ^ 20) || leb (2 ^ 64 - 2 ^ 20) distance
+
+-- Always two words, so that the linker can write either form.
+abbrev pub branch_on : Condition → (distance : ℕ) → List Word
+branch_on c distance =
+    cond (is_close (from_start 8 distance))
+      [ jump_if (condition c) (from_start 8 distance), integer nop ]
+      [ jump_if (opposite c) 8, integer (branch false (from_start 4 distance)) ]
+
+abbrev pub relative : RelativeOp → (distance : ℕ) → List Word
+relative Jump distance = [ integer (branch false (from_start 4 distance)) ]
+relative (JumpIf c) distance = branch_on c distance
+relative Call distance = [ integer (branch true (from_start 4 distance)) ]
+relative (LoadAddress r) distance =
+    [ integer (address false (reg (x_number r)) (from_start 4 distance)) ]
+
+-- ## Our instructions
+
+abbrev pub x : Register → XReg
+x r = reg (x_number r)
+
+abbrev pub loading : Register → (log : ℕ) → Move → Address → List Word
+loading r log move a =
+    cond (is_sp r) (accessing log move (reg 16) a [ to_sp 16 ]) (accessing log move (x r) a [])
+
+abbrev pub words_of : Instruction → List Word
+words_of (Mov r (Reg from)) =
+    cond (is_sp r || is_sp from) [ move_by false (named r) (named from) 0 false ]
+      [ copy (x r) (x from) ]
+words_of (Mov r (Mem a)) = loading r 3 ldr_x a
+words_of (Mov r (Imm n)) = writing r λ d. materialize d (word_of n)
+words_of (MovAbs r n) = writing r λ d. materialize d n
+words_of (Lea r a) = add_offset (named r) (named a.base) a.offset
+words_of (LeaWide r n) = add_offset (named r) (named r) (signed_32 n)
+words_of (Load r w a) = loading r (byte_log w) (loads w) a
+words_of (Store w a r) = reading r 16 λ t. accessing (byte_log w) (stores w) (at_spot t) a []
+words_of (ZeroExtend r w) = [ zero_extend w (x r) ]
+words_of (SignExtend r w) = [ integer (bitfield x64 sbfm (x r) (x r) 0 (last_bit w)) ]
+words_of (Alu op r from) = alu op r from
+words_of (Imul r from) = with_operand from 17 λ m. [ multiply (x r) (x r) (at_spot m) ]
+words_of Cqo = [ integer (bitfield x64 sbfm (reg 2) (reg 0) 63 63) ]
+words_of (Mul r) = [ integer (multiply_high unsigned (reg 16) (reg 0) (x r)),
+    multiply (reg 0) (reg 0) (x r), copy (reg 2) (reg 16) ]
+words_of (Div r) = divide (x r)
+words_of (Idiv r) = divide_signed (x r)
+words_of (Shift op r) = [ shifted_by_register op (x r) (x r) (reg 1) ]
+words_of (ShiftImm op r count) = [ bits_moved op (x r) (count % 64) ]
+words_of (Rorx r count) = [ integer (extract x64 (x r) (x r) (x r) (count % 64)) ]
+words_of (Set c r) = [ integer (select w32 csinc (reg 16) zr zr (opposite c)),
+    integer (bitfield x64 bfm (x r) (reg 16) 0 7) ]
+words_of (Cmov c r from) = [ choose (x r) (x from) (x r) (condition c) ]
+words_of (Bits Lzcnt r from) = [ integer (one_source x64 clz (x r) (x from)) ]
+words_of (Bits Tzcnt r from) =
+    [ integer (one_source x64 rbit (reg 16) (x from)), integer (one_source x64 clz (x r) (reg 16)) ]
+words_of (Bits Popcnt r from) = count_ones (x r) (x from)
+words_of (Locked op w a r) = locked op w a (x r)
+words_of (ToXmm d r) = reading r 16 λ s. [ float (from_word x64 (v d) (at_spot s)) ]
+words_of (FromXmm p r n) = [ float (to_word (bits_size p) (x r) (v n)) ]
+words_of (Float op p d m) = [ float_word op (precision p) (v d) (v m) ]
+words_of (MulAdd p sum n m) = [ float (three fmadd (precision p) (v sum) (v n) (v m) (v sum)) ]
+-- For a NaN the conditions are those that `float_above` and the others in `Machine.antt` name, not x86-64's.
+words_of (Ucomis p n m) = [ float (fcmp (precision p) (v n) (v m)) ]
+words_of (IntToFloat p d r) = [ float (from_integer signed (precision p) x64 (v d) (x r)) ]
+words_of (FloatToInt p r n) = truncated_to_integer (precision p) (x r) (v n)
+words_of (FloatToFloat p d n) = [ float (convert (precision p) (v d) (v n)) ]
+words_of (LoadWide a) =
+    let it = pair_place a in
+    it.before
+    ++ [ memory (pair_vector ldp_q offset (vec 30) (vec 31) (at_spot_or_sp it.base) it.units) ]
+words_of (StoreWide a) =
+    let it = pair_place a in
+    it.before
+    ++ [ memory (pair_vector stp_q offset (vec 30) (vec 31) (at_spot_or_sp it.base) it.units) ]
+words_of (EqualWide a) =
+    let it = pair_place a in
+    it.before
+    ++ (memory (pair_vector ldp_q offset (vec 28) (vec 29) (at_spot_or_sp it.base) it.units)
+        ∷ [ lanes_equal 30 30 28, lanes_equal 31 31 29 ])
+words_of (SignsWide r) = gather_signs (x r)
+words_of (SpreadWide n) = [ vector (repeat_lane d64 (vec 30) (v n) 0),
+    vector (bitwise orr_bits (vec 31) (vec 30) (vec 30)) ]
+words_of ClearHighHalves = [ integer nop ]
+words_of (Relative op distance) = relative op distance
+words_of (CallIndirect r) = [ integer (jump blr (x r)) ]
+words_of (JumpIndirect r) = [ integer (jump br (x r)) ]
+words_of Ret = [ from_sp 17, memory (scaled ldr_x (reg 17) (reg_sp 17) 0),
+    move_by false (named Rsp) (named Rsp) 8 false, integer (jump ret (reg 17)) ]
+words_of Ud2 = [ integer (undefined 0) ]
+-- No A64 code calls the system by itself: the runtime calls the C library.
+words_of Syscall = [ integer (undefined 2) ]
+words_of Pause = [ integer (barrier instructions) ]
+
+-- ## Which instructions have words
+
+abbrev pub IsI32 : ℤ → Type 0
+IsI32 n = FitsSigned fixed_32 n
+
+abbrev pub SourceInRange : Source → Type 0
+SourceInRange (Reg _) = Unit
+SourceInRange (Mem a) = IsI32 a.offset
+SourceInRange (Imm n) = IsI32 n
+
+-- A multiple of 4 that fits in so many bits.
+abbrev pub Lands : (width distance : ℕ) → Type 0
+Lands width distance = (distance % 4 ≡ 0) × IsSigned width distance
+
+abbrev pub RelativeInRange : RelativeOp → (distance : ℕ) → Type 0
+RelativeInRange (LoadAddress r) distance = IsNotRsp r × Lands 21 (from_start 4 distance)
+RelativeInRange _ distance = Lands 28 (from_start 4 distance)
+
+-- Each number fits its Rattle type. `rsp` can't be everywhere, and `src/a64.rt` stops at such an instruction.
+abbrev pub InRange : Instruction → Type 0
+InRange (Mov _ from) = SourceInRange from
+InRange (MovAbs _ n) = n < 2 ^ 64
+InRange (Lea _ a) = IsI32 a.offset
+InRange (LeaWide _ n) = n < 2 ^ 32
+InRange (Load _ _ a) = IsI32 a.offset
+InRange (Store _ a _) = IsI32 a.offset
+InRange (ZeroExtend r _) = IsNotRsp r
+InRange (SignExtend r _) = IsNotRsp r
+InRange (Alu _ _ from) = SourceInRange from
+InRange (Imul r from) = IsNotRsp r × SourceInRange from
+InRange Cqo = Unit
+InRange (Mul r) = IsNotRsp r
+InRange (Div r) = IsNotRsp r
+InRange (Idiv r) = IsNotRsp r
+InRange (Shift _ r) = IsNotRsp r
+InRange (ShiftImm _ r count) = IsNotRsp r × count < 256
+InRange (Rorx r count) = IsNotRsp r × count < 256
+InRange (Set _ r) = IsNotRsp r
+InRange (Cmov _ r from) = IsNotRsp r × IsNotRsp from
+InRange (Bits Lzcnt r from) = IsNotRsp r × IsNotRsp from
+InRange (Bits Tzcnt r from) = IsNotRsp r × IsNotRsp from
+InRange (Bits Popcnt r from) = IsNotRsp r × IsNotRsp from
+InRange (Locked _ _ a r) = IsNotRsp r × IsI32 a.offset
+InRange (ToXmm _ _) = Unit
+InRange (FromXmm _ r _) = IsNotRsp r
+InRange (Float _ _ _ _) = Unit
+InRange (MulAdd _ _ _ _) = Unit
+InRange (Ucomis _ _ _) = Unit
+InRange (IntToFloat _ _ r) = IsNotRsp r
+InRange (FloatToInt _ r _) = IsNotRsp r
+InRange (FloatToFloat _ _ _) = Unit
+InRange (LoadWide a) = IsI32 a.offset
+InRange (StoreWide a) = IsI32 a.offset
+InRange (EqualWide a) = IsI32 a.offset
+InRange (SignsWide r) = IsNotRsp r
+InRange (SpreadWide _) = Unit
+InRange ClearHighHalves = Unit
+InRange (Relative op distance) = distance < 2 ^ 32 × RelativeInRange op distance
+InRange (CallIndirect r) = IsNotRsp r
+InRange (JumpIndirect r) = IsNotRsp r
+InRange Ret = Unit
+InRange Ud2 = Unit
+InRange Syscall = Unit
+InRange Pause = Unit

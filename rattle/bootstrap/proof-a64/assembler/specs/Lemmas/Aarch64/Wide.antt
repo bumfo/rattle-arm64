@@ -1,0 +1,542 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 32 bytes at once: four requests of 8 bytes.
+
+from A64.Encoding.Field use IsSigned
+from A64.Machine.Program use
+    Program, ask, bind, load as load_request, plain as plainly, ret, store as store_request
+from A64.Machine.State use State, change, next, set_vector
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use integer_step
+from A64.Meaning.Memory use load_vector, memory_step, move_vector, store_vector
+from A64.Syntax.Instruction use Instruction as Word, memory
+from A64.Syntax.Memory use ldp_q, offset, pair_vector, stp_q
+from A64.Syntax.Operand use vec
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Permits, outcome, unnamed_of
+from Rattle.assembler.specs.Aarch64.Registers use Spot, at_spot_or_sp, is_sp, named, spare
+from Rattle.assembler.specs.Aarch64.Sequences use
+    PairPlace, lanes_equal, pair_place, sixteenths, size_of, words_of
+from Rattle.assembler.specs.Encoding use xmm_number
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Instructions use
+    Address, ClearHighHalves, EqualWide, LoadWide, StoreWide, Xmm, Xmm0
+from Rattle.assembler.specs.Lemmas.Aarch64.Accessing use
+    read_with, settles, shown_with, stored_low, with_bytes
+from Rattle.assembler.specs.Lemmas.Aarch64.Acting use finishes_with, with_spares
+from Rattle.assembler.specs.Lemmas.Aarch64.Addresses use IsNear, add_offset_goes, offset_from
+from Rattle.assembler.specs.Lemmas.Aarch64.Goes use
+    Goes, fits_or_sp, goes_nowhere, goes_to_same, goes_word, plain_exists
+from Rattle.assembler.specs.Lemmas.Aarch64.Moves use Does, gives_there, is_near
+from Rattle.assembler.specs.Lemmas.Aarch64.Performing use Acts
+from Rattle.assembler.specs.Lemmas.Aarch64.Reaching use based, both_hold, either, not_rsp
+from Rattle.assembler.specs.Lemmas.Aarch64.VectorActs use equal_goes
+from Rattle.assembler.specs.Lemmas.Aarch64.World use
+    IsPlain, Shown, World, put, put_own, put_put, read, shown_next, shown_vector
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
+from Rattle.assembler.specs.Machine use Core, act_of, effective, load, set_wide, stored
+from Rattle.assembler.specs.Processor use OtherRegister, X24
+from RattleFunction.Processor use plain
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use range
+from native.Bool use eqb, ltb
+from native.Nat use add-zero, div-div-eq-div-mul, mul_assoc, pow-succ'
+from std.Bool use Bool, cond, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ap₂, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes in two parts
+
+load_parts : (n m address : ℕ) (bytes : ℕ → ℕ)
+    → load (n + m) address bytes ≡ load m address bytes + 256 ^ m * load n (address + m) bytes
+unfolding load
+load_parts n zero address bytes = rw (add-zero n, add-zero address) (omega only)
+load_parts n (suc m) address bytes =
+    let first = bytes address % 256 in
+    let low = load m (address + 1) bytes in
+    let high = load n (address + suc m) bytes in
+    let rest : load (n + m) (address + 1) bytes ≡ low + 256 ^ m * high =
+      load_parts n m (address + 1) bytes
+      ∙ ap (λ at. low + 256 ^ m * load n at bytes) {x = address + 1 + m} {y = address + suc m}
+          (omega only) in
+    ap (λ count. load count address bytes) {x = n + suc m} {y = suc (n + m)} (omega only)
+    ∙ ap (λ it. first + 256 * it) rest
+    ∙ joined first low high (256 ^ m) (256 ^ suc m) (pow-succ' 256 m)
+  where
+    joined : (first low high part whole : ℕ)
+        → whole ≡ 256 * part
+        → first + 256 * (low + part * high) ≡ first + 256 * low + whole * high
+    joined first low high part whole same = rw (same, mul_assoc) (omega only)
+
+-- What a store does to one byte needs no more than that byte.
+stored_there : (count address word : ℕ) (one other : ℕ → ℕ) (at : ℕ)
+    → one at ≡ other at
+    → stored count address word one at ≡ stored count address word other at
+unfolding stored
+stored_there zero address word one other at same = same
+stored_there (suc count) address word one other at same =
+    ap (cond (eqb at address) (word % 256))
+      (stored_there count (address + 1) (word / 256) one other at same)
+
+stored_parts : (n m address word : ℕ) (bytes : ℕ → ℕ) (at : ℕ)
+    → stored (n + m) address word bytes at
+      ≡ stored n (address + m) (word / 256 ^ m) (stored m address word bytes) at
+unfolding stored
+stored_parts n zero address word bytes at =
+    rw (add-zero n, add-zero address) (ap (λ it. stored n address it bytes at) (omega only))
+stored_parts n (suc m) address word bytes at =
+    let high = word / 256 in
+    let first = stored (suc m) address word bytes in
+    let there : address + 1 + m ≡ address + suc m = omega only in
+    let divided : high / 256 ^ m ≡ word / 256 ^ suc m =
+      div-div-eq-div-mul word 256 (256 ^ m) ∙ ap (word /◌) (sym (pow-succ' 256 m)) in
+    ap (λ count. stored count address word bytes at) {x = n + suc m} {y = suc (n + m)} (omega only)
+    ∙ either (λ it. it ≡ stored n (address + suc m) (word / 256 ^ suc m) first at) (eqb at address)
+        (λ here.
+          let same : at ≡ address = grind only here in
+          sym (
+            (stored_writes n (address + suc m) (word / 256 ^ suc m) first).keeps at
+              (inl (omega only same))
+            ∙ ap (λ it. cond it (word % 256) (stored m (address + 1) high bytes at)) here))
+        λ apart.
+          stored_parts n m (address + 1) high bytes at
+          ∙ ap₂ (λ start word. stored n start word (stored m (address + 1) high bytes) at) there
+              divided
+          ∙ stored_there n (address + suc m) (word / 256 ^ suc m)
+              (stored m (address + 1) high bytes) first at
+              (sym (ap (λ it. cond it (word % 256) (stored m (address + 1) high bytes at)) apart))
+
+load_32 : (address : ℕ) (bytes : ℕ → ℕ)
+    → load 32 address bytes
+      ≡ load 8 address bytes
+        + 2 ^ 64
+          * (load 8 (address + 8) bytes
+              + 2 ^ 64 * (load 8 (address + 16) bytes + 2 ^ 64 * load 8 (address + 24) bytes))
+load_32 address bytes =
+    let one = load_parts 24 8 address bytes in
+    let two = load_parts 16 8 (address + 8) bytes in
+    let three = load_parts 8 8 (address + 16) bytes in
+    let there : address + 8 + 8 ≡ address + 16 = omega only in
+    let there' : address + 16 + 8 ≡ address + 24 = omega only in
+    omega only
+      (one, two, three, ap (λ at. load 16 at bytes) there, ap (λ at. load 8 at bytes) there')
+
+stored_32 : (address word : ℕ) (bytes : ℕ → ℕ)
+    → stored 8 (address + 24) (word / 2 ^ 192) (
+        stored 8
+          (address + 16)
+          (word / 2 ^ 128)
+          (stored 8 (address + 8) (word / 2 ^ 64) (stored 8 address word bytes)))
+      ≡ stored 32 address word bytes
+stored_32 address word bytes =
+    let first = stored 8 address word bytes in
+    let second = stored 8 (address + 8) (word / 2 ^ 64) first in
+    let third = stored 8 (address + 16) (word / 2 ^ 128) second in
+    sym (
+      (fun_ext λ at. stored_parts 24 8 address word bytes at)
+      ∙ (fun_ext λ at. stored_parts 16 8 (address + 8) (word / 2 ^ 64) first at)
+      ∙ ap₂ (λ at word. stored 16 at word second) {x = address + 8 + 8} {y = address + 16}
+          (omega only) (div-div-eq-div-mul word (2 ^ 64) (2 ^ 64))
+      ∙ (fun_ext λ at. stored_parts 8 8 (address + 16) (word / 2 ^ 128) second at)
+      ∙ ap₂ (λ at word. stored 8 at word third) {x = address + 16 + 8} {y = address + 24}
+          (omega only) (div-div-eq-div-mul word (2 ^ 128) (2 ^ 64)))
+
+-- ## The address
+
+record PairWorks (word : ℕ) (w : World) (it : PairPlace) : Type 0 where
+  pub x17 : ℕ
+  pub goes : Goes it.before w (put (spare 17) x17 w)
+  pub is_plain : IsPlain it.base
+  pub fits : IsSigned 7 it.units
+  pub is_there : (read (put (spare 17) x17 w) it.base + it.units * 16) % 2 ^ 64 ≡ word
+
+in_sixteenths : (by : ℤ) (word : ℕ)
+    → size_of by % 16 ≡ 0
+    → size_of by < 1024
+    → IsSigned 7 (sixteenths by) × ((word + sixteenths by * 16) % 2 ^ 64 ≡ offset_from word by)
+in_sixteenths (pos n) word whole small = (inl (omega only small), omega only whole)
+in_sixteenths (negsuc n) word whole small =
+    (inr (omega only (whole, small), omega only (whole, small)), omega only (whole, small))
+
+pair_works : (a : Address) (w : World)
+    → IsNear a.offset
+    → w.core.register a.base < 2 ^ 64
+    → PairWorks (effective a w.core) w (pair_place a)
+unfolding pair_place
+pair_works a w near is_word =
+    let small = eqb (size_of a.offset % 16) 0 && ltb (size_of a.offset) 1024 in
+    either (PairWorks (effective a w.core) w) (not (is_sp a.base) && small)
+      (λ both.
+        let (not_sp, fits) = both_hold (not (is_sp a.base)) small both in
+        let (whole, is_small) =
+          both_hold (eqb (size_of a.offset % 16) 0) (ltb (size_of a.offset) 1024) fits in
+        let (is_signed, is_there) =
+          in_sixteenths a.offset (w.core.register a.base) (grind only whole)
+            (grind only is_small) in
+        record {
+          x17 = w.spare 17;
+          goes = goes_to_same goes_nowhere (sym (put_own (spare 17) w));
+          is_plain = not_rsp a.base (grind only not_sp);
+          fits = is_signed;
+          is_there = is_there;
+        })
+      λ _.
+        let (x17, goes_there) =
+          add_offset_goes (spare 17) (named a.base) a.offset w refl tt tt near is_word in
+        record {
+          x17 = effective a w.core;
+          goes = goes_to_same goes_there (put_put (spare 17) _ x17 w);
+          is_plain = refl;
+          fits = inl (omega only);
+          is_there = omega only;
+        }
+
+-- ## The words
+
+-- The 16 bytes at `low` and `high` become a vector.
+abbrev joined_halves : (low high : ℕ) → ℕ
+joined_halves low high = high % 2 ^ 64 * 2 ^ 64 + low % 2 ^ 64
+
+-- Two vector registers from four parts.
+abbrev filled : (a b one two three four : ℕ) → State → State
+filled a b one two three four t =
+    set_vector (vec b) (joined_halves three four)
+      (set_vector (vec a) (joined_halves one two) (next t))
+
+abbrev loads_pair : (a b address : ℕ) → State → Program State
+loads_pair a b address t = ask (load_request plainly address 8) λ one.
+    ask (load_request plainly ((address + 8) % 2 ^ 64) 8) λ two.
+      ask (load_request plainly ((address + 16) % 2 ^ 64) 8) λ three.
+        ask (load_request plainly (((address + 16) % 2 ^ 64 + 8) % 2 ^ 64) 8)
+          λ four. ret (filled a b one two three four t)
+
+abbrev wide_at : State → ℕ
+wide_at t = t.v 30 % 2 ^ 128 + 2 ^ 128 * (t.v 31 % 2 ^ 128)
+
+abbrev stores_pair : (address low high : ℕ) → State → Program State
+stores_pair address low high t = ask (store_request plainly address 8 (low % 2 ^ 64)) λ _.
+    ask (store_request plainly ((address + 8) % 2 ^ 64) 8 (low / 2 ^ 64 % 2 ^ 64)) λ _.
+      ask (store_request plainly ((address + 16) % 2 ^ 64) 8 (high % 2 ^ 64)) λ _.
+        ask
+          (store_request plainly (((address + 16) % 2 ^ 64 + 8) % 2 ^ 64) 8
+            (high / 2 ^ 64 % 2 ^ 64))
+          λ _. ret (next t)
+
+load_steps : (a b : ℕ) (base : Spot) (units address : ℕ) {t : State} {pc : ℕ} {w : World}
+    → eqb a b ≡ false
+    → IsPlain base
+    → Shown t pc w
+    → (read w base + units * 16) % 2 ^ 64 ≡ address
+    → step (memory (pair_vector ldp_q offset (vec a) (vec b) (at_spot_or_sp base) units)) t
+      ≡ loads_pair a b address t
+unfolding step memory_step move_vector load_vector bind
+load_steps a b base units address {t} differ is_plain shown is_there =
+    rw differ (based base is_plain shown ∙ ap (λ at. loads_pair a b at t) is_there)
+
+store_steps : (base : Spot) (units address : ℕ) {t : State} {pc : ℕ} {w : World}
+    → IsPlain base
+    → Shown t pc w
+    → (read w base + units * 16) % 2 ^ 64 ≡ address
+    → step (memory (pair_vector stp_q offset (vec 30) (vec 31) (at_spot_or_sp base) units)) t
+      ≡ stores_pair address (t.v 30) (t.v 31) t
+unfolding step memory_step move_vector store_vector bind
+store_steps base units address {t} is_plain shown is_there =
+    based base is_plain shown ∙ ap (λ at. stores_pair at (t.v 30) (t.v 31) t) is_there
+
+part_passes : (allows : (address : ℕ) → Bool) (address by : ℕ)
+    → AllPass allows (range address 32)
+    → by ≤ 24
+    → AllPass allows (range ((address + by) % 2 ^ 64) 8)
+part_passes allows address by passes small =
+    let start : (address + by) % 2 ^ 64 ≡ address + by = omega only (passes.is_low, small) in
+    record {
+      each = λ at from up_to.
+          passes.each at (omega only (from, start)) (omega only (up_to, start, small));
+      is_low = omega only (passes.is_low, start, small);
+    }
+
+at_low : (address by : ℕ) → address + 32 < 2 ^ 47 → by ≤ 24 → (address + by) % 2 ^ 64 ≡ address + by
+at_low address by is_low small = omega only (is_low, small)
+
+at_last :
+    (address : ℕ) → address + 32 < 2 ^ 47 → ((address + 16) % 2 ^ 64 + 8) % 2 ^ 64 ≡ address + 24
+at_last address is_low = omega only is_low
+
+same_xmm : (t : State) (low high : ℕ) (x : Xmm)
+    → change (change t.v 30 low) 31 high (xmm_number x) ≡ t.v (xmm_number x)
+same_xmm t low high Xmm0 = refl
+same_xmm t low high _ = refl
+
+same_unnamed : (t : State) (low high : ℕ) (other : OtherRegister)
+    → unnamed_of (record t { v = change (change t.v 30 low) 31 high }) other ≡ unnamed_of t other
+same_unnamed t low high X24 = refl
+same_unnamed t low high _ = refl
+
+four_pass : (allows : (address : ℕ) → Bool) (address : ℕ)
+    → AllPass allows (range address 32)
+    → AllPass allows (range address 8)
+      × (AllPass allows (range ((address + 8) % 2 ^ 64) 8)
+          × (AllPass allows (range ((address + 16) % 2 ^ 64) 8)
+              × (AllPass allows (range (((address + 16) % 2 ^ 64 + 8) % 2 ^ 64) 8) × Unit {0})))
+four_pass allows address passes =
+    let first : AllPass allows (range address 8) = record {
+      each = λ at from up_to. passes.each at from (omega only up_to);
+      is_low = omega only passes.is_low;
+    } in
+    (first, (part_passes allows address 8 passes (omega only),
+      (part_passes allows address 16 passes (omega only),
+      (subst (λ at. AllPass allows (range at 8))
+        (at_low address 24 passes.is_low (omega only) ∙ sym (at_last address passes.is_low))
+        (part_passes allows address 24 passes (omega only)),
+      tt))))
+
+loaded_word : (address : ℕ) (bytes : ℕ → ℕ)
+    → address + 32 < 2 ^ 47
+    → let one = load 8 address bytes in
+      let two = load 8 ((address + 8) % 2 ^ 64) bytes in
+      let three = load 8 ((address + 16) % 2 ^ 64) bytes in
+      let four = load 8 (((address + 16) % 2 ^ 64 + 8) % 2 ^ 64) bytes in
+      joined_halves one two % 2 ^ 128 + 2 ^ 128 * (joined_halves three four % 2 ^ 128)
+      ≡ load 32 address bytes
+loaded_word address bytes is_low =
+    rw (at_low address 8 is_low (omega only), at_last address is_low,
+        at_low address 16 is_low (omega only))
+      (omega only (load_32 address bytes, load-lt 8 address bytes, load-lt 8 (address + 8) bytes,
+        load-lt 8 (address + 16) bytes, load-lt 8 (address + 24) bytes))
+
+stored_word : (address low high word : ℕ) (bytes : ℕ → ℕ)
+    → address + 32 < 2 ^ 47
+    → low % 2 ^ 128 + 2 ^ 128 * (high % 2 ^ 128) ≡ word
+    → stored 8 (((address + 16) % 2 ^ 64 + 8) % 2 ^ 64) (high / 2 ^ 64 % 2 ^ 64) (
+        stored 8 ((address + 16) % 2 ^ 64) (high % 2 ^ 64) (
+          stored 8
+            ((address + 8) % 2 ^ 64)
+            (low / 2 ^ 64 % 2 ^ 64)
+            (stored 8 address (low % 2 ^ 64) bytes)))
+      ≡ stored 32 address word bytes
+stored_word address low high word bytes is_low is_word =
+    rw (at_low address 8 is_low (omega only), at_last address is_low,
+        at_low address 16 is_low (omega only))
+      (ap
+          (λ one. stored 8 (address + 24) (high / 2 ^ 64 % 2 ^ 64) (
+            stored 8 (address + 16) (high % 2 ^ 64)
+              (stored 8 (address + 8) (low / 2 ^ 64 % 2 ^ 64) one)))
+          (stored_low 8 address _ word bytes (omega only is_word))
+        ∙ ap
+            (λ two.
+              stored 8 (address + 24) (high / 2 ^ 64 % 2 ^ 64)
+                (stored 8 (address + 16) (high % 2 ^ 64) two))
+            (stored_low 8 (address + 8) _ (word / 2 ^ 64) _ (omega only is_word))
+        ∙ ap (λ three. stored 8 (address + 24) (high / 2 ^ 64 % 2 ^ 64) three)
+            (stored_low 8 (address + 16) _ (word / 2 ^ 128) _ (omega only is_word))
+        ∙ stored_low 8 (address + 24) _ (word / 2 ^ 192) _ (omega only is_word)
+        ∙ stored_32 address word bytes)
+
+shown_wide : {t : State} {pc : ℕ} {w : World} (low high word : ℕ)
+    → Shown t pc w
+    → low % 2 ^ 128 + 2 ^ 128 * (high % 2 ^ 128) ≡ word
+    → Shown
+        (set_vector (vec 31) high (set_vector (vec 30) low t))
+        pc
+        (record w { core = set_wide word w.core })
+shown_wide {t = t} low high word shown is_word = record {
+  is_at = shown.is_at;
+  register = shown.register;
+  spares = shown.spares;
+  vectors = λ n is_spare. grind_qf (shown.vectors n is_spare);
+  xmm = λ x. ap (◌% 2 ^ 64) (same_xmm t (low % 2 ^ 128) (high % 2 ^ 128) x) ∙ shown.xmm x;
+  wide = omega only is_word;
+  link = shown.link;
+  unnamed = λ other. same_unnamed t (low % 2 ^ 128) (high % 2 ^ 128) other ∙ shown.unnamed other;
+  flags = shown.flags;
+  is_usual = shown.is_usual;
+}
+
+-- v28 and v29 are free.
+abbrev with_pair : (low high : ℕ) → World → World
+with_pair low high w = put (spare 61) (high % 2 ^ 128) (put (spare 60) (low % 2 ^ 128) w)
+
+shown_pair : {t : State} {pc : ℕ} {w : World} (low high : ℕ)
+    → Shown t pc w
+    → Shown (set_vector (vec 29) high (set_vector (vec 28) low t)) pc (with_pair low high w)
+shown_pair low high shown = shown_vector (shown_vector shown 28 low refl) 29 high refl
+
+mod _ (readable writable : (address : ℕ) → Bool) (s : Core) (to : ℕ) (a : Address)
+    (near : IsNear a.offset) where
+  load_wide_acts :
+      Acts (plain readable writable) (act_of (LoadWide a) to) s to (words_of (LoadWide a))
+  unfolding outcome Permits
+  load_wide_acts = record {
+    front = (pair_place a).before;
+    main = main;
+    back = [];
+    same_code = refl;
+    does = λ extra words.
+        let works = pair_works a (with_spares s extra) near (words a.base) in
+        let base = (pair_place a).base in
+        let w = put (spare 17) works.x17 (with_spares s extra) in
+        (w, works.goes,
+          λ t pc bytes shown ends is_low _ _ passes.
+            let now = record s { bytes = bytes } in
+            let act = act_of (LoadWide a) to in
+            let address = effective a s in
+            let shown' = shown_with bytes shown in
+            let there : (read (with_bytes bytes w) base + (pair_place a).units * 16) % 2 ^ 64
+                ≡ address =
+              ap (λ it. (it + (pair_place a).units * 16) % 2 ^ 64) (read_with bytes w base)
+              ∙ works.is_there in
+            let steps_to =
+              load_steps 30 31 base (pair_place a).units address refl works.is_plain shown' there in
+            let one = load 8 address bytes in
+            let two = load 8 ((address + 8) % 2 ^ 64) bytes in
+            let three = load 8 ((address + 16) % 2 ^ 64) bytes in
+            let four = load 8 (((address + 16) % 2 ^ 64 + 8) % 2 ^ 64) bytes in
+            let word = load 32 address bytes in
+            settles (plain readable writable) act now [ main ] pc main (step main t) 0 (refl,
+                (works.fits, (omega only, (fits_or_sp base (plain_exists base works.is_plain),
+                  (omega only, tt)))),
+                tt)
+              (subst⁻¹ (Permits (plain readable writable) bytes) steps_to
+                (four_pass readable address passes))
+              (ap (λ it. outcome it bytes) steps_to) tt
+              (finishes_with act to 0 main [] pc now {w = record w { core = set_wide word now }}
+                refl
+                (shown_wide (joined_halves one two) (joined_halves three four) word
+                  (shown_next shown' (omega only (ends, is_low)))
+                  (loaded_word address bytes passes.is_low))
+                ends is_low (_, goes_nowhere, refl)));
+  }
+    where
+      main : Word
+      main = memory (
+          pair_vector ldp_q offset (vec 30) (vec 31) (at_spot_or_sp (pair_place a).base)
+            (pair_place a).units)
+
+  equal_wide_acts :
+      Acts (plain readable writable) (act_of (EqualWide a) to) s to (words_of (EqualWide a))
+  unfolding outcome Permits
+  equal_wide_acts = record {
+    front = (pair_place a).before;
+    main = main;
+    back = compares;
+    same_code = refl;
+    does = λ extra words.
+        let works = pair_works a (with_spares s extra) near (words a.base) in
+        let base = (pair_place a).base in
+        let w = put (spare 17) works.x17 (with_spares s extra) in
+        (w, works.goes,
+          λ t pc bytes shown ends is_low _ _ passes.
+            let now = record s { bytes = bytes } in
+            let act = act_of (EqualWide a) to in
+            let address = effective a s in
+            let shown' = shown_with bytes shown in
+            let there : (read (with_bytes bytes w) base + (pair_place a).units * 16) % 2 ^ 64
+                ≡ address =
+              ap (λ it. (it + (pair_place a).units * 16) % 2 ^ 64) (read_with bytes w base)
+              ∙ works.is_there in
+            let steps_to =
+              load_steps 28 29 base (pair_place a).units address refl works.is_plain shown' there in
+            let one = load 8 address bytes in
+            let two = load 8 ((address + 8) % 2 ^ 64) bytes in
+            let three = load 8 ((address + 16) % 2 ^ 64) bytes in
+            let four = load 8 (((address + 16) % 2 ^ 64 + 8) % 2 ^ 64) bytes in
+            let word = load 32 address bytes in
+            let is_word : joined_halves one two % 2 ^ 128 % 2 ^ 128
+                  + 2 ^ 128 * (joined_halves three four % 2 ^ 128 % 2 ^ 128)
+                ≡ word =
+              omega only (loaded_word address bytes passes.is_low) in
+            settles (plain readable writable) act now (main ∷ compares) pc main (step main t) 0
+              (refl, (works.fits, (omega only, (fits_or_sp base (plain_exists base works.is_plain),
+                  (omega only, tt)))),
+                tt)
+              (subst⁻¹ (Permits (plain readable writable) bytes) steps_to
+                (four_pass readable address passes))
+              (ap (λ it. outcome it bytes) steps_to) tt
+              (finishes_with act to 0 main compares pc now refl
+                (shown_pair (joined_halves one two) (joined_halves three four)
+                  (shown_next shown' (omega only (ends, is_low))))
+                ends is_low (_,
+                  equal_goes
+                    (with_pair (joined_halves one two) (joined_halves three four)
+                      (with_bytes bytes w))
+                    word is_word,
+                  refl)));
+  }
+    where
+      main : Word
+      main = memory (
+          pair_vector ldp_q offset (vec 28) (vec 29) (at_spot_or_sp (pair_place a).base)
+            (pair_place a).units)
+
+      compares : List Word
+      compares = [ lanes_equal 30 30 28, lanes_equal 31 31 29 ]
+
+  store_wide_acts :
+      Acts (plain readable writable) (act_of (StoreWide a) to) s to (words_of (StoreWide a))
+  unfolding outcome Permits
+  store_wide_acts = record {
+    front = (pair_place a).before;
+    main = main;
+    back = [];
+    same_code = refl;
+    does = λ extra words.
+        let works = pair_works a (with_spares s extra) near (words a.base) in
+        let base = (pair_place a).base in
+        let w = put (spare 17) works.x17 (with_spares s extra) in
+        (w, works.goes,
+          λ t pc bytes shown ends is_low _ _ passes.
+            let now = record s { bytes = bytes } in
+            let act = act_of (StoreWide a) to in
+            let address = effective a s in
+            let shown' = shown_with bytes shown in
+            let there : (read (with_bytes bytes w) base + (pair_place a).units * 16) % 2 ^ 64
+                ≡ address =
+              ap (λ it. (it + (pair_place a).units * 16) % 2 ^ 64) (read_with bytes w base)
+              ∙ works.is_there in
+            let steps_to =
+              store_steps base (pair_place a).units address works.is_plain shown' there in
+            let after = stored 32 address s.wide bytes in
+            settles (plain readable writable) act now [ main ] pc main (step main t) 0 (refl,
+                (works.fits, (omega only, (fits_or_sp base (plain_exists base works.is_plain),
+                  (omega only, tt)))),
+                tt)
+              (subst⁻¹ (Permits (plain readable writable) bytes) steps_to
+                (four_pass writable address passes))
+              (ap (λ it. outcome it bytes) steps_to
+                ∙ ap (λ memory. some (record { state = next t; memory = memory }))
+                    (stored_word address (t.v 30) (t.v 31) s.wide bytes passes.is_low shown.wide))
+              tt
+              (finishes_with act to 0 main [] pc now {w = with_bytes after w} refl
+                (shown_with after (shown_next shown' (omega only (ends, is_low)))) ends is_low
+                (_, goes_nowhere, refl)));
+  }
+    where
+      main : Word
+      main = memory (
+          pair_vector stp_q offset (vec 30) (vec 31) (at_spot_or_sp (pair_place a).base)
+            (pair_place a).units)
+
+mod _ (readable writable : (address : ℕ) → Bool) (s : Core) (to : ℕ) where
+  pub load_wide_does : (a : Address) → Does readable writable s to (LoadWide a)
+  load_wide_does a fits = load_wide_acts readable writable s to a (is_near a.offset fits)
+
+  pub equal_wide_does : (a : Address) → Does readable writable s to (EqualWide a)
+  equal_wide_does a fits = equal_wide_acts readable writable s to a (is_near a.offset fits)
+
+  pub store_wide_does : (a : Address) → Does readable writable s to (StoreWide a)
+  store_wide_does a fits = store_wide_acts readable writable s to a (is_near a.offset fits)
+
+  -- v30 and v31 have no higher half that could slow anything down.
+  pub clear_does : Does readable writable s to ClearHighHalves
+  unfolding step integer_step
+  clear_does _ =
+      gives_there readable writable s to ClearHighHalves s.wide _ (λ _. tt) (λ _. refl) (λ _. refl)
+        (λ _. refl) (omega only)
+        λ extra words bytes _. record {
+          after = with_spares (record s { bytes = bytes }) extra;
+          goes = goes_word (refl, tt, tt) λ t pc shown. (t, refl, shown);
+          same_core = refl;
+        }

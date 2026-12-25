@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-25
+
+-- What an assembler has written, in terms of where its code ends up.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use InRange, encode
+from Rattle.assembler.specs.Instructions use Instruction, Relative, RelativeOp
+from Rattle.assembler.specs.Loaded use HasText, IsLoaded, Linked, displace
+from Rattle.assembler.specs.Processor use Reaches, code_alignment
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Code use AreInside, Code, relocate
+from Rattle.object.types use relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Option use Option, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Label : Type 0
+Label = ℕ
+
+-- Code whose jumps are not yet filled in.
+pub record Draft : Type 0 where
+  pub code : Code
+  pub jumps : List (Relocation Label)
+  pub labels : List (Option ℕ)  -- the offset of each label that is bound
+
+abbrev pub draft :
+    Bytes → List (Relocation Symbol) → List (Relocation Label) → List (Option ℕ) → Draft
+draft bytes relocations jumps labels = record {
+  code = record { bytes = bytes; relocations = relocations };
+  jumps = jumps;
+  labels = labels;
+}
+
+abbrev pub empty : Draft
+empty = draft [] [] [] []
+
+pub record IsValid (draft : Draft) : Type 0 where
+  pub relocations : AreInside draft.code.relocations (length draft.code.bytes)
+  pub jumps : AreInside draft.jumps (length draft.code.bytes)
+  pub is_aligned : length draft.code.bytes % code_alignment ≡ 0
+  pub labels : (label : Label) (offset : ℕ)
+      → get_elem? draft.labels label ≡ Some (Some offset)
+      → (offset ≤ length draft.code.bytes) × (offset < 2 ^ 31)
+
+abbrev pub HasLabels : Linked → (base : ℕ) (offset : Label → ℕ) → Type 0
+HasLabels image base offset =
+    (label : Label) → (base + offset label ≤ image.end) × (offset label < 2 ^ 31)
+
+-- Where the finished code is loaded, and where its labels are.
+pub record Placement : Type 0 where
+  pub image : Linked
+  pub base : ℕ
+  pub offset : Label → ℕ
+  pub has_label : HasLabels image base offset
+
+pub record IsPlaced (at : Placement) (draft : Draft) : Type 0 where
+  pub is_loaded :
+      IsLoaded at.image at.base
+        (record draft.code { bytes = relocate at.offset 0 draft.jumps draft.code.bytes })
+  pub labels_agree : (label : Label) (offset : ℕ)
+      → get_elem? draft.labels label ≡ Some (Some offset)
+      → at.offset label ≡ offset
+  pub is_short : length draft.code.bytes < 2 ^ 31  -- longer code can't be finished
+  pub reaches : Reaches draft.jumps at.offset
+
+-- ## Fragments
+
+-- A fact about the loaded code between two addresses.
+abbrev pub Fragment : Type 1
+Fragment = Placement → (from to : ℕ) → Type 0
+
+-- `new` is `old` followed by code that meets `fragment`, wherever it is placed.
+pub record Appends (old new : Draft) (fragment : Fragment) : Type 0 where
+  pub keeps : (at : Placement) → IsPlaced at new → IsPlaced at old
+  pub adds : (at : Placement)
+      → IsPlaced at new
+      → fragment at (at.base + length old.code.bytes) (at.base + length new.code.bytes)
+
+abbrev pub AddsAtMost : (old new : Draft) (bytes : ℕ) → Type 0
+AddsAtMost old new bytes = length new.code.bytes ≤ length old.code.bytes + bytes
+
+-- The code that starts at `base` meets `fragment`.
+pub record HasFragment (image : Linked) (base : ℕ) (fragment : Fragment) : Type 0 where
+  pub offset : Label → ℕ
+  pub has_label : HasLabels image base offset
+  pub to : ℕ
+  pub meets :
+      fragment
+        (record { image = image; base = base; offset = offset; has_label = has_label })
+        base to
+
+abbrev pub Meets : Code → Fragment → Type 0
+Meets code fragment =
+    (image : Linked) (base : ℕ) → IsLoaded image base code → HasFragment image base fragment
+
+abbrev pub Nothing : Fragment
+Nothing at from to = to ≡ from
+
+infixr 20 ◌▹◌
+pub record ◌▹◌ (First Rest : Fragment) (at : Placement) (from to : ℕ) : Type 0 where
+  pub middle : ℕ
+  pub first : First at from middle
+  pub rest : Rest at middle to
+
+pub record Is (i : Instruction) (at : Placement) (from to : ℕ) : Type 0 where
+  pub has_text : HasText at.image.text from (encode i)
+  pub ends : to ≡ from + length (encode i)
+  pub in_range : InRange i
+  pub is_aligned : from % code_alignment ≡ 0
+
+abbrev pub RefersTo : RelativeOp → (address : ℕ) → Fragment
+RefersTo op address at from to =
+    (distance : ℕ) × Is (Relative op distance) at from to × (displace to distance ≡ address)
+
+abbrev pub label_address : Placement → Label → ℕ
+label_address at label = at.base + at.offset label
+
+abbrev pub RefersToLabel : RelativeOp → Label → Fragment
+RefersToLabel op label at = RefersTo op (label_address at label) at
+
+abbrev pub Binds : Label → Fragment
+Binds label at from to = (to ≡ from) × (label_address at label ≡ from)
+
+abbrev pub When : Bool → Fragment → Fragment
+When true fragment = fragment
+When false fragment = Nothing
+
+abbrev pub ForEach : (count : ℕ) → (ℕ → Fragment) → Fragment
+ForEach zero fragment = Nothing
+ForEach (suc i) fragment = ForEach i fragment ▹ fragment i
+
+pub record WithLabel (fragment : Label → Fragment) (at : Placement) (from to : ℕ) : Type 0 where
+  pub label : Label
+  pub code : fragment label at from to
+
+-- Code that is emitted only after checking a fact.
+pub record Given (Fact : Type 0) (fragment : Fragment) (at : Placement) (from to : ℕ) : Type 0 where
+  pub fact : Fact
+  pub code : fragment at from to
+
+abbrev pub offset_or_zero : Option (Option ℕ) → ℕ
+offset_or_zero (Some (Some offset)) = offset
+offset_or_zero _ = 0
+
+abbrev pub label_offset : List (Option ℕ) → Label → ℕ
+label_offset labels label = offset_or_zero (get_elem? labels label)

@@ -1,0 +1,1114 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 code for each instruction in `instruction.rt`. `specs/Aarch64/Sequences.antt` has the words of each, and each
+//! function here writes those that its contract names.
+//!
+//! Registers. rax, rcx, rdx, rsi, rdi, r8, r9 and r10 are x0 to x7, so that they are AAPCS64's
+//! argument registers in that order. r11 is x8, which holds the address of a result in both
+//! conventions. rbx and r12 to r15 are x19 to x23, which AAPCS64 preserves across calls as System V
+//! preserves them. rbp is x29, the frame pointer, and rsp is `sp`. x16 and x17 are scratch here, and x9 to x12
+//! within one instruction's words. x18 is the platform's, and nothing names it. The xmm registers are v0 to v7, v30
+//! and v31 are the 32 bytes of `ymm15`, and v28 and v29 are scratch.
+//!
+//! The return address. Calls are `bl` and `blr`, which leave it in x30. A function pushes it first
+//! (`push_link`), so its frame looks as on x86-64, `Ret` pops it, and `pop_link` puts it back before a jump to another
+//! function. `sp` can then be 8 bytes off a multiple of 16, so no load or store has it as its base.
+//!
+//! Flags are A64's. After an addition C is the carry, and after a subtraction its opposite, so "below" is `lo` only after
+//! a subtraction or a comparison. `Machine.antt` says so too.
+
+ghost { from A64.Syntax.Operand use reg };
+ghost { use Rattle.assembler.specs.Aarch64.Emission as emission };
+ghost { from Rattle.assembler.specs.Aarch64.Emission use Adds, IsSpot, spot_of };
+ghost { from Rattle.assembler.specs.Aarch64.Registers use IsNotRsp, named, spare, x_number };
+ghost { use Rattle.assembler.specs.Aarch64.Labels as labels };
+ghost { use Rattle.assembler.specs.Aarch64.Sequences as words };
+ghost { use Rattle.assembler.specs.Aarch64.Symbols as symbols };
+ghost { use Rattle.assembler.specs.Encoding as spec };
+ghost { use Rattle.assembler.specs.Instructions as our };
+ghost { use Rattle.assembler.specs.Own as own };
+ghost { use Rattle.assembler.specs.References as references };
+ghost { from Rattle.object.specs.Code use little_endian };
+
+mod floats;
+
+use crate::instruction::Instruction::*;
+use crate::instruction::Source::{Imm, Mem, Reg};
+use crate::instruction::Width::{Bits8, Bits16, Bits32, Bits64};
+use crate::instruction::{
+    Address, AluOp, BitsOp, Condition, Instruction, LockedOp, Register, RelativeOp, ShiftOp, Source,
+    Width, Xmm,
+};
+use aarch64 as a;
+
+const X16: u32 = 16;
+const X17: u32 = 17;
+const X9: u32 = 9;
+const X10: u32 = 10;
+const X11: u32 = 11;
+const X12: u32 = 12;
+const V30: u32 = 30;
+const V31: u32 = 31;
+
+/// What AArch64 code needs to know between instructions.
+#[derive(Clone, Copy)]
+pub struct Lowering {
+    /// Whether the code counts on x86-64's order of loads and stores, as the table routines do: they
+    /// share memory between threads with plain ones. Then only a store and a later load may change
+    /// places. The stack is no other thread's, so its accesses stay as they are.
+    is_ordered: bool,
+    ghost never: { is_ordered ≡ false },
+}
+
+impl Lowering {
+    pub fn new() -> Lowering {
+        Lowering { is_ordered: false }
+    }
+
+    pub fn keep_order(&mut self)
+        requires { ⊥ }
+    {
+        self.is_ordered = true;
+    }
+}
+
+/// Where a word can be: in one of our registers, or in a scratch register.
+#[derive(Clone, Copy)]
+pub enum Spot {
+    Named(Register),
+    Spare(u32),
+}
+
+// ---- Registers
+
+pub fn reg(r: Register) -> u32
+    ensures value { result ≡ x_number r }
+    ensures range { result < 32 }
+{
+    match r {
+        Register::Rax => 0,
+        Register::Rcx => 1,
+        Register::Rdx => 2,
+        Register::Rbx => 19,
+        Register::Rsp => 31,
+        Register::Rbp => 29,
+        Register::Rsi => 3,
+        Register::Rdi => 4,
+        Register::R8 => 5,
+        Register::R9 => 6,
+        Register::R10 => 7,
+        Register::R11 => 8,
+        Register::R12 => 20,
+        Register::R13 => 21,
+        Register::R14 => 22,
+        Register::R15 => 23,
+    }
+}
+
+fn number(s: Spot) -> u32
+    requires { IsSpot s }
+    ensures value { result ≡ emission.number_of s }
+    ensures range { result < 32 }
+{
+    match s {
+        Spot::Named(r) => reg(r),
+        Spot::Spare(n) => n,
+    }
+}
+
+pub fn vec(x: Xmm) -> u32
+    ensures value { result ≡ spec.xmm_number x }
+    ensures range { result < 8 }
+{
+    match x {
+        Xmm::Xmm0 => 0,
+        Xmm::Xmm1 => 1,
+        Xmm::Xmm2 => 2,
+        Xmm::Xmm3 => 3,
+        Xmm::Xmm4 => 4,
+        Xmm::Xmm5 => 5,
+        Xmm::Xmm6 => 6,
+        Xmm::Xmm7 => 7,
+    }
+}
+
+fn is_sp(r: Register) -> bool
+    ensures { result ≡ emission.is_sp r }
+{
+    reg(r) == 31
+}
+
+/// For an instruction where 31 is the zero register. The generators never have `rsp` there.
+fn plain(r: Register) -> u32
+    ensures value { result ≡ x_number r }
+    ensures range { result < 31 }
+{
+    if is_sp(r) { a::refuse() } else { reg(r) }
+}
+
+// ---- Words
+
+pub fn word(out: &mut Vec<u8>, w: u32)
+    ensures { out.new ≡ out.old ++ little_endian 4 w }
+{
+    out.extend_from_slice(&w.to_le_bytes());
+}
+
+fn copy(out: &mut Vec<u8>, d: u32, n: u32)
+    requires { (d < 32) × (n < 32) }
+    ensures { Adds out.old out.new [ words.copy (reg d) (reg n) ] }
+{
+    word(out, a::mov(d, n));
+}
+
+/// `d = n + count`, or `n - count` if `takes`, where the count is shifted left by 12 if `shifted`.
+fn move_by(out: &mut Vec<u8>, takes: bool, d: Spot, n: Spot, count: u32, shifted: bool)
+    requires { IsSpot d × IsSpot n × (count < 4096) }
+    ensures { Adds out.old out.new [ words.move_by takes (spot_of d) (spot_of n) count shifted ] }
+{
+    let (d, n) = (number(d), number(n));
+    if takes {
+        word(out, a::sub_number(d, n, count, shifted));
+    } else {
+        word(out, a::add_number(d, n, count, shifted));
+    }
+}
+
+fn from_sp(out: &mut Vec<u8>, scratch: u32)
+    requires { scratch < 31 }
+    ensures { Adds out.old out.new [ words.from_sp scratch ] }
+{
+    move_by(out, false, Spot::Spare(scratch), Spot::Named(Register::Rsp), 0, false);
+}
+
+fn to_sp(out: &mut Vec<u8>, scratch: u32)
+    requires { scratch < 31 }
+    ensures { Adds out.old out.new [ words.to_sp scratch ] }
+{
+    move_by(out, false, Spot::Named(Register::Rsp), Spot::Spare(scratch), 0, false);
+}
+
+// ---- Numbers
+
+/// As 64 bits in two's complement.
+fn word_of(n: i32) -> u64
+    ensures { result ≡ words.word_of n }
+{
+    let low = n.cast_unsigned() as u64;
+    if low < 1 << 31 { low } else { low + 0xFFFF_FFFF_0000_0000 }
+}
+
+fn size_of(n: i32) -> u32
+    ensures value { result ≡ words.size_of n }
+    ensures range { result ≤ 2 ^ 31 }
+{
+    let low = n.cast_unsigned();
+    if low < 1 << 31 { low } else { 0xFFFF_FFFF - low + 1 }
+}
+
+fn is_below_zero(n: i32) -> bool
+    ensures { result ≡ words.is_below_zero n }
+{
+    n.cast_unsigned() >= 1 << 31
+}
+
+fn piece(value: u64, index: u32) -> u32
+    requires { index < 4 }
+    ensures value { result ≡ words.piece value index }
+    ensures range { result < 65536 }
+{
+    ((value >> (16 * index)) % 65536) as u32
+}
+
+fn count_pieces(which: u32, value: u64) -> u32
+    ensures { result ≡ words.count_pieces which value }
+{
+    one_if(piece(value, 0) == which)
+        + one_if(piece(value, 1) == which)
+        + one_if(piece(value, 2) == which)
+        + one_if(piece(value, 3) == which)
+}
+
+fn one_if(b: bool) -> u32
+    ensures value { result ≡ words.one_if b }
+    ensures range { result ≤ 1 }
+{
+    if b { 1 } else { 0 }
+}
+
+fn blank(ones: bool) -> u32
+    ensures value { result ≡ words.blank ones }
+    ensures range { result < 65536 }
+{
+    if ones { 0xFFFF } else { 0 }
+}
+
+/// Puts a 64-bit number in `d`, which isn't `sp`, in one to four instructions.
+pub fn materialize(out: &mut Vec<u8>, d: Spot, value: u64)
+    requires { IsSpot d }
+    ensures { Adds out.old out.new (words.materialize (spot_of d) value) }
+{
+    let ones = count_pieces(0, value) < count_pieces(0xFFFF, value);
+    start_filling(out, d, ones, value, 0, 4);
+}
+
+/// Looks for the first piece that has to be written, among the `left` pieces from `index` on.
+fn start_filling(out: &mut Vec<u8>, d: Spot, ones: bool, value: u64, index: u32, left: u32)
+    requires { IsSpot d × (index + left ≤ 4) }
+    ensures { Adds out.old out.new (words.start_filling (spot_of d) ones value index left) }
+{
+    if left == 0 {
+        return first_piece(out, d, ones, blank(ones), 0);
+    }
+    let it = piece(value, index);
+    if it == blank(ones) {
+        return start_filling(out, d, ones, value, index + 1, left - 1);
+    }
+    first_piece(out, d, ones, it, index);
+    fill(out, d, ones, value, index + 1, left - 1);
+}
+
+fn first_piece(out: &mut Vec<u8>, d: Spot, ones: bool, bits: u32, index: u32)
+    requires { IsSpot d × (bits < 65536) × (index < 4) }
+    ensures { Adds out.old out.new [ words.first_piece (spot_of d) ones bits index ] }
+{
+    if ones {
+        word(out, a::movn(number(d), 0xFFFF - bits, index));
+    } else {
+        word(out, a::movz(number(d), bits, index));
+    }
+}
+
+/// Writes the `left` pieces from `index` on over what the first one left.
+fn fill(out: &mut Vec<u8>, d: Spot, ones: bool, value: u64, index: u32, left: u32)
+    requires { IsSpot d × (index + left ≤ 4) }
+    ensures { Adds out.old out.new (words.fill (spot_of d) ones value index left) }
+{
+    if left == 0 {
+        return;
+    }
+    let it = piece(value, index);
+    if it != blank(ones) {
+        word(out, a::movk(number(d), it, index));
+    }
+    fill(out, d, ones, value, index + 1, left - 1);
+}
+
+// ---- Addresses
+
+/// `d = n + by`, without touching the flags, by way of x17 if the number is long.
+pub fn add_offset(out: &mut Vec<u8>, d: Spot, n: Spot, by: i32)
+    requires { IsSpot d × IsSpot n }
+    ensures { Adds out.old out.new (words.add_offset (spot_of d) (spot_of n) by) }
+{
+    let size = size_of(by);
+    let takes = is_below_zero(by);
+    if size < 4096 {
+        move_by(out, takes, d, n, size, false);
+    } else if size < 1 << 24 {
+        move_by(out, takes, d, n, size / 4096, true);
+        if size % 4096 != 0 {
+            move_by(out, takes, d, d, size % 4096, false);
+        }
+    } else {
+        materialize(out, Spot::Spare(X17), word_of(by));
+        word(out, a::add_extended(number(d), number(n), X17));
+    }
+}
+
+fn log_of(width: Width) -> u32
+    ensures value { result ≡ words.byte_log width }
+    ensures range { result < 4 }
+{
+    match width {
+        Bits8 => 0,
+        Bits16 => 1,
+        Bits32 => 2,
+        Bits64 => 3,
+    }
+}
+
+/// A load or a store of `t`, which is never `sp`. Uses x17 for `sp` as the base, and for an offset that no form holds.
+fn access(out: &mut Vec<u8>, is_load: bool, width: Width, t: u32, at: Address)
+    requires { t < 31 }
+    ensures { Adds out.old out.new (emission.accessing is_load width t at) }
+{
+    if is_sp(at.base) {
+        add_offset(out, Spot::Spare(X17), Spot::Named(at.base), at.offset);
+        return access_units(out, is_load, width, t, Spot::Spare(X17), 0);
+    }
+    let (n, size, is_below) = (Spot::Named(at.base), size_of(at.offset), is_below_zero(at.offset));
+    let unit = 1 << log_of(width);
+    if !is_below && size % unit == 0 && size / unit < 4096 {
+        access_units(out, is_load, width, t, n, size / unit);
+    } else if size < 256 || is_below && size == 256 {
+        access_bytes(out, is_load, width, t, n, at.offset);
+    } else {
+        materialize(out, Spot::Spare(X17), word_of(at.offset));
+        access_by_x17(out, is_load, width, t, n);
+    }
+}
+
+fn access_units(out: &mut Vec<u8>, is_load: bool, width: Width, t: u32, base: Spot, units: u32)
+    requires { (t < 31) × IsSpot base × (units < 4096) }
+    ensures {
+        Adds out.old out.new
+          [ emission.reaching (words.by_units (spot_of base) units) is_load width t ]
+    }
+{
+    let (log, n) = (log_of(width), number(base));
+    if is_load {
+        word(out, a::load_scaled(log, t, n, units));
+    } else {
+        word(out, a::store_scaled(log, t, n, units));
+    }
+}
+
+fn access_bytes(out: &mut Vec<u8>, is_load: bool, width: Width, t: u32, base: Spot, bytes: i32)
+    requires { (t < 31) × IsSpot base }
+    ensures {
+        Adds out.old out.new
+          [ emission.reaching (words.by_bytes (spot_of base) (words.word_of bytes)) is_load width t ]
+    }
+{
+    let (log, n) = (log_of(width), number(base));
+    if is_load {
+        word(out, a::load_unscaled(log, t, n, bytes.cast_unsigned()));
+    } else {
+        word(out, a::store_unscaled(log, t, n, bytes.cast_unsigned()));
+    }
+}
+
+fn access_by_x17(out: &mut Vec<u8>, is_load: bool, width: Width, t: u32, base: Spot)
+    requires { (t < 31) × IsSpot base }
+    ensures {
+        Adds out.old out.new [ emission.reaching (words.by_x17 (spot_of base)) is_load width t ]
+    }
+{
+    let (log, n) = (log_of(width), number(base));
+    if is_load {
+        word(out, a::load_indexed(log, t, n, X17));
+    } else {
+        word(out, a::store_indexed(log, t, n, X17));
+    }
+}
+
+/// The address as a register alone, x17 if it has an offset or its base is `sp`.
+fn base_only(out: &mut Vec<u8>, at: Address) -> Spot
+    ensures writes { Adds out.old out.new (words.base_of at).before }
+    ensures value { spot_of result ≡ (words.base_of at).base }
+    ensures range { IsSpot result }
+{
+    let base = Spot::Named(at.base);
+    if !is_sp(at.base) && size_of(at.offset) == 0 {
+        return base;
+    }
+    add_offset(out, Spot::Spare(X17), base, at.offset);
+    Spot::Spare(X17)
+}
+
+/// A base for a pair of 128-bit registers, and the offset from it.
+fn pair_place(out: &mut Vec<u8>, at: Address) -> (Spot, u32)
+    ensures writes { Adds out.old out.new (words.pair_place at).before }
+    ensures value { spot_of result.0 ≡ (words.pair_place at).base }
+    ensures units { result.1 / 16 % 2 ^ 7 ≡ (words.pair_place at).units % 2 ^ 7 }
+    ensures range { IsSpot result.0 }
+{
+    let (base, size) = (Spot::Named(at.base), size_of(at.offset));
+    if !is_sp(at.base) && size % 16 == 0 && size < 1024 {
+        return (base, at.offset.cast_unsigned());
+    }
+    add_offset(out, Spot::Spare(X17), base, at.offset);
+    (Spot::Spare(X17), 0)
+}
+
+// ---- Operands
+
+/// A register that holds `r`, for an instruction where 31 is the zero register.
+fn readable(out: &mut Vec<u8>, r: Register, scratch: u32) -> Spot
+    requires { scratch < 31 }
+    ensures writes { Adds out.old out.new (emission.before_reading r scratch) }
+    ensures value { spot_of result ≡ emission.readable r scratch }
+    ensures range { emission.number_of result < 31 }
+{
+    if is_sp(r) {
+        from_sp(out, scratch);
+        return Spot::Spare(scratch);
+    }
+    Spot::Named(r)
+}
+
+/// A register that holds the operand, as 64 bits.
+fn operand(out: &mut Vec<u8>, from: Source, scratch: u32) -> Spot
+    requires { scratch < 31 }
+    ensures writes { Adds out.old out.new (emission.before_operand from scratch) }
+    ensures value { spot_of result ≡ emission.operand from scratch }
+    ensures range { emission.number_of result < 31 }
+{
+    match from {
+        Reg(r) => return readable(out, r, scratch),
+        Mem(at) => access(out, true, Bits64, scratch, at),
+        Imm(n) => materialize(out, Spot::Spare(scratch), word_of(n)),
+    }
+    Spot::Spare(scratch)
+}
+
+// ---- Moves
+
+/// Writes the code for one instruction, or refuses one that names `rsp` where A64 can't.
+pub fn lower(out: &mut Vec<u8>, state: &Lowering, instruction: Instruction)
+    ensures bytes { out.new ≡ out.old ++ spec.encode instruction }
+    ensures in_range { spec.InRange instruction }
+{
+    if state.is_ordered {
+        return lower_ordered(out, instruction);
+    }
+    write(out, instruction);
+}
+
+fn write(out: &mut Vec<u8>, instruction: Instruction)
+    ensures bytes { Adds out.old out.new (words.words_of instruction) }
+    ensures in_range { spec.InRange instruction }
+{
+    match instruction {
+        Mov(d, Reg(s)) => copy_register(out, d, s),
+        Mov(d, Mem(at)) => load(out, d, Bits64, at),
+        Mov(d, Imm(n)) => constant(out, d, word_of(n)),
+        MovAbs(d, n) => constant(out, d, n),
+        Lea(d, at) => add_offset(out, Spot::Named(d), Spot::Named(at.base), at.offset),
+        LeaWide(d, n) => add_offset(out, Spot::Named(d), Spot::Named(d), n.cast_signed()),
+        Load(d, width, at) => load(out, d, width, at),
+        Store(width, at, s) => store(out, width, at, s),
+        ZeroExtend(r, width) => zero_extend(out, r, width),
+        SignExtend(r, width) => sign_extend(out, r, width),
+
+        Alu(op, r, from) => alu(out, op, r, from),
+        Imul(r, from) => multiply(out, r, from),
+        Cqo => word(out, a::sbfm(2, 0, 63, 63)),
+        Mul(r) => multiply_wide(out, r),
+        Div(r) => divide(out, r),
+        Idiv(r) => divide_signed(out, r),
+        Shift(op, r) => shift(out, op, r),
+        ShiftImm(op, r, count) => shift_by(out, op, r, count as u32 % 64),
+        Rorx(r, count) => rotate(out, r, count as u32 % 64),
+        Set(condition, r) => set(out, condition, r),
+        Cmov(condition, d, s) => choose(out, condition, d, s),
+        Bits(BitsOp::Lzcnt, d, s) => count_zeros(out, d, s),
+        Bits(BitsOp::Tzcnt, d, s) => count_low_zeros(out, d, s),
+        Locked(op, width, at, r) => locked(out, op, width, at, r),
+
+        LoadWide(at) => move_wide(out, true, at),
+        StoreWide(at) => move_wide(out, false, at),
+        ClearHighHalves => word(out, a::NOP),
+
+        Relative(op, distance) => relative(out, op, distance),
+        CallIndirect(r) => word(out, a::blr(plain(r))),
+        JumpIndirect(r) => word(out, a::br(plain(r))),
+        Ret => return_to_caller(out),
+        Ud2 => word(out, a::udf(0)),
+        // No A64 code makes a Linux system call: the runtime calls C instead.
+        Syscall => word(out, a::udf(2)),
+        Pause => word(out, a::ISB),
+
+        _ => floats::write(out, instruction),
+    }
+}
+
+/// The same, with barriers for x86-64's order of loads and stores.
+fn lower_ordered(out: &mut Vec<u8>, instruction: Instruction)
+    requires { ⊥ }
+{
+    let (before, after) = match instruction {
+        Mov(_, Mem(at)) | Load(_, _, at) if !is_sp(at.base) => (None, Some(a::DMB_ISHLD)),
+        Alu(_, _, Mem(at)) | Imul(_, Mem(at)) if !is_sp(at.base) => {
+            // The flags that come after are the instruction's, and a barrier leaves them alone.
+            (None, Some(a::DMB_ISHLD))
+        }
+        Store(_, at, _) if !is_sp(at.base) => (Some(a::DMB_ISHST), None),
+        // On x86-64 these order every load and store before them before every one after.
+        Locked(..) => (Some(a::DMB_ISH), Some(a::DMB_ISH)),
+        _ => (None, None),
+    };
+    if let Some(barrier) = before {
+        word(out, barrier);
+    }
+    write(out, instruction);
+    if let Some(barrier) = after {
+        word(out, barrier);
+    }
+}
+
+fn copy_register(out: &mut Vec<u8>, d: Register, s: Register)
+    ensures { Adds out.old out.new (words.words_of (our.Mov d (our.Reg s))) }
+{
+    if is_sp(d) || is_sp(s) {
+        move_by(out, false, Spot::Named(d), Spot::Named(s), 0, false);
+    } else {
+        copy(out, reg(d), reg(s));
+    }
+}
+
+fn constant(out: &mut Vec<u8>, d: Register, value: u64)
+    ensures { Adds out.old out.new (words.words_of (our.MovAbs d value)) }
+{
+    if is_sp(d) {
+        materialize(out, Spot::Spare(X16), value);
+        to_sp(out, X16);
+    } else {
+        materialize(out, Spot::Named(d), value);
+    }
+}
+
+fn load(out: &mut Vec<u8>, d: Register, width: Width, at: Address)
+    ensures { Adds out.old out.new (words.words_of (our.Load d width at)) }
+{
+    if is_sp(d) {
+        access(out, true, width, X16, at);
+        to_sp(out, X16);
+    } else {
+        access(out, true, width, reg(d), at);
+    }
+}
+
+fn store(out: &mut Vec<u8>, width: Width, at: Address, s: Register)
+    ensures { Adds out.old out.new (words.words_of (our.Store width at s)) }
+{
+    let t = readable(out, s, X16);
+    access(out, false, width, number(t), at);
+}
+
+fn last_bit(width: Width) -> u32
+    ensures value { result ≡ words.last_bit width }
+    ensures range { result < 64 }
+{
+    match width {
+        Bits8 => 7,
+        Bits16 => 15,
+        Bits32 => 31,
+        Bits64 => 63,
+    }
+}
+
+fn zero_extend(out: &mut Vec<u8>, r: Register, width: Width)
+    ensures bytes { Adds out.old out.new (words.words_of (our.ZeroExtend r width)) }
+    ensures in_range { IsNotRsp r }
+{
+    let d = plain(r);
+    match width {
+        Bits32 => word(out, a::mov_w(d, d)),
+        _ => word(out, a::ubfm(d, d, 0, last_bit(width))),
+    }
+}
+
+fn sign_extend(out: &mut Vec<u8>, r: Register, width: Width)
+    ensures bytes { Adds out.old out.new (words.words_of (our.SignExtend r width)) }
+    ensures in_range { IsNotRsp r }
+{
+    let d = plain(r);
+    word(out, a::sbfm(d, d, 0, last_bit(width)));
+}
+
+// ---- Arithmetic
+
+/// A number that a 12-bit field holds, shifted left by 12 or not.
+fn is_small(n: i32) -> bool
+    ensures { result ≡ words.is_small n }
+{
+    let size = size_of(n);
+    size < 4096 || size % 4096 == 0 && size < 1 << 24
+}
+
+/// `d = n + number`, or the difference if `subtracts`, setting the flags. `d` can be the zero register, 31.
+fn sum_number(out: &mut Vec<u8>, subtracts: bool, d: u32, n: Register, number: i32)
+    requires { (d < 32) × (words.is_small number ≡ true) }
+    ensures {
+        Adds out.old out.new
+          [ words.sum_number subtracts (emission.or_zero d) (named n) number ]
+    }
+{
+    let (n, size) = (reg(n), size_of(number));
+    let is_shifted = size >= 4096;
+    let count = if is_shifted { size / 4096 } else { size };
+    if subtracts != is_below_zero(number) {
+        word(out, a::subs_number(d, n, count, is_shifted));
+    } else {
+        word(out, a::adds_number(d, n, count, is_shifted));
+    }
+}
+
+fn alu(out: &mut Vec<u8>, op: AluOp, r: Register, from: Source)
+    ensures { Adds out.old out.new (words.words_of (our.Alu op r from)) }
+{
+    match op {
+        AluOp::Add => add_or_subtract(out, false, r, from),
+        AluOp::Sub => add_or_subtract(out, true, r, from),
+        AluOp::Cmp => compare(out, r, from),
+        _ => alu_with(out, op, r, from),
+    }
+}
+
+fn add_or_subtract(out: &mut Vec<u8>, subtracts: bool, r: Register, from: Source)
+    ensures {
+        Adds out.old out.new (words.alu (cond subtracts our.Sub our.Add) r from)
+    }
+{
+    if let Imm(n) = from {
+        if is_small(n) {
+            if is_sp(r) {
+                sum_number(out, subtracts, X16, r, n);
+                to_sp(out, X16);
+            } else {
+                sum_number(out, subtracts, reg(r), r, n);
+            }
+            return;
+        }
+    }
+    alu_with(out, if subtracts { AluOp::Sub } else { AluOp::Add }, r, from);
+}
+
+fn compare(out: &mut Vec<u8>, r: Register, from: Source)
+    ensures { Adds out.old out.new (words.alu our.Cmp r from) }
+{
+    if let Imm(n) = from {
+        if is_small(n) {
+            return sum_number(out, true, a::ZR, r, n);
+        }
+    }
+    let m = number(operand(out, from, X17));
+    if is_sp(r) {
+        word(out, a::subs_extended(a::ZR, a::SP, m));
+    } else {
+        word(out, a::subs(a::ZR, reg(r), m));
+    }
+}
+
+/// The result goes to `r`, and for `rsp` first to x16.
+fn alu_with(out: &mut Vec<u8>, op: AluOp, r: Register, from: Source)
+    ensures { Adds out.old out.new (words.alu_with op r from) }
+{
+    if is_sp(r) {
+        from_sp(out, X16);
+        let m = operand(out, from, X17);
+        alu_words(out, op, Spot::Spare(X16), m);
+        to_sp(out, X16);
+    } else {
+        let m = operand(out, from, X17);
+        alu_words(out, op, Spot::Named(r), m);
+    }
+}
+
+fn alu_words(out: &mut Vec<u8>, op: AluOp, d: Spot, m: Spot)
+    requires { (emission.number_of d < 31) × (emission.number_of m < 31) }
+    ensures { Adds out.old out.new (words.alu_words op (spot_of d) (spot_of m)) }
+{
+    let (d, m) = (number(d), number(m));
+    match op {
+        AluOp::Add => word(out, a::adds(d, d, m)),
+        AluOp::Sub => word(out, a::subs(d, d, m)),
+        AluOp::Cmp => word(out, a::subs(a::ZR, d, m)),
+        AluOp::Adc => word(out, a::adcs(d, d, m)),
+        AluOp::Sbb => word(out, a::sbcs(d, d, m)),
+        AluOp::And => word(out, a::ands(d, d, m)),
+        AluOp::Or => {
+            word(out, a::orr(d, d, m));
+            word(out, a::ands(a::ZR, d, d));
+        }
+        AluOp::Xor => word(out, a::eor(d, d, m)),
+    }
+}
+
+fn multiply(out: &mut Vec<u8>, r: Register, from: Source)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Imul r from)) }
+    ensures in_range { IsNotRsp r }
+{
+    let d = plain(r);
+    let m = operand(out, from, X17);
+    word(out, a::mul(d, d, number(m)));
+}
+
+/// rdx:rax = rax * r.
+fn multiply_wide(out: &mut Vec<u8>, r: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Mul r)) }
+    ensures in_range { IsNotRsp r }
+{
+    let m = plain(r);
+    word(out, a::umulh(X16, 0, m));
+    word(out, a::mul(0, 0, m));
+    copy(out, 2, X16);
+}
+
+/// rdx:rax divided by `r`: the quotient goes to rax and the remainder to rdx. The generator has only rax's sign
+/// extension in rdx here, by `Cqo`.
+fn divide_signed(out: &mut Vec<u8>, r: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Idiv r)) }
+    ensures in_range { IsNotRsp r }
+{
+    let m = plain(r);
+    word(out, a::sdiv(X16, 0, m));
+    word(out, a::msub(2, X16, m, 0));
+    copy(out, 0, X16);
+}
+
+/// Here rdx may be any number below the divisor, as in the division of 128-bit integers. Then the quotient fits in
+/// 64 bits, and 64 steps of long division find it, a bit each.
+fn divide(out: &mut Vec<u8>, r: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Div r)) }
+    ensures in_range { IsNotRsp r }
+{
+    copy(out, X9, plain(r));
+    word(out, a::subs_number(a::ZR, 2, 0, false));
+    word(out, a::b_cond(a::NE, 5 * 4));
+    word(out, a::udiv(X16, 0, X9));
+    word(out, a::msub(2, X16, X9, 0));
+    copy(out, 0, X16);
+    word(out, a::b(12 * 4));
+    word(out, a::movz(X10, 64, 0));
+    division_step(out);
+    word(out, a::b_cond(a::NE, (-9i32 * 4).cast_unsigned()));
+}
+
+/// Shifts rdx:rax left, and takes the divisor from rdx if the bits shifted into it, with the one shifted out, are at
+/// least the divisor. They are below twice the divisor, so the difference fits in rdx. The quotient's bit goes into
+/// rax's lowest bit.
+fn division_step(out: &mut Vec<u8>)
+    ensures { Adds out.old out.new words.division_turn }
+{
+    word(out, a::adds(0, 0, 0));
+    word(out, a::adcs(2, 2, 2));
+    word(out, a::csinc_w(X12, a::ZR, a::ZR, a::LO));
+    word(out, a::subs(X11, 2, X9));
+    word(out, a::csinc(X12, X12, a::ZR, a::LO));
+    word(out, a::subs_number(a::ZR, X12, 0, false));
+    word(out, a::csel(2, X11, 2, a::NE));
+    word(out, a::csinc(0, 0, 0, a::EQ));
+    word(out, a::subs_number(X10, X10, 1, false));
+}
+
+fn shift(out: &mut Vec<u8>, op: ShiftOp, r: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Shift op r)) }
+    ensures in_range { IsNotRsp r }
+{
+    let d = plain(r);
+    match op {
+        ShiftOp::Shl => word(out, a::lslv(d, d, 1)),
+        ShiftOp::Shr => word(out, a::lsrv(d, d, 1)),
+        ShiftOp::Sar => word(out, a::asrv(d, d, 1)),
+    }
+}
+
+fn shift_by(out: &mut Vec<u8>, op: ShiftOp, r: Register, count: u32)
+    requires { count < 64 }
+    ensures bytes { Adds out.old out.new [ words.bits_moved op (reg (x_number r)) count ] }
+    ensures in_range { IsNotRsp r }
+{
+    let d = plain(r);
+    match op {
+        ShiftOp::Shl => word(out, a::lsl(d, d, count)),
+        ShiftOp::Shr => word(out, a::lsr(d, d, count)),
+        ShiftOp::Sar => word(out, a::asr(d, d, count)),
+    }
+}
+
+fn rotate(out: &mut Vec<u8>, r: Register, count: u32)
+    requires { count < 64 }
+    ensures bytes { Adds out.old out.new [ emission.rotated (reg (x_number r)) count ] }
+    ensures in_range { IsNotRsp r }
+{
+    let d = plain(r);
+    word(out, a::ror(d, d, count));
+}
+
+fn count_zeros(out: &mut Vec<u8>, d: Register, s: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Bits our.Lzcnt d s)) }
+    ensures in_range { IsNotRsp d × IsNotRsp s }
+{
+    word(out, a::clz(plain(d), plain(s)));
+}
+
+fn count_low_zeros(out: &mut Vec<u8>, d: Register, s: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Bits our.Tzcnt d s)) }
+    ensures in_range { IsNotRsp d × IsNotRsp s }
+{
+    word(out, a::rbit(X16, plain(s)));
+    word(out, a::clz(plain(d), X16));
+}
+
+// ---- Conditions
+
+/// The A64 condition that tests what `condition` tests. The two on parity are for a comparison of floats.
+pub fn condition_code(condition: Condition) -> u32
+    ensures value { result ≡ emission.condition_code (words.condition condition) }
+    ensures range { result < 16 }
+{
+    match condition {
+        Condition::Equal => a::EQ,
+        Condition::NotEqual => a::NE,
+        Condition::Below => a::LO,
+        Condition::AboveOrEqual => a::HS,
+        Condition::Above => a::HI,
+        Condition::BelowOrEqual => a::LS,
+        Condition::Less => a::LT,
+        Condition::GreaterOrEqual => a::GE,
+        Condition::Greater => a::GT,
+        Condition::LessOrEqual => a::LE,
+        Condition::Parity => a::VS,
+        Condition::NoParity => a::VC,
+    }
+}
+
+/// The one that holds when it fails.
+fn opposite(condition: Condition) -> u32
+    ensures value { result ≡ emission.condition_code (words.opposite condition) }
+    ensures range { result < 16 }
+{
+    match condition {
+        Condition::Equal => a::NE,
+        Condition::NotEqual => a::EQ,
+        Condition::Below => a::HS,
+        Condition::AboveOrEqual => a::LO,
+        Condition::Above => a::LS,
+        Condition::BelowOrEqual => a::HI,
+        Condition::Less => a::GE,
+        Condition::GreaterOrEqual => a::LT,
+        Condition::Greater => a::LE,
+        Condition::LessOrEqual => a::GT,
+        Condition::Parity => a::VC,
+        Condition::NoParity => a::VS,
+    }
+}
+
+fn set(out: &mut Vec<u8>, condition: Condition, r: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Set condition r)) }
+    ensures in_range { IsNotRsp r }
+{
+    word(out, a::csinc_w(X16, a::ZR, a::ZR, opposite(condition)));
+    word(out, a::bfm(plain(r), X16, 0, 7));
+}
+
+fn choose(out: &mut Vec<u8>, condition: Condition, d: Register, s: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Cmov condition d s)) }
+    ensures in_range { IsNotRsp d × IsNotRsp s }
+{
+    let (d, s) = (plain(d), plain(s));
+    word(out, a::csel(d, s, d, condition_code(condition)));
+}
+
+// ---- Atomic operations
+
+fn locked(out: &mut Vec<u8>, op: LockedOp, width: Width, at: Address, r: Register)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Locked op width at r)) }
+    ensures in_range { IsNotRsp r }
+{
+    let r = plain(r);
+    let base = base_only(out, at);
+    let log = log_of(width);
+    match op {
+        LockedOp::Swap => word(out, a::swpal(log, r, number(base), r)),
+        LockedOp::Add => word(out, a::ldaddal(log, r, number(base), r)),
+        LockedOp::CompareSwap => exchange(out, width, base, r),
+    }
+}
+
+/// rax holds the expected value, and gets the old one. Arm orders the load of `casal` after what its address was computed
+/// from, but not after its compare register. So the first two words add to the address a 0 that is computed from that
+/// register, and the load comes after the one that gave the expected value.
+fn exchange(out: &mut Vec<u8>, width: Width, base: Spot, r: u32)
+    requires { IsSpot base × (r < 31) }
+    ensures { Adds out.old out.new (words.exchange width (spot_of base) (reg r)) }
+{
+    word(out, a::eor(X9, 0, 0));
+    word(out, a::add(X17, number(base), X9));
+    copy(out, X16, 0);
+    word(out, a::casal(log_of(width), X16, X17, r));
+    match width {
+        Bits64 => word(out, a::subs(a::ZR, 0, X16)),
+        Bits32 => word(out, a::cmp_w(0, X16)),
+        // x16 has zeros above its bytes.
+        Bits16 => word(out, a::cmp_w_extended(X16, 0, 2)),
+        Bits8 => word(out, a::cmp_w_extended(X16, 0, 1)),
+    }
+    copy(out, 0, X16);
+}
+
+/// 32 bytes, in v30 and v31.
+fn move_wide(out: &mut Vec<u8>, is_load: bool, at: Address)
+    ensures {
+        Adds out.old out.new (words.words_of (cond is_load (our.LoadWide at) (our.StoreWide at)))
+    }
+{
+    let (base, offset) = pair_place(out, at);
+    if is_load {
+        word(out, a::ldp_q(V30, V31, number(base), offset));
+    } else {
+        word(out, a::stp_q(V30, V31, number(base), offset));
+    }
+}
+
+// ---- Calls, returns and jumps
+
+/// `sp` may be 8 bytes off a multiple of 16 here, so the load has x17 as its base.
+fn return_to_caller(out: &mut Vec<u8>)
+    ensures { Adds out.old out.new (words.words_of our.Ret) }
+{
+    from_sp(out, X17);
+    word(out, a::load_scaled(3, X17, X17, 0));
+    move_by(out, false, Spot::Named(Register::Rsp), Spot::Named(Register::Rsp), 8, false);
+    word(out, a::ret(X17));
+}
+
+/// The distance counts from the end of the words, in two's complement.
+fn relative(out: &mut Vec<u8>, op: RelativeOp, distance: u32)
+    ensures bytes { Adds out.old out.new (words.words_of (our.Relative op distance)) }
+    ensures in_range { spec.InRange (our.Relative op distance) }
+{
+    let from_last = distance.wrapping_add(4);
+    if from_last % 4 != 0 || from_last.wrapping_add(1 << 27) >= 1 << 28 {
+        a::refuse();
+    }
+    match op {
+        RelativeOp::Jump => word(out, a::b(from_last)),
+        RelativeOp::JumpIf(condition) => {
+            let from_first = distance.wrapping_add(8);
+            if from_first.wrapping_add(1 << 20) < 1 << 21 {
+                word(out, a::b_cond(condition_code(condition), from_first));
+                word(out, a::NOP);
+            } else {
+                word(out, a::b_cond(opposite(condition), 8));
+                word(out, a::b(from_last));
+            }
+        }
+        RelativeOp::Call => word(out, a::bl(from_last)),
+        RelativeOp::LoadAddress(r) => {
+            if from_last.wrapping_add(1 << 20) >= 1 << 21 {
+                a::refuse();
+            }
+            word(out, a::adr(plain(r), from_last));
+        }
+    }
+}
+
+// ---- What only AArch64 code has
+
+/// Writes an instruction where it may make an atomic access. A plain load or store has no order, so it is LDAR or STLR,
+/// whose address has to be a multiple of the width.
+pub fn lower_atomic(out: &mut Vec<u8>, instruction: Instruction)
+    ensures bytes { Adds out.old out.new (emission.atomic_words instruction) }
+    ensures in_range { emission.CanBeAtomic instruction }
+{
+    match instruction {
+        Mov(r, Mem(at)) => load_acquire(out, r, Bits64, at),
+        Load(r, width, at) => load_acquire(out, r, width, at),
+        Store(width, at, r) => store_release(out, width, at, r),
+        _ => a::refuse(),
+    }
+}
+
+fn load_acquire(out: &mut Vec<u8>, r: Register, width: Width, at: Address)
+    ensures bytes { Adds out.old out.new (own.own_words (own.load_acquire r width at)) }
+    ensures can_write { own.CanWrite (own.load_acquire r width at) 0 }
+{
+    let t = plain(r);
+    let base = base_only(out, at);
+    word(out, a::ldar(log_of(width), t, number(base)));
+}
+
+fn store_release(out: &mut Vec<u8>, width: Width, at: Address, r: Register)
+    ensures bytes { Adds out.old out.new (own.own_words (own.store_release width at r)) }
+    ensures can_write { own.CanWrite (own.store_release width at r) 0 }
+{
+    let t = plain(r);
+    let base = base_only(out, at);
+    word(out, a::stlr(log_of(width), t, number(base)));
+}
+
+/// Pushes x30, so that the code finds its return address at `[rsp]` and its caller's stack 8 bytes above, as x86-64's
+/// `call` leaves them. It comes first in every function.
+pub fn push_link(out: &mut Vec<u8>)
+    ensures { Adds out.old out.new (own.own_words own.push_link) }
+{
+    let sp = Spot::Named(Register::Rsp);
+    move_by(out, true, sp, sp, 8, false);
+    from_sp(out, X16);
+    word(out, a::store_scaled(3, 30, X16, 0));
+}
+
+/// Undoes that, before a jump to another function.
+pub fn pop_link(out: &mut Vec<u8>)
+    ensures { Adds out.old out.new (own.own_words own.pop_link) }
+{
+    let sp = Spot::Named(Register::Rsp);
+    from_sp(out, X16);
+    word(out, a::load_scaled(3, 30, X16, 0));
+    move_by(out, false, sp, sp, 8, false);
+}
+
+/// After a subtraction, adds what it has borrowed.
+pub fn add_borrow(out: &mut Vec<u8>, r: Register)
+    ensures bytes {
+        (borrow : Bool) → Adds out.old out.new (own.own_words (own.add_borrow r borrow))
+    }
+    ensures can_write { IsNotRsp r }
+{
+    let d = plain(r);
+    move_by(out, false, Spot::Spare(X16), Spot::Named(r), 1, false);
+    word(out, a::csel(d, X16, d, a::LO));
+}
+
+// ---- Relative instructions, which the assembler writes for `refer` and `jump`
+
+/// Room for a jump or a call to a label, and the field that the label's relocation fills.
+/// `Assembler::finish` refuses a label that is out of reach: more than 1 MiB away for an `adr`.
+pub fn to_label(out: &mut Vec<u8>, op: RelativeOp) -> object::Field
+    ensures value { result ≡ labels.label_field op }
+    ensures bytes { Adds out.old out.new (labels.placeholder op) }
+    ensures can_aim { labels.CanAim op }
+{
+    word(out, a::NOP);
+    match op {
+        RelativeOp::Jump => object::Field::Branch(false),
+        RelativeOp::JumpIf(condition) => {
+            word(out, a::NOP);
+            object::Field::Branch19(condition_code(condition) as u8)
+        }
+        RelativeOp::Call => object::Field::Branch(true),
+        RelativeOp::LoadAddress(r) => object::Field::Adr(plain(r) as u8),
+    }
+}
+
+/// The same for a symbol: returns the field and how far into the code it starts.
+pub fn to_symbol(out: &mut Vec<u8>, op: RelativeOp) -> (object::Field, usize)
+    ensures value { result ≡ (references.field_for op, symbols.lead_of op) }
+    ensures bytes { Adds out.old out.new (symbols.reference_room op) }
+    ensures can_aim { labels.CanAim op }
+{
+    match op {
+        RelativeOp::Call => {
+            room(out);
+            (object::Field::Call, 0)
+        }
+        RelativeOp::Jump => {
+            room(out);
+            (object::Field::Jump, 0)
+        }
+        RelativeOp::JumpIf(condition) => {
+            word(out, a::b_cond(opposite(condition), 16));
+            room(out);
+            (object::Field::Jump, 4)
+        }
+        RelativeOp::LoadAddress(r) => {
+            word(out, a::NOP);
+            word(out, a::NOP);
+            (object::Field::Page(plain(r) as u8), 0)
+        }
+    }
+}
+
+/// Three words, for a jump or a call.
+fn room(out: &mut Vec<u8>)
+    ensures { Adds out.old out.new symbols.three_words }
+{
+    word(out, a::NOP);
+    word(out, a::NOP);
+    word(out, a::NOP);
+}

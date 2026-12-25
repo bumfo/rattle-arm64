@@ -1,0 +1,391 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The atomic operations on memory.
+
+from A64.Encoding.Instruction use IsValid
+from A64.Machine.Program use ask, ret, update as update_request
+from A64.Machine.State use Flags as Status, State, get, get_sp, next, set
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use add_or_sub, holds, integer_step, logic, shifted, sum
+from A64.Meaning.Memory use fetch_result, fetch_with, memory_step
+from A64.Syntax.Instruction use Instruction as Word, integer, memory
+from A64.Syntax.Integer use eor, logic_shifted
+from A64.Syntax.Memory use add as fetch_add, compare_swap
+from A64.Syntax.Operand use add, lane_log, lsl, reg, reg_sp, w32, x64
+from A64.Word use shift_left
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use Agrees, Grants, written
+from Rattle.assembler.specs.Aarch64.Registers use
+    IsNotRsp, Spot, at_spot, at_spot_or_sp, named, spare
+from Rattle.assembler.specs.Aarch64.Sequences use
+    InRange, base_of, compare_old, copy, lane, sum as sum_words, words_of, x
+from Rattle.assembler.specs.Follows use Allows
+from Rattle.assembler.specs.Instructions use
+    Address, Bits16, Bits32, Bits64, Bits8, Equal, Locked, LockedOp, NotEqual, Rax, Register, Width
+from Rattle.assembler.specs.Lemmas.Aarch64.Accessing use
+    read_with, shown_value, shown_with, stored_low, with_bytes
+from Rattle.assembler.specs.Lemmas.Aarch64.Acting use finishes_with, with_spares
+from Rattle.assembler.specs.Lemmas.Aarch64.Addresses use IsNear, read_other
+from Rattle.assembler.specs.Lemmas.Aarch64.Arithmetic use unshifted
+from Rattle.assembler.specs.Lemmas.Aarch64.Flags use goes_only_flags
+from Rattle.assembler.specs.Lemmas.Aarch64.Goes use Goes, fits_plain, goes_nowhere, goes_on
+from Rattle.assembler.specs.Lemmas.Aarch64.Moves use copy_goes, is_near, loaded_is_word
+from Rattle.assembler.specs.Lemmas.Aarch64.Ordered use
+    at_multiple, base_differs, base_fits, base_is_plain, base_works, settles_once
+from Rattle.assembler.specs.Lemmas.Aarch64.Performing use Acts
+from Rattle.assembler.specs.Lemmas.Aarch64.Reaching use either
+from Rattle.assembler.specs.Lemmas.Aarch64.Results use goes_forget, on_two
+from Rattle.assembler.specs.Lemmas.Aarch64.World use
+    IsPlain, World, get_is_read, put, put_flags, read, shown_next, shown_set
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use
+    Core, act_of, byte_count, compute, effective, exchanged, execute, load, set_bytes, stored
+from RattleFunction.Processor use Rights, atomic, plain, updates
+from RattleLanguage.Bytes use range
+from native.Bits use bit_xor_self
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- What allows the abstract access allows the word's.
+updates_are_granted : (rights : Rights) (address bytes : ℕ) (f : ℕ → Option ℕ)
+    → Allows rights (some (updates (range address bytes)))
+    → Grants rights (update_request address bytes f) × (address % bytes ≡ 0)
+updates_are_granted (plain _ _) _ _ _ never = absurd never
+updates_are_granted (atomic _) _ _ _ (same, aligned, _) = (sym same, aligned)
+
+pub low_of :
+    (v : Width) (n : ℕ) → n % 2 ^ (8 * byte_count v) % 256 ^ byte_count v ≡ n % 256 ^ byte_count v
+low_of Bits8 n = omega only
+low_of Bits16 n = omega only
+low_of Bits32 n = omega only
+low_of Bits64 n = omega only
+
+added_low : (v : Width) (old n : ℕ)
+    → fetch_result fetch_add (8 * 2 ^ lane_log (lane v)) old (n % 2 ^ (8 * byte_count v))
+        % 256 ^ byte_count v
+      ≡ (old + n) % 256 ^ byte_count v
+unfolding fetch_result
+added_low Bits8 old n = omega only
+added_low Bits16 old n = omega only
+added_low Bits32 old n = omega only
+added_low Bits64 old n = omega only
+
+pub loaded_fits : (v : Width) (address : ℕ) (bytes : ℕ → ℕ)
+    → load (byte_count v) address bytes % 2 ^ (8 * byte_count v) % 2 ^ 64
+      ≡ load (byte_count v) address bytes
+loaded_fits Bits8 address bytes = omega only (load-lt 1 address bytes)
+loaded_fits Bits16 address bytes = omega only (load-lt 2 address bytes)
+loaded_fits Bits32 address bytes = omega only (load-lt 4 address bytes)
+loaded_fits Bits64 address bytes = omega only (load-lt 8 address bytes)
+
+mod _ (rights : Rights) (s : Core) (to : ℕ) (v : Width) (a : Address) (r : Register)
+    (r_plain : IsNotRsp r) (near : IsNear a.offset) where
+  -- A word that replaces what is in memory by `f` of it and of the register, which gets the old value. `new` is what
+  -- the abstract instruction stores.
+  fetch_acts : (op : LockedOp) (main : Word) (f : (old operand : ℕ) → ℕ) (new : (bytes : ℕ → ℕ) → ℕ)
+      → IsValid main
+      → ((t : State)
+          → step main t ≡ fetch_with f (lane v) (x r) (x r) (at_spot_or_sp (base_of a).base) t)
+      → ((bytes : ℕ → ℕ)
+          → f (load (byte_count v) (effective a s) bytes) (s.register r % 2 ^ (8 * byte_count v))
+              % 256 ^ byte_count v
+            ≡ new bytes % 256 ^ byte_count v)
+      → ((bytes : ℕ → ℕ) (result : ℕ)
+          → let now = record s { bytes = bytes } in
+            execute (Locked op v a r) to result now
+            ≡ compute r result (set_bytes (byte_count v) (effective a s) (new bytes) now))
+      → Acts rights (act_of (Locked op v a r) to) s to ((base_of a).before ++ [ main ])
+  unfolding fetch_with
+  fetch_acts op main f new valid steps_to is_new executes = record {
+    front = (base_of a).before;
+    main = main;
+    back = [];
+    same_code = refl;
+    does = λ extra words.
+        let works = base_works a (with_spares s extra) near (words a.base) in
+        let base = (base_of a).base in
+        let w = put (spare 17) works.x17 (with_spares s extra) in
+        (w, works.goes,
+          λ t pc bytes shown ends is_low _ can_run is_allowed.
+            let now = record s { bytes = bytes } in
+            let act = act_of (Locked op v a r) to in
+            let count = byte_count v in
+            let address = effective a s in
+            let shown' = shown_with bytes shown in
+            let there : read (with_bytes bytes w) base ≡ address =
+              read_with bytes w base ∙ works.is_there in
+            let operand = get t x64 (x r) % 2 ^ (8 * count) in
+            let (granted, aligned) =
+              updates_are_granted rights address count (λ old. some (f old operand)) is_allowed in
+            let old = load count address bytes in
+            settles_once rights act now [ main ] pc main t
+              (update_request address count λ old. some (f old operand))
+              (λ found. set x64 (x r) (found % 2 ^ (8 * count)) (next t)) old valid
+              (steps_to t
+                ∙ at_multiple v base works.is_plain shown' (ap (◌% count) there ∙ aligned)
+                ∙ ap
+                    (λ at.
+                      ask (update_request at count λ old. some (f old operand))
+                        λ found. ret (set x64 (x r) (found % 2 ^ (8 * count)) (next t)))
+                    there)
+              granted
+              (stored_low count address _ (new bytes) bytes (
+                  ap (λ it. f old (it % 2 ^ (8 * count)) % 256 ^ count)
+                    (get_is_read shown' (named r) r_plain)
+                  ∙ is_new bytes)
+                ∙ sym (ap (λ (it : Core). it.bytes) (executes bytes old)))
+              (mod-eq_of_lt (load-lt count address bytes))
+              (finishes_with act to old main [] pc now
+                {w = put (named r) old (with_bytes (stored count address (new bytes) bytes) w)} refl
+                (shown_with (stored count address (new bytes) bytes) (
+                  shown_value (named r)
+                    (shown_set (shown_next shown' (omega only (ends, is_low))) (named r)
+                      (old % 2 ^ (8 * count)) r_plain)
+                    (loaded_fits v address bytes)))
+                ends is_low (_, goes_forget goes_nowhere, sym (executes bytes old))));
+  }
+
+  swap_acts :
+      Acts rights
+        (act_of (Locked LockedOp.Swap v a r) to)
+        s to
+        (words_of (Locked LockedOp.Swap v a r))
+  unfolding step memory_step
+  swap_acts =
+      fetch_acts LockedOp.Swap _ (λ old operand. operand) (λ _. s.register r)
+        (refl, (r_plain, (base_fits a, (r_plain, tt))), tt) (λ _. refl)
+        (λ bytes. low_of v (s.register r)) λ _ _. refl
+
+  add_acts :
+      Acts rights
+        (act_of (Locked LockedOp.Add v a r) to)
+        s to
+        (words_of (Locked LockedOp.Add v a r))
+  unfolding step memory_step
+  add_acts =
+      fetch_acts LockedOp.Add _ (fetch_result fetch_add (8 * 2 ^ lane_log (lane v)))
+        (λ bytes. load (byte_count v) (effective a s) bytes + s.register r)
+        (refl, (r_plain, (base_fits a, (r_plain, tt))), tt) (λ _. refl)
+        (λ bytes. added_low v _ (s.register r)) λ _ _. refl
+
+-- ## Compare-exchange
+
+-- Storing what is there changes nothing.
+stored_same : (count address : ℕ) (bytes : ℕ → ℕ) (at : ℕ)
+    → ((address : ℕ) → bytes address < 256)
+    → stored count address (load count address bytes) bytes at ≡ bytes at
+unfolding stored load
+stored_same zero address bytes at fits = refl
+stored_same (suc count) address bytes at fits =
+    either (◌≡ bytes at) (eqb at address) (λ here. at_first here)
+      λ _.
+        ap (λ word. stored count (address + 1) word bytes at) (omega only)
+        ∙ stored_same count (address + 1) bytes at fits
+  where
+    at_first : eqb at address ≡ true → load (suc count) address bytes % 256 ≡ bytes at
+    at_first here = grind only (fits at, here)
+
+tells_exchanged : (status : Status) (same : Bool) → status.z ≡ same → Agrees status (exchanged same)
+unfolding holds
+tells_exchanged status same is_zero Equal _ = is_zero
+tells_exchanged status same is_zero NotEqual _ = ap not is_zero
+tells_exchanged status same is_zero _ never = absurd (cc only never)
+
+compare_old_goes : (v : Width) (w : World)
+    → w.core.register Rax < 2 ^ 64
+    → w.spare 16 < 256 ^ byte_count v
+    → Goes
+        [ compare_old v ]
+        w
+        (put_flags (exchanged (eqb (w.spare 16) (w.core.register Rax % 256 ^ byte_count v))) w)
+unfolding step integer_step add_or_sub
+compare_old_goes Bits64 w rax_word old_fits =
+    goes_only_flags
+      (refl, (tt, (omega only, (omega only, (omega only, (omega only, (tt, tt)))))), tt) _
+      (λ t.
+        (sum 64 (get t x64 (reg 0)) (2 ^ 64 - 1 - shifted lsl 64 (get t x64 (reg 16)) 0) 1).flags)
+      (λ _. refl)
+      λ t pc shown. tells_exchanged _ _ (
+        grind only (get_is_read shown (named Rax) (omega only), get_is_read shown (spare 16) refl,
+          rax_word, old_fits))
+compare_old_goes Bits32 w rax_word old_fits =
+    goes_only_flags
+      (refl, (tt, (omega only, (omega only, (omega only, (omega only, (tt, tt)))))), tt) _
+      (λ t.
+        (sum 32 (get t w32 (reg 0)) (2 ^ 32 - 1 - shifted lsl 32 (get t w32 (reg 16)) 0) 1).flags)
+      (λ _. refl)
+      λ t pc shown. tells_exchanged _ _ (
+        grind only (get_is_read shown (named Rax) (omega only), get_is_read shown (spare 16) refl,
+          rax_word, old_fits))
+compare_old_goes Bits16 w rax_word old_fits =
+    goes_only_flags (refl, (omega only, (tt, (omega only, (omega only, (tt, tt))))), tt) _
+      (λ t.
+        (sum 32 (get_sp t w32 (reg_sp 16))
+          (2 ^ 32 - 1 - shift_left 32 (get t x64 (reg 0) % 2 ^ 16) 0) 1).flags)
+      (λ _. refl)
+      λ t pc shown. tells_exchanged _ _ (
+        grind only (get_is_read shown (named Rax) (omega only), get_is_read shown (spare 16) refl,
+          rax_word, old_fits))
+compare_old_goes Bits8 w rax_word old_fits =
+    goes_only_flags (refl, (omega only, (tt, (omega only, (omega only, (tt, tt))))), tt) _
+      (λ t.
+        (sum 32 (get_sp t w32 (reg_sp 16))
+          (2 ^ 32 - 1 - shift_left 32 (get t x64 (reg 0) % 2 ^ 8) 0) 1).flags)
+      (λ _. refl)
+      λ t pc shown. tells_exchanged _ _ (
+        grind only (get_is_read shown (named Rax) (omega only), get_is_read shown (spare 16) refl,
+          rax_word, old_fits))
+
+same_widths : (v : Width) (n : ℕ) → n % 2 ^ (8 * byte_count v) ≡ n % 256 ^ byte_count v
+same_widths Bits8 n = refl
+same_widths Bits16 n = refl
+same_widths Bits32 n = refl
+same_widths Bits64 n = refl
+
+-- 0, computed from the register: what is added to the address.
+zeroed_goes : (d n : Spot) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → read w n < 2 ^ 64
+    → Goes
+        [ integer (logic_shifted x64 eor (at_spot d) (at_spot n) (at_spot n) lsl 0) ]
+        w
+        (put d 0 w)
+unfolding step integer_step logic
+zeroed_goes d n w d_plain n_plain is_word =
+    on_two (refl, (tt, (fits_plain n n_plain, (omega only, (fits_plain n n_plain,
+          (fits_plain d d_plain, tt))))),
+        tt)
+      d n 0 d_plain n_plain n (λ a b. bit_xor a (shifted lsl 64 b 0)) n_plain (λ _. refl)
+      (rw (unshifted (read w n) is_word, bit_xor_self) refl)
+
+added_goes : (d n m : Spot) (word : ℕ) (w : World)
+    → IsPlain d
+    → IsPlain n
+    → IsPlain m
+    → read w m ≡ 0
+    → read w n ≡ word
+    → word < 2 ^ 64
+    → Goes [ sum_words add false (at_spot d) (at_spot n) (at_spot m) ] w (put d word w)
+unfolding step integer_step add_or_sub
+added_goes d n m word w d_plain n_plain m_plain is_zero is_word fits =
+    on_two (refl, (tt, (omega only, (fits_plain m m_plain, (omega only, (fits_plain n n_plain,
+          (fits_plain d d_plain, tt)))))),
+        tt)
+      d n word d_plain n_plain m (λ a b. (sum 64 a (shifted lsl 64 b 0) 0).value) m_plain
+      (λ _. refl) (rw (is_zero, is_word) (omega only fits))
+
+-- What the word stores, or leaves, and what the abstract instruction does.
+exchanged_bytes : (v : Width) (address rax new : ℕ) (bytes : ℕ → ℕ)
+    → ((at : ℕ) → bytes at < 256)
+    → let count = byte_count v in
+      let old = load count address bytes in
+      written address count
+        (cond (eqb old (rax % 2 ^ (8 * count))) (some (new % 2 ^ (8 * count))) none)
+        bytes
+      ≡ stored count address (cond (eqb old (rax % 256 ^ count)) new old) bytes
+exchanged_bytes v address rax new bytes fits =
+    ap (λ it. written address count (cond (eqb old it) (some (new % 2 ^ (8 * count))) none) bytes)
+      (same_widths v rax)
+    ∙ by_answer (eqb old (rax % 256 ^ count))
+  where
+    count : ℕ
+    count = byte_count v
+
+    old : ℕ
+    old = load count address bytes
+
+    by_answer : (same : Bool)
+        → written address count (cond same (some (new % 2 ^ (8 * count))) none) bytes
+          ≡ stored count address (cond same new old) bytes
+    by_answer true = stored_low count address _ new bytes (low_of v new)
+    by_answer false = sym (fun_ext λ at. stored_same count address bytes at fits)
+
+mod _ (rights : Rights) (s : Core) (to : ℕ) (v : Width) (a : Address) (r : Register)
+    (r_plain : IsNotRsp r) (near : IsNear a.offset) where
+  exchange_acts :
+      Acts rights
+        (act_of (Locked LockedOp.CompareSwap v a r) to)
+        s to
+        (words_of (Locked LockedOp.CompareSwap v a r))
+  unfolding step memory_step integer_step
+  exchange_acts = record {
+    front = (base_of a).before ++ [ integer (logic_shifted x64 eor (reg 9) (reg 0) (reg 0) lsl 0),
+        sum_words add false (reg 17) (at_spot (base_of a).base) (reg 9), copy (reg 16) (reg 0) ];
+    main = memory (compare_swap (lane v) (reg 16) (x r) (reg_sp 17));
+    back = [ compare_old v, copy (reg 0) (reg 16) ];
+    same_code = sym (append_assoc (base_of a).before _ _);
+    does = λ extra words.
+        let start = with_spares s extra in
+        let works = base_works a start near (words a.base) in
+        let base = (base_of a).base in
+        let address = effective a s in
+        let rax = s.register Rax in
+        let w1 = put (spare 17) works.x17 start in
+        let w2 = put (spare 9) 0 w1 in
+        let w3 = put (spare 17) address w2 in
+        let w4 = put (spare 16) rax w3 in
+        (w4,
+          goes_on works.goes (
+            goes_on (zeroed_goes (spare 9) (named Rax) w1 refl (omega only) (words Rax)) (
+              goes_on
+                (added_goes (spare 17) base (spare 9) address w2 refl (base_is_plain a) refl refl
+                  (read_other base 9 0 w1 (base_differs a) ∙ works.is_there) (omega only))
+                (copy_goes (spare 16) (named Rax) w3 refl (omega only) (words Rax)))),
+          λ t pc bytes shown ends is_low has_bytes can_run is_allowed.
+            let now = record s { bytes = bytes } in
+            let act = act_of (Locked LockedOp.CompareSwap v a r) to in
+            let count = byte_count v in
+            let shown' = shown_with bytes shown in
+            let old = load count address bytes in
+            let expected = get t x64 (reg 16) % 2 ^ (8 * count) in
+            let new = get t x64 (x r) % 2 ^ (8 * count) in
+            let f : ℕ → Option ℕ = λ old. cond (eqb old expected) (some new) none in
+            let (granted, aligned) = updates_are_granted rights address count f is_allowed in
+            let main = memory (compare_swap (lane v) (reg 16) (x r) (reg_sp 17)) in
+            let left =
+              stored count address (cond (eqb old (rax % 256 ^ count)) (s.register r) old) bytes in
+            let w5 = put (spare 16) old (with_bytes left w4) in
+            settles_once rights act now [ main, compare_old v, copy (reg 0) (reg 16) ] pc main t
+              (update_request address count f)
+              (λ found. set x64 (reg 16) (found % 2 ^ (8 * count)) (next t)) old
+              (refl, (omega only, (omega only, (r_plain, tt))), tt)
+              (at_multiple v (spare 17) refl shown' aligned) granted
+              (ap₂
+                  (λ from stored_word.
+                    written address count
+                      (cond (eqb old (from % 2 ^ (8 * count)))
+                        (some (stored_word % 2 ^ (8 * count))) none)
+                      bytes)
+                  (get_is_read shown' (spare 16) refl) (get_is_read shown' (named r) r_plain)
+                ∙ exchanged_bytes v address rax (s.register r) bytes has_bytes)
+              (mod-eq_of_lt (load-lt count address bytes))
+              (finishes_with act to old main [ compare_old v, copy (reg 0) (reg 16) ] pc now
+                {w = w5} refl
+                (shown_with left (
+                  shown_value (spare 16)
+                    (shown_set (shown_next shown' (omega only (ends, is_low))) (spare 16)
+                      (old % 2 ^ (8 * count)) refl)
+                    (loaded_fits v address bytes)))
+                ends is_low (_,
+                  goes_on (compare_old_goes v w5 (words Rax) (load-lt count address bytes)) (
+                    copy_goes (named Rax) (spare 16) _ (omega only) refl
+                      (loaded_is_word v address bytes)),
+                  refl)));
+  }
+
+pub locked_acts :
+    (rights : Rights) (s : Core) (to : ℕ) (op : LockedOp) (v : Width) (a : Address) (r : Register)
+    → InRange (Locked op v a r)
+    → Acts rights (act_of (Locked op v a r) to) s to (words_of (Locked op v a r))
+locked_acts rights s to LockedOp.Swap v a r (r_plain, fits) =
+    swap_acts rights s to v a r r_plain (is_near a.offset fits)
+locked_acts rights s to LockedOp.Add v a r (r_plain, fits) =
+    add_acts rights s to v a r r_plain (is_near a.offset fits)
+locked_acts rights s to LockedOp.CompareSwap v a r (r_plain, fits) =
+    exchange_acts rights s to v a r r_plain (is_near a.offset fits)
