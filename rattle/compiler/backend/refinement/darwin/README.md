@@ -81,7 +81,13 @@ A refused `munmap` isn't in the ledger, nor is `mprotect` or the stack that libp
 
 `written-maps-body` in [`Loads.antt`](file/src/Loads.antt) says what a process has of such a file at its first instruction (`Image`; `loaded-is-image` says that each process that the model starts has it, for every launch and model of memory): from 32 KiB after the file's start on, the body and then zeros, with each segment's rights; from 16 KiB on, a slot for each import with the address of its function; and `pc` at the entry. `MapsBody` is what the linker's lemmas ask of Linux under the same name. By `written-can-be-loaded` there is such a process for each file and launch, so the premise is never empty.
 
-It says nothing yet of which items the body holds, nor that `write` gives a file at all for the programs that the compiler builds.
+Which items the body holds is the linker's part. [`link/a64`](../../link/a64/tree.py) makes the linker's crate for a compiler that only writes A64 code, from the shared files and a few of its own, in the tree of `bootstrap/proof-a64/tree.sh`. The contract of `link` there promises `IsProgram` of each file that it gives:
+
+- the file is a plain one, and `can-start` gives a process of it for each launch and model of memory;
+- each process that `IsImage` describes has `HasProgram`, as upstream states it for Linux: each item of the objects at its own place, with its bytes after relocation, its alignment and the rights that its kind has; the caches and thread locals zero; the list of pointers; `pc` at `Runtime::Start`;
+- besides, a slot for each function that the runtime lists, if the model has them all, and the end of the file's memory within `image_size`.
+
+`link/a64/check.py` proves this and refuses 23 wrong statements and lines of code. It holds of the source in that tree. There the branches for Linux and for the runtime that is made into a program by clang are left out, as `tree.py` shows. It doesn't say that `link` gives a file for each list of objects that `CanLink` allows, as upstream's contract does for Linux: the file may be too large for `macho`, an item may want more alignment than a page, or the runtime's list may be missing.
 
 ## One file at a time
 
