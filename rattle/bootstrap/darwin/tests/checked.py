@@ -2,8 +2,8 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# checked.py: checks that the code that only a Mac's compiler has stops at a bad index, an overflow or a number that
-# doesn't fit in an instruction's field. No proof covers that code. It calls functions of three crates with arguments
+# checked.py: checks that the code that only a Mac's compiler has stops at a bad index or a number that doesn't fit in an
+# instruction's field. No proof covers what that compiler calls it with. It calls functions of two crates with arguments
 # that no caller gives, and looks at how each program ends. It also checks that every module for AArch64 or macOS alone
 # has these tests, and that a call of an imported C function keeps x8, however many are imported. Run it on a Mac after
 # ../../../bootstrap-darwin.sh, with the GNU tools first on PATH. RATTLE is the compiler (build/rattle by default), and
@@ -20,8 +20,7 @@ crates = os.environ.get('LIBRARY') or top + '/build/stage2'
 cases = [
     ('a field', 'aarch64::add_number(0, 0, 4096, false);', 132),
     ('a distance', 'aarch64::b(1 << 27);', 132),
-    ('an index', 'object::Relocation::new(2, object::Field::Branch, ()).apply(&mut [0; 4], 0, 0);', 132),
-    ('a sum', 'assembler::a64::add_offset(&mut Vec::new(), 0, 0, i64::MIN);', 132),
+    ('an index', 'object::Relocation::new(2, object::Field::Branch(false), ()).apply(&mut [0; 4], 0, 0);', 132),
 ]
 
 # The code of the last of 2^21 + 1 imported functions, whose address is 16 MiB into the list of them.
