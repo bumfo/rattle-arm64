@@ -6,6 +6,9 @@
 -- model of macOS does as a function returns: it overwrites the room below `sp`, and the registers that aren't kept.
 
 from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction, integer, memory
+from A64.Syntax.Integer use all, barrier
+from A64.Syntax.Memory use ldr_x, scaled
 from MacOS.Contracts.Allowed use is_int
 use MacOS.Contracts.Param.{Result}
 from MacOS.Contracts.Param use Result, any_long, same_as, zero_or_told
@@ -18,7 +21,8 @@ from MacOS.Machine.Process use IsKept
 from MacOS.Numbers use
     PROT_NONE, PTHREAD_CREATE_DETACHED, _SC_PAGESIZE, attribute_bytes, page_bytes, room
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
-from Rattle.assembler.specs.Aarch64.Chip use MayRun, Registers, a64_chip, code_only, word_at
+from Rattle.assembler.specs.Aarch64.Chip use
+    MayRun, Registers, a64_chip, code_only, instruction_at, word_at
 from Rattle.assembler.specs.Follows use Chip, Performs
 from RattleFunction.Processor use Cpu, Image, Rights
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -60,6 +64,8 @@ pub data Home : Type 0 where
 
 pub record Ghost : Type 0 where
   pub errno : ℕ
+  -- The thread has stored nothing since its last `dmb ish`.
+  pub is_clean : Bool
   pub doing : Doing
   pub home : Home
   -- libpthread's `sp`, to which a thread goes back at its end.
@@ -123,17 +129,21 @@ mod _ (fixed : Fixed) where
           protects
     | _ ↦ none
   ]
-  quiet_call s _ attribute_init =
-      only_if (eqb (s.x 0) fixed.attribute_at && is_outside s (range (s.x 0) attribute_bytes))
-        makes_attribute
+  -- Once for all threads: every other thread is made with the detached attribute, and has a note of that.
+  quiet_call s ghost attribute_init = elim ghost.attribute [
+    | unmade ↦
+        only_if (eqb (s.x 0) fixed.attribute_at && is_outside s (range (s.x 0) attribute_bytes))
+          makes_attribute
+    | _ ↦ none
+  ]
   quiet_call s ghost attribute_set_detached = elim ghost.attribute [
-    | unmade ↦ none
-    | _ ↦
+    | made ↦
         only_if
           (eqb (s.x 0) fixed.attribute_at
             && eqb (low (s.x 1)) PTHREAD_CREATE_DETACHED
             && is_outside s (range (s.x 0) attribute_bytes))
           detaches
+    | _ ↦ none
   ]
   quiet_call s _ errno_address =
       only_if (eqb (word_at (code_only fixed.image) (s.x 30)) loads_errno && eqb (s.x 30 % 4) 0)
@@ -178,42 +188,62 @@ may_change (comes_back create_thread _) s address =
     in_range (room_of s) address || in_range (range (s.x 0) 8) address
 may_change _ s address = in_range (room_of s) address
 
-pub record IsBack (s after : State) : Type 0 where
-  pub at_caller : after.pc ≡ s.x 30
-  pub keeps : IsKept s after
-
+pub record IsBack (before after : Registers) : Type 0 where
+  pub at_caller : after.state.pc ≡ before.state.x 30
+  pub keeps : IsKept before.state after.state
+  -- Nothing is said of what the function ran last.
+  pub forgets : after.last ≡ none
 
 -- With an `errno` that may be any number after most functions.
 abbrev pub back_with : Ghost → (errno : ℕ) → Ghost
-back_with ghost errno = record ghost { errno = errno; doing = in_code }
+back_with ghost errno = record ghost { errno = errno; is_clean = false; doing = in_code }
 
 abbrev pub Goes : Quiet → (before after : Registers × Ghost) → Type 0
 Goes (comes_back function result) (before, ghost) (after, later) =
-    IsBack before.state after.state
+    IsBack before after
     × (later ≡ back_with ghost later.errno)
     × FindsAfter function before.state result (after.state.x 0) later.errno
 Goes sizes_pages (before, ghost) (after, later) =
-    IsBack before.state after.state × (later ≡ back_with ghost later.errno)
+    IsBack before after × (later ≡ back_with ghost later.errno)
 Goes protects (before, ghost) (after, later) =
-    IsBack before.state after.state × (later ≡ back_with ghost later.errno)
+    IsBack before after × (later ≡ back_with ghost later.errno)
 Goes makes_attribute (before, ghost) (after, later) =
-    IsBack before.state after.state
+    IsBack before after
     × (((low (after.state.x 0) ≡ 0)
           × (later ≡ record (back_with ghost later.errno) { attribute = made }))
         ⊎ (¬ (low (after.state.x 0) ≡ 0) × (later ≡ back_with ghost later.errno)))
 Goes detaches (before, ghost) (after, later) =
-    IsBack before.state after.state
+    IsBack before after
     × (low (after.state.x 0) ≡ 0)
     × (later ≡ record (back_with ghost later.errno) { attribute = detached })
 Goes finds_errno (before, ghost) (after, later) =
     (after.state.pc ≡ before.state.x 30 + 4)
     × IsKept before.state after.state
+    × (after.last ≡ none)
     × (after.state.x 1 ≡ ghost.errno)
-    × (later ≡ ghost)
+    × (later ≡ record ghost { is_clean = false })
 Goes begins_exit (before, ghost) (after, later) =
     (after ≡ before) × (later ≡ record ghost { doing = exits })
 
 -- ## The chip
+
+-- The system lets go of pages, and learns of the handler for SIGPIPE, only from a thread whose stores have all reached
+-- memory. The model of macOS doesn't promise that of a call which fails. So the runtime has `dmb ish` before these
+-- calls, and the chip notes whether anything may have been stored since. Of the instructions that can stand between,
+-- it knows those on registers and the load of a function's address.
+abbrev pub keeps_clean : Instruction → Bool → Bool
+keeps_clean (integer (barrier all)) _ = true
+keeps_clean (integer _) is_clean = is_clean
+keeps_clean (memory (scaled ldr_x _ _ _)) is_clean = is_clean
+keeps_clean _ _ = false
+
+abbrev pub notes : Image → Registers → Ghost → Ghost
+notes image registers ghost = record ghost {
+  is_clean = elim (instruction_at image registers.state.pc) [
+    | some it ↦ keeps_clean it ghost.is_clean
+    | none ↦ false
+  ];
+}
 
 abbrev pub libsystem : Fixed → Extra a64_chip Ghost
 libsystem fixed = record {
@@ -232,6 +262,7 @@ libsystem fixed = record {
       × ((address : ℕ)
           → may_change what before.registers.0.state address ≡ false
           → after.bytes address ≡ before.bytes address);
+  notes = notes;
 }
 
 abbrev pub mac_chip : Fixed → Chip
