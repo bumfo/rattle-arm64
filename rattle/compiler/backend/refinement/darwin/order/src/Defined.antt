@@ -1,0 +1,306 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is asked of a settled state on Arm holds if it holds of the same state with store buffers.
+from native.List use length
+from A64.Machine.Program use Program, Request, barrier, load, store, stuck, trap, undefined, update
+from A64.Machine.State use State
+from ByteOrder.Buffers use is_some
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Environment, Page, is_of_thread, is_ours, may_read, may_write, page_of
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use
+    AreOwn, IsAskDefined, IsKept, IsNextDefined, IsOutsideRoom, IsStackFree, IsString,
+    IsThreadDefined, IsUndisturbed, MayLend, MayTake, Next, Pin, Process, Thread, call, calling,
+    disturbs_any, ended, finish, instruction, next_at, no_code, pins_of, ready, running, unclear,
+    unknown, verdict
+from MacOS.Machine.Service use Ask, Service, ask
+from MacOS.Machine.Service.Ask use read_string
+from MacOS.Numbers use room
+from MacOSOrder.Buffers use Buffer, buffers
+from MacOSOrder.Model use View, arm
+from MacOSOrder.Runs.Covered use Starts
+from MacOSOrder.Runs.Opening use buffered_start
+from MacOSOrder.Runs.Same use Alike, SameAs, same, same_call
+from MacOSOrder.Runs.Script use Shape
+from MacOSOrder.Runs.Way use Near
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleDarwin.Rights use HasRights, IsOurs, KeepsToSubset, NeedsByte, WaitsForReturn
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+near_itself : (s : State) → Near s s
+near_itself s = record {
+  general = λ _ _ _. refl;
+  stack = refl;
+  flags = refl;
+  vectors = λ _. refl;
+  fpcr = refl;
+  fpsr = refl;
+}
+
+abbrev caller_of : State → Thread → State
+caller_of _ (calling _ caller _ _) = caller
+caller_of otherwise _ = otherwise
+
+abbrev with_caller : State → Thread → Thread
+with_caller caller (calling function _ pins rest) = calling function caller pins rest
+with_caller _ thread = thread
+
+calls_there :
+    {one two : Thread} {function : Function} {s : State} {pins : List Pin} {rest : Service}
+    → Alike one two
+    → one ≡ calling function s pins rest
+    → (caller : State) × Near s caller × (two ≡ calling function caller pins rest)
+calls_there {s = s} same is_it = (s, near_itself s, is_it)
+calls_there {s = s} (same_call {caller' = caller'} near) is_it = (caller',
+    subst (λ caller. Near caller caller') (ap (caller_of s) is_it) near,
+    ap (with_caller caller') is_it)
+
+mod _ {now : Process arm} {there : Process buffers} (alike : SameAs now there) where
+  same_environment : there.environment ≡ now.environment
+  same_environment = ap (λ (shape : Shape). shape.environment) alike.shape
+
+  is_ready : {id : ThreadId} {s : State} → now.threads id ≡ ready s → there.threads id ≡ ready s
+  is_ready {id} is_it = outside (alike.threads id) is_it
+    where
+      outside : {one two : Thread} {s : State} → Alike one two → one ≡ ready s → two ≡ ready s
+      outside same is_it = is_it
+      outside (same_call _) nope = absurd grind_qf
+
+  is_running : {id : ThreadId} {s : State} {rest : Program State}
+      → now.threads id ≡ running s rest
+      → there.threads id ≡ running s rest
+  is_running {id} is_it = outside (alike.threads id) is_it
+    where
+      outside : {one two : Thread} {s : State} {rest : Program State}
+          → Alike one two
+          → one ≡ running s rest
+          → two ≡ running s rest
+      outside same is_it = is_it
+      outside (same_call _) nope = absurd grind_qf
+
+  -- ## Rights
+
+  pub keeps_to_subset : KeepsToSubset there → KeepsToSubset now
+  keeps_to_subset keeps id s is_it =
+      subst (λ (environment : Environment). IsOurs now (next_at environment id s.pc))
+        same_environment (ours _ (keeps id s (is_ready is_it)))
+    where
+      ours : (next : Next) → IsOurs there next → IsOurs now next
+      ours (instruction _) _ = tt
+      ours (call _) _ = tt
+      ours finish _ = tt
+      ours no_code nope = absurd nope
+      ours unknown nope = absurd nope
+
+  pub has_rights : HasRights there → HasRights now
+  has_rights has id s asked rest is_it =
+      ap (λ environment. verdict environment id asked) (sym same_environment)
+      ∙ has id s asked rest (is_running is_it)
+
+  needs_byte :
+      (asked : Request) (address : ℕ) → NeedsByte now asked address → NeedsByte there asked address
+  needs_byte (load _ _ _) _ inside = inside
+  needs_byte (store _ _ _ _) _ inside = inside
+  needs_byte (update _ _ _) _ inside = inside
+  needs_byte (barrier _) _ nope = absurd nope
+
+  pub waits_for_return : WaitsForReturn there → WaitsForReturn now
+  waits_for_return waits id other s asked rest address page not_it is_it needs there_is =
+      waits id other s asked rest address page not_it (is_running is_it)
+        (needs_byte asked address needs)
+        (ap (λ (environment : Environment). environment.pages (page_of address)) same_environment
+          ∙ there_is)
+
+  -- ## What the model covers
+
+  same_pins : (other : ThreadId) → pins_of (there.threads other) ≡ pins_of (now.threads other)
+  same_pins other = of_alike (alike.threads other)
+    where
+      of_alike : {one two : Thread} → Alike one two → pins_of two ≡ pins_of one
+      of_alike same = refl
+      of_alike (same_call _) = refl
+
+  mod _ (id : ThreadId) where
+    undisturbed : (writes : Bool) {address size : ℕ}
+        → IsUndisturbed there id writes address size
+        → IsUndisturbed now id writes address size
+    undisturbed writes {address} {size} free other not_it =
+        ap (disturbs_any writes address size) (sym (same_pins other)) ∙ free other not_it
+
+    may_take : {address size : ℕ} → MayTake there id address size → MayTake now id address size
+    may_take (inl empty) = inl empty
+    may_take {address} {size} (inr (low, may, free)) = inr (low,
+        ap (λ environment. may_read environment id address size) (sym same_environment) ∙ may,
+        undisturbed false free)
+
+    may_lend : {address size : ℕ} → MayLend there id address size → MayLend now id address size
+    may_lend (inl empty) = inl empty
+    may_lend {address} {size} (inr (low, may, free)) = inr (low,
+        ap (λ environment. may_write environment address size) (sym same_environment) ∙ may,
+        undisturbed true free)
+
+    outside_room : {caller caller' : State} {address size : ℕ}
+        → Near caller caller'
+        → IsOutsideRoom there id caller' address size
+        → IsOutsideRoom now id caller address size
+    outside_room {address} {size} near =
+        subst (λ sp. (size ≡ 0) ⊎ (address + size ≤ sp - room) ⊎ (sp ≤ address)) (sym near.stack)
+
+    are_own : {first count : ℕ} → AreOwn there id first count → AreOwn now id first count
+    are_own {first} {count} (ours, free) =
+        (λ page from_there early.
+            subst
+              (λ (environment : Environment).
+                elim (environment.pages page) [
+                  | some it ↦ is_ours it.owner && not (is_some it.opened_by)
+                  | none ↦ false
+                ]
+                ≡ true)
+              same_environment (ours page from_there early),
+          undisturbed true free)
+
+    -- ### A thread in an instruction
+
+    known : (asked : Request)
+        → ¬ (verdict there.environment id asked ≡ unclear)
+        → ¬ (verdict now.environment id asked ≡ unclear)
+    known asked clear is_unclear =
+        clear (ap (λ environment. verdict environment id asked) same_environment ∙ is_unclear)
+
+    in_instruction : (s : State) (rest : Program State)
+        → IsThreadDefined there id (running s rest)
+        → IsThreadDefined now id (running s rest)
+    in_instruction _ (A64.Machine.Program.ask (load kind address bytes) _) (clear, free) =
+        (known (load kind address bytes) clear, undisturbed false free)
+    in_instruction _ (A64.Machine.Program.ask (store kind address bytes value) _) (clear, free) =
+        (known (store kind address bytes value) clear, undisturbed true free)
+    in_instruction _ (A64.Machine.Program.ask (update address bytes new) _) (clear, free) =
+        (known (update address bytes new) clear, undisturbed true free)
+    in_instruction _ (A64.Machine.Program.ask (barrier kind) _) (clear, _) =
+        (known (barrier kind) clear, tt)
+    in_instruction _ (A64.Machine.Program.exit (stuck _)) nope = absurd nope
+    in_instruction _ (A64.Machine.Program.exit (trap _)) _ = tt
+    in_instruction _ (A64.Machine.Program.exit (undefined _)) _ = tt
+    in_instruction _ (A64.Machine.Program.ret _) _ = tt
+
+    -- ### A thread in a function
+
+    in_function : {caller caller' : State} (function : Function) (pins : List Pin) (rest : Service)
+        → Near caller caller'
+        -- What a string is depends on what the thread may read.
+        → ((address : ℕ) (after : List ℕ → Service)
+            → rest ≡ ask (read_string address) after
+            → IsAskDefined now id caller (read_string address))
+        → IsThreadDefined there id (calling function caller' pins rest)
+        → IsThreadDefined now id (calling function caller pins rest)
+    in_function _ _ (ask (Ask.read _ _) _) near _ (may, outside) =
+        (may_take may, outside_room near outside)
+    in_function _ _ (ask (read_string address) after) _ reads _ = reads address after refl
+    in_function _ _ (ask (Ask.lend _ _) _) near _ (may, outside) =
+        (may_lend may, outside_room near outside)
+    in_function _ _ (ask (Ask.sleep _ _) _) near _ (may, outside) =
+        (may_take may, outside_room near outside)
+    in_function _ _ (ask (Ask.unmap _ _) _) near _ (ours, outside) =
+        (are_own ours, outside_room near outside)
+    in_function _ _ (ask (Ask.forbid _ _) _) near _ (ours, outside) =
+        (are_own ours, outside_room near outside)
+    in_function _ _ (ask (Ask.fill _ _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.request _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.answer _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.show _ _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.choose _) _) _ _ _ = tt
+    in_function _ _ (ask Ask.look _) _ _ _ = tt
+    in_function _ _ (ask (Ask.change _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.notify _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.map _ _) _) _ _ _ = tt
+    in_function _ _ (ask Ask.open_up _) _ _ _ = tt
+    in_function _ _ (ask (Ask.spawn _ _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.wait _) _) _ _ _ = tt
+    in_function _ _ (ask (Ask.wake _ _) _) _ _ _ = tt
+    in_function _ _ (Service.give _ _ _) _ _ _ = tt
+    in_function _ _ (Service.exit _) _ _ _ = tt
+    in_function _ _ Service.undefined _ _ nope = absurd nope
+
+    -- ### A thread between instructions
+
+    stack_free : IsStackFree there id → IsStackFree now id
+    stack_free free page is_its = undisturbed true (
+        free page (
+          ap
+            (λ (environment : Environment). elim (environment.pages page) [
+              | some it ↦ is_of_thread id it.owner
+              | none ↦ false
+            ])
+            same_environment
+          ∙ is_its))
+
+    between : (s : State) → IsThreadDefined there id (ready s) → IsThreadDefined now id (ready s)
+    between s defined =
+        subst (λ (environment : Environment). IsNextDefined now id s (next_at environment id s.pc))
+          same_environment (next (next_at there.environment id s.pc) defined)
+      where
+        next : (next : Next) → IsNextDefined there id s next → IsNextDefined now id s next
+        next (instruction _) _ = tt
+        next (call _) (aligned, low, may) = (aligned, low, may_lend may)
+        next finish (not_first, keeps, free) = (not_first,
+            subst (λ (environment : Environment). IsKept (environment.first_registers id) s)
+              same_environment keeps,
+            stack_free free)
+        next no_code _ = tt
+        next unknown nope = absurd nope
+
+    -- ### Any thread
+
+    pub thread_defined :
+        ((function : Function) (s : State) (pins : List Pin) (address : ℕ)
+            (after : List ℕ → Service)
+          → now.threads id ≡ calling function s pins (ask (read_string address) after)
+          → IsAskDefined now id s (read_string address))
+        → IsThreadDefined there id (there.threads id)
+        → IsThreadDefined now id (now.threads id)
+    thread_defined reads = go (alike.threads id) refl
+      where
+        go : {one two : Thread}
+            → Alike one two
+            → now.threads id ≡ one
+            → IsThreadDefined there id two
+            → IsThreadDefined now id one
+        go (same {thread = ready s}) _ defined = between s defined
+        go (same {thread = running s rest}) _ defined = in_instruction s rest defined
+        go (same {thread = calling function s pins rest}) is_it defined =
+            in_function function pins rest (near_itself s)
+              (λ address after is_ask.
+                reads function s pins address after (is_it ∙ ap (calling function s pins) is_ask))
+              defined
+        go (same {thread = ended}) _ _ = tt
+        go (same {thread = absent}) _ _ = tt
+        go (same_call {function} {caller} {pins = pins} {rest} near) is_it defined =
+            in_function function pins rest near
+              (λ address after is_ask.
+                reads function caller pins address after
+                  (is_it ∙ ap (calling function caller pins) is_ask))
+              defined
+
+    -- What a thread is about to read as a string.
+    pub string_defined :
+        {function : Function} {s : State} {pins : List Pin} {address : ℕ} {rest : List ℕ → Service}
+        {bytes after : List ℕ} {memory : ℕ → ℕ} {view : Buffer}
+        → now.threads id ≡ calling function s pins (ask (read_string address) rest)
+        → IsThreadDefined there id (there.threads id)
+        → IsString bytes after
+        → buffers.Reads id there.memory (there.views id) address (bytes ++ after) memory view
+        → MayTake now id address (length (bytes ++ after))
+          × IsOutsideRoom now id s address (length (bytes ++ after))
+    string_defined {s} {address = address} {bytes = bytes} {after} {memory} {view} is_it defined
+          is_string step =
+        let (caller, near, is_there) = calls_there (alike.threads id) is_it in
+        let (may, outside) =
+          subst (IsThreadDefined there id) is_there defined bytes after memory view is_string
+            step in
+        (may_take may, outside_room near outside)

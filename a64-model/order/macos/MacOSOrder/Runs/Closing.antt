@@ -1,0 +1,489 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The end of a run on Arm. Each thread that is in a function gets one more piece, which puts the place of
+-- the piece after it into x17. Such a piece comes only before a step on what the threads share. So whoever is
+-- beside the script at its end has done all that the function did in the run: no way goes on from there
+-- without another piece.
+from MacOSOrder.Runs.Later use loads_keep
+from A64.Machine.Program use Program
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from A64Order.Arm use Arm, ArmReaches, Runner
+from A64Order.Code use Phase, inside
+from A64Order.Proofs.Packing use pair
+from A64Order.Statement use GoesAlone, no_more
+from ByteOrder.Language use Write
+from ByteOrder.Promising use Memory
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, Thread, absent, calling, ended, ready, running
+from MacOS.Machine.Service use Ask, Gives, Service, ask
+from MacOSOrder.Model use View, arm, first_view, reads
+from MacOSOrder.Runs.Asking use near_still
+from MacOSOrder.Runs.Beside use is_there
+from MacOSOrder.Runs.Changing use for_all
+from MacOSOrder.Runs.Covering use Covered, Covers, ThreadAt, arm_goes
+from MacOSOrder.Runs.Log use Has, Log, Stand, at_number, none_after
+use MacOSOrder.Runs.Longer as Longer
+from MacOSOrder.Runs.Longer use covers, extra_there, none_at_end, script
+from MacOSOrder.Runs.OnArm use aims_on, loading
+from MacOSOrder.Runs.Owning use with_own
+from MacOSOrder.Runs.Parting use ReadsFor
+from MacOSOrder.Runs.Placed use relabelled
+from MacOSOrder.Runs.Script use Piece, Tables, code, instruct, sets
+from MacOSOrder.Runs.Starting use absent_at, is_absent
+from MacOSOrder.Runs.Thread use Stands, has_ended, is_calling, is_ready, is_running, not_there
+from MacOSOrder.Runs.Way use
+    Near, Place, Way, aimed, aims_within, begins_reading, byte_at, gone, never, outside, reading,
+    then_does, within
+from MacOSOrder.Runs.Way.Way use slips, stops
+from MacOSOrder.Runs.Within use reads_so, way_reads
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev closing : Thread → (k : ℕ) → List Piece
+closing (calling _ _ _ _) k = [ sets 0 17 (pair 0 (suc (suc k))) 0 ]
+closing _ _ = []
+
+-- ## Where each thread is
+
+pub data Ends (T : Tables) (places : ThreadId → Place) (u : ThreadId)
+    : Thread → Phase → Place → Type 0 where
+  at_instruction : {s : State} {k : ℕ}
+      → T.pieces u k ≡ none
+      → Ends T places u (ready s) (Phase.ready (record s { pc = pair s.pc k })) outside
+  within_instruction : {s : State} {i : Instruction} {rest : Program State} {loaded stored k : ℕ}
+      → T.pieces u k ≡ some (instruct s.pc i)
+      → T.pieces u (suc k) ≡ none
+      → Ends T places u
+          (running s rest)
+          (inside
+            (record s { pc = pair s.pc k })
+            loaded stored
+            (relabelled (λ to. pair to (suc k)) rest))
+          outside
+  in_function :
+      {t caller : State} {function : Function} {pins : List Pin} {rest : Service} {k to : ℕ}
+      → Near t caller
+      → t.pc ≡ pair 0 k
+      → T.pieces u k ≡ none
+      → Ends T places u
+          (calling function caller pins rest)
+          (Phase.ready t)
+          (aimed to (within function caller pins rest))
+  -- It has just loaded these bytes for the function, which hasn't got them yet.
+  in_reading :
+      {t caller : State} {function : Function} {pins : List Pin} {asked : Ask} {given : Gives asked}
+      {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ} {k : ℕ}
+      → Near t caller
+      → t.pc ≡ pair 0 k
+      → T.pieces u k ≡ none
+      → 1 ≤ length bytes
+      → Ends T places u
+          (calling function caller pins (ask asked rest))
+          (Phase.ready t)
+          (reading function caller pins asked given rest address bytes (length bytes))
+  at_end : {t : State} {k : ℕ}
+      → t.pc ≡ pair 0 k
+      → T.pieces u k ≡ none
+      → Ends T places u ended (Phase.ready t) gone
+  not_started :
+      ((k : ℕ) → T.pieces u k ≡ none)
+      → places u ≡ never
+      → Ends T places u absent (Phase.ready (T.states u)) never
+
+called :
+    {T : Tables} {places : ThreadId → Place} {u : ThreadId} {k : ℕ} {v : View} {function : Function}
+    {caller : State} {pins : List Pin} {rest : Service} {phase : Phase} {place : Place}
+    → Stands T places u k v (calling function caller pins rest) phase place
+    → (t : State) × Near t caller × (t.pc ≡ pair 0 k) × (phase ≡ Phase.ready t)
+called (is_calling {t = t} near at_k) = (t, near, at_k, refl)
+
+pub record ClosedAt (T : Tables) (places : ThreadId → Place) (Wanted : Place → Type 0)
+    (u : ThreadId) (made : ℕ → Bool) (thread : Thread) (runner : Runner) : Type 0 where
+  pub last : Place
+  pub wanted : Wanted last
+  pub ends : Ends T places u thread runner.phase last
+  pub way : Way T places u last (places u) 0
+  pub same_made : runner.views.made ≡ made
+
+-- `extra` are the last pieces of each thread, and `Wanted` says what its last place has to be.
+mod _ {root : Log} {now : Process arm} (before : Covered root now) (extra : ThreadId → List Piece)
+    (Wanted : ThreadId → Place → Type 0)
+    (late_so : (u : ThreadId)
+      → ltb u before.log.count ≡ false
+      → (extra u ≡ []) × Wanted u never) where
+  abbrev log : Log
+  log = before.log
+
+  abbrev T : Tables
+  T = script before extra
+
+  abbrev places : ThreadId → Place
+  places = Longer.places before extra
+
+  abbrev all_covers : Covers log T places now
+  all_covers = covers before extra
+
+  -- ## One thread
+
+  pub record Closes (u : ThreadId) (thread : Thread) (runner : Runner) : Type 0 where
+    end : Runner
+    goes : GoesAlone (code T) u now.memory runner now.memory end
+    closed : ClosedAt T places (Wanted u) u (now.views u).views.made thread end
+
+  pub closes :
+      (u : ThreadId) (any : (last : Place) → Wanted u last) (thread : Thread) {k : ℕ} {v : View}
+      {runner : Runner}
+      → ltb u T.count ≡ true
+      → Stand T u k (closing thread k)
+      → ((n : ℕ) → length (closing thread k) + k ≤ n → T.pieces u n ≡ none)
+      → now.views u ≡ v
+      → (thread ≡ absent → places u ≡ never)
+      → ThreadAt T places u k v thread runner
+      → Closes u thread runner
+  unfolding Stand
+  closes u any thread {k} {v} {runner} counted there none_left same_view is_never at =
+      subst (λ runner. Closes u thread runner) (sym at.is_it)
+        (go at.stands there none_left same_view is_never at.way)
+    where
+      go : {thread : Thread} {k : ℕ} {v : View} {phase : Phase} {place : Place}
+          → Stands T places u k v thread phase place
+          → Stand T u k (closing thread k)
+          → ((n : ℕ) → length (closing thread k) + k ≤ n → T.pieces u n ≡ none)
+          → now.views u ≡ v
+          → (thread ≡ absent → places u ≡ never)
+          → ((last : Place) → Way T places u last place k → Way T places u last (places u) 0)
+          → Closes u thread (record { phase = phase; views = with_own v.views at.own })
+      go (is_ready {k = k}) _ none_left same _ way = record {
+        end = _;
+        goes = no_more;
+        closed = record {
+          last = outside;
+          wanted = any _;
+          ends = at_instruction (none_left k omega);
+          way = way _ (stops (none_left k omega));
+          same_made = ap (λ (v : View). v.views.made) (sym same);
+        };
+      }
+      go (is_running {k = k} there _ _) _ none_left same _ way = record {
+        end = _;
+        goes = no_more;
+        closed = record {
+          last = outside;
+          wanted = any _;
+          ends = within_instruction there (none_left (suc k) omega);
+          way = way _ (stops (none_left (suc k) omega));
+          same_made = ap (λ (v : View). v.views.made) (sym same);
+        };
+      }
+      go (is_calling {k = k} {v = v} {t = t} {caller} near at_k) (there, _) none_left same _ way =
+          let (own, goes) =
+            (aims_on T u counted {v = v.views} there t caller near at_k).goes at.own in
+          record {
+            end = _;
+            goes = goes;
+            closed = record {
+              last = _;
+              wanted = any _;
+              ends = in_function (near_still 17 _ _ refl near) refl (none_left (suc k) omega);
+              way = way _ (then_does there aims_within (stops (none_left (suc k) omega)));
+              same_made = ap (λ (v : View). v.views.made) (sym same);
+            };
+          }
+      go (has_ended {k = k} at_k) _ none_left same _ way = record {
+        end = _;
+        goes = no_more;
+        closed = record {
+          last = gone;
+          wanted = any _;
+          ends = at_end at_k (none_left k omega);
+          way = way _ (stops (none_left k omega));
+          same_made = ap (λ (v : View). v.views.made) (sym same);
+        };
+      }
+      go (not_there fresh) _ none_left same is_never way = record {
+        end = _;
+        goes = no_more;
+        closed = record {
+          last = never;
+          wanted = any _;
+          ends = not_started (λ n. none_left n omega) (is_never refl);
+          way =
+              subst (λ place. Way T places u never place 0) (sym (is_never refl))
+                (stops (none_left 0 omega));
+          same_made = ap (λ (v : View). v.views.made) (sym same);
+        };
+      }
+
+  pub close_usual : (u : ThreadId)
+      → ((last : Place) → Wanted u last)
+      → extra u ≡ closing (now.threads u) (length (log.pieces u))
+      → ltb u T.count ≡ true
+      → Closes u (now.threads u) (all_covers.on_arm.threads u)
+  close_usual u any extra_so counted =
+      closes u any (now.threads u) counted
+        (subst (Stand T u (length (log.pieces u))) extra_so (extra_there before extra u))
+        (λ n late.
+          none_at_end before extra u n
+            (subst (λ more. length more + length (log.pieces u) ≤ n) (sym extra_so) late))
+        refl
+        (λ gone.
+          before.is_log.no_place u
+            (ap (ltb u) before.is_log.count ∙ sym (before.is_log.alive u) ∙ ap is_there gone))
+        (all_covers.threads u)
+
+  -- A thread that is about to read these bytes for a function.
+  pub close_reading :
+      (u : ThreadId) {function : Function} {s : State} {pins : List Pin} {asked : Ask}
+      {given : Gives asked} {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ}
+      {memory : Memory} {view : View}
+      → now.threads u ≡ calling function s pins (ask asked rest)
+      → ReadsFor asked given address bytes
+      → arm.Reads u now.memory (now.views u) address bytes memory view
+      → 1 ≤ length bytes
+      → extra u ≡ loading address bytes
+      → Wanted u (reading function s pins asked given rest address bytes (length bytes))
+      → ltb u T.count ≡ true
+      → Closes u (now.threads u) (all_covers.on_arm.threads u)
+  close_reading u {function} {s} {pins} {asked} {given} {rest} {address} {bytes} {memory} {view}
+        is_it for_it step long extra_so wanted counted =
+      let at = all_covers.threads u in
+      subst₂ (Closes u) (sym is_it) (sym at.is_it) (
+        go
+          (subst
+            (λ thread.
+              Stands T places u (length (log.pieces u)) (now.views u) thread at.phase at.place)
+            is_it at.stands)
+          step refl at.own at.way
+          (subst (Stand T u (length (log.pieces u))) extra_so (extra_there before extra u))
+          λ n late.
+            none_at_end before extra u n
+              (subst (λ more. length more + length (log.pieces u) ≤ n) (sym extra_so) late))
+    where
+      from_there :
+          {k : ℕ} {v after : View} {t caller : State} {pins_then : List Pin} {rest_then : Service}
+          {phase : Phase} {place : Place}
+          → Near t caller
+          → t.pc ≡ pair 0 k
+          → Stand T u k (loading address bytes)
+          → ((n : ℕ) → length (loading address bytes) + k ≤ n → T.pieces u n ≡ none)
+          → ((last : Place)
+              → Way T places u last (within function caller pins (ask asked rest)) k
+              → Way T places u last (places u) 0)
+          → (own_after : ByteOrder.Language.Thread)
+          → GoesAlone
+              (code T)
+              u now.memory
+              (record { phase = Phase.ready t; views = with_own v.views own_after })
+              now.memory
+              (record { phase = phase; views = with_own after.views own_after })
+          → Stands T places u
+              (length (loading address bytes) + k)
+              after
+              (calling function caller pins_then rest_then)
+              phase place
+          → Unit {0}
+      from_there _ _ _ _ _ _ _ _ = tt
+
+      go : {k : ℕ} {v : View} {phase : Phase} {place : Place} {last : Memory} {after : View}
+          → Stands T places u k v (calling function s pins (ask asked rest)) phase place
+          → arm.Reads u now.memory v address bytes last after
+          → now.views u ≡ v
+          → (own : ByteOrder.Language.Thread)
+          → ((last : Place) → Way T places u last place k → Way T places u last (places u) 0)
+          → Stand T u k (loading address bytes)
+          → ((n : ℕ) → length (loading address bytes) + k ≤ n → T.pieces u n ≡ none)
+          → Closes u
+              (calling function s pins (ask asked rest))
+              (record { phase = phase; views = with_own v.views own })
+      go {k} {v} {last = last} {after} (is_calling near at_k) (reads all) same_view own way there
+            none_left =
+          let on =
+            reads_so T places u counted {v = v} {after = after} {function = function} {pins = pins}
+              {given = given} {rest = rest} for_it (reads all) there near at_k in
+          let (own_after, goes) = on.goes.goes own in
+          let (t_after, near_after, at_after, is_there) = called on.stands in
+          record {
+            end = _;
+            goes = goes;
+            closed = record {
+              last = reading function s pins asked given rest address bytes (length bytes);
+              wanted = wanted;
+              ends =
+                  subst
+                    (λ phase.
+                      Ends T places u (calling function s pins (ask asked rest)) phase
+                        (reading function s pins asked given rest address bytes (length bytes)))
+                    (sym is_there)
+                    (in_reading {given = given} near_after at_after (none_left _ omega) long);
+              way = way _ (
+                  slips (begins_reading for_it) (
+                    way_reads T places u bytes 0 _ (λ n _. ap (byte_at bytes) omega) omega
+                      (subst (λ at. Stand T u _ (loading at bytes)) at_zero there)
+                      (stops (
+                        none_left (length (loading (address + 0) bytes) + k)
+                          (omega (ap (λ at. length (loading at bytes)) at_zero))))));
+              same_made = loads_keep all ∙ ap (λ (v : View). v.views.made) (sym same_view);
+            };
+          }
+        where
+          at_zero : address ≡ address + 0
+          at_zero = omega
+
+  -- ## All threads
+
+  record ClosedTo (n : ℕ) : Type 0 where
+    on_arm : Arm
+    reached : ArmReaches (code T) on_arm
+    same_memory : on_arm.memory ≡ now.memory
+    done : (u : ThreadId)
+        → ltb u n ≡ true
+        → ClosedAt T places (Wanted u) u (now.views u).views.made (now.threads u) (on_arm.threads u)
+    others : (u : ThreadId) → ltb u n ≡ false → on_arm.threads u ≡ all_covers.on_arm.threads u
+
+  -- A thread that isn't there at the end of the run.
+  never_there : (u : ThreadId)
+      → ltb u T.count ≡ false
+      → ClosedAt T places
+          (Wanted u)
+          u
+          (now.views u).views.made
+          (now.threads u)
+          (all_covers.on_arm.threads u)
+  never_there u late =
+      let gone : now.threads u ≡ absent =
+        is_absent (now.threads u)
+          (before.is_log.alive u ∙ ap (ltb u) (sym before.is_log.count) ∙ late) in
+      let (own, fresh, is_it) = absent_at (
+        subst
+          (λ thread.
+            ThreadAt T places u (length (log.pieces u)) (now.views u) thread
+              (all_covers.on_arm.threads u))
+          gone (all_covers.threads u)) in
+      let nothing : (n : ℕ) → T.pieces u n ≡ none = λ n.
+        ap₂ (λ one more. at_number (one ++ more) n) (before.is_log.no_pieces u late)
+          (late_so u late).0
+        ∙ none_after [] n omega in
+      subst
+        (λ thread.
+          ClosedAt T places (Wanted u) u (now.views u).views.made thread
+            (all_covers.on_arm.threads u))
+        (sym gone)
+        (subst (ClosedAt T places (Wanted u) u (now.views u).views.made absent) (sym is_it)
+          (record {
+            last = never;
+            wanted = (late_so u late).1;
+            ends = not_started nothing (before.is_log.no_place u late);
+            way =
+                subst (λ place. Way T places u never place 0) (sym (before.is_log.no_place u late))
+                  (stops (nothing 0));
+            same_made = ap (λ (v : View). v.views.made) (sym fresh);
+          }))
+
+  -- The whole run on Arm, with each thread at the end of its pieces.
+  pub record Closed : Type 0 where
+    pub on_arm : Arm
+    pub reached : ArmReaches (code T) on_arm
+    pub same_memory : on_arm.memory ≡ now.memory
+    pub threads : (u : ThreadId)
+        → ClosedAt T places (Wanted u) u (now.views u).views.made (now.threads u) (on_arm.threads u)
+
+  mod _
+      (each : (u : ThreadId)
+        → ltb u T.count ≡ true
+        → Closes u (now.threads u) (all_covers.on_arm.threads u)) where
+    closed_to : (n : ℕ) → n ≤ T.count → ClosedTo n
+    closed_to zero _ = record {
+      on_arm = all_covers.on_arm;
+      reached = all_covers.reached;
+      same_memory = all_covers.same_memory;
+      done = λ _ never. absurd (true≢false (sym never ∙ grind_qf));
+      others = λ _ _. refl;
+    }
+    closed_to (suc n) early =
+        let first = closed_to n omega in
+        let it = each n ((ltb-eq-true_iff _ _).1 early) in
+        let next =
+          arm_goes {T = T} first.on_arm first.reached first.same_memory (first.others n grind_qf)
+            it.goes in
+        record {
+          on_arm = next.after;
+          reached = next.reached;
+          same_memory = next.same_memory;
+          done =
+              for_all
+                (λ u.
+                  ltb u (suc n) ≡ true
+                  → ClosedAt T places (Wanted u) u (now.views u).views.made (now.threads u)
+                      (next.after.threads u))
+                n
+                (λ _.
+                  subst (ClosedAt T places (Wanted n) n (now.views n).views.made (now.threads n))
+                    (sym next.threads.here) it.closed)
+                λ u other in_time.
+                  subst (ClosedAt T places (Wanted u) u (now.views u).views.made (now.threads u))
+                    (sym (next.threads.others u other)) (first.done u (is_earlier u other in_time));
+          others =
+              λ u late. next.threads.others u (is_other u late) ∙ first.others u (is_later u late);
+        }
+      where
+        is_earlier : (u : ThreadId) → eqb u n ≡ false → ltb u (suc n) ≡ true → ltb u n ≡ true
+        is_earlier u other in_time = grind (other, in_time)
+
+        is_other : (u : ThreadId) → ltb u (suc n) ≡ false → eqb u n ≡ false
+        is_other u late = grind late
+
+        is_later : (u : ThreadId) → ltb u (suc n) ≡ false → ltb u n ≡ false
+        is_later u late = grind late
+
+    pub closed_by : Closed
+    closed_by =
+        let all = closed_to T.count omega in
+        record {
+          on_arm = all.on_arm;
+          reached = all.reached;
+          same_memory = all.same_memory;
+          threads = λ u. go all u (ltb u T.count) refl;
+        }
+      where
+        go : (all : ClosedTo T.count) (u : ThreadId) (is_there : Bool)
+            → ltb u T.count ≡ is_there
+            → ClosedAt T places
+                (Wanted u)
+                u
+                (now.views u).views.made
+                (now.threads u)
+                (all.on_arm.threads u)
+        go all u true early = all.done u early
+        go all u false late =
+            subst (ClosedAt T places (Wanted u) u (now.views u).views.made (now.threads u))
+              (sym (all.others u late)) (never_there u late)
+
+-- ## The end of a run
+
+mod _ {root : Log} {now : Process arm} (before : Covered root now) where
+  abbrev pub last_pieces : ThreadId → List Piece
+  last_pieces u = closing (now.threads u) (length (before.log.pieces u))
+
+  abbrev pub any_place : ThreadId → Place → Type 0
+  any_place _ _ = Unit
+
+  pub nothing_late :
+      (u : ThreadId) → ltb u before.log.count ≡ false → (last_pieces u ≡ []) × any_place u never
+  nothing_late u late =
+      (ap (λ thread. closing thread (length (before.log.pieces u)))
+          (is_absent (now.threads u)
+            (before.is_log.alive u ∙ ap (ltb u) (sym before.is_log.count) ∙ late)),
+        tt)
+
+  pub closed : Closed before last_pieces any_place nothing_late
+  closed =
+      closed_by before last_pieces any_place nothing_late
+        λ u counted. close_usual before last_pieces any_place nothing_late u (λ _. tt) refl counted

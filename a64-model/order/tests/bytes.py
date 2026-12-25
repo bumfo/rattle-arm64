@@ -101,7 +101,6 @@ try id registers those code =
       start = λ _. 0;
     } in
     let program : Program = record {
-      count = 9;
       code = λ _ _. none;
       memory = λ _. 0;
       starts_at = λ _. 0;

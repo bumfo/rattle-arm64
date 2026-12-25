@@ -1,0 +1,604 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of a thread in a function of libSystem on Arm, and the pieces that they add to the script.
+use ByteOrder.Language as Small
+from A64.Machine.Program use Program, acquires, barrier, load, plain, store, update
+from A64.Machine.State use Flags, State, change as set_register
+from A64.Meaning.Uses use Written, counted
+from A64Order.Arm use asking, ending, next, no_views
+from A64Order.Code use Phase, needs, runs
+from A64Order.Doing use Put
+from A64Order.Proofs.Packing use pair
+from ByteOrder.Language use Write, called
+from ByteOrder.Promising use Memory, Views, events, execute
+from MacOS.Bytes use repeat
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, IsFree, free_thread, map_pages
+from MacOS.Machine.Interface use Event, ThreadId, noticed, thread_ended, thread_started
+from MacOS.Machine.Process use Next, Pin, Thread, calling, ended, finish, next_at, ready
+use MacOS.Machine.Service as Service
+from MacOS.Machine.Service use Ask, Errno, Gives, Service, ask
+from MacOS.Machine.Step use Birth, IsReturn, SetsErrno, new_page, pins_after, with_thread
+from MacOS.Numbers use page_bytes, room
+from MacOSOrder.Model use
+    Compares, Fills, Reads, Serves, StoresAll, View, all_stored, arm, calls_in, compares,
+    first_view, passed, promised, reads, serves
+from MacOSOrder.Pieces use
+    back, each, goes_to, leaves_needs, leaves_puts, of_v, of_x, sets_needs, the_rest, with_x
+from MacOSOrder.Proofs.Calling use calls_in_order, no_new_call
+from MacOSOrder.Runs.Log use Stand, stand_both
+from MacOSOrder.Runs.Newborn use IsFresh, begins_fresh, given_back
+from MacOSOrder.Runs.OnArm use
+    Goes, Walks, all_stores_go, all_stores_on, alone_on, and_then, has_piece, inner, keeps_on,
+    loading, loads_on, looks_on, promises_first, shares_on, sharing_on, storing_all, walks_nowhere,
+    walks_on
+from MacOSOrder.Runs.Owning use SameSources, all_same, with_own
+from MacOSOrder.Runs.Parting use ReadsFor, Shares, Silent, asleep
+from MacOSOrder.Runs.Placed use goes_on_at
+from MacOSOrder.Runs.Returning use back_is
+from MacOSOrder.Runs.Script use
+    Shape, Tables, does, enters, instruct, leaves, looks, passes, sets, shares
+from MacOSOrder.Runs.Thread use Onward, has_ended, is_calling, is_ready
+from MacOSOrder.Runs.Way use
+    ErrnoIs, Near, Once, Place, Takes, Way, aims_again, aims_at_end, aims_within, begins_life,
+    begins_reading, born_with, byte_at, compares_it, fills, finishes, found_it, gives, goes_on,
+    gone, has_read, is_born, is_silent, locks, looks_next, maps_pages, may_owe, newborn, outside,
+    owes_nothing, owing, reading, shares_it, slips, starts_thread, stores_next, then_does, unlocks,
+    with_event, within
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+one_longer : {A : Type 0} (all : List A) (it : A) → length (all ++ [ it ]) ≡ suc (length all)
+one_longer all it = length-append all [ it ] ∙ omega
+
+pub calls_in_next : {is_drained : Bool} {id : ThreadId} {memory after : Memory} {v view : View}
+    → MacOSOrder.Model.Calls is_drained id memory v after view
+    → calls_in after ≡ suc (calls_in memory)
+calls_in_next {memory = memory} step =
+    ap length (calls_in_order step) ∙ one_longer (events memory memory.length) _
+
+same_each : (count : ℕ) (of_register : ℕ → Written) (rest : List Put) (one other : Flags)
+    → ((n : ℕ) → counted one (of_register n).from ≡ counted other (of_register n).from)
+    → SameSources rest one other
+    → SameSources (each count of_register ++ rest) one other
+unfolding SameSources
+same_each zero _ _ _ _ _ more = more
+same_each (suc n) of_register rest one other same more =
+    (same n, same_each n of_register rest one other same more)
+
+-- What a function leaves behind comes from no flags.
+same_leaves : (one other : Flags) → SameSources leaves_puts one other
+unfolding SameSources leaves_puts the_rest
+same_leaves one other =
+    same_each 31 of_x (each 32 of_v ++ the_rest) one other (λ _. refl)
+      (same_each 32 of_v the_rest one other (λ _. refl) (refl, (refl, (refl, (refl, (refl, tt))))))
+
+-- What a function leaves in `errno`, as stores.
+pub record ErrnoStores (u : ThreadId) (memory : Memory) (v : View) (address : ℕ) (errno : Errno)
+    (last : Memory) (after : View) : Type 0 where
+  pub bytes : List ℕ
+  pub is_it : ErrnoIs errno bytes
+  pub new : List Write
+  pub same_memory : last ≡ promised u new memory
+  pub all : StoresAll u (promised u new memory) address bytes v.views after.views
+  pub no_call : calls_in last ≡ calls_in memory
+
+pub errno_stores :
+    {u : ThreadId} {memory last : Memory} {v after : View} {address : ℕ} {errno : Errno}
+    → SetsErrno {M = arm} u address memory v errno last after
+    → ErrnoStores u memory v address errno last after
+unfolding promised
+errno_stores {u} {memory} (SetsErrno.holds (Fills.fills new all adds)) = record {
+  bytes = _;
+  is_it = ErrnoIs.holds;
+  new = new;
+  same_memory = refl;
+  all = all;
+  no_call = ap length (no_new_call u new memory adds.are_stores);
+}
+errno_stores {u} {memory} (SetsErrno.anything long (Fills.fills new all adds)) = record {
+  bytes = _;
+  is_it = ErrnoIs.anything long;
+  new = new;
+  same_memory = refl;
+  all = all;
+  no_call = ap length (no_new_call u new memory adds.are_stores);
+}
+errno_stores SetsErrno.as_before = record {
+  bytes = [];
+  is_it = ErrnoIs.as_before;
+  new = [];
+  same_memory = refl;
+  all = all_stored;
+  no_call = refl;
+}
+
+mod _ (T : Tables) (places : ThreadId → Place) (u : ThreadId) where
+  -- ## The rest of a way
+
+  -- The bytes from `done` on are still to be loaded.
+  pub way_reads :
+      {last : Place} {function : Function} {those : State} {pins : List Pin} {asked : Ask}
+      {given : Gives asked} {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ}
+      (left : List ℕ) (done k : ℕ)
+      → ((n : ℕ) → n < length left → byte_at bytes (done + n) ≡ byte_at left n)
+      → done + length left ≡ length bytes
+      → Stand T u k (loading (address + done) left)
+      → Way T places u last
+          (reading function those pins asked given rest address bytes (length bytes))
+          (length (loading (address + done) left) + k)
+      → Way T places u last (reading function those pins asked given rest address bytes done) k
+  unfolding loading Stand
+  way_reads {last} {function = function} {those} {pins} {asked} {given} {rest} {address} {bytes} []
+        done k _ long _ way =
+      subst
+        (λ done.
+          Way T places u last (reading function those pins asked given rest address bytes done) k)
+        (sym long ∙ omega) (subst (Way T places u last _) omega way)
+  way_reads {last} {function = function} {those} {pins} {asked} {given} {rest} {address} {bytes}
+        (byte ∷ left) done k same long (one, (two, more)) way =
+      let first : byte ≡ byte_at bytes done = sym (same 0 omega) ∙ ap (byte_at bytes) omega in
+      let there : suc (address + done) ≡ address + suc done = omega in
+      then_does (one ∙ ap (λ byte. some (looks plain (address + done) 1 byte)) first)
+        (looks_next (omega long))
+        (then_does two found_it (
+          way_reads left (suc done) (suc (suc k))
+            (λ n early. ap (byte_at bytes) omega ∙ same (suc n) (omega early)) (omega long)
+            (subst (λ at. Stand T u (suc (suc k)) (loading at left)) there more)
+            (subst (Way T places u last _)
+              (omega ∙ ap (λ at. length (loading at left) + suc (suc k)) there) way)))
+
+  way_stores : {last place : Place} (address : ℕ) (bytes : List ℕ) (k : ℕ)
+      → may_owe place ≡ true
+      → Stand T u k (storing_all address bytes)
+      → Way T places u last place (length (storing_all address bytes) + k)
+      → Way T places u last (owing address bytes place) k
+  unfolding storing_all Stand
+  way_stores {last} address [] k may _ way =
+      slips (owes_nothing may) (subst (Way T places u last _) omega way)
+  way_stores {last} address (byte ∷ rest) k may (one, more) way =
+      then_does one (stores_next may)
+        (way_stores (suc address) rest (suc k) may more (subst (Way T places u last _) omega way))
+
+  mod _ (counted : ltb u T.count ≡ true) where
+    -- ## Steps of a function
+
+    -- From a way through pieces in a function to the thread's place.
+    walked :
+        {memory last : Memory} {k k_after : ℕ} {v after : View} {t caller : State}
+        {function : Function} {pins pins_then : List Pin} {rest rest_then : Service}
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Walks T u memory k v.views last k_after after.views
+        → ((last_place : Place)
+            → Way T places u last_place (within function caller pins_then rest_then) k_after
+            → Way T places u last_place (within function caller pins rest) k)
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins rest)
+            last k_after after
+            (calling function caller pins_then rest_then)
+    walked {t = t} {caller} near at walk way =
+        let (t_after, near_after, at_after, goes) = walk.walks t caller near at in
+        record {
+          end = Phase.ready t_after;
+          at_end = _;
+          goes = goes;
+          stands = is_calling near_after at_after;
+          way = way;
+        }
+
+    pub silently :
+        {memory : Memory} {k : ℕ} {v : View} {t caller : State} {function : Function}
+        {pins : List Pin} {asked : Ask} {given : Gives asked} {rest : Gives asked → Service}
+        → Silent asked given
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (ask asked rest))
+            memory k v
+            (calling function caller (pins_after asked given pins) (rest given))
+    silently quietly near at =
+        walked near at (walks_nowhere T u) λ _ way. slips (is_silent quietly) way
+
+    pub reads_so :
+        {memory last : Memory} {k : ℕ} {v after : View} {t caller : State} {function : Function}
+        {pins : List Pin} {asked : Ask} {given : Gives asked} {rest : Gives asked → Service}
+        {address : ℕ} {bytes : List ℕ}
+        → ReadsFor asked given address bytes
+        → Reads u memory v address bytes last after
+        → Stand T u k (loading address bytes)
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (ask asked rest))
+            last
+            (length (loading address bytes) + k)
+            after
+            (calling function caller (pins_after asked given pins) (rest given))
+    reads_so {k = k} {address = address} {bytes} for_it (reads all) there near at =
+        let from : address ≡ address + 0 = omega in
+        walked near at (loads_on T u counted address bytes k there all) λ last way.
+          slips (begins_reading for_it) (
+            way_reads bytes 0 k (λ n _. ap (byte_at bytes) omega) omega
+              (subst (λ at. Stand T u k (loading at bytes)) from there)
+              (subst (Way T places u last _) (ap (λ at. length (loading at bytes) + k) from)
+                (slips has_read way)))
+
+    pub fills_so :
+        {memory last : Memory} {k : ℕ} {v after : View} {t caller : State} {function : Function}
+        {pins : List Pin} {rest : Unit {0} → Service} {address : ℕ} {bytes : List ℕ}
+        → Fills u memory v address bytes last after
+        → Stand T u k (storing_all address bytes)
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (ask (Service.fill address bytes) rest))
+            last
+            (length (storing_all address bytes) + k)
+            after
+            (calling function caller pins (rest tt))
+    fills_so {k = k} {address = address} {bytes} (Fills.fills new all _) there near at =
+        walked near at
+          (promises_first T u counted new (all_stores_on T u counted address bytes k there all))
+          λ _ way. slips fills (way_stores address bytes k refl there way)
+
+    -- ## Steps on what the threads share
+
+    pub shares_so :
+        {memory last : Memory} {k : ℕ} {v after : View} {t caller : State} {function : Function}
+        {pins : List Pin} {asked : Ask} {given : Gives asked} {rest : Gives asked → Service}
+        {is_drained : Bool} {event : Option Event} {before : Shape} {environment : Environment}
+        → Shares before.environment u asked given is_drained event environment
+        → MacOSOrder.Model.Calls is_drained u memory v last after
+        → Takes T places u (calls_in memory) before (record {
+          environment = environment;
+          thread_count = before.thread_count;
+          trace = with_event event before.trace;
+        })
+        → Stand T u k [ sets 0 17 (pair 0 (suc (suc k))) 0, shares is_drained (calls_in memory) ]
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (ask asked rest))
+            last
+            (suc (suc k))
+            after
+            (calling function caller (pins_after asked given pins) (rest given))
+    unfolding Stand
+    shares_so it (MacOSOrder.Model.calls step) takes (one, (two, _)) near at =
+        walked near at (shares_on T u counted one two step)
+          λ _ way. then_does one aims_within (then_does two (shares_it it takes) way)
+
+    pub maps_so :
+        {memory between last : Memory} {k : ℕ} {v called after : View} {t caller : State}
+        {function : Function} {pins : List Pin} {size count first_page : ℕ}
+        {rest : Option ℕ → Service} {before : Shape}
+        → IsFree before.environment first_page count
+        → MacOSOrder.Model.Calls false u memory v between called
+        → Fills u between called
+            (first_page * page_bytes)
+            (repeat (count * page_bytes) 0)
+            last after
+        → Takes T places u (calls_in memory) before (record before {
+          environment = map_pages first_page count (new_page u) before.environment;
+        })
+        → Stand T u k (
+            sets 0 17 (pair 0 (suc (suc k))) 0
+            ∷ shares false (calls_in memory)
+            ∷ storing_all (first_page * page_bytes) (repeat (count * page_bytes) 0))
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (ask (Service.map size count) rest))
+            last
+            (length (storing_all (first_page * page_bytes) (repeat (count * page_bytes) 0))
+              + suc (suc k))
+            after
+            (calling function caller pins (rest (some (first_page * page_bytes))))
+    unfolding Stand
+    maps_so {k = k} {count = count} {first_page} is_free (MacOSOrder.Model.calls step)
+          (Fills.fills new all _) takes (one, (two, more)) near at =
+        walked near at
+          (walks_on T u (shares_on T u counted one two step) (
+            promises_first T u counted new (
+              all_stores_on T u counted (first_page * page_bytes) (repeat (count * page_bytes) 0)
+                (suc (suc k)) more all)))
+          λ _ way. then_does one aims_within (
+            then_does two (maps_pages is_free takes) (
+              way_stores (first_page * page_bytes) (repeat (count * page_bytes) 0) (suc (suc k))
+                refl more way))
+
+    -- The thread that starts another. The new one's steps come after.
+    pub spawns_so :
+        {memory last : Memory} {k : ℕ} {v after : View} {t caller : State} {function : Function}
+        {pins : List Pin} {start argument : ℕ} {rest : Bool → Service} {bytes : List ℕ}
+        {before : Shape} (birth : Birth before.environment start argument)
+        → length bytes ≡ birth.page_count * page_bytes
+        → MacOSOrder.Model.Calls true u memory v last after
+        → Takes T places u (calls_in memory) before (record {
+          environment = with_thread before.thread_count birth;
+          thread_count = suc before.thread_count;
+          trace = before.trace ++ [ noticed u (thread_started before.thread_count) ];
+        })
+        → places before.thread_count
+          ≡ newborn (calls_in memory) birth.registers (birth.first_page * page_bytes) bytes
+        → Stand T u k [ sets 0 17 (pair 0 (suc (suc k))) 0, shares true (calls_in memory) ]
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (ask (Service.spawn start argument) rest))
+            last
+            (suc (suc k))
+            after
+            (calling function caller pins (rest true))
+    unfolding Stand
+    spawns_so birth long (MacOSOrder.Model.calls step) takes is_new (one, (two, _)) near at =
+        walked near at (shares_on T u counted one two step) λ _ way.
+          then_does one aims_within (then_does two (starts_thread birth long takes is_new) way)
+
+    pub sleeps_so :
+        {memory between compared last : Memory} {k : ℕ} {v called seen after : View}
+        {t caller : State} {function : Function} {pins : List Pin} {address value number : ℕ}
+        {rest : Bool → Service} {shape : Shape}
+        → MacOSOrder.Model.Calls false u memory v between called
+        → Compares u between called address number compared seen
+        → MacOSOrder.Model.Calls false u compared seen last after
+        → Takes T places u (calls_in memory) shape shape
+        → Takes T places u
+            (suc (calls_in memory))
+            shape
+            (record shape { environment = asleep shape.environment u address (eqb number value) })
+        → Stand T u k [ sets 0 17 (pair 0 (suc (suc k))) 0, shares false (calls_in memory),
+            looks acquires address 4 number, passes,
+            sets 0 17 (pair 0 (suc (suc (suc (suc (suc (suc k))))))) 0,
+            shares false (suc (calls_in memory)) ]
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (ask (Service.sleep address value) rest))
+            last
+            (suc (suc (suc (suc (suc (suc k))))))
+            after
+            (calling function caller pins (rest (eqb number value)))
+    unfolding Stand
+    sleeps_so {memory} {between} {k = k} {v} (MacOSOrder.Model.calls first) (compares looks_there)
+          (MacOSOrder.Model.calls second) takes then_takes
+          (one, (two, (three, (four, (five, (six, _)))))) near at =
+        let next_so : calls_in between ≡ suc (calls_in memory) =
+          calls_in_next {is_drained = false} {id = u} {memory = memory} {v = v}
+            (MacOSOrder.Model.calls first) in
+        walked near at
+          (walks_on T u (shares_on T u counted one two first) (
+            walks_on T u (looks_on T u counted three four looks_there) (
+              shares_on T u counted five
+                (six ∙ ap (λ number. some (shares false number)) (sym next_so)) second)))
+          λ _ way. then_does one aims_within (
+            then_does two (locks takes then_takes.is_its) (
+              then_does three (compares_it then_takes) (
+                then_does four goes_on
+                  (then_does five aims_again (then_does six (unlocks then_takes refl) way)))))
+
+    -- ## Back at the caller
+
+    pub leaves_so :
+        {memory last : Memory} {k : ℕ} {v after : View} {t caller result_state : State}
+        {function : Function} {pins : List Pin} {is_int : Bool} {result : ℕ} {errno : Errno}
+        {left : List ℕ} {address : ℕ} {between : Memory} {view : View}
+        → IsReturn caller is_int result result_state
+        → length left ≡ room
+        → Fills u memory v (caller.sp - room) left between view
+        → (stores : ErrnoStores u between view address errno last after)
+        → Once T places u (λ now. now.errno_at u ≡ address)
+        → Stand T u k (
+            storing_all (caller.sp - room) left
+            ++ (storing_all address stores.bytes ++ [ leaves result_state ]))
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → Onward T places u memory k v
+            (Phase.ready t)
+            (within function caller pins (Service.give is_int result errno))
+            last
+            (suc (
+              length (storing_all address stores.bytes)
+              + (length (storing_all (caller.sp - room) left) + k)))
+            (record after { views = passed leaves_needs after.views })
+            (ready result_state)
+    unfolding Stand
+    leaves_so {memory} {last} {k} {v} {after} {t} {caller} {result_state} {left = left} {address}
+          {between} {view} returns long (Fills.fills new first _) stores once there near at =
+        let stack : ℕ = caller.sp - room in
+        let k_errno : ℕ = length (storing_all stack left) + k in
+        let k_last : ℕ = length (storing_all address stores.bytes) + k_errno in
+        let (one, others) = stand_both {T = T} {u = u} k (storing_all stack left) _ there in
+        let (two, last_piece) =
+          stand_both {T = T} {u = u} k_errno (storing_all address stores.bytes) _ others in
+        let walk : Walks T u memory k v.views (promised u stores.new between) k_last after.views =
+          walks_on T u
+            (promises_first T u counted new (all_stores_on T u counted stack left k one first))
+            (promises_first T u counted stores.new
+              (all_stores_on T u counted address stores.bytes k_errno two stores.all)) in
+        let (t_after, near_after, at_after, goes) = walk.walks t caller near at in
+        let same_state : goes_on_at (λ to. pair to (suc k_last))
+              (back result_state t_after (t_after.x 30))
+            ≡ record result_state { pc = pair result_state.pc (suc k_last) } =
+          ap (goes_on_at λ to. pair to (suc k_last)) (back_is near_after result_state returns) in
+        record {
+          end = Phase.ready (record result_state { pc = pair result_state.pc (suc k_last) });
+          at_end = outside;
+          goes =
+              let ending : Phase =
+                Phase.ready (record result_state { pc = pair result_state.pc (suc k_last) }) in
+              let left_views : Views = passed leaves_needs after.views in
+              let written : Memory = promised u stores.new (promised u new memory) in
+              subst (λ last. Goes T u memory (Phase.ready t) v.views last ending left_views)
+                (sym stores.same_memory)
+                (and_then T u goes (
+                  subst
+                    (λ end.
+                      Goes T u written (Phase.ready t_after) after.views written (Phase.ready end)
+                        left_views)
+                    same_state
+                    (alone_on T u {it = does (leaves result_state) k_last}
+                      (inner T u counted last_piece.0 refl at_after) refl (same_leaves _ _))));
+          stands = is_ready;
+          way = λ _ way. slips (gives returns long stores.is_it once) (
+              way_stores stack left k refl one (
+                way_stores address stores.bytes k_errno refl two
+                  (then_does last_piece.0 MacOSOrder.Runs.Way.returns way)));
+        }
+
+    -- ## The end of a thread, and the start of one
+
+    pub finishes_so : {memory last : Memory} {k : ℕ} {v after : View} {s : State} {before : Shape}
+        → next_at before.environment u s.pc ≡ Next.finish
+        → MacOSOrder.Model.Calls true u memory v last after
+        → Takes T places u (calls_in memory) before (record {
+          environment = free_thread u before.environment;
+          thread_count = before.thread_count;
+          trace = before.trace ++ [ noticed u thread_ended ];
+        })
+        → Stand T u k [ sets s.pc 17 (pair 0 (suc (suc k))) 0, shares true (calls_in memory) ]
+        → Onward T places u memory k v
+            (Phase.ready (record s { pc = pair s.pc k }))
+            outside last
+            (suc (suc k))
+            after ended
+    unfolding Stand SameSources
+    finishes_so {k = k} {s = s} at_end (MacOSOrder.Model.calls step) takes (one, (two, _)) =
+        record {
+          end = Phase.ready (goes_to (with_x s 17 (pair 0 (suc (suc k))) 0) (pair 0 (suc (suc k))));
+          at_end = gone;
+          goes =
+              and_then T u
+                (alone_on T u {it = does (sets s.pc 17 (pair 0 (suc (suc k))) 0) k}
+                  (has_piece T u s.pc counted one refl) refl (refl, tt))
+                (sharing_on T u (inner T u counted two refl refl) step);
+          stands = has_ended refl;
+          way = λ _ way. then_does one aims_at_end (then_does two (finishes at_end takes) way);
+        }
+
+    -- Any registers of its own would do.
+    other_own : {memory last : Memory} {phase end : Phase} {v after : Views} (own : Small.Thread)
+        → Goes T u memory phase (with_own v own) last end after
+        → Goes T u memory phase v last end after
+    other_own own it = record { goes = λ own. it.goes own }
+
+    other_own_after :
+        {memory last : Memory} {phase end : Phase} {v after : Views} (own : Small.Thread)
+        → Goes T u memory phase v last end (with_own after own)
+        → Goes T u memory phase v last end after
+    other_own_after own it = record { goes = λ own. it.goes own }
+
+    -- x17 has the place of the next piece, and then its own value.
+    x17_back : (registers : State) (at to : ℕ)
+        → with_x (goes_to (born_with registers) at) 17 (registers.x 17) to
+          ≡ record registers { pc = to }
+    x17_back registers at to i = record registers { x = λ n. go n (eqb n 17) refl i; pc = to }
+      where
+        go : (n : ℕ) (same : Bool)
+            → eqb n 17 ≡ same
+            → set_register (born_with registers).x 17 (registers.x 17) n ≡ registers.x n
+        go n true same =
+            ap (λ test. cond test (registers.x 17) ((born_with registers).x n)) same
+            ∙ ap registers.x (sym ((eqb-eq-true_iff _ _).0 same))
+        go n false other =
+            ap (λ test. cond test (registers.x 17) (cond test (pair 0 1) (registers.x n))) other
+
+    pub births_so :
+        {memory between last : Memory} {called after : View} {registers : State} {address : ℕ}
+        {bytes : List ℕ} {j : ℕ} {shape : Shape}
+        → MacOSOrder.Model.Calls false u memory first_view between called
+        → Fills u between called address bytes last after
+        → Takes T places u (suc j) shape shape
+        → calls_in memory ≡ suc j
+        → T.states u ≡ born_with registers
+        → places u ≡ newborn j registers address bytes
+        → Stand T u 0 (
+            shares false (suc j)
+            ∷ (storing_all address bytes ++ [ sets 0 17 (registers.x 17) registers.pc ]))
+        → Onward T places u memory 0 first_view
+            (Phase.ready (T.states u))
+            (places u)
+            last
+            (suc (length (storing_all address bytes) + 1))
+            after
+            (ready registers)
+    unfolding Stand SameSources
+    births_so {memory} {between} {last} {called} {after} {registers} {address} {bytes} {j}
+          (MacOSOrder.Model.calls {last = in_call} step) (Fills.fills new all adds) takes number_so
+          states_so places_so (one, more) =
+        let k_last : ℕ = length (storing_all address bytes) + 1 in
+        let (storing_there, last_piece) =
+          stand_both {T = T} {u = u} 1 (storing_all address bytes) _ more in
+        let t : State = born_with registers in
+        let between : Memory = promised u [ Small.called 0 0 ] memory in
+        let one_so : T.pieces u 0 ≡ some (shares false (calls_in memory)) =
+          one ∙ ap (λ number. some (shares false number)) (sym number_so) in
+        let end : State = record registers { pc = pair registers.pc (suc k_last) } in
+        let fresh : IsFresh after.views =
+          begins_fresh {id = u} {address = address} {bytes = bytes} {memory = memory}
+            (MacOSOrder.Model.calls step) (MacOSOrder.Model.fills new all adds) in
+        let first : Goes T u memory (Phase.ready t) no_views between
+            (Phase.ready (goes_to t (pair 0 1))) called.views =
+          other_own (passed (sets_needs 17) no_views).own (
+            subst
+              (λ v.
+                Goes T u memory (Phase.ready t) v between (Phase.ready (goes_to t (pair 0 1)))
+                  called.views)
+              (given_back {v = no_views} (record { known = refl; rests = refl }))
+              (sharing_on T u (inner T u counted one_so refl refl) step)) in
+        let then : Goes T u between (Phase.ready (goes_to t (pair 0 1))) called.views
+            (promised u new between) (Phase.ready (goes_to t (pair 0 k_last))) after.views =
+          and_then T u (keeps_on T u new between) (
+            all_stores_go T u counted address bytes 1 storing_there all (goes_to t (pair 0 1))
+              refl) in
+        let back : Goes T u (promised u new between) (Phase.ready (goes_to t (pair 0 k_last)))
+            after.views (promised u new between) (Phase.ready end) after.views =
+          other_own_after (passed (sets_needs 17) after.views).own (
+            subst
+              (λ v.
+                Goes T u (promised u new between) (Phase.ready (goes_to t (pair 0 k_last)))
+                  after.views (promised u new between) (Phase.ready end) v)
+              (given_back fresh)
+              (subst
+                (λ end.
+                  Goes T u (promised u new between) (Phase.ready (goes_to t (pair 0 k_last)))
+                    after.views (promised u new between) (Phase.ready end)
+                    (passed (sets_needs 17) after.views))
+                (x17_back registers (pair 0 k_last) (pair registers.pc (suc k_last)))
+                (alone_on T u {it = does (sets 0 17 (registers.x 17) registers.pc) k_last}
+                  (inner T u counted last_piece.0 refl refl) refl (refl, tt)))) in
+        subst
+          (λ t.
+            Onward T places u memory 0 first_view (Phase.ready t) (places u) last (suc k_last) after
+              (ready registers))
+          (sym states_so)
+          (subst
+            (λ place.
+              Onward T places u memory 0 first_view (Phase.ready t) place last (suc k_last) after
+                (ready registers))
+            (sym places_so)
+            (record {
+              end = Phase.ready end;
+              at_end = outside;
+              goes = and_then T u first (and_then T u then back);
+              stands = is_ready;
+              way = λ _ way. then_does one (begins_life takes) (
+                  way_stores address bytes 1 refl storing_there
+                    (then_does last_piece.0 is_born way));
+            }))

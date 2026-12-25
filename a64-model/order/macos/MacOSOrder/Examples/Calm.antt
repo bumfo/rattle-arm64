@@ -1,0 +1,335 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two threads of `Two.antt` have no race: what one stores the other neither loads nor stores.
+use A64.Machine.Program as Program
+from A64.Machine.Program use Answer, Program, Request, barrier, load, store, update
+from A64.Machine.State use State
+from A64Order.Buffers use changes, loads_from
+from ByteOrder.Buffers use Store, changed, holds, holds_unordered
+from ByteOrder.Language use covers, in_part, written
+from ByteOrder.Proofs.Bytes use written_elsewhere
+from ByteOrder.Proofs.Stores use holds_append
+from MacOS.Function use Function
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use Pin, Process, Thread, absent, allowed, calling, running, verdict
+from MacOS.Machine.Run use Reachable
+from MacOS.Machine.Service use Ask, Service, ask
+from MacOS.Machine.Step use Label, Step, add_event, takes
+from MacOSOrder.Buffers use Buffer, Ram, buffers
+from MacOSOrder.Examples.Apart use
+    Born, Fine, First, FirstOwn, FitsIn, Fixed, Second, Storing, Who, calls_create, first_there,
+    fits_on, in_create, in_store, in_write, is_first, is_other, is_second, lives, no_other,
+    second_asks, second_there, who
+from MacOSOrder.Examples.Two use byte_there, own_end, page_there, starts
+from MacOSOrder.Runs.Calm use Changes, IsCalm, IsRaceFree, LoadsNext, seen_by
+from MacOSOrder.Runs.Opening use buffered_start
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes
+
+held_either : (unordered covered rest held : Bool)
+    → (rest ≡ true → held ≡ true)
+    → unordered && covered || rest ≡ true
+    → covered || held ≡ true
+held_either _ true _ _ _ _ = refl
+held_either true false _ _ still there = still there
+held_either false false _ _ still there = still there
+
+holds_if_unordered : (address : ℕ) (buffer : Buffer)
+    → holds_unordered address buffer ≡ true
+    → holds address buffer ≡ true
+unfolding holds holds_unordered
+holds_if_unordered _ [] = λ nope. nope
+holds_if_unordered address (it ∷ rest) =
+    held_either it.is_unordered (covers it.write address) (holds_unordered address rest)
+      (holds address rest) (holds_if_unordered address rest)
+
+or_true : (one : Bool) {two : Bool} → two ≡ true → one || two ≡ true
+or_true true _ = refl
+or_true false same = same
+
+holds_covered : (address : ℕ) (older : Buffer) (it : Store) (newer : Buffer)
+    → covers it.write address ≡ true
+    → holds address (older ++ it ∷ newer) ≡ true
+unfolding holds
+holds_covered address older it newer covered =
+    holds_append address older (it ∷ newer) ∙ or_true (holds address older) (rw covered refl)
+
+outside_range : (start size address : ℕ)
+    → in_part start size address ≡ true
+    → (start ≤ address) × (address < start + size)
+unfolding in_part
+outside_range start size address here =
+    let both : (leb start address ≡ true) × (ltb address (start + size) ≡ true) = grind only here in
+    ((leb-eq-true_iff _ _).0 both.0, (ltb-eq-true_iff _ _).0 both.1)
+
+nothing_held : (address : ℕ) → holds address [] ≢ true
+unfolding holds
+nothing_held _ nope = true≢false (sym nope)
+
+not_true : (test : Bool) → (test ≡ true → ⊥) → test ≡ false
+not_true true never = absurd (never refl)
+not_true false _ = refl
+
+one_of : {A B : Type 0} → A ⊎ B → (A → B) → B
+one_of (inl a) other = other a
+one_of (inr b) _ = b
+
+-- ## What each thread loads and stores
+
+stores_only : (asked : Request) (rest : Answer asked → Program State) (address : ℕ)
+    → Storing (Program.ask asked rest)
+    → loads_from asked address ≡ false
+unfolding Storing
+stores_only (store Program.StoreKind.plain _ _ _) _ _ _ = refl
+stores_only (store Program.StoreKind.releases _ _ _) _ _ nope = absurd nope
+stores_only (load _ _ _) _ _ nope = absurd nope
+stores_only (update _ _ _) _ _ nope = absurd nope
+stores_only (barrier _) _ _ nope = absurd nope
+
+changes_nothing :
+    (asked : Request) (rest : Answer asked → Program State) (seen memory : ℕ → ℕ) (address : ℕ)
+    → Storing (Program.ask asked rest)
+    → changed (changes asked seen) memory address ≡ memory address
+unfolding Storing
+changes_nothing (store Program.StoreKind.plain _ _ _) _ _ _ _ _ = refl
+changes_nothing (store Program.StoreKind.releases _ _ _) _ _ _ _ nope = absurd nope
+changes_nothing (load _ _ _) _ _ _ _ nope = absurd nope
+changes_nothing (update _ _ _) _ _ _ _ nope = absurd nope
+changes_nothing (barrier _) _ _ _ _ nope = absurd nope
+
+reads_fixed : {may_start : Bool} {Stores : ℕ → Type 0} {start size : ℕ} {rest : List ℕ → Service}
+    → Fine may_start Stores (ask (Ask.read start size) rest)
+    → (address : ℕ) → in_part start size address ≡ true
+    → Fixed address
+unfolding Fine
+reads_fixed {start = start} {size} fine address inside =
+    let (from, to) = outside_range start size address inside in
+    let offset : ℕ = address - start in
+    subst Fixed {x = start + offset} {y = address} (omega from) (fine.0 offset (omega (from, to)))
+
+reads_no_string : {may_start : Bool} {Stores : ℕ → Type 0} {start : ℕ} {rest : List ℕ → Service}
+    → Fine may_start Stores (ask (Ask.read_string start) rest)
+    → ⊥
+unfolding Fine
+reads_no_string nope = nope
+
+never_sleeps : {may_start : Bool} {Stores : ℕ → Type 0} {start value : ℕ} {rest : Bool → Service}
+    → Fine may_start Stores (ask (Ask.sleep start value) rest)
+    → ⊥
+unfolding Fine
+never_sleeps nope = nope
+
+mod _ (now : Process buffers) (fit : FitsIn now) where
+  -- Whose bytes these are.
+  data Owns : ThreadId → (address : ℕ) → Type 0 where
+    first_owns : {address : ℕ} → FirstOwn address → Owns 0 address
+    second_owns : {address : ℕ} → own_end ≤ address → Owns 1 address
+
+  second_holds : (address : ℕ) → holds address (now.views 1) ≡ true → own_end ≤ address
+  second_holds address there = go fit.second
+    where
+      go :
+          ((fit.may_start ≡ true)
+              × (now.thread_count ≡ 1)
+              × (now.environment.pages ≡ page_there)
+              × (now.threads 1 ≡ absent)
+              × (now.views 1 ≡ []))
+            ⊎ ((fit.may_start ≡ false)
+                × (now.thread_count ≡ 2)
+                × Born now.environment now.threads now.views)
+          → own_end ≤ address
+      go (inl (_, _, _, _, empty)) =
+          absurd (nothing_held address (sym (ap (holds address) empty) ∙ there))
+      go (inr (_, _, born)) = omega (born.after_first, born.own address there)
+
+  held_by : (id : ThreadId) (address : ℕ) → holds address (now.views id) ≡ true → Owns id address
+  held_by id address there = go (who id) there
+    where
+      go : {id : ThreadId} → Who id → holds address (now.views id) ≡ true → Owns id address
+      go is_first there = first_owns (fit.own address there)
+      go is_second there = second_owns (second_holds address there)
+      go (is_other late) there =
+          absurd (nothing_held address (sym (ap (holds address) (fit.no_others _ late).1) ∙ there))
+
+  owned_apart : {id other : ThreadId} {address : ℕ}
+      → eqb other id ≡ false
+      → Owns id address
+      → Owns other address
+      → ⊥
+  owned_apart never (first_owns _) (first_owns _) = true≢false never
+  owned_apart _ (first_owns own) (second_owns late) = omega (own, late)
+  owned_apart _ (second_owns late) (first_owns own) = omega (own, late)
+  owned_apart never (second_owns _) (second_owns _) = true≢false never
+
+  not_fixed : {id : ThreadId} {address : ℕ} → Owns id address → Fixed address → ⊥
+  not_fixed (first_owns own) fixed = omega (own, fixed)
+  not_fixed (second_owns late) fixed = omega (late, fixed)
+
+  data InPlace (id : ThreadId) (thread : Thread) : Type 1 where
+    as_first : First fit.may_start thread → InPlace id thread
+    as_second :
+        {back stack : ℕ} {Stores : ℕ → Type 0} → Second back stack Stores thread → InPlace id thread
+
+  in_place : (id : ThreadId) {thread : Thread}
+      → now.threads id ≡ thread
+      → thread ≢ absent
+      → InPlace id thread
+  in_place id {thread} here lives = go (who id) here
+    where
+      go : {id : ThreadId} → Who id → now.threads id ≡ thread → InPlace id thread
+      go is_first here = as_first (first_there now fit here)
+      go is_second here = as_second (second_there now fit here lives).second
+      go (is_other late) here = absurd (no_other now fit late here lives)
+
+  loads_fixed : {id : ThreadId} {address : ℕ} {is_plain : Bool}
+      → LoadsNext now id address is_plain
+      → Fixed address
+  loads_fixed {id} {address} (LoadsNext.by_request here loads) =
+      go (in_place id here (lives refl)) loads
+    where
+      go : {s : State} {asked : Request} {rest : Answer asked → Program State}
+          → InPlace id (running s (Program.ask asked rest))
+          → loads_from asked address ≡ true
+          → Fixed address
+      go (as_first (in_store storing)) loads =
+          absurd (true≢false (sym loads ∙ stores_only _ _ address storing))
+      go (as_second second) _ = absurd (second_asks second)
+  loads_fixed {id} {address} (LoadsNext.by_read here inside) =
+      go (in_place id here (lives refl)) inside
+    where
+      go :
+          {function : Function} {s : State} {pins : List Pin} {start size : ℕ}
+          {rest : List ℕ → Service}
+          → InPlace id (calling function s pins (ask (Ask.read start size) rest))
+          → in_part start size address ≡ true
+          → Fixed address
+      go (as_first (in_create _ _ _ fine)) inside = reads_fixed fine address inside
+      go (as_second (in_write _ _ fine)) inside = reads_fixed fine address inside
+  loads_fixed {id} {address} (LoadsNext.by_string _ here _ _ _) =
+      absurd (go (in_place id here (lives refl)))
+    where
+      go : {function : Function} {s : State} {pins : List Pin} {start : ℕ} {rest : List ℕ → Service}
+          → InPlace id (calling function s pins (ask (Ask.read_string start) rest))
+          → ⊥
+      go (as_first (in_create _ _ _ fine)) = reads_no_string fine
+      go (as_second (in_write _ _ fine)) = reads_no_string fine
+  loads_fixed {id} {address} (LoadsNext.by_sleep here _) =
+      absurd (go (in_place id here (lives refl)))
+    where
+      go :
+          {function : Function} {s : State} {pins : List Pin} {start value : ℕ}
+          {rest : Bool → Service}
+          → InPlace id (calling function s pins (ask (Ask.sleep start value) rest))
+          → ⊥
+      go (as_first (in_create _ _ _ fine)) = never_sleeps fine
+      go (as_second (in_write _ _ fine)) = never_sleeps fine
+
+  changes_own : {id : ThreadId} {after : Ram} (address : ℕ)
+      → Changes now id after
+      → Owns id address ⊎ (after address ≡ now.memory address)
+  changes_own {id} address (Changes.lands older it newer is_there _) =
+      go (covers it.write address) refl
+    where
+      go : (test : Bool)
+          → covers it.write address ≡ test
+          → Owns id address ⊎ (written it.write now.memory address ≡ now.memory address)
+      go true covered = inl (
+          held_by id address
+            (ap (holds address) is_there ∙ holds_covered address older it newer covered))
+      go false uncovered = inr (written_elsewhere it.write now.memory address uncovered)
+  changes_own {id} address (Changes.exchanges here) = inr (go (in_place id here (lives refl)))
+    where
+      go : {s : State} {asked : Request} {rest : Answer asked → Program State}
+          → InPlace id (running s (Program.ask asked rest))
+          → changed (changes asked (seen_by now id)) now.memory address ≡ now.memory address
+      go (as_first (in_store storing)) =
+          changes_nothing _ _ (seen_by now id) now.memory address storing
+      go (as_second second) = absurd (second_asks second)
+
+  may_store : (id : ThreadId) (value : ℕ)
+      → verdict now.environment id (store Program.StoreKind.plain byte_there 1 value) ≡ allowed
+  may_store _ _ = rw fit.known.own_page refl
+
+  may_ask : {id : ThreadId} {s : State} (asked : Request) (rest : Answer asked → Program State)
+      → First fit.may_start (running s (Program.ask asked rest))
+      → verdict now.environment id asked ≡ allowed
+  unfolding Storing
+  may_ask {id} (store Program.StoreKind.plain address size value) _ (in_store (there, one, _)) =
+      subst
+        (λ address.
+          verdict now.environment id (store Program.StoreKind.plain address size value) ≡ allowed)
+        (sym there)
+        (subst
+          (λ size.
+            verdict now.environment id (store Program.StoreKind.plain byte_there size value)
+            ≡ allowed)
+          (sym one) (may_store id value))
+  may_ask (store Program.StoreKind.releases _ _ _) _ (in_store nope) = absurd nope
+  may_ask (load _ _ _) _ (in_store nope) = absurd nope
+  may_ask (update _ _ _) _ (in_store nope) = absurd nope
+  may_ask (barrier _) _ (in_store nope) = absurd nope
+
+  has_right : {id : ThreadId} {s : State} {asked : Request} {rest : Answer asked → Program State}
+      → InPlace id (running s (Program.ask asked rest))
+      → verdict now.environment id asked ≡ allowed
+  has_right (as_first first) = may_ask _ _ first
+  has_right (as_second second) = absurd (second_asks second)
+
+  -- ## No races
+
+  is_calm : IsCalm now
+  is_calm = record {
+    stores_alone = λ id other address differ held.
+        not_true (holds address (now.views other)) λ there.
+          owned_apart differ (held_by id address (holds_if_unordered address (now.views id) held))
+            (held_by other address there);
+    unseen = λ id other address _ _ held loads.
+        not_fixed (held_by id address (holds_if_unordered address (now.views id) held))
+          (loads_fixed loads);
+    loads_alone = λ id other address after _ loads changes.
+        one_of (changes_own address changes) λ own. absurd (not_fixed own (loads_fixed loads));
+    has_rights = λ id s asked rest here. has_right (in_place id here (lives refl));
+  }
+
+fits_event :
+    {now : Process buffers} (event : Option Event) → FitsIn now → FitsIn (add_event event now)
+fits_event none fit = fit
+fits_event (some _) fit = fit
+
+fits_step : {now : Process buffers} {label : Label} {after : Process buffers}
+    → FitsIn now
+    → Step now label after
+    → FitsIn after
+fits_step fit (takes {label} _ step _) = fits_event label.event (fits_on fit step)
+
+pub fits_first : FitsIn (buffered_start starts)
+fits_first = record {
+  may_start = true;
+  known = record {
+    code = refl;
+    entries = refl;
+    first_page = refl;
+    own_page = refl;
+    returns = refl;
+    errno = refl;
+  };
+  first = calls_create refl refl refl refl refl refl refl refl refl;
+  own = λ address nope. absurd (nothing_held address nope);
+  second = inl (refl, refl, refl, refl, refl);
+  no_others = λ id late. let other : eqb id 0 ≡ false = grind late in (rw other refl, refl);
+}
+
+pub fits_reached : {now : Process buffers} → Reachable (buffered_start starts) now → FitsIn now
+fits_reached Reachable.at_start = fits_first
+fits_reached (Reachable.later before step) = fits_step (fits_reached before) step
+
+pub is_race_free : IsRaceFree (buffered_start starts)
+is_race_free now reached _ = is_calm now (fits_reached reached)
