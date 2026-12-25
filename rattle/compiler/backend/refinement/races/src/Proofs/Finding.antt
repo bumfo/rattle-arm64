@@ -1,0 +1,138 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which bytes a service uses may depend on memory, as where a path ends. Another thread's step doesn't change
+-- which they are for a thread that is about to ask, unless it moves pages.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Processor
+from RattleInstances.Behavior use Source
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use any
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Calls use CallsAlone, before_call, touches
+from RattleRaces.Proofs.Loads use one_more
+from RattleRaces.Proofs.Moving use is_move, moves
+from RattleThreads.Buffers use
+    Action, Buffered, Store, after_action, assigned, loads, locks, patched, seen_by, stores, through
+from RattleThreads.Kernel use
+    Service, Transfer, advises, claims_stack, discards, ends_process, ends_thread, finds_transfer,
+    found_in, maps, reads_size, remaps, sets_up, starts_thread, transfers, unmaps, waits, wakes,
+    yields
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, acts, by_kernel, by_user,
+    clobbers, clobbers_early, copies, entered, enters, flushes, flushes_early, in_kernel,
+    moves_pages, ready, retires, uses_stack, with_task
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from RattleThreads.Runs use FollowsSource, ProcessSteps
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+use std.Option
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What is seen at a byte depends on memory at that byte only.
+through_there : (buffer : List Store) (one two : ℕ → ℕ) (address : ℕ)
+    → one address ≡ two address
+    → through buffer one address ≡ through buffer two address
+through_there [] _ _ _ same = same
+through_there (it ∷ rest) one two address same =
+    through_there rest (patched it.patch one) (patched it.patch two) address (grind_qf only same)
+
+mod _ {processor : Processor} (host : Host processor) where
+  mod _ (now : Process processor) (id other : ThreadId) (differs : ¬ (other ≡ id)) where
+    in_other :
+        (buffer : List Store) → assigned now.memory.buffers other buffer id ≡ now.memory.buffers id
+    in_other buffer =
+        assigned_elsewhere now.memory.buffers other buffer id λ same. differs (sym same)
+
+    after_theirs : (action : Action)
+        → (after_action now.memory other action).buffers id ≡ now.memory.buffers id
+    after_theirs (loads _) = refl
+    after_theirs (stores _) = in_other _
+    after_theirs (locks _ _) = refl
+
+    by_theirs : {task : Task processor} {label : Label} {next : Process processor}
+        → UserStep host now other task label next
+        → next.memory.buffers id ≡ now.memory.buffers id
+    by_theirs (acts action _ _) = after_theirs action
+    by_theirs (retires last _ _ _) = after_theirs last
+    by_theirs _ = refl
+
+    by_system :
+        {registers : processor.Registers} {service : Service} {phase following : Phase}
+        {next : Process processor}
+        → moves service ≡ false
+        → KernelStep host now other registers service phase following next
+        → next.memory.buffers id ≡ now.memory.buffers id
+    by_system never (moves_pages _ _ _ _ _) = absurd (cc only never)
+    by_system _ (uses_stack _ _ _) = in_other _
+    by_system _ (copies _ _ _) = in_other _
+    by_system _ (clobbers _ _ _) = in_other _
+    by_system _ (clobbers_early _ _ _) = in_other _
+    by_system _ _ = refl
+
+    own_buffer_stays : {label : Label} {next : Process processor}
+        → is_move (now.tasks other) ≡ false
+        → ProcessStep host now other label next
+        → next.memory.buffers id ≡ now.memory.buffers id
+    own_buffer_stays _ (by_user _ step) = by_theirs step
+    own_buffer_stays no_move (by_kernel is_theirs step) =
+        by_system (ap is_move (sym is_theirs) ∙ no_move) step
+    own_buffer_stays _ (flushes _ _ _) = in_other _
+    own_buffer_stays _ (flushes_early _ _ _ _ _ _) = in_other _
+
+  mod _ {source : Source} {first : Process processor} (follows : FollowsSource host source first)
+      {labels : List Label} {now : Process processor} (path : ProcessSteps host first labels now)
+      (goes_on : now.ended ≡ none) (alone : CallsAlone host now) {id other : ThreadId}
+      (differs : ¬ (other ≡ id)) (no_move : is_move (now.tasks other) ≡ false)
+      {registers : processor.Registers} (is_task : now.tasks id ≡ ready registers) where
+    pub found_stays : {label : Label} {next : Process processor} (service : Service)
+        → host.kernel.service_at registers ≡ some service
+        → ProcessStep host now other label next
+        → found_in (seen_by next.memory id) service ≡ found_in (seen_by now.memory id) service
+    found_stays {next} (finds_transfer find) is_service step =
+        let seen = seen_by now.memory id in
+        let nothing : Transfer = record {
+          name = "";
+          arguments = [];
+          sent = [];
+          unshown = 0;
+          filled = [];
+          lent = none;
+        } in
+        let it : Transfer = Option.get_or (find seen) nothing in
+        let task : Task processor = in_kernel registers (transfers it) entered in
+        let inside =
+          follows.is_sound _ _ (one_more host id path goes_on (by_user is_task (enters is_service)))
+            goes_on id in
+        let is_found =
+          inside.is_found registers it find (assigned_here now.tasks id task) is_service in
+        let same_there : (address : ℕ)
+            → any (λ (part : Range). in_range part address) it.sent ≡ true
+            → seen_by next.memory id address ≡ seen address =
+          λ address is_sent.
+            ap (λ buffer. through buffer next.memory.ram address)
+              (own_buffer_stays now id other differs no_move step)
+            ∙ through_there (now.memory.buffers id) next.memory.ram now.memory.ram address (
+                alone.stays id other address _ next differs
+                  (before_call registers (finds_transfer find) is_task is_service
+                    (grind_qf only is_sent))
+                  (λ _ _ _ never. cc only (ap is_move never, no_move)) step) in
+        ap (λ found. transfers (Option.get_or found nothing))
+          (is_found (seen_by next.memory id) same_there)
+    found_stays (maps _) _ _ = refl
+    found_stays (unmaps _) _ _ = refl
+    found_stays (remaps _ _) _ _ = refl
+    found_stays (advises _) _ _ = refl
+    found_stays (discards _) _ _ = refl
+    found_stays starts_thread _ _ = refl
+    found_stays ends_thread _ _ = refl
+    found_stays (ends_process _) _ _ = refl
+    found_stays (waits _ _ _) _ _ = refl
+    found_stays (wakes _ _) _ _ = refl
+    found_stays yields _ _ = refl
+    found_stays (transfers _) _ _ = refl
+    found_stays (sets_up _) _ _ = refl
+    found_stays (reads_size _ _) _ _ = refl
+    found_stays (claims_stack _) _ _ = refl
