@@ -1,0 +1,217 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of each routine in an executable for macOS. `Routines.antt` has that of the routines for Linux.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, RefersToLabel, When, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Own use AfterEntry, Ordered
+from Rattle.assembler.types use
+    Above, AboveOrEqual, Add, Alu, Bits32, Bits64, Bits8, CallIndirect, Cmp, Equal, Imm, Jump,
+    JumpIf, Load, Mem, Mov, MovAbs, NotEqual, R11, R8, R9, Rax, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp,
+    ShiftImm, Shl, Shr, SignExtend, Store, Sub, ZeroExtend, instruction-Register as Register
+from Rattle.object.types use symbol-Marker as Markers
+from Rattle.runtime.specs.Routines use AtLeastOneByte, LoadsMarker, LoadsSettings, offset_from
+from Rattle.runtime.types use
+    macos-library-Function as Function, system_library-Answer as Answer, system_library-Slots as Slots
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.Option use Option, none, some
+
+-- ## Calling libSystem
+
+-- The return address and the room take a multiple of 16 bytes.
+abbrev pub Enters : (room : ℤ) → Fragment
+Enters room = AfterEntry (Is (Alu Sub Rsp (Imm (pos 8 +ℤ room))))
+
+abbrev pub Leaves : (room : ℤ) → Fragment
+Leaves room = Is (Alu Add Rsp (Imm (pos 8 +ℤ room))) ▹ Is Ret
+
+-- From the registers of the first six arguments to those that are x0 to x5.
+abbrev pub PassesArguments : Fragment
+PassesArguments =
+    Is (Mov R11 (Reg Rsi))
+    ▹ Is (Mov Rsi (Reg Rcx))
+    ▹ Is (Mov Rcx (Reg R11))
+    ▹ Is (Mov Rax (Reg Rdi))
+    ▹ Is (Mov Rdi (Reg R8))
+    ▹ Is (Mov R8 (Reg R9))
+
+abbrev pub CallsAt : Register → (offset : ℕ) → Fragment
+CallsAt register offset =
+    Is (Mov register (Mem (offset_from register (pos offset)))) ▹ Is (CallIndirect register)
+
+abbrev pub CallsSlot : Slots → (slot : ℕ) → Fragment
+CallsSlot Slots.Page slot = LoadsMarker R11 Markers.LoadAddress ▹ CallsAt R11 (16384 + 8 * slot)
+CallsSlot Slots.Settings slot = LoadsSettings R11 ▹ CallsAt R11 (256 + 8 * slot)
+
+-- Slot 0 is `__error`'s.
+abbrev pub TakesError : Slots → (slot : ℕ) → (failure : ℤ) → Fragment
+TakesError slots slot failure = WithLabel λ succeeded.
+    Is (Alu Cmp Rax (Imm failure))
+    ▹ RefersToLabel (JumpIf NotEqual) succeeded
+    ▹ CallsSlot slots slot
+    ▹ Is (Load Rcx Bits32 (offset_from Rax (pos 0)))
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Is (Alu Sub Rax (Reg Rcx))
+    ▹ Binds succeeded
+
+abbrev pub TakesAnswer : Slots → Answer → Fragment
+TakesAnswer slots Answer.Int = Is (SignExtend Rax Bits32) ▹ TakesError slots 0 (negsuc 0)
+TakesAnswer slots Answer.Word = TakesError slots 0 (negsuc 0)
+TakesAnswer slots Answer.Address = TakesError slots 0 (pos 0)
+TakesAnswer slots Answer.Number = Is (ZeroExtend Rax Bits32)
+
+-- A variable argument goes onto the stack.
+abbrev pub PassesVariable : (fixed : Option ℕ) → Fragment
+PassesVariable none = Nothing
+PassesVariable (some count) = Is (Store Bits64 (offset_from Rsp (pos 0)) (cond (eqb count 2) Rdx Rcx))
+
+-- A program's call of a function of libSystem. `is_write` is whether that is `write`.
+abbrev pub ServiceCode : Slots → (slot : ℕ) → (is_write : Bool) → (fixed : Option ℕ) → Answer → Fragment
+ServiceCode slots slot is_write fixed answer =
+    Enters (pos 16)
+    ▹ PassesVariable fixed
+    ▹ PassesArguments
+    ▹ When is_write (Is (ZeroExtend Rax Bits32))
+    ▹ CallsSlot slots slot
+    ▹ TakesAnswer slots answer
+    ▹ Leaves (pos 16)
+
+-- The slots of the functions that the runtime calls.
+abbrev pub slot_of : Function → ℕ
+slot_of Function.Exit = 1
+slot_of Function.Map = 2
+slot_of Function.Unmap = 3
+slot_of Function.Protect = 4
+slot_of Function.PrepareAttributes = 5
+slot_of Function.SetDetached = 6
+slot_of Function.CreateThread = 7
+slot_of Function.Wait = 8
+slot_of Function.WaitWithTimeout = 9
+slot_of Function.WakeOne = 10
+slot_of Function.WakeAll = 11
+slot_of Function.Yield = 12
+slot_of Function.SetAction = 13
+slot_of Function.Configuration = 14
+slot_of Function.Write = 15
+
+abbrev pub CallsFunction : Function → Fragment
+CallsFunction function = PassesArguments ▹ CallsSlot Slots.Page (slot_of function)
+
+-- ## A panic's message
+
+abbrev pub ReportCode : Fragment
+ReportCode =
+    Enters (pos 0)
+    ▹ Is (Mov Rdx (Reg Rsi))
+    ▹ Is (Mov Rsi (Reg Rdi))
+    ▹ Is (MovAbs Rdi (2 ^ 32 + 2))
+    ▹ CallsFunction Function.Write
+    ▹ TakesError Slots.Page 0 (negsuc 0)
+    ▹ Leaves (pos 0)
+
+-- ## Pages
+
+abbrev pub MapsAt : Fragment
+MapsAt =
+    Is (Mov Rdx (Imm (pos 0x3)))
+    ▹ Is (Mov Rcx (Imm (pos 0x1002)))
+    ▹ Is (Mov R8 (Imm (negsuc 0)))
+    ▹ Is (Mov R9 (Imm (pos 0)))
+    ▹ CallsFunction Function.Map
+
+abbrev pub Maps : Fragment
+Maps = Is (Mov Rdi (Imm (pos 0))) ▹ MapsAt
+
+abbrev pub WishesForSegment : Fragment
+WishesForSegment =
+    LoadsMarker Rdi Markers.LoadAddress
+    ▹ Is (ShiftImm Shr Rdi 21)
+    ▹ Is (ShiftImm Shl Rdi 21)
+    ▹ Is (MovAbs Rax (2 ^ 41))
+    ▹ Is (Alu Add Rdi (Reg Rax))
+
+abbrev pub MapCode : Fragment
+MapCode = WithLabel λ some. WithLabel λ anywhere. WithLabel λ done.
+    Enters (pos 0)
+    ▹ Is (Mov Rsi (Reg Rdi))
+    ▹ Is (Alu Cmp Rsi (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf NotEqual) some
+    ▹ Is (Mov Rsi (Imm (pos 1)))
+    ▹ Binds some
+    ▹ Is (Mov Rdi (Imm (pos 0)))
+    ▹ Is (Mov Rax (Reg Rsi))
+    ▹ Is (Alu Sub Rax (Imm (pos 0x20_0000)))
+    ▹ Is (Alu Add Rax (Imm (pos 16383)))
+    ▹ Is (Alu Cmp Rax (Imm (pos 16384)))
+    ▹ RefersToLabel (JumpIf AboveOrEqual) anywhere
+    ▹ WishesForSegment
+    ▹ Binds anywhere
+    ▹ MapsAt
+    ▹ Is (Alu Cmp Rax (Imm (negsuc 0)))
+    ▹ RefersToLabel (JumpIf NotEqual) done
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Binds done
+    ▹ Leaves (pos 0)
+
+abbrev pub UnmapCode : Fragment
+UnmapCode = WithLabel λ done.
+    Enters (pos 0)
+    ▹ Is (Alu Cmp Rsi (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ CallsFunction Function.Unmap
+    ▹ Binds done
+    ▹ Leaves (pos 0)
+
+abbrev pub RoundsUpToPages : Fragment
+RoundsUpToPages =
+    Is (Alu Add Rsi (Imm (pos 16383))) ▹ Is (ShiftImm Shr Rsi 14) ▹ Is (ShiftImm Shl Rsi 14)
+
+-- It is always null.
+abbrev pub RemapCode : Fragment
+RemapCode = Enters (pos 0) ▹ Is (Mov Rax (Imm (pos 0))) ▹ Leaves (pos 0)
+
+-- ## Waiting
+
+abbrev pub WaitCode : Fragment
+WaitCode = WithLabel λ ready. WithLabel λ forever. WithLabel λ done.
+    Enters (pos 0)
+    ▹ Is (ZeroExtend Rdx Bits8)
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) ready
+    ▹ Is (Alu Cmp Rcx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf NotEqual) ready
+    ▹ CallsFunction Function.Yield
+    ▹ RefersToLabel Jump done
+    ▹ Binds ready
+    ▹ Is (ZeroExtend Rsi Bits32)
+    ▹ Is (Mov R9 (Reg Rcx))
+    ▹ Is (Mov Rcx (Imm (pos 0)))
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ Is (Mov Rdx (Imm (pos 4)))
+    ▹ RefersToLabel (JumpIf Equal) forever
+    ▹ Is (Mov R8 (Imm (pos 32)))
+    ▹ CallsFunction Function.WaitWithTimeout
+    ▹ RefersToLabel Jump done
+    ▹ Binds forever
+    ▹ CallsFunction Function.Wait
+    ▹ Binds done
+    ▹ Leaves (pos 0)
+
+abbrev pub WakeCode : Fragment
+WakeCode = WithLabel λ all. WithLabel λ done.
+    Enters (pos 0)
+    ▹ Is (ZeroExtend Rsi Bits32)
+    ▹ Is (Alu Cmp Rsi (Imm (pos 1)))
+    ▹ Is (Mov Rsi (Imm (pos 4)))
+    ▹ Is (Mov Rdx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Above) all
+    ▹ CallsFunction Function.WakeOne
+    ▹ RefersToLabel Jump done
+    ▹ Binds all
+    ▹ CallsFunction Function.WakeAll
+    ▹ Binds done
+    ▹ Leaves (pos 0)

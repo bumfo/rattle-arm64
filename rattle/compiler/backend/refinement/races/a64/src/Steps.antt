@@ -12,15 +12,16 @@ from A64.Machine.Program use
 from A64.Machine.State use State
 from A64.Meaning.Instruction use step
 from A64.Syntax.Instruction use Instruction
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.assembler.specs.Aarch64.Chip use
-    Outcome, Permits, Registers, a64_chip, answer, but_x18, changed, instruction_at, outcome,
-    written
+    Outcome, Permits, Registers, a64_chip, answer, but_x18, changed, code_only, instruction_at,
+    outcome, written
 use Rattle.assembler.specs.Machine as M
 from Rattle.assembler.specs.Running use Abi
 use RattleFunction.Processor as P
-from RattleFunction.Processor use Rights, atomic
+from RattleFunction.Processor use Image, Rights, atomic
 from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some
 from RattleMemory.Memory use ThreadId
 from RattleRacesA64.Failing use a64, can_fail
 from RattleRacesA64.Loads use
@@ -37,7 +38,7 @@ from RattleThreads.Machine use
     Host, MayBeAlone, Process, ProcessStep, acts, advancing, by_user, executing, fails, other_step,
     ready, retires, with_action, with_task
 from RattleThreads.Proofs.Steps.Moves use assigned_here
-from native.Bool use eqb
+from native.Bool use all_below, eqb
 from std.Bool use Bool, cond, false
 from std.List use [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -201,6 +202,21 @@ action_of (update at bytes new) seen = elim (new (M.load bytes at seen)) [
 ]
 action_of (barrier _) _ = loads no_patch
 
+-- ## What is at an address
+
+abbrev pub has_word : Image → (address : ℕ) → Bool
+has_word image address = all_below 4 λ i. is_some ((code_only image).bytes (address + i))
+
+-- Bytes that the image doesn't have are 0 for `instruction_at`, and four of them are the instruction `udf #0`. The
+-- chip never runs that, and here such an address has no instruction.
+abbrev pub code_at : Image → (address : ℕ) → Option Instruction
+code_at image address = cond (has_word image address) (instruction_at image address) none
+
+pub is_found : (image : Image) (address : ℕ) (instruction : Instruction)
+    → code_at image address ≡ some instruction
+    → instruction_at image address ≡ some instruction
+is_found _ _ _ same = grind_qf only same
+
 -- ## Where a thread is
 
 mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
@@ -209,10 +225,14 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
       (rest : Program State) : Type 0 where
     pub is_task : now.tasks id ≡ executing start log
     pub instruction : Instruction
-    pub is_there : instruction_at host.image start.state.pc ≡ some instruction
+    pub is_there : code_at host.image start.state.pc ≡ some instruction
     pub leaves : Leaves (step instruction start.state) log rest
 
   mod _ {now : Process (a64 abi)} {id : ThreadId} {start : Registers} {log : Log} where
+    pub decoded : {rest : Program State} (inside : IsInside now id start log rest)
+        → instruction_at host.image start.state.pc ≡ some inside.instruction
+    decoded inside = is_found host.image start.state.pc inside.instruction inside.is_there
+
     pub permitted : {rest : Program State}
         → IsInside now id start log rest
         → (stable : ℕ → Bool) (rights : Rights) (bytes : ℕ → ℕ)
@@ -221,13 +241,14 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
     permitted {rest} inside stable rights bytes alone =
         let may = alone.may_run in
         let same : inside.instruction ≡ may.instruction =
-          cc only (sym may.decodes ∙ inside.is_there) in
+          cc only (sym may.decodes ∙ decoded inside) in
         still_permits rights bytes may.is_permitted
           (subst (λ it. Leaves (step it start.state) log rest) same inside.leaves) alone.replays
 
     -- If the rest of the tree ends so after this last action, the instruction can end there.
     retires_so : {rest : Program State} (last : Action) (after : Registers)
         → IsInside now id start log rest
+        → after.last ≡ code_at host.image start.state.pc
         → B.CanAct now.memory id last
         → ((rights : Rights) (memory : ℕ → ℕ) → Permits rights memory rest → B.Permits rights last)
         → ((memory : ℕ → ℕ)
@@ -237,17 +258,18 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
         → ProcessStep host now id
             (advancing id)
             (with_task (with_action now id last) id (ready after))
-    retires_so last after inside can_act is_permitted ends = by_user inside.is_task (
+    retires_so last after inside leaves can_act is_permitted ends = by_user inside.is_task (
         retires last after can_act λ rights bytes alone.
           (is_permitted rights (replayed log bytes) (permitted inside _ rights bytes alone),
             λ replays. record {
               instruction = inside.instruction;
-              decodes = inside.is_there;
+              decodes = decoded inside;
               left = after.state;
               ends =
                   outcome_after bytes inside.leaves replays.1 ∙ ends (replayed log bytes) replays.0;
               x18 = after.state.x 18;
               same_but_x18 = same_x18 after.state;
+              leaves = leaves ∙ inside.is_there;
             }))
 
     -- ## Requests that aren't the last
@@ -295,10 +317,11 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
 
     pub ends_so : (after : Registers)
         → IsInside now id start log (ret after.state)
+        → after.last ≡ code_at host.image start.state.pc
         → ProcessStep host now id (advancing id) (with_task now id (ready after))
     unfolding outcome
-    ends_so after inside =
-        retires_so (loads no_patch) after inside
+    ends_so after inside leaves =
+        retires_so (loads no_patch) after inside leaves
           (record {
             finds = λ _ _ never. absurd (cc only never);
             writes_bytes = λ _ _ never. absurd (cc only never);
@@ -313,13 +336,14 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
         → let seen = seen_by now.memory id in
           IsInside now id start log (ask (load kind at bytes) rest)
           → rest (M.load bytes at seen) ≡ ret after.state
+          → after.last ≡ code_at host.image start.state.pc
           → ProcessStep host now id (advancing id) (
               with_task (with_action now id (loads (taken (range at bytes) seen))) id (ready after))
     unfolding outcome
-    acquires_so {at} {bytes} {rest} after inside is_last =
+    acquires_so {at} {bytes} {rest} after inside is_last leaves =
         let seen = seen_by now.memory id in
         let part = range at bytes in
-        retires_so (loads (taken part seen)) after inside
+        retires_so (loads (taken part seen)) after inside leaves
           (record {
             finds = taken_holds part seen;
             writes_bytes = λ _ _ never. absurd (cc only never);
@@ -333,6 +357,7 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
     pub releases_so : {at bytes value : ℕ} {rest : Unit {0} → Program State} (after : Registers)
         → IsInside now id start log (ask (store releases at bytes value) rest)
         → rest tt ≡ ret after.state
+        → after.last ≡ code_at host.image start.state.pc
         → ProcessStep host now id (advancing id) (
             with_task
               (with_action now id
@@ -340,9 +365,9 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
               id
               (ready after))
     unfolding outcome
-    releases_so {at} {bytes} {value} after inside is_last =
+    releases_so {at} {bytes} {value} after inside is_last leaves =
         retires_so (stores (record { patch = put at bytes value; is_unordered = false })) after
-          inside
+          inside leaves
           (record {
             finds = λ _ _ never. absurd (cc only never);
             writes_bytes = put_small at bytes value;
@@ -359,6 +384,7 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
         → let seen = seen_by now.memory id in
           IsInside now id start log (ask (update at bytes new) rest)
           → rest (M.load bytes at seen) ≡ ret after.state
+          → after.last ≡ code_at host.image start.state.pc
           → new (M.load bytes at seen) ≡ some value
           → now.memory.buffers id ≡ []
           → ProcessStep host now id (advancing id) (
@@ -367,10 +393,10 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
                 id
                 (ready after))
     unfolding outcome
-    updates_so {at} {bytes} {value} {new} {rest} after inside is_last is_new is_drained =
+    updates_so {at} {bytes} {value} {new} {rest} after inside is_last leaves is_new is_drained =
         let seen = seen_by now.memory id in
         let part = range at bytes in
-        retires_so (locks (taken part seen) (put at bytes value)) after inside
+        retires_so (locks (taken part seen) (put at bytes value)) after inside leaves
           (record {
             finds = taken_holds part seen;
             writes_bytes = put_small at bytes value;
@@ -395,10 +421,11 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
         → let seen = seen_by now.memory id in
           IsInside now id start log (ask (update at bytes new) rest)
           → rest (M.load bytes at seen) ≡ ret after.state
+          → after.last ≡ code_at host.image start.state.pc
           → new (M.load bytes at seen) ≡ none
           → ProcessStep host now id (advancing id) (
               with_task (with_action now id (loads (taken (range at bytes) seen))) id (ready after))
-    fails_so {at} {bytes} {new} {rest} after inside is_last is_none =
+    fails_so {at} {bytes} {new} {rest} after inside is_last leaves is_none =
         let seen = seen_by now.memory id in
         let part = range at bytes in
         let usual = each_is_usual inside.instruction start.state start.is_usual in
@@ -410,7 +437,7 @@ mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
               writes_bytes = λ _ _ never. absurd (cc only never);
               is_drained = λ never. absurd never;
             })
-            (can_fail host (now.stable id) start inside.instruction inside.is_there at bytes new
+            (can_fail host (now.stable id) start inside.instruction (decoded inside) at bytes new
               rest is_asked (taken part seen) (M.load bytes at seen) after.state after
               (after.state.x 18) (taken_covers part seen) (same_load at bytes seen) is_none is_last
-              (same_x18 after.state)))
+              (same_x18 after.state) (leaves ∙ inside.is_there)))

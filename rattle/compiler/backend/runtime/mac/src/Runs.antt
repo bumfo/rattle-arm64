@@ -1,0 +1,132 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a routine's code does on the assembler's small machine, together with the functions of libSystem that it
+-- calls, until it has returned or the process has ended.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, may_read, may_write
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Service use Errno
+from MacOS.Machine.Step use has_result
+from MacOS.Numbers use room, tagged_from
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Registers use x_number
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Follows use Allows, HasCode
+from Rattle.assembler.specs.Instructions use Instruction, Rax, Register, Rsp
+from Rattle.assembler.specs.Machine use CanExecute, Core, access_of, destination, execute, load
+from Rattle.assembler.specs.Own use IsOwn, OwnInstruction, own_act
+from RattleFunction.Processor use Image, Rights, plain
+from RattleRuntimeMac.World use Does, IsDefined, World, exits, gives
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## Calls
+
+-- The processor's registers, where the small machine has these.
+pub record Holds (t : State) (register : Register → ℕ) : Type 0 where
+  pub registers : (r : Register) → x_number r < 31 → t.x (x_number r) ≡ register r
+  pub stack : t.sp ≡ register Rsp
+
+-- `sp` is a multiple of 16, with room below it that the function may use.
+pub record HasRoom (now : Environment) (s : Core) : Type 0 where
+  pub is_aligned : s.register Rsp % 16 ≡ 0
+  pub has_room : room ≤ s.register Rsp
+  pub is_low : s.register Rsp ≤ tagged_from
+  pub may_use : may_write now (s.register Rsp - room) room ≡ true
+
+abbrev pub HoldsErrno : Errno → (address : ℕ) (before after : ℕ → ℕ) → Type 0
+HoldsErrno (Errno.holds error) address _ after = load 4 address after ≡ error
+HoldsErrno Errno.anything _ _ _ = Unit
+HoldsErrno Errno.as_before address before after = load 4 address after ≡ load 4 address before
+
+abbrev pub is_errno : (address a : ℕ) → Type 0
+is_errno address a = (address ≤ a) × (a < address + 4)
+
+-- What the caller finds: x19 to x29 and `sp` as they were, and memory as the function left it but for the room below
+-- `sp` and `errno`. The low halves of v8 to v15 are among the `unnamed` registers.
+pub record IsBack (s : Core) (now : World) (id : ThreadId) (is_int : Bool) (result : ℕ)
+    (kept : Errno) (after : Core) : Type 0 where
+  pub gives : has_result is_int result (after.register Rax) ≡ true
+  pub keeps : (r : Register) → 19 ≤ x_number r → after.register r ≡ s.register r
+  pub keeps_unnamed : after.unnamed ≡ s.unnamed
+  pub memory : (a : ℕ)
+      → (a < s.register Rsp - room) ⊎ (s.register Rsp ≤ a)
+      → ¬ is_errno (now.environment.errno_at id) a
+      → after.bytes a ≡ now.bytes a
+  pub errno : HoldsErrno kept (now.environment.errno_at id) now.bytes after.bytes
+  pub are_words : (r : Register) → after.register r < 2 ^ 64
+  pub are_bytes : (a : ℕ) → after.bytes a < 256
+
+-- ## Runs
+
+-- What the thread may touch.
+abbrev pub rights_in : Environment → ThreadId → Rights
+rights_in now id = plain (λ a. may_read now id a 1) λ a. may_write now a 1
+
+-- `Then` is what has to hold where the routine is done, and `Ends` where the process has ended.
+pub data Runs (image : Image) (id : ThreadId)
+    (Then : (trace : List Event) (now : Environment) (pc : ℕ) → Core → Type 0)
+    (Ends : (trace : List Event) (code : ℕ) → Type 0)
+    : (trace : List Event) (now : Environment) (pc : ℕ) → Core → Type 0 where
+  stops : {trace : List Event} {now : Environment} {pc : ℕ} {s : Core}
+      → Then trace now pc s
+      → Runs image id Then Ends trace now pc s
+  goes_on :
+      {trace : List Event} {now : Environment} {at : Placement} {i : Instruction} {from to : ℕ}
+      {s : Core}
+      → HasCode image at.image
+      → Is i at from to
+      → CanExecute i to s
+      → Allows (rights_in now id) (access_of i s)
+      → ((result : ℕ)
+          → Runs image id Then Ends trace now (destination i to s) (execute i to result s))
+      → Runs image id Then Ends trace now from s
+  goes_on_own :
+      {trace : List Event} {now : Environment} {at : Placement} {i : OwnInstruction} {from to : ℕ}
+      {s : Core}
+      → HasCode image at.image
+      → IsOwn i at from to
+      → (own_act i to).CanRun s
+      → Allows (rights_in now id) ((own_act i to).access s)
+      → ((result : ℕ)
+          → Runs image id Then Ends trace now
+              ((own_act i to).goes_to s)
+              ((own_act i to).after result s))
+      → Runs image id Then Ends trace now from s
+  calls : {trace : List Event} {now : Environment} {pc : ℕ} {s : Core} (function : Function)
+      → now.entries pc ≡ some function
+      → HasRoom now s
+      → ((t : State)
+          → Holds t s.register
+          → IsDefined id
+              (s.register Rsp)
+              (contract function id t)
+              (record { environment = now; bytes = s.bytes }))
+      → ((t : State) (code : ℕ) (trace_after : List Event) (after : World)
+          → Holds t s.register
+          → Does id
+              (contract function id t)
+              trace
+              (record { environment = now; bytes = s.bytes })
+              (exits code)
+              trace_after after
+          → Ends trace_after code)
+      → ((t : State) (is_int : Bool) (result : ℕ) (errno : Errno) (trace_after : List Event)
+            (world : World) (after : Core)
+          → Holds t s.register
+          → Does id
+              (contract function id t)
+              trace
+              (record { environment = now; bytes = s.bytes })
+              (gives is_int result errno)
+              trace_after world
+          → IsBack s world id is_int result errno after
+          → Runs image id Then Ends trace_after world.environment s.link after)
+      → Runs image id Then Ends trace now pc s

@@ -906,11 +906,11 @@ def failures():
     # Threads. The library tries a second time.
     says((0, '1 2 3 4 \n', ''), 'a thread refused once', 'spawn', FAIL='pthread_create:2-2=35')
     says((0, '1 refused refused 4 \n', ''), 'two threads refused', 'spawn', FAIL='pthread_create:2-5=35')
-    says((0, '1 refused refused 4 \n', ''), 'two guards refused', 'spawn', FAIL='mprotect:3-6=12')
+    says((0, '1 2 3 4 \n', ''), 'a guard for the main thread alone', 'spawn', FAIL='mprotect:2' + always + '12')
     says((0, 'refused refused refused refused \n', ''), 'all threads refused', 'spawn', FAIL='pthread_create:1' + always + '35')
     # What was mapped for a thread is given back, whether it ran or was refused.
     counts = [int(re.search(r'mapped (-?\d+)', says(lambda it: it[0] == 0 and 'lost 0' in it[2], 'the count of pages', 'spawn', COUNTS='1', **more)[2]).group(1))
-              for more in ({}, {'FAIL': 'pthread_create:1' + always + '35'}, {'FAIL': 'mprotect:2' + always + '35'})]
+              for more in ({}, {'FAIL': 'pthread_create:1' + always + '35'})]
     check(len(set(counts)) == 1, 'threads leave pages behind: %r' % counts)
     says(lambda it: it[:2] == (0, '2016\n') and 'kept 64, lost 0' in it[2], '64 threads, and the registers that C wants kept', 'many', COUNTS='1')
     # Waiting. An early end is allowed, for no reason or with any error.

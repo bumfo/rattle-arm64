@@ -1,0 +1,134 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which words of ours need a certain word just before them. On Arm a later access can go before the load that `sp`, the
+-- target of a jump or what a CASAL compares with came from. So another word has to see to it that nothing goes before
+-- that load. x30 and `sp` themselves always rest on nothing that later accesses don't wait for.
+--
+-- This says nothing about the order of memory by itself. `backend/refinement/races/a64/order` proves that it is enough.
+
+from A64.Meaning.Uses use Register, Written, general, sp as stack, uses
+from A64.Syntax.Instruction use Instruction as Word, integer, memory
+from A64.Syntax.Integer use
+    add_extended, add_number, add_shifted, address, adds_number, branch, compare_branch, eor, jump,
+    logic_shifted, orr, rmif, setf
+from A64.Syntax.Memory use compare_swap, ldp_x, ldr_x, pair, scaled, stp_x
+from A64.Syntax.Operand use Reg, add, lsl, reg, reg_sp, sp, x64, zr
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub data Before : Type 0 where
+  -- Any word may come before.
+  anything : Before
+  -- No word of ours is like this.
+  nothing : Before
+  -- One after which nothing goes before what this register rests on.
+  knows : (register : ℕ) → Before
+  -- Those of the sequence that a CASAL stands in: `eor x9, x0, x0`, `add x17, base, x9` and `mov x16, x0`.
+  zeroes adds copies : Before
+
+abbrev pub is_link : Reg → Bool
+is_link (reg n) = eqb n 30
+is_link zr = false
+
+-- `ldr x30, [base]`, or a pair with x30.
+abbrev pub loads_link : Word → Bool
+loads_link (memory (scaled ldr_x t _ _)) = is_link t
+loads_link (memory (pair ldp_x _ t u _ _)) = is_link t || is_link u
+loads_link _ = false
+
+abbrev pub is_kept : Register → Bool
+is_kept (general n) = eqb n 30
+is_kept stack = true
+is_kept _ = false
+
+unfoldable pub writes_kept : List Written → Bool
+writes_kept [] = false
+writes_kept (it ∷ rest) = is_kept it.to || writes_kept rest
+
+abbrev pub unless : Bool → Before → Before
+unless b it = cond b nothing it
+
+abbrev pub awaits : Word → Before
+awaits (integer (jump _ zr)) = anything
+awaits (integer (jump _ (reg n))) = cond (eqb n 30) anything (knows n)
+awaits (integer (add_number _ _ sp sp _ _)) = anything
+awaits (integer (add_number _ _ sp (reg_sp n) _ _)) = knows n
+awaits (integer (add_number _ _ (reg_sp d) sp _ _)) = unless (eqb d 30) anything
+awaits (integer (add_number _ _ (reg_sp d) (reg_sp n) _ _)) =
+    unless (eqb d 30) (cond (eqb d 16 && eqb n 16) (knows 16) anything)
+awaits (integer (add_extended _ _ sp sp (reg m) _ _)) = knows m
+awaits (integer (add_shifted x64 add false (reg d) _ (reg m) lsl _)) =
+    unless (eqb d 30) (cond (eqb d 17 && eqb m 9) zeroes anything)
+awaits (integer (logic_shifted x64 orr (reg d) zr (reg m) lsl _)) =
+    unless (eqb d 30) (cond (eqb d 16 && eqb m 0) adds anything)
+awaits (integer (branch _ _)) = anything
+awaits (integer (address _ _ _)) = anything
+-- These leave a flag alone that Arm may count as changed.
+awaits (integer (rmif _ _ _)) = nothing
+awaits (integer (setf _ _)) = nothing
+awaits (memory (scaled ldr_x _ _ _)) = anything
+-- If these change `sp`, it still rests on nothing but itself.
+awaits (memory (pair stp_x _ _ _ sp _)) = anything
+awaits (memory (pair ldp_x _ _ _ sp _)) = anything
+awaits (memory (compare_swap _ (reg s) _ (reg_sp n))) = cond (eqb s 16 && eqb n 17) copies nothing
+awaits (memory (compare_swap _ _ _ _)) = nothing
+awaits i = unless (writes_kept (uses i).results) anything
+
+-- ## What a word gives the one after it
+
+abbrev pub is_wait : Word → (register : ℕ) → Bool
+is_wait (integer (compare_branch _ _ (reg m) _)) n = eqb m n
+is_wait _ _ = false
+
+abbrev pub gives : Word → (register : ℕ) → Bool
+-- Nothing goes before what `sp` rests on, nor before what x16 rested on here.
+gives (integer (adds_number _ _ (reg d) sp _ _)) n = eqb d n
+gives (integer (add_number _ _ (reg_sp d) (reg_sp m) _ _)) n = eqb d 16 && eqb m 16 && eqb n 16
+gives (integer (address _ (reg d) _)) n = eqb d n
+gives i n = is_wait i n
+
+abbrev pub is_zeroing : Word → Bool
+is_zeroing (integer (logic_shifted x64 eor (reg d) (reg n) (reg m) lsl _)) =
+    eqb d 9 && (eqb n 0 && eqb m 0)
+is_zeroing _ = false
+
+abbrev pub is_adding : Word → Bool
+is_adding (integer (add_shifted x64 add false (reg d) _ (reg m) lsl _)) = eqb d 17 && eqb m 9
+is_adding _ = false
+
+abbrev pub is_copying : Word → Bool
+is_copying (integer (logic_shifted x64 orr (reg d) zr (reg m) lsl _)) = eqb d 16 && eqb m 0
+is_copying _ = false
+
+abbrev pub is_met : Before → Word → Bool
+is_met anything _ = true
+is_met nothing _ = false
+is_met (knows n) i = gives i n
+is_met zeroes i = is_zeroing i
+is_met adds i = is_adding i
+is_met copies i = is_copying i
+
+-- Whether the word may run after `last`. For `none`, it isn't known what has run.
+abbrev pub leads : (last : Option Word) → Word → Bool
+leads (some i) next = is_met (awaits next) i
+leads none next = elim (awaits next) [ anything ↦ true | _ ↦ false ]
+
+-- `cbz x30, +4`.
+abbrev pub is_link_wait : Word → Bool
+is_link_wait (integer (compare_branch x64 false (reg n) distance)) = eqb n 30 && eqb distance 4
+is_link_wait _ = false
+
+abbrev pub follows_load : Word → Word → Bool
+follows_load i next = not (loads_link i) || is_link_wait next
+
+-- Each word of a sequence may run after the one before it, and after a load of x30 comes the branch on it.
+unfoldable pub is_chained : (last : Option Word) → List Word → Bool
+is_chained none [] = true
+is_chained (some i) [] = not (loads_link i)
+is_chained none (next ∷ rest) = leads none next && is_chained (some next) rest
+is_chained (some i) (next ∷ rest) =
+    leads (some i) next && follows_load i next && is_chained (some next) rest

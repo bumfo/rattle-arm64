@@ -1,0 +1,203 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What stays the same from a routine's call to its return, and how a routine ends.
+
+from MacOS.Machine.Environment use Environment
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Service use Errno
+from MacOS.Numbers use room
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Registers use x_number
+from Rattle.assembler.specs.Instructions use
+    R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong, stored_writes
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, Flags, load, push, set_flags, set_register
+from Rattle.runtime.specs.Mac use Leaves
+from RattleIntegers.Integer use pos
+from RattleRuntimeMac.Frame use HasStack, IsApart, begun, deep, may_load, other_register, passed
+from RattleRuntimeMac.Rules use Performs, Task, adds, returns, ◌◁◌
+from RattleRuntimeMac.Runs use IsBack, is_errno
+from RattleRuntimeMac.World use World
+from std.Bool use Bool
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Memory is as it was, but for the stack's part that the routine uses and `errno`.
+abbrev pub KeepsMemory : (top errno_at : ℕ) (before after : ℕ → ℕ) → Type 0
+KeepsMemory top errno_at before after =
+    (a : ℕ) → (a < top - deep) ⊎ (top ≤ a) → ¬ is_errno errno_at a → after a ≡ before a
+
+-- `now` is a state between the start of a routine with this much room, which was called in `s`, and its end.
+pub record Inside (room errno_at : ℕ) (s now : Core) : Type 0 where
+  pub stack : now.register Rsp ≡ s.register Rsp - 16 - room
+  pub keeps : (r : Register) → 19 ≤ x_number r → x_number r < 31 → now.register r ≡ s.register r
+  pub keeps_unnamed : now.unnamed ≡ s.unnamed
+  pub link : load 8 (s.register Rsp - 8) now.bytes ≡ s.link
+  pub memory : KeepsMemory (s.register Rsp) errno_at s.bytes now.bytes
+
+-- What the caller finds.
+pub record Returned (errno_at : ℕ) (s after : Core) : Type 0 where
+  pub keeps : (r : Register) → 19 ≤ x_number r → after.register r ≡ s.register r
+  pub keeps_unnamed : after.unnamed ≡ s.unnamed
+  pub memory : KeepsMemory (s.register Rsp) errno_at s.bytes after.bytes
+
+-- `sp` is the only register above x29.
+is_sp_or_low : (r : Register) → (r ≡ Rsp) ⊎ (x_number r < 31)
+is_sp_or_low Rsp = inl refl
+is_sp_or_low Rax = inr omega
+is_sp_or_low Rcx = inr omega
+is_sp_or_low Rdx = inr omega
+is_sp_or_low Rbx = inr omega
+is_sp_or_low Rbp = inr omega
+is_sp_or_low Rsi = inr omega
+is_sp_or_low Rdi = inr omega
+is_sp_or_low R8 = inr omega
+is_sp_or_low R9 = inr omega
+is_sp_or_low R10 = inr omega
+is_sp_or_low R11 = inr omega
+is_sp_or_low R12 = inr omega
+is_sp_or_low R13 = inr omega
+is_sp_or_low R14 = inr omega
+is_sp_or_low R15 = inr omega
+
+-- ## The start
+
+-- Only the return address was stored.
+pub begun_keeps : (s : Core) (room : ℕ) (flags : Flags)
+    → deep ≤ s.register Rsp
+    → (a : ℕ) → (a < s.register Rsp - deep) ⊎ (s.register Rsp ≤ a)
+    → (begun room flags s).bytes a ≡ s.bytes a
+begun_keeps s _ _ is_deep a is_outside =
+    (stored_writes 8 (s.register Rsp - 8) s.link s.bytes).keeps a (omega only (is_outside, is_deep))
+
+pub is_inside : {now : Environment} {s : Core} (room errno_at : ℕ) (flags : Flags)
+    → HasStack now (s.register Rsp)
+    → IsUserAddress s.link
+    → Inside room errno_at s (begun room flags s)
+is_inside {s} room errno_at flags stack is_low = record {
+  stack = refl;
+  keeps = λ r _ low.
+      other_register r Rsp (s.register Rsp - 16 - room) (push s.link s) omega
+      ∙ other_register r Rsp (s.register Rsp - 8) s omega;
+  keeps_unnamed = refl;
+  link = load-stored 8 (s.register Rsp - 8) s.link s.bytes ∙ omega only is_low;
+  memory = λ a is_outside _. begun_keeps s room flags stack.is_deep a is_outside;
+}
+
+-- ## Instructions on the first nineteen registers
+
+pub goes_on_inside : {room errno_at : ℕ} {s before : Core} (after : Core)
+    → Inside room errno_at s before
+    → ((r : Register) → 19 ≤ x_number r → after.register r ≡ before.register r)
+    → after.unnamed ≡ before.unnamed
+    → after.bytes ≡ before.bytes
+    → Inside room errno_at s after
+goes_on_inside _ inside keeps unnamed bytes = record {
+  stack = keeps Rsp omega ∙ inside.stack;
+  keeps = λ r high low. keeps r high ∙ inside.keeps r high low;
+  keeps_unnamed = unnamed ∙ inside.keeps_unnamed;
+  link = rw bytes inside.link;
+  memory = λ a is_outside is_other. rw bytes (inside.memory a is_outside is_other);
+}
+
+pub sets_low : {room errno_at : ℕ} {s before : Core} (changed : Register) {word : ℕ}
+    → x_number changed < 19
+    → Inside room errno_at s before
+    → Inside room errno_at s (set_register changed word before)
+sets_low {before} changed {word} is_low inside =
+    goes_on_inside _ inside (λ r high. other_register r changed word before omega) refl refl
+
+pub sets_flags : {room errno_at : ℕ} {s before : Core} {flags : Flags}
+    → Inside room errno_at s before
+    → Inside room errno_at s (set_flags flags before)
+sets_flags inside = goes_on_inside _ inside (λ _ _. refl) refl refl
+
+pub passes_inside : {room errno_at : ℕ} {s before : Core}
+    → Inside room errno_at s before
+    → Inside room errno_at s (passed before)
+passes_inside inside =
+    sets_low R8 omega
+    ◁ sets_low Rdi omega
+    ◁ sets_low Rax omega
+    ◁ sets_low Rcx omega
+    ◁ sets_low Rsi omega
+    ◁ sets_low R11 omega inside
+
+-- ## A call of libSystem
+
+-- `memory` is what the function left, but for what it may overwrite.
+pub returns_inside :
+    {room_here errno_at result : ℕ} {id : ThreadId} {is_int : Bool} {kept : Errno}
+    {s before after : Core} {world : World} (memory : ℕ → ℕ)
+    → Inside room_here errno_at s before
+    → world.environment.errno_at id ≡ errno_at
+    → deep ≤ s.register Rsp
+    → room_here ≤ 4096
+    → IsApart (s.register Rsp) errno_at 4
+    → KeepsMemory (s.register Rsp) errno_at memory world.bytes
+    → load 8 (s.register Rsp - 8) world.bytes ≡ s.link
+    → IsBack before world id is_int result kept after
+    → Inside room_here errno_at (record s { bytes = memory }) after
+returns_inside {s} {before} {after} {world} memory inside is_errno_at is_deep is_small is_apart same
+      link back =
+    record {
+      stack = back.keeps Rsp omega ∙ inside.stack;
+      keeps = λ r high low. back.keeps r high ∙ inside.keeps r high low;
+      keeps_unnamed = back.keeps_unnamed ∙ inside.keeps_unnamed;
+      link =
+          load_cong 8 (s.register Rsp - 8) (s.register Rsp - 8) world.bytes after.bytes
+            (λ i is_inside. ap (◌% 256) (
+              back.memory (s.register Rsp - 8 + i)
+                (inr (omega only (is_inside, inside.stack, is_deep)))
+                (rw is_errno_at λ is_in. omega only (is_in, is_inside, is_apart, is_deep))))
+          ∙ link;
+      memory = λ a is_outside is_other.
+          back.memory a
+            (elim is_outside [
+              | inl below ↦ inl (omega only (below, inside.stack, is_deep, is_small))
+              | inr above ↦ inr (omega only (above, inside.stack))
+            ])
+            (rw is_errno_at is_other)
+          ∙ same a is_outside is_other;
+    }
+
+-- ## The end
+
+pub leaves :
+    {task : Task} {trace : List Event} {now : Environment} {errno_at : ℕ} {s before : Core}
+    (room : ℕ)
+    → Inside room errno_at s before
+    → HasStack now (s.register Rsp)
+    → IsUserAddress s.link
+    → room ≤ 4096
+    → ((after : Core)
+        → Returned errno_at s after
+        → ((r : Register) → x_number r < 31 → after.register r ≡ before.register r)
+        → after.bytes ≡ before.bytes
+        → task.Then trace now s.link after)
+    → Performs task trace now (Leaves (pos room)) before
+leaves {task} {s} {before} room inside stack is_low is_small next =
+    adds (s.register Rsp - 8) refl
+      (rw inside.stack (omega only (stack.is_deep, stack.is_low, is_small)))
+      λ flags.
+        returns s.link
+          (may_load stack task.id (s.register Rsp - 8) 8 (omega only stack.is_deep)
+            (omega only stack.is_deep))
+          inside.link is_low
+          let ended = set_flags flags (set_register Rsp (s.register Rsp - 8) before) in
+            let same : (r : Register) → x_number r < 31 → _ = λ r low.
+              other_register r Rsp (s.register Rsp - 8 + 8) ended omega
+              ∙ other_register r Rsp (s.register Rsp - 8) before omega in
+            next (set_register Rsp (s.register Rsp - 8 + 8) ended)
+              (record {
+                keeps = λ r high. elim (is_sp_or_low r) [
+                  | inl is_sp ↦ rw is_sp (omega only stack.is_deep)
+                  | inr low ↦ same r low ∙ inside.keeps r high low
+                ];
+                keeps_unnamed = inside.keeps_unnamed;
+                memory = inside.memory;
+              })
+              same refl

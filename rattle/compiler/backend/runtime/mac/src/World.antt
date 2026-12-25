@@ -1,0 +1,215 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function of libSystem does for one thread while no other thread changes memory. The function's steps are
+-- those that the contracts of `a64-model/macos` name. `Serves` says what each gives, as `MacOS.Machine.Step` does
+-- for a whole process.
+
+from MacOS.Bytes use bytes_at, number_of, repeat
+from MacOS.Machine.Environment use
+    Environment, IsFree, is_ours, is_some, map_pages, may_read, may_write, no_rights, open_pages,
+    protect_pages, unmap_pages
+from MacOS.Machine.Interface use Event, ThreadId, noticed, replied, requested
+from MacOS.Machine.Process use IsString
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Ask, Errno, Gives, Service
+from MacOS.Machine.Step use MayAnswer, after_answer, new_page
+from MacOS.Numbers use page_bytes, room, tagged_from
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ◌≡◌
+
+pub record World : Type 0 where
+  pub environment : Environment
+  pub bytes : (address : ℕ) → ℕ
+
+-- Memory once these bytes are written from an address on.
+abbrev pub filled_at : (address : ℕ) → List ℕ → (bytes : ℕ → ℕ) → ℕ → ℕ
+filled_at _ [] bytes a = bytes a
+filled_at address (first ∷ rest) bytes a =
+    filled_at (suc address) rest (λ other. cond (eqb other address) first (bytes other)) a
+
+pub data Finish : Type 0 where
+  -- Back at the caller, with this in x0 and in `errno`.
+  gives : (is_int : Bool) (result : ℕ) → Errno → Finish
+  -- The process has ended.
+  exits : (code : ℕ) → Finish
+
+abbrev is_exit : Finish → Bool
+is_exit (exits _) = true
+is_exit (gives _ _ _) = false
+
+abbrev number_in : Finish → ℕ
+number_in (exits code) = code
+number_in (gives _ result _) = result
+
+pub gives≢exits :
+    {is_int : Bool} {result code : ℕ} {errno : Errno} → ¬ (gives is_int result errno ≡ exits code)
+gives≢exits same = false≢true (ap is_exit same)
+
+abbrev is_int_in : Finish → Bool
+is_int_in (exits _) = false
+is_int_in (gives is_int _ _) = is_int
+
+abbrev errno_in : Finish → Errno
+errno_in (exits _) = Errno.anything
+errno_in (gives _ _ errno) = errno
+
+pub record SameGift (is_int other_int : Bool) (result other : ℕ) (errno other_errno : Errno)
+    : Type 0 where
+  pub same_kind : is_int ≡ other_int
+  pub same_result : result ≡ other
+  pub same_errno : errno ≡ other_errno
+
+pub same_gift : {is_int other_int : Bool} {result other : ℕ} {errno other_errno : Errno}
+    → gives is_int result errno ≡ gives other_int other other_errno
+    → SameGift is_int other_int result other errno other_errno
+same_gift same = record {
+  same_kind = ap is_int_in same;
+  same_result = ap number_in same;
+  same_errno = ap errno_in same;
+}
+
+pub code_of : {a b : ℕ} → exits a ≡ exits b → a ≡ b
+code_of same = ap number_in same
+
+-- Whole pages from `mmap`, whose calls are done.
+abbrev AreOwn : World → (first count : ℕ) → Type 0
+AreOwn now first count =
+    (page : ℕ)
+    → first ≤ page
+    → page < first + count
+    → elim (now.environment.pages page) [
+      | some it ↦ is_ours it.owner && not (is_some it.opened_by)
+      | none ↦ false
+    ]
+      ≡ true
+
+abbrev pub added : (trace : List Event) → Option Event → List Event
+added trace none = trace
+added trace (some event) = trace ++ [ event ]
+
+abbrev Quiet : Option Event → Type 0
+Quiet event = event ≡ none
+
+mod _ (id : ThreadId) where
+  -- What one step gives, what it adds to the trace, and the world after it. Making a thread isn't here: there is
+  -- only one.
+  abbrev pub Serves : (asked : Ask) → Gives asked → Option Event → (now after : World) → Type 0
+  Serves (Service.read address size) bytes event now after =
+      (bytes ≡ bytes_at now.bytes address size) × Quiet event × (after ≡ now)
+  Serves (Service.read_string address) bytes event now after =
+      (rest : List ℕ) × IsString bytes rest
+      × (bytes ++ rest ≡ bytes_at now.bytes address (length (bytes ++ rest)))
+      × Quiet event
+      × (after ≡ now)
+  Serves (Service.lend _ _) _ event now after = Quiet event × (after ≡ now)
+  Serves (Service.fill address bytes) _ event now after =
+      Quiet event × (after ≡ record now { bytes = filled_at address bytes now.bytes })
+  Serves (Service.request asked) _ event now after =
+      (event ≡ some (requested id asked)) × (after ≡ now)
+  Serves (Service.answer asked) reply event now after =
+      MayAnswer now.environment asked reply
+      × Quiet event
+      × (after ≡ record now { environment = after_answer asked reply now.environment })
+  Serves (Service.show asked reply) _ event now after =
+      (event ≡ some (replied id asked reply)) × (after ≡ now)
+  Serves (Service.choose test) number event now after =
+      (test number ≡ true) × Quiet event × (after ≡ now)
+  Serves Service.look found event now after =
+      (found ≡ now.environment) × Quiet event × (after ≡ now)
+  Serves (Service.change f) _ event now after =
+      Quiet event × (after ≡ record now { environment = f now.environment })
+  Serves (Service.notify notice) _ event now after =
+      (event ≡ some (noticed id notice)) × (after ≡ now)
+  Serves (Service.unmap first count) _ event now after =
+      Quiet event × (after ≡ record now { environment = unmap_pages first count now.environment })
+  Serves (Service.forbid first count) _ event now after =
+      Quiet event
+      × (after ≡ record now { environment = protect_pages first count no_rights now.environment })
+  Serves (Service.map _ _) none event now after = Quiet event × (after ≡ now)
+  Serves (Service.map _ count) (some address) event now after =
+      (first : ℕ) × (address ≡ first * page_bytes)
+      × IsFree now.environment first count
+      × Quiet event
+      × (after ≡ record {
+        environment = map_pages first count (new_page id) now.environment;
+        bytes = filled_at address (repeat (count * page_bytes) 0) now.bytes;
+      })
+  Serves (Service.spawn _ _) _ _ _ _ = ⊥
+  -- Another thread may wake it, or the wait ends by itself.
+  Serves (Service.sleep address value) is_asleep event now after =
+      (is_asleep ≡ eqb (number_of (bytes_at now.bytes address 4)) value)
+      × Quiet event
+      × (after ≡ now)
+  Serves (Service.wait _) _ event now after = Quiet event × (after ≡ now)
+  Serves (Service.wake _ _) _ event now after = Quiet event × (after ≡ now)
+
+  -- ## A whole function
+
+  abbrev MayTake : (now : World) (address size : ℕ) → Type 0
+  MayTake now address size =
+      (size ≡ 0)
+      ⊎ ((address + size ≤ tagged_from) × (may_read now.environment id address size ≡ true))
+
+  abbrev MayLend : (now : World) (address size : ℕ) → Type 0
+  MayLend now address size =
+      (size ≡ 0)
+      ⊎ ((address + size ≤ tagged_from) × (may_write now.environment address size ≡ true))
+
+  -- None of these bytes are in the room below the caller's `sp`, which the function may overwrite.
+  abbrev IsOutsideRoom : (caller_sp address size : ℕ) → Type 0
+  IsOutsideRoom caller_sp address size =
+      (size ≡ 0) ⊎ (address + size ≤ caller_sp - room) ⊎ (caller_sp ≤ address)
+
+  -- What the program must have seen to, as `MacOS.Machine.Process` asks it of a call.
+  abbrev IsAskDefined : (caller_sp : ℕ) (now : World) → Ask → Type 0
+  IsAskDefined sp now (Service.read address size) =
+      MayTake now address size × IsOutsideRoom sp address size
+  IsAskDefined sp now (Service.read_string address) =
+      (bytes rest : List ℕ)
+      → IsString bytes rest
+      → bytes ++ rest ≡ bytes_at now.bytes address (length (bytes ++ rest))
+      → MayTake now address (length (bytes ++ rest))
+        × IsOutsideRoom sp address (length (bytes ++ rest))
+  IsAskDefined sp now (Service.lend address size) =
+      MayLend now address size × IsOutsideRoom sp address size
+  IsAskDefined sp now (Service.sleep address _) = MayTake now address 4 × IsOutsideRoom sp address 4
+  IsAskDefined sp now (Service.unmap first count) =
+      AreOwn now first count × IsOutsideRoom sp (first * page_bytes) (count * page_bytes)
+  IsAskDefined sp now (Service.forbid first count) =
+      AreOwn now first count × IsOutsideRoom sp (first * page_bytes) (count * page_bytes)
+  IsAskDefined _ _ (Service.spawn _ _) = ⊥
+  IsAskDefined _ _ _ = Unit
+
+  -- Nothing that the function does is undefined.
+  abbrev pub IsDefined : (caller_sp : ℕ) → Service → World → Type 0
+  IsDefined sp (Service.ask asked next) now =
+      IsAskDefined sp now asked
+      × ((given : Gives asked) (event : Option Event) (after : World)
+          → Serves asked given event now after
+          → IsDefined sp (next given) after)
+  IsDefined _ Service.undefined _ = ⊥
+  IsDefined _ _ _ = Unit
+
+  -- How it ends: the trace and the world from then on.
+  abbrev pub Does :
+      Service
+      → (trace : List Event) (now : World) → Finish
+      → (trace_after : List Event) (after : World) → Type 0
+  Does (Service.ask asked next) trace now finish trace_after after =
+      (given : Gives asked) × (event : Option Event) × (middle : World) × Serves asked given event
+        now middle
+      × Does (next given) (added trace event) middle finish trace_after after
+  Does (Service.give is_int result errno) trace now finish trace_after after =
+      (finish ≡ gives is_int result errno)
+      × (trace_after ≡ trace)
+      × (after ≡ record now { environment = open_pages id now.environment })
+  Does (Service.exit code) trace now finish trace_after after =
+      (finish ≡ exits code) × (trace_after ≡ trace) × (after ≡ now)
+  Does Service.undefined _ _ _ _ _ = ⊥
