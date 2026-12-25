@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """code.py TREE WORK: checks that the contracts of the Mac's routines refuse wrong code. It changes one place of each
-routine in a copy of the crate runtime, proves the crate, and requires that the proof about each of them fails. TREE is
+routine in a copy of the crate runtime, proves the crate, and requires that the proof about each of them fails. A routine
+that is changed in several ways takes a run for each, about 45 seconds. TREE is
 a folder that bootstrap/proof-a64/tree.sh made, or one with this repository for x86-64, and WORK a folder of prove.py in
 which the crate is proved. RATTLE and ANTT are set as for prove.py. It puts TREE's files back."""
 
@@ -34,6 +35,12 @@ VARIANTS = [
     ('macos.rt', 'wake', 'Function::WakeAll', 'Function::WakeOne'),
     ('macos.rt', 'report', 'MovAbs(Rdi, REPORT_DESCRIPTOR)', 'MovAbs(Rdi, 2)'),
     ('inputs.rt', 'pass_list', 'Alu(Add, Rsi, Imm(1))', 'Alu(Add, Rsi, Imm(2))'),
+    ('macos.rt', 'object', 'routine(Runtime::Wait, "_wait", wait())', 'routine(Runtime::Wait, "_wait", wake())'),
+    ('macos.rt', 'object', 'Some(slot) => slot,', 'Some(slot) => slot / 2,'),
+    ('macos.rt', 'object', 'names.len() - 1', 'names.len() - 2'),
+    ('macos.rt', 'object', 'Runtime::SystemCall(report)', 'Runtime::SystemCall(ItemId::root("write"))'),
+    ('macos.rt', 'object', 'definitions.push(darwin::listed(aarch64::BOUND_NAMES, &names));', ''),
+    ('macos/library.rt', 'names', 'NAMES.to_vec()', 'let mut all = NAMES.to_vec(); all.push("write"); all'),
     ('darwin.rt', 'overflow', 'a::brk(1)', 'a::brk(2)'),
     ('darwin.rt', 'panic', 'a::udf(0)', 'a::udf(1)'),
     ('darwin.rt', 'words', 'asm.emit_a64(word);', 'asm.emit_a64(word);\n        asm.emit_a64(word);'),
@@ -59,13 +66,23 @@ def changed(text, function, old, new):
     assert old in text[start:end], (function, old)
     return text[:start] + text[start:end].replace(old, new, 1) + text[end:]
 
-def main():
-    source, right = os.path.join(TREE, 'rattle', CRATE, 'src'), {}
-    for file in {it[0] for it in VARIANTS}:
-        with open(os.path.join(source, file)) as f:
-            right[os.path.join(source, file)] = f.read()
+def rounds():
+    """The variants in as few lists as there can be, where no list has two of one function."""
+    lists = []
+    for it in VARIANTS:
+        for some in lists:
+            if all(it[:2] != other[:2] for other in some):
+                some.append(it)
+                break
+        else:
+            lists.append([it])
+    return lists
+
+def refusals(variants, right):
+    """Which functions of the crate with these changes have a proof that fails, and what the proofs' log says."""
+    source = os.path.join(TREE, 'rattle', CRATE, 'src')
     wrong = dict(right)
-    for file, function, old, new in VARIANTS:
+    for file, function, old, new in variants:
         path = os.path.join(source, file)
         wrong[path] = changed(wrong[path], function, old, new)
     log = os.path.join(WORK, CRATE, 'runtime.theorem.log')
@@ -92,15 +109,22 @@ def main():
         with open(os.path.join(TREE, 'rattle', CRATE, file)) as f:
             names = re.findall(r'^(?:pub )?([\w-]+) :', ''.join(f.readlines()[:int(line)]), flags=re.M)
         refused.update(names[-1:])
-    kept = []
-    for file, function, old, new in VARIANTS:
-        name = file[:-3].replace('/', '-') + '-' + function
-        if not any(it == name or it.startswith(name + '-') for it in refused):
-            kept.append(name)
-    print('%d of %d changed routines are refused' % (len(VARIANTS) - len(kept), len(VARIANTS)))
-    if kept:
-        print('not refused: ' + ', '.join(kept))
-        print(said[-3000:])
+    return refused, said
+
+def main():
+    source, right = os.path.join(TREE, 'rattle', CRATE, 'src'), {}
+    for file in {it[0] for it in VARIANTS}:
+        with open(os.path.join(source, file)) as f:
+            right[os.path.join(source, file)] = f.read()
+    kept = 0
+    for variants in rounds():
+        refused, said = refusals(variants, right)
+        for file, function, old, new in variants:
+            name = file[:-3].replace('/', '-') + '-' + function
+            if not any(it == name or it.startswith(name + '-') for it in refused):
+                kept += 1
+                print('not refused: %s with %r\n%s' % (name, new, said[-3000:]))
+    print('%d of %d changed routines are refused' % (len(VARIANTS) - kept, len(VARIANTS)))
     sys.exit(1 if kept else 0)
 
 if __name__ == '__main__':
