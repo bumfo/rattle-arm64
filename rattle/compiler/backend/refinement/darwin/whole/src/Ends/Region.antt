@@ -1,0 +1,648 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first thread has a region only after the machine beside has given it a stack. This is about that machine alone:
+-- it holds in every state that it reaches from the start of a program.
+
+from A64.Machine.State use State
+use MacOS.Function.{Function}
+from MacOS.Function use Function, mmap
+from MacOS.Machine.Interface use ThreadId
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleThreads.Buffers use
+    Action, CanAct, assigned, Patch, loads, Log, Permits, Replays, lets_read, seen_by
+from RattleBehavior.Behavior use Status, exited
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from RattleFunction.Processor use Cpu, Rights
+from RattleThreads.Kernel use Service, claims_stack, ends_process, ends_thread, found_in
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    KernelStep, Label, Phase, ProcessStep, Task, UserStep, absent, answered, by_kernel, by_user, entered, executing,
+    in_kernel, ready
+from RattleThreads.Proofs.Failing use its_load_reads
+from RattleThreads.Proofs.Steps.Alone use permits_reading
+from RattleThreads.Runs use IsSound, ProcessSteps, stays, then_steps
+from RattleWhole.Asking use if_asked
+from RattleWhole.Tables use at_own, elsewhere
+from RattleWhole.Host use
+    Begins, Loading, PlaceOf, call_service, first_service, is_granted, is_mmap, later_service, mac_host,
+    maps_plainly, resumed, service_at
+from RattleWhole.Libsystem use
+    Doing, Fixed, Ghost, Goes, Home, Quiet, exits, in_code, is_over, low, mac_chip, may_call, none_yet,
+    returns, notes, of_first_thread, of_other_thread, refused
+from RattleWhole.Sides use StaysSound
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from RattleLanguage.Options use is_some
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub HomeKnown : Home → (has_stack : Bool) → Type 0
+HomeKnown (of_first_thread _) has_stack = has_stack ≡ true
+HomeKnown _ _ = Unit
+
+-- What a thread asks for at `mmap` if it has no region, wherever it is in its life.
+abbrev pub may_answer : Service → Bool
+may_answer (claims_stack _) = true
+may_answer (ends_process _) = true
+may_answer ends_thread = true
+may_answer _ = false
+
+-- How far the kernel can be with a stack.
+abbrev pub StackPhase : Phase → (has_stack : Bool) → Type 0
+StackPhase entered _ = Unit
+StackPhase (answered result) has_stack = is_granted result ≡ true → has_stack ≡ true
+StackPhase _ _ = ⊥
+
+-- What a proof about a call of the first thread takes from this.
+pub has_its_stack : {home : Home} {start : ℕ} {has_stack : Bool}
+    → home ≡ of_first_thread start
+    → HomeKnown home has_stack
+    → has_stack ≡ true
+has_its_stack {has_stack = has_stack} is known = subst (λ home. HomeKnown home has_stack) is known
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading) where
+  abbrev region_start : ℕ
+  region_start = place.start
+
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  -- A thread without a region gets no other service in `mmap`.
+  abbrev pub CallKnown : Registers × Ghost → Home → Service → Phase → (has_stack : Bool) → Type 0
+  CallKnown _ (of_first_thread _) _ _ has_stack = has_stack ≡ true
+  CallKnown registers none_yet service phase has_stack =
+      (bytes : ℕ → ℕ) × (asked : Service)
+      × (service_at loading.fixed region_start registers.0.state registers.1 ≡ some asked)
+      × (service ≡ found_in bytes asked)
+      × (may_answer service ≡ true → StackPhase phase has_stack)
+  CallKnown _ _ _ _ _ = Unit
+
+  abbrev pub Known : Task P → (has_stack : Bool) → Type 0
+  Known (ready registers) has_stack = HomeKnown registers.1.home has_stack
+  Known (executing registers _) has_stack = HomeKnown registers.1.home has_stack
+  Known (in_kernel registers service phase) has_stack =
+      CallKnown registers registers.1.home service phase has_stack
+  Known absent _ = Unit
+
+  abbrev pub HasRegion : Middle.Process P → Type 0
+  HasRegion beside = Known (beside.tasks 0) beside.has_stack
+
+  home_grows : (home : Home) {before after : Bool}
+      → (before ≡ true → after ≡ true)
+      → HomeKnown home before
+      → HomeKnown home after
+  home_grows (of_first_thread _) grows known = grows known
+  home_grows none_yet _ _ = tt
+  home_grows refused _ _ = tt
+  home_grows of_other_thread _ _ = tt
+
+  phase_grows : (phase : Phase) {before after : Bool}
+      → (before ≡ true → after ≡ true)
+      → StackPhase phase before
+      → StackPhase phase after
+  phase_grows entered _ _ = tt
+  phase_grows (answered _) grows known = λ is. grows (known is)
+  phase_grows Phase.working _ never = never
+  phase_grows (Phase.asleep _) _ never = never
+  phase_grows (Phase.holding _) _ never = never
+  phase_grows (Phase.asking _) _ never = never
+  phase_grows (Phase.copying _ _) _ never = never
+  phase_grows Phase.abandoned _ never = never
+  phase_grows Phase.withdrawn _ never = never
+
+  call_grows : (registers : Registers × Ghost) (home : Home) {service : Service} (phase : Phase)
+      {before after : Bool}
+      → (before ≡ true → after ≡ true)
+      → CallKnown registers home service phase before
+      → CallKnown registers home service phase after
+  call_grows _ (of_first_thread _) _ grows known = grows known
+  call_grows _ none_yet phase grows (bytes, asked, asks, is_it, known) =
+      (bytes, asked, asks, is_it, λ is. phase_grows phase grows (known is))
+  call_grows _ refused _ _ _ = tt
+  call_grows _ of_other_thread _ _ _ = tt
+
+  grows_too : (task : Task P) {before after : Bool}
+      → (before ≡ true → after ≡ true)
+      → Known task before
+      → Known task after
+  grows_too (ready registers) grows known = home_grows registers.1.home grows known
+  grows_too (executing registers _) grows known = home_grows registers.1.home grows known
+  grows_too (in_kernel registers _ phase) grows known =
+      call_grows registers registers.1.home phase grows known
+  grows_too absent _ _ = tt
+
+  same_home_known : {one other : Home} {has_stack : Bool}
+      → other ≡ one
+      → HomeKnown one has_stack
+      → HomeKnown other has_stack
+  same_home_known {has_stack = has_stack} same known =
+      subst⁻¹ (λ home. HomeKnown home has_stack) same known
+
+  -- What an instruction or a function's return leaves of the note.
+  same_home : (what : Quiet) (before after : Registers × Ghost)
+      → Goes what before after
+      → after.1.home ≡ before.1.home
+  same_home (Quiet.comes_back _ _) _ _ (_, same, _) = ap (λ (it : Ghost). it.home) same
+  same_home Quiet.sizes_pages _ _ (_, same) = ap (λ (it : Ghost). it.home) same
+  same_home Quiet.protects _ _ (_, same) = ap (λ (it : Ghost). it.home) same
+  same_home Quiet.makes_attribute _ _ (_, inl (_, same)) = ap (λ (it : Ghost). it.home) same
+  same_home Quiet.makes_attribute _ _ (_, inr (_, same)) = ap (λ (it : Ghost). it.home) same
+  same_home Quiet.detaches _ _ (_, _, same) = ap (λ (it : Ghost). it.home) same
+  same_home Quiet.finds_errno _ _ (_, _, _, _, same) = ap (λ (it : Ghost). it.home) same
+  same_home Quiet.begins_exit _ _ (_, same) = ap (λ (it : Ghost). it.home) same
+
+  abbrev host : Middle.Host P
+  host = mac_host loading abi place
+
+  step_keeps_home : {rights : Rights} {before after : Cpu (Registers × Ghost)}
+      → P.Step host.image rights before after
+      → after.registers.1.home ≡ before.registers.1.home
+  step_keeps_home (inl (_, same, _)) = ap (λ (it : Ghost). it.home) same
+  step_keeps_home (inr (_, (what, _, goes, _))) = same_home what _ _ goes
+
+  mod _ {now : Middle.Process P} {id : ThreadId} where
+    kernel_grows : {registers : Registers × Ghost} {service : Service} {phase next : Phase}
+        {after : Middle.Process P}
+        → KernelStep host now id registers service phase next after
+        → now.has_stack ≡ true
+        → after.has_stack ≡ true
+    kernel_grows KernelStep.reserves_pages is = is
+    kernel_grows (KernelStep.grants_pages _ _ _ _ _) is = is
+    kernel_grows (KernelStep.refuses_pages _) is = is
+    kernel_grows (KernelStep.removes_pages _ _) is = is
+    kernel_grows (KernelStep.keeps_pages _ _) is = is
+    kernel_grows (KernelStep.moves_pages _ _ _ _ _) is = is
+    kernel_grows (KernelStep.refuses_move _) is = is
+    kernel_grows KernelStep.takes_advice is = is
+    kernel_grows (KernelStep.has_advised _) is = is
+    kernel_grows (KernelStep.starts_discard _) is = is
+    kernel_grows (KernelStep.has_discarded _) is = is
+    kernel_grows (KernelStep.grants_thread _ _ _ _) is = is
+    kernel_grows (KernelStep.refuses_thread _) is = is
+    kernel_grows KernelStep.set_up is = is
+    kernel_grows (KernelStep.has_set_up _) is = is
+    kernel_grows (KernelStep.tells_size _ _) is = is
+    kernel_grows (KernelStep.has_told _) is = is
+    kernel_grows (KernelStep.grants_stack _ _) _ = refl
+    kernel_grows KernelStep.refuses_stack is = is
+    kernel_grows KernelStep.ends is = is
+    kernel_grows (KernelStep.sleeps _) is = is
+    kernel_grows KernelStep.retries is = is
+    kernel_grows KernelStep.settles is = is
+    kernel_grows (KernelStep.skips_sleep _) is = is
+    kernel_grows (KernelStep.stops_sleeping _) is = is
+    kernel_grows (KernelStep.has_yielded _) is = is
+    kernel_grows (KernelStep.wakes_some _ _ _ _ _) is = is
+    kernel_grows KernelStep.gathers is = is
+    kernel_grows (KernelStep.uses_stack _ _ _) is = is
+    kernel_grows KernelStep.sends is = is
+    kernel_grows (KernelStep.replies _ _ _ _ _ _ _ _ _) is = is
+    kernel_grows (KernelStep.copies _ _ _) is = is
+    kernel_grows (KernelStep.has_copied _) is = is
+    kernel_grows KernelStep.abandons is = is
+    kernel_grows (KernelStep.clobbers _ _ _) is = is
+    kernel_grows KernelStep.withdraws is = is
+    kernel_grows (KernelStep.clobbers_early _ _ _) is = is
+
+    kernel_claims : {registers : Registers × Ghost} {service : Service} {phase next : Phase}
+        {after : Middle.Process P}
+        → KernelStep host now id registers service phase next after
+        → (may_answer service ≡ true → StackPhase phase now.has_stack)
+        → may_answer service ≡ true
+        → StackPhase next after.has_stack
+    kernel_claims KernelStep.reserves_pages _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.grants_pages _ _ _ _ _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.refuses_pages _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.removes_pages _ _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.keeps_pages _ _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.moves_pages _ _ _ _ _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.refuses_move _) _ never = absurd (false≢true never)
+    kernel_claims KernelStep.takes_advice _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.has_advised _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.starts_discard _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.has_discarded _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.grants_thread _ _ _ _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.refuses_thread _) _ never = absurd (false≢true never)
+    kernel_claims KernelStep.set_up _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.has_set_up _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.tells_size _ _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.has_told _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.grants_stack _ _) _ _ = λ _. refl
+    kernel_claims KernelStep.refuses_stack _ _ = λ never. absurd (false≢true never)
+    kernel_claims KernelStep.ends _ _ = tt
+    kernel_claims (KernelStep.sleeps _) _ never = absurd (false≢true never)
+    kernel_claims KernelStep.retries known is = absurd (known is)
+    kernel_claims KernelStep.settles known is = absurd (known is)
+    kernel_claims (KernelStep.skips_sleep _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.stops_sleeping _) known is = absurd (known is)
+    kernel_claims (KernelStep.has_yielded _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.wakes_some _ _ _ _ _) _ never = absurd (false≢true never)
+    kernel_claims KernelStep.gathers _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.uses_stack _ _ _) _ never = absurd (false≢true never)
+    kernel_claims KernelStep.sends _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.replies _ _ _ _ _ _ _ _ _) _ never = absurd (false≢true never)
+    kernel_claims (KernelStep.copies _ _ _) known is = absurd (known is)
+    kernel_claims (KernelStep.has_copied _) known is = absurd (known is)
+    kernel_claims KernelStep.abandons known is = absurd (known is)
+    kernel_claims (KernelStep.clobbers _ _ _) known is = absurd (known is)
+    kernel_claims KernelStep.withdraws known is = absurd (known is)
+    kernel_claims (KernelStep.clobbers_early _ _ _) known is = absurd (known is)
+
+    woken_too : (is_woken : Bool) (task : Task P)
+        → Known task now.has_stack
+        → Known (cond is_woken (Middle.woken_up task) task) now.has_stack
+    woken_too false _ known = known
+    woken_too true (ready _) known = known
+    woken_too true (executing _ _) known = known
+    woken_too true absent known = known
+    woken_too true (in_kernel registers _ _) known = by_home registers.1.home known
+      where
+        by_home : (home : Home) {service : Service} {phase : Phase}
+            → CallKnown registers home service phase now.has_stack
+            → CallKnown registers home service (answered (pos 0)) now.has_stack
+        by_home none_yet (bytes, asked, asks, is_it, _) =
+            (bytes, asked, asks, is_it, λ _ never. absurd (false≢true never))
+        by_home refused _ = tt
+        by_home (of_first_thread _) known = known
+        by_home of_other_thread _ = tt
+
+    new_too : {parent : Registers × Ghost} (child : Registers × Ghost)
+        → Begins loading.fixed region_start parent.0.state parent.1 child.0 child.1
+        → (is_first : Bool)
+        → HasRegion now
+        → Known (cond is_first (ready child) (now.tasks 0)) now.has_stack
+    new_too _ _ false known = known
+    new_too child begins true _ = same_home_known begins.home tt
+
+    kernel_others : {registers : Registers × Ghost} {service : Service} {phase next : Phase}
+        {after : Middle.Process P}
+        → KernelStep host now id registers service phase next after
+        → HasRegion now
+        → Known (after.tasks 0) now.has_stack
+    kernel_others KernelStep.reserves_pages known = known
+    kernel_others (KernelStep.grants_pages _ _ _ _ _) known = known
+    kernel_others (KernelStep.refuses_pages _) known = known
+    kernel_others (KernelStep.removes_pages _ _) known = known
+    kernel_others (KernelStep.keeps_pages _ _) known = known
+    kernel_others (KernelStep.moves_pages _ _ _ _ _) known = known
+    kernel_others (KernelStep.refuses_move _) known = known
+    kernel_others KernelStep.takes_advice known = known
+    kernel_others (KernelStep.has_advised _) known = known
+    kernel_others (KernelStep.starts_discard _) known = known
+    kernel_others (KernelStep.has_discarded _) known = known
+    kernel_others {registers} (KernelStep.grants_thread child _ _ forks) known =
+        new_too {parent = registers} child forks (eqb 0 now.task_count) known
+    kernel_others (KernelStep.refuses_thread _) known = known
+    kernel_others KernelStep.set_up known = known
+    kernel_others (KernelStep.has_set_up _) known = known
+    kernel_others (KernelStep.tells_size _ _) known = known
+    kernel_others (KernelStep.has_told _) known = known
+    kernel_others (KernelStep.grants_stack _ _) known = known
+    kernel_others KernelStep.refuses_stack known = known
+    kernel_others KernelStep.ends known = known
+    kernel_others (KernelStep.sleeps _) known = known
+    kernel_others KernelStep.retries known = known
+    kernel_others KernelStep.settles known = known
+    kernel_others (KernelStep.skips_sleep _) known = known
+    kernel_others (KernelStep.stops_sleeping _) known = known
+    kernel_others (KernelStep.has_yielded _) known = known
+    kernel_others (KernelStep.wakes_some is_woken _ _ _ _) known = woken_too (is_woken 0) (now.tasks 0) known
+    kernel_others KernelStep.gathers known = known
+    kernel_others (KernelStep.uses_stack _ _ _) known = known
+    kernel_others KernelStep.sends known = known
+    kernel_others (KernelStep.replies _ _ _ _ _ _ _ _ _) known = known
+    kernel_others (KernelStep.copies _ _ _) known = known
+    kernel_others (KernelStep.has_copied _) known = known
+    kernel_others KernelStep.abandons known = known
+    kernel_others (KernelStep.clobbers _ _ _) known = known
+    kernel_others KernelStep.withdraws known = known
+    kernel_others (KernelStep.clobbers_early _ _ _) known = known
+
+  mod _ {now : Middle.Process P} where
+    -- With a sound state the step is one of the chip's.
+    retires_home : {start registers : Registers × Ghost} {log : Log} (last : Action)
+        → now.tasks 0 ≡ executing start log
+        → IsSound host now 0
+        → CanAct now.memory 0 last
+        → Middle.MayRetire host (now.stable 0) start log last registers
+        → registers.1.home ≡ start.1.home
+    retires_home {start} {log = log} last is_it sound can_act retires =
+        let (rights, bytes, alone, _, _, same, _) = sound.instruction start log is_it in
+        let (permits, steps) = retires rights bytes alone in
+        step_keeps_home (
+          steps
+            (λ address n found.
+                same address (permits_reading rights last permits address (ap is_some found))
+                ∙ can_act.finds address n found,
+              alone.replays))
+
+    fails_home : {start registers : Registers × Ghost} {log : Log} (old : Patch)
+        → now.tasks 0 ≡ executing start log
+        → IsSound host now 0
+        → CanAct now.memory 0 (loads old)
+        → Middle.MayFail host (now.stable 0) start log old registers
+        → registers.1.home ≡ start.1.home
+    fails_home {start} {log = log} old is_it sound can_act fails =
+        let (rights, bytes, alone, _, _, same, _) = sound.instruction start log is_it in
+        let (only_loads, steps) = fails rights bytes alone in
+        step_keeps_home (
+          (steps
+            (λ address n found.
+                same address (its_load_reads rights (loads old) only_loads address (ap is_some found))
+                ∙ can_act.finds address n found,
+              alone.replays)).1)
+
+    enters_known : (registers : Registers × Ghost) {service : Service} (bytes : ℕ → ℕ)
+        → service_at loading.fixed region_start registers.0.state registers.1 ≡ some service
+        → HomeKnown registers.1.home now.has_stack
+        → Known (in_kernel registers (found_in bytes service) entered) now.has_stack
+    enters_known registers {service} bytes asks known = by_home registers.1.home known
+      where
+        by_home : (home : Home)
+            → HomeKnown home now.has_stack
+            → CallKnown registers home (found_in bytes service) entered now.has_stack
+        by_home none_yet _ = (bytes, service, asks, refl, λ _. tt)
+        by_home refused _ = tt
+        by_home (of_first_thread _) known = known
+        by_home of_other_thread _ = tt
+
+    mod _ (registers : Registers) (ghost : Ghost) {service : Service} {result : ℤ} where
+      abbrev before : Home
+      before = ghost.home
+
+      abbrev Goal : Type 0
+      Goal =
+          HomeKnown (resumed loading.fixed region_start registers.state ghost result).home
+            now.has_stack
+
+      asks_stack : {bytes : ℕ → ℕ} {asked : Service}
+          → loading.fixed.entries registers.state.pc ≡ some mmap
+          → before ≡ none_yet
+          → service_at loading.fixed region_start registers.state ghost ≡ some asked
+          → may_answer (found_in bytes asked) ≡ true
+      asks_stack {bytes} {asked} is is_new asks = by_doing ghost.doing (
+          subst
+            (λ (home : Home). elim ghost.doing [
+              | in_code ↦
+                  cond (may_call registers.state)
+                    (elim home [
+                      | none_yet ↦ first_service loading.fixed region_start registers.state mmap
+                      | refused ↦ none
+                      | _ ↦ later_service loading.fixed region_start registers.state ghost mmap
+                    ])
+                    none
+              | returns _ ↦ none
+              | exits ↦ some (ends_process (exited (low (registers.state.x 0) % 256)))
+              | is_over ↦ some ends_thread
+            ]
+              ≡ some asked)
+            is_new (sym (rw is refl) ∙ asks))
+        where
+          by_doing : (doing : Doing)
+              → elim doing [
+                | in_code ↦
+                    cond (may_call registers.state)
+                      (first_service loading.fixed region_start registers.state mmap) none
+                | returns _ ↦ none
+                | exits ↦ some (ends_process (exited (low (registers.state.x 0) % 256)))
+                | is_over ↦ some ends_thread
+              ]
+                ≡ some asked
+              → may_answer (found_in bytes asked) ≡ true
+          by_doing in_code asks = by_test (may_call registers.state) asks
+            where
+              by_test : (test : Bool)
+                  → cond test (first_service loading.fixed region_start registers.state mmap) none ≡ some asked
+                  → may_answer (found_in bytes asked) ≡ true
+              by_test true asks =
+                  subst (λ service. may_answer (found_in bytes service) ≡ true)
+                    (if_asked
+                        (is_mmap mmap && maps_plainly registers.state
+                          && eqb (registers.state.x 1) loading.fixed.region_size) asks).1
+                    refl
+              by_test false never = absurd (none-ne-some _ never)
+          by_doing (returns _) never = absurd (none-ne-some _ never)
+          by_doing exits asks =
+              subst (λ service. may_answer (found_in bytes service) ≡ true) (some-injective _ _ asks) refl
+          by_doing is_over asks =
+              subst (λ service. may_answer (found_in bytes service) ≡ true) (some-injective _ _ asks) refl
+
+      by_mmap : loading.fixed.entries registers.state.pc ≡ some mmap
+          → (home : Home) → before ≡ home
+          → CallKnown (registers, ghost) home service (answered result) now.has_stack
+          → Goal
+      by_mmap is none_yet is_new (bytes, asked, asks, is_it, had) =
+          rw (is, is_new) (by_test (is_granted result) refl)
+        where
+          by_test : (test : Bool)
+              → is_granted result ≡ test
+              → HomeKnown
+                  (cond test
+                    (record ghost { doing = returns (pos region_start); home = of_first_thread region_start })
+                    (record ghost { doing = returns (negsuc 0); home = refused })).home
+                  now.has_stack
+          by_test true granted =
+              had (ap may_answer is_it ∙ asks_stack {bytes = bytes} is is_new asks) granted
+          by_test false _ = tt
+      by_mmap is refused is_home _ = rw (is, is_home) tt
+      by_mmap is (of_first_thread _) is_home known = rw (is, is_home) known
+      by_mmap is of_other_thread is_home _ = rw (is, is_home) tt
+
+      still : CallKnown (registers, ghost) before service (answered result) now.has_stack
+          → HomeKnown before now.has_stack
+      still = by_home before
+        where
+          by_home : (home : Home)
+              → CallKnown (registers, ghost) home service (answered result) now.has_stack
+              → HomeKnown home now.has_stack
+          by_home none_yet _ = tt
+          by_home refused _ = tt
+          by_home (of_first_thread _) known = known
+          by_home of_other_thread _ = tt
+
+      by_entry : CallKnown (registers, ghost) before service (answered result) now.has_stack
+          → (found : Option Function)
+          → loading.fixed.entries registers.state.pc ≡ found
+          → Goal
+      by_entry known (some mmap) is = by_mmap is before refl known
+      by_entry known none is = rw is (still known)
+      by_entry known (some Function.read) is = rw is (still known)
+      by_entry known (some Function.write) is = rw is (still known)
+      by_entry known (some Function.pread) is = rw is (still known)
+      by_entry known (some Function.pwrite) is = rw is (still known)
+      by_entry known (some Function.readv) is = rw is (still known)
+      by_entry known (some Function.writev) is = rw is (still known)
+      by_entry known (some Function.preadv) is = rw is (still known)
+      by_entry known (some Function.pwritev) is = rw is (still known)
+      by_entry known (some Function.openat) is = rw is (still known)
+      by_entry known (some Function.close) is = rw is (still known)
+      by_entry known (some Function.fstat) is = rw is (still known)
+      by_entry known (some Function.fstatat) is = rw is (still known)
+      by_entry known (some Function.fsync) is = rw is (still known)
+      by_entry known (some Function.fcntl) is = rw is (still known)
+      by_entry known (some Function.ftruncate) is = rw is (still known)
+      by_entry known (some Function.lseek) is = rw is (still known)
+      by_entry known (some Function.renameat) is = rw is (still known)
+      by_entry known (some Function.unlinkat) is = rw is (still known)
+      by_entry known (some Function.mkdirat) is = rw is (still known)
+      by_entry known (some Function.getdirentries) is = rw is (still known)
+      by_entry known (some Function.recvmsg) is = rw is (still known)
+      by_entry known (some Function.sendmsg) is = rw is (still known)
+      by_entry known (some Function.rmdir) is = rw is (still known)
+      by_entry known (some Function.linkat) is = rw is (still known)
+      by_entry known (some Function.symlink) is = rw is (still known)
+      by_entry known (some Function.readlink) is = rw is (still known)
+      by_entry known (some Function.chmod) is = rw is (still known)
+      by_entry known (some Function.fchmod) is = rw is (still known)
+      by_entry known (some Function.chown) is = rw is (still known)
+      by_entry known (some Function.fchown) is = rw is (still known)
+      by_entry known (some Function.lchown) is = rw is (still known)
+      by_entry known (some Function.flock) is = rw is (still known)
+      by_entry known (some Function.futimens) is = rw is (still known)
+      by_entry known (some Function.getcwd) is = rw is (still known)
+      by_entry known (some Function.chdir) is = rw is (still known)
+      by_entry known (some Function.executable_path) is = rw is (still known)
+      by_entry known (some Function.isatty) is = rw is (still known)
+      by_entry known (some Function.pipe) is = rw is (still known)
+      by_entry known (some Function.clock_gettime) is = rw is (still known)
+      by_entry known (some Function.nanosleep) is = rw is (still known)
+      by_entry known (some Function.getentropy) is = rw is (still known)
+      by_entry known (some Function.sysconf) is = rw is (still known)
+      by_entry known (some Function.exit) is = rw is (still known)
+      by_entry known (some Function.getpid) is = rw is (still known)
+      by_entry known (some Function.getuid) is = rw is (still known)
+      by_entry known (some Function.munmap) is = rw is (still known)
+      by_entry known (some Function.mprotect) is = rw is (still known)
+      by_entry known (some Function.attribute_init) is = rw is (still known)
+      by_entry known (some Function.attribute_set_detached) is = rw is (still known)
+      by_entry known (some Function.create_thread) is = rw is (still known)
+      by_entry known (some Function.wait_on) is = rw is (still known)
+      by_entry known (some Function.wait_on_with_timeout) is = rw is (still known)
+      by_entry known (some Function.wake_any) is = rw is (still known)
+      by_entry known (some Function.wake_all) is = rw is (still known)
+      by_entry known (some Function.sched_yield) is = rw is (still known)
+      by_entry known (some Function.sigaction) is = rw is (still known)
+      by_entry known (some Function.errno_address) is = rw is (still known)
+
+    resumes_known : (registers : Registers × Ghost) {service : Service} {result : ℤ}
+        → Known (in_kernel registers service (answered result)) now.has_stack
+        → HomeKnown (resumed loading.fixed region_start registers.0.state registers.1 result).home
+            now.has_stack
+    resumes_known (registers, ghost) {service} {result} known =
+        by_entry registers ghost {service = service} {result = result} known (loading.fixed.entries registers.state.pc) refl
+
+    by_the_user : {task : Task P} {label : Label} {after : Middle.Process P}
+        → now.tasks 0 ≡ task
+        → IsSound host now 0
+        → UserStep host now 0 task label after
+        → Known task now.has_stack
+        → HasRegion after
+    by_the_user is_it sound (UserStep.begins _) known = known
+    by_the_user is_it sound (UserStep.acts _ _ _) known = known
+    by_the_user is_it sound (UserStep.retires last _ can_act may) known =
+        same_home_known (retires_home last is_it sound can_act may) known
+    by_the_user is_it sound (UserStep.fails old _ _ can_act may) known =
+        same_home_known (fails_home old is_it sound can_act may) known
+    by_the_user is_it sound (UserStep.enters {registers} asks) known =
+        enters_known registers (seen_by now.memory 0) asks known
+    by_the_user is_it sound (UserStep.resumes {before} resumes) known =
+        same_home_known (ap (λ (it : Ghost). it.home) resumes.1) (resumes_known before known)
+    by_the_user is_it sound UserStep.leaves _ = tt
+
+    -- Another thread's step.
+    stays_there : {id : ThreadId} {task : Task P} {tasks : ThreadId → Task P} {has_stack : Bool}
+        → ¬ (0 ≡ id)
+        → Known (tasks 0) has_stack
+        → Known (assigned tasks id task 0) has_stack
+    stays_there {tasks = tasks} {has_stack} differs known =
+        subst⁻¹ (λ (task : Task P). Known task has_stack) (elsewhere tasks _ _ differs) known
+
+    by_another : {id : ThreadId} {task : Task P} {label : Label} {after : Middle.Process P}
+        → ¬ (0 ≡ id)
+        → UserStep host now id task label after
+        → HasRegion now
+        → HasRegion after
+    by_another differs (UserStep.begins _) known =
+        stays_there {tasks = now.tasks} {has_stack = now.has_stack} differs known
+    by_another differs (UserStep.acts _ _ _) known =
+        stays_there {tasks = now.tasks} {has_stack = now.has_stack} differs known
+    by_another differs (UserStep.retires _ _ _ _) known =
+        stays_there {tasks = now.tasks} {has_stack = now.has_stack} differs known
+    by_another differs (UserStep.fails _ _ _ _ _) known =
+        stays_there {tasks = now.tasks} {has_stack = now.has_stack} differs known
+    by_another differs (UserStep.enters _) known =
+        stays_there {tasks = now.tasks} {has_stack = now.has_stack} differs known
+    by_another differs (UserStep.resumes _) known =
+        stays_there {tasks = now.tasks} {has_stack = now.has_stack} differs known
+    by_another differs UserStep.leaves known =
+        stays_there {tasks = now.tasks} {has_stack = now.has_stack} differs known
+
+    by_the_kernel : {id : ThreadId} {registers : Registers × Ghost} {service : Service} {phase next : Phase}
+        {after : Middle.Process P}
+        → now.tasks id ≡ in_kernel registers service phase
+        → KernelStep host now id registers service phase next after
+        → HasRegion now
+        → Known (assigned after.tasks id (in_kernel registers service next) 0) after.has_stack
+    by_the_kernel {id} {registers} {service} {phase} {next} {after} is_it step known =
+        elim (ℕ_discrete 0 id) [
+          | yes same ↦
+              subst⁻¹ (λ (task : Task P). Known task after.has_stack)
+                (ap (assigned after.tasks id (in_kernel registers service next)) same
+                  ∙ at_own after.tasks id (in_kernel registers service next))
+                (own registers.1.home
+                  (subst (λ (task : Task P). Known task now.has_stack) (ap now.tasks same ∙ is_it) known))
+          | no differs ↦
+              stays_there {tasks = after.tasks} {has_stack = after.has_stack} differs
+                (grows_too (after.tasks 0) (kernel_grows step) (kernel_others step known))
+        ]
+      where
+        own : (home : Home)
+            → CallKnown registers home service phase now.has_stack
+            → CallKnown registers home service next after.has_stack
+        own none_yet (bytes, asked, asks, is, had) =
+            (bytes, asked, asks, is, kernel_claims step had)
+        own refused _ = tt
+        own (of_first_thread _) had = kernel_grows step had
+        own of_other_thread _ = tt
+
+    one_step : {id : ThreadId} {label : Label} {after : Middle.Process P}
+        → IsSound host now 0
+        → ProcessStep host now id label after
+        → HasRegion now
+        → HasRegion after
+    one_step {id} sound (by_user is_it step) known = elim (ℕ_discrete 0 id) [
+      | yes same ↦ own same is_it step
+      | no differs ↦ by_another differs step known
+    ]
+      where
+        own : {id : ThreadId} {task : Task P} {label : Label} {after : Middle.Process P}
+            → 0 ≡ id
+            → now.tasks id ≡ task
+            → UserStep host now id task label after
+            → HasRegion after
+        own {task = task} {label} {after} same is_it step =
+            by_the_user (ap now.tasks same ∙ is_it) sound
+              (subst⁻¹ (λ id. UserStep host now id task label after) same step)
+              (subst (λ (task : Task P). Known task now.has_stack) (ap now.tasks same ∙ is_it) known)
+    one_step _ (by_kernel is_it step) known = by_the_kernel is_it step known
+    one_step _ (ProcessStep.flushes _ _ _) known = known
+    one_step _ (ProcessStep.flushes_early _ _ _ _ _ _) known = known
+
+  -- Whatever the threads do.
+  pub region_stays : {now last : Middle.Process P} {labels : List Label}
+      → StaysSound host now
+      → ProcessSteps host now labels last
+      → HasRegion now
+      → HasRegion last
+  region_stays _ stays known = known
+  region_stays sound (then_steps id runs step more) known =
+      region_stays
+        (λ labels last rest. sound (_ ∷ labels) last (then_steps id runs step rest)) more
+        (one_step (sound [] _ stays runs 0) step known)
