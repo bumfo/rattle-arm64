@@ -1,0 +1,322 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Threads that end in every order, in the runtime for macOS: each order of five, joined in each of a few orders, threads
+//! that nobody joins, threads that outlive the one that made them, and stacks of many sizes. Then waits with time limits,
+//! some of which race with the wake, and wakes of one and of all.
+
+//= orders: 720 of 720
+//= not joined: 300 44850
+//= made by threads: 1090
+//= stacks: 24 of 24
+//= limits: true true true true true
+//= longest: true true
+//= races: 4000 of 4000
+//= one by one: 64 of 64
+//= all at once: 640
+//= own data: 256 of 256
+//= returns 7
+
+#![dialect(Rust)]
+
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The order that this number stands for.
+fn order(count: usize, mut number: usize) -> Vec<usize> {
+    let mut left: Vec<usize> = (0..count).collect();
+    let mut found = Vec::new();
+    while !left.is_empty() {
+        let at = number % left.len();
+        number /= left.len();
+        found.push(left.remove(at));
+    }
+    found
+}
+
+/// Five threads, of which each ends once all before it in the order are at their end. They are joined in another order.
+fn end_in(ends: &[usize], joins: &[usize]) -> bool {
+    let turn = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let mut threads: Vec<_> = (0..ends.len())
+        .map(|i| {
+            let place = ends.iter().position(|it| *it == i).unwrap();
+            let turn = turn.clone();
+            Some(thread::spawn(move || {
+                let mut now = turn.0.lock().unwrap();
+                while *now != place {
+                    now = turn.1.wait(now).unwrap();
+                }
+                *now += 1;
+                turn.1.notify_all();
+                (i, place)
+            }))
+        })
+        .collect();
+    let right = joins.iter().all(|&i| threads[i].take().unwrap().join().unwrap() == (i, ends.iter().position(|it| *it == i).unwrap()));
+    right && *turn.0.lock().unwrap() == ends.len()
+}
+
+fn orders() {
+    let mut right = 0;
+    for ends in 0..120 {
+        for joins in [0, 119, 33, 64, 87, ends] {
+            right += end_in(&order(5, ends), &order(5, joins)) as u32;
+        }
+    }
+    println!("orders: {right} of 720");
+}
+
+/// Handles that are dropped, before or after the thread's end.
+fn not_joined() {
+    let (send, receive) = mpsc::channel::<u64>();
+    for i in 0..300u64 {
+        let send = send.clone();
+        let handle = thread::spawn(move || {
+            if i % 3 == 0 {
+                thread::sleep(Duration::from_micros(i));
+            }
+            send.send(i).unwrap();
+        });
+        if i % 2 == 0 {
+            thread::yield_now();
+        }
+        drop(handle);
+    }
+    drop(send);
+    let all: Vec<u64> = receive.iter().collect();
+    println!("not joined: {} {}", all.len(), all.iter().sum::<u64>());
+}
+
+/// Each thread makes three and ends before them.
+fn grow(depth: u32, count: Arc<AtomicU32>, done: mpsc::Sender<()>) {
+    count.fetch_add(1, Ordering::Relaxed);
+    if depth > 0 {
+        for _ in 0..3 {
+            let (count, done) = (count.clone(), done.clone());
+            drop(thread::spawn(move || grow(depth - 1, count, done)));
+        }
+    }
+}
+
+fn made_by_threads() {
+    let mut total = 0;
+    for depth in [0, 1, 2, 3] {
+        for _ in 0..if depth == 3 { 25 } else { 5 } {
+            let count = Arc::new(AtomicU32::new(0));
+            let (send, receive) = mpsc::channel();
+            grow(depth, count.clone(), send);
+            // It ends when the last sender is gone.
+            while receive.recv().is_ok() {}
+            total += count.load(Ordering::Relaxed);
+        }
+    }
+    println!("made by threads: {}", total);
+}
+
+#[inline(never)]
+fn deep(n: u64) -> u64 {
+    let room = [n; 64];
+    if n == 0 { room[7] } else { deep(n - 1) + room[(n % 64) as usize] }
+}
+
+fn stacks() {
+    let sizes = [1usize, 4096, 16383, 16384, 16385, 100_000, 1 << 20, (1 << 20) + 1, 3 << 20, 8 << 20, 64 << 20, 1 << 30];
+    let mut right = 0;
+    for _ in 0..2 {
+        for size in sizes {
+            let depth = (size as u64 / 2048).min(20_000);
+            let handle = thread::Builder::new().stack_size(size).spawn(move || deep(depth)).unwrap();
+            right += (handle.join().unwrap() == depth * (depth + 1) / 2) as u32;
+        }
+    }
+    println!("stacks: {right} of 24");
+}
+
+/// Whether a wait of this long took so long, and not many times that.
+fn took(wanted: Duration, wait: impl FnOnce()) -> bool {
+    let start = Instant::now();
+    wait();
+    let took = start.elapsed();
+    took >= wanted && took < wanted * 4 + Duration::from_millis(1500)
+}
+
+fn limits() {
+    let pair = (Mutex::new(false), Condvar::new());
+    let waits = |limit: Duration| {
+        let start = Instant::now();
+        let mut it = pair.0.lock().unwrap();
+        while start.elapsed() < limit {
+            it = pair.1.wait_timeout(it, limit.saturating_sub(start.elapsed())).unwrap().0;
+        }
+    };
+    let mut right = Vec::new();
+    for limit in [0u64, 1, 1000, 3_000_000, 200_000_000] {
+        let limit = Duration::from_nanos(limit);
+        right.push(took(limit, || waits(limit)));
+    }
+    let shown: Vec<String> = right.iter().map(|it| it.to_string()).collect();
+    println!("limits: {}", shown.join(" "));
+
+    // The largest limits don't wrap into short ones or into an error, and a wake ends such a wait.
+    let mut ended = Vec::new();
+    for limit in [Duration::from_nanos(u64::MAX), Duration::MAX] {
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let other = pair.clone();
+        let handle = thread::spawn(move || {
+            let mut rounds = 0u64;
+            let mut it = other.0.lock().unwrap();
+            while !*it {
+                it = other.1.wait_timeout(it, limit).unwrap().0;
+                rounds += 1;
+            }
+            rounds
+        });
+        thread::sleep(Duration::from_millis(60));
+        *pair.0.lock().unwrap() = true;
+        pair.1.notify_one();
+        ended.push(handle.join().unwrap() < 100);
+    }
+    println!("longest: {} {}", ended[0], ended[1]);
+}
+
+/// One thread waits for at most a few microseconds while another sends at about that time. Each message arrives once.
+fn races() {
+    let (send, receive) = mpsc::channel::<u32>();
+    let (back, answers) = mpsc::channel::<u32>();
+    let handle = thread::spawn(move || {
+        for i in 0..4000u32 {
+            for _ in 0..i * 7 % 400 {
+                std::hint::spin_loop();
+            }
+            send.send(i).unwrap();
+            assert_eq!(answers.recv(), Ok(i));
+        }
+    });
+    let mut right = 0;
+    for i in 0..4000u32 {
+        let limit = Duration::from_nanos(1 + (i as u64 * 37) % 9000);
+        let found = loop {
+            if let Ok(it) = receive.recv_timeout(limit) {
+                break it;
+            }
+        };
+        right += (found == i) as u32;
+        back.send(found).unwrap();
+    }
+    handle.join().unwrap();
+    println!("races: {right} of 4000");
+}
+
+/// 64 threads sleep, and each wake lets one of them go.
+fn one_by_one() {
+    let state = Arc::new((Mutex::new((0u32, 0u32)), Condvar::new(), Condvar::new()));
+    let threads: Vec<_> = (0..64)
+        .map(|_| {
+            let state = state.clone();
+            thread::spawn(move || {
+                let mut it = state.0.lock().unwrap();
+                while it.0 == 0 {
+                    it = state.1.wait(it).unwrap();
+                }
+                it.0 -= 1;
+                it.1 += 1;
+                state.2.notify_one();
+            })
+        })
+        .collect();
+    for i in 0..64 {
+        let mut it = state.0.lock().unwrap();
+        it.0 += 1;
+        state.1.notify_one();
+        while it.1 <= i {
+            it = state.2.wait(it).unwrap();
+        }
+    }
+    for it in threads {
+        it.join().unwrap();
+    }
+    println!("one by one: {} of 64", state.0.lock().unwrap().1);
+}
+
+fn all_at_once() {
+    let barrier = Arc::new(Barrier::new(64));
+    let count = Arc::new(AtomicU64::new(0));
+    let threads: Vec<_> = (0..64)
+        .map(|_| {
+            let (barrier, count) = (barrier.clone(), count.clone());
+            thread::spawn(move || {
+                for round in 0..10 {
+                    barrier.wait();
+                    let before = count.fetch_add(1, Ordering::SeqCst);
+                    // Nobody is a round ahead.
+                    assert!(before / 64 == round);
+                    barrier.wait();
+                }
+            })
+        })
+        .collect();
+    for it in threads {
+        it.join().unwrap();
+    }
+    println!("all at once: {}", count.load(Ordering::SeqCst));
+}
+
+thread_local! {
+    static NUMBERS: Cell<[u64; 600]> = const { Cell::new([2; 600]) };
+    static NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Each thread has its own data, which start as in the file, at whatever address its region was before.
+fn own_data() {
+    let mut right = 0;
+    for round in 0..8u64 {
+        let threads: Vec<_> = (0..32u64)
+            .map(|i| {
+                thread::Builder::new()
+                    .stack_size((i as usize % 4 + 1) << 18)
+                    .spawn(move || {
+                        let mut all = NUMBERS.with(|it| it.get());
+                        let first = all.iter().sum::<u64>();
+                        all[(i * 17 + round) as usize] = 99;
+                        NUMBERS.with(|it| it.set(all));
+                        NAMES.with(|it| it.borrow_mut().push(format!("{i}")));
+                        (first, NAMES.with(|it| it.borrow().len()))
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for it in threads {
+            right += (it.join().unwrap() == (1200, 1)) as u32;
+        }
+    }
+    println!("own data: {right} of 256");
+}
+
+fn main() -> u8 {
+    orders();
+    not_joined();
+    made_by_threads();
+    stacks();
+    limits();
+    races();
+    one_by_one();
+    all_at_once();
+    own_data();
+
+    // The process ends while threads wait, start and end.
+    for i in 0..24u64 {
+        drop(thread::spawn(move || loop {
+            if i % 3 == 0 {
+                thread::park();
+            } else {
+                let _ = thread::spawn(move || i).join();
+            }
+        }));
+    }
+    thread::sleep(Duration::from_millis(3));
+    7
+}
