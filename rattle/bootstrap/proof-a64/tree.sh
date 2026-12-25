@@ -2,15 +2,16 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# tree.sh OUT: makes in OUT/rattle the tree of a compiler that only writes A64 code, to prove its emission
-# functions:
+# tree.sh OUT: makes in OUT/rattle the tree of a compiler that only writes A64 code, to prove its crates:
 #
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
 # The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt and
-# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. The crates aarch64,
-# object and assembler are proved in full there; the crates that use the assembler haven't been brought to this tree
-# yet.
+# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. These crates are
+# proved in full there: aarch64, object and assembler; abi/layout, abi/tables/{recipes,linking},
+# abi/ffi/{foreign,adapters}, codegen/baseline/refinement and codegen/baseline; and bootstrap/proof-a64/functions, which
+# exists only there and has the theorem about the functions that the baseline compiles. These aren't: the rest of
+# abi/tables, abi/ffi/hosted, runtime, and the crates of codegen/common, which need O3's crates for x86-64.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -41,6 +42,27 @@ put('bootstrap/proof-a64/object', 'compiler/backend/object')
 put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
+# The crate with the theorem about compiled functions, and a program that uses it.
+for folder in ('', '/example'):
+    folder = 'bootstrap/proof-a64/functions' + folder
+    shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
+# The files about the tables name x86-64's target, whose pages have 4 KiB, and all other files `the_target`, which
+# has 16 KiB in this tree. With both, no program could meet the premises of the theorem in functions, since it
+# would need two targets.
+tables = 'compiler/backend/abi/tables'
+edit(tables + '/model/src/Lib.antt', ('pub mod Format\n', 'pub mod TheTarget\npub mod Format\n'))
+target = 'from RattleTables.TheTarget use the_target\n'
+for folder, _, files in os.walk(tables):
+    for f in files:
+        p = os.path.join(folder, f)
+        if not f.endswith('.antt') or p.endswith('/model/src/TheTarget.antt'): continue
+        s = open(p).read()
+        # Its page is used only as the least size of the cache.
+        new = s.replace('x86_64.page_size', '4096')
+        new = re.sub(r'^(from RattleLanguage\.Target use )x86_64\n', target, new, flags=re.M)
+        new = re.sub(r'^(from RattleLanguage\.Target use .*), x86_64\n', r'\1\n' + target, new, flags=re.M)
+        new = re.sub(r'\bx86_64\b', 'the_target', new)
+        if new != s: open(p, 'w').write(new)
 # The words of A64 may be refused, and then the compiler doesn't end.
 edit(a + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
 # Lemmas about x86-64's bytes.

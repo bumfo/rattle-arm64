@@ -21,7 +21,7 @@ No contract says when it may refuse. Only tests show that it compiles a valid fu
 | `Refusal` | When |
 |---|---|
 | `LargeFrame` | The fixed part of a frame is over 2 GiB (`MAX_OFFSET`), or may be: a function or a call has 2^27 arguments, or a thunk about 2^26 |
-| `LargeCode` | A function, a thunk or the start code is over 2 GiB |
+| `LargeCode` | A function, a thunk or the start code is over 2 GiB, or, in AArch64 code, a jump table is over 1 MiB from the `adr` that names it, or a label over 128 MiB from a jump to it |
 | `LargeType` | A function with no generic parameters has a variable or a result with no layout, or a term with no value, even where it doesn't run. The same goes for a static's value |
 | `LargeStatic` | A static is over `MAX_IMAGE_BYTES` |
 | `LargeTable` | There are more than `MAX_TERMS` generic parameters, terms of a scope, slots, or methods or parts of a `dyn` |

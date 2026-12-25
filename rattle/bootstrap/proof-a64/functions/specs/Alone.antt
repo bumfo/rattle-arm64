@@ -1,0 +1,163 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program of one function, and an image with its code and that of the four routines.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.a64_functions.specs.Placed use DoesItsMir, Surroundings, processor_of
+from Rattle.a64_functions.specs.Plain use MakesNoPointer
+from Rattle.assembler.specs.Assembler use Meets
+from Rattle.assembler.specs.Loaded use IsLoaded, Linked, routed
+from Rattle.assembler.specs.Own use AfterEntry
+from Rattle.layout.specs.Internal.Memos use FixedItems, Includes
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.object.specs.Code use AreInside, Code, relocate
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use
+    CompareRoutine, CopyRoutine, FillRoutine, RemainderRoutine
+from RattleBehavior.TheTarget use the_target
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleFunction.Function use CallSite, IsEntry
+from RattleFunction.Simulation use IsValid, State
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use scalar
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes [] = Unit
+AreBytes (first ∷ rest) = (first < 256) × AreBytes rest
+
+pub record IsSmall (code : Code) : Type 0 where
+  pub fits : length code.bytes ≤ 0x100000
+  pub are_inside : AreInside code.relocations (length code.bytes)
+  pub are_bytes : AreBytes code.bytes
+
+-- What the generator gave.
+pub record Parts : Type 0 where
+  pub id : FunctionId
+  pub function : Code
+  pub copy : Code
+  pub fill : Code
+  pub compare : Code
+  pub remainder : Code
+
+mod _ (parts : Parts) where
+  -- Each part has a MiB, and the first starts at 1 MiB.
+  abbrev pub all_parts : List Code
+  all_parts = [ parts.function, parts.copy, parts.fill, parts.compare, parts.remainder ]
+
+  abbrev pub part_at : (place : ℕ) → Option Code
+  part_at zero = none
+  part_at (suc index) = get_elem? all_parts index
+
+  -- There is no code at the last address, where every other symbol is.
+  abbrev pub address_in : Symbol → ℕ
+  address_in (Symbol.Function id) = cond (eqb id parts.id) 0x100000 0x600000
+  address_in (Symbol.Runtime Runtime.Copy) = 0x200000
+  address_in (Symbol.Runtime Runtime.Fill) = 0x300000
+  address_in (Symbol.Runtime Runtime.Compare) = 0x400000
+  address_in (Symbol.Runtime Runtime.Remainder) = 0x500000
+  address_in _ = 0x600000
+
+  abbrev pub bytes_at : (base : ℕ) → Code → List ℕ
+  bytes_at base code =
+      relocate address_in base (map (routed (λ _. none) base) code.relocations) code.bytes
+
+  abbrev pub text_in : (address : ℕ) → Option ℕ
+  text_in address =
+      let place = address / 0x100000 in
+      bind (part_at place)
+        λ code. get_elem? (bytes_at (place * 0x100000) code) (address % 0x100000)
+
+-- The program has only this function, which isn't generic. A call of any other function faults.
+pub record IsAlone (program : Program) (id : FunctionId) (function : Function) (items : FixedItems)
+    : Type 0 where
+  pub has_function : program.functions id ≡ some (function_of function)
+  pub has_no_other : (other : FunctionId) → ¬ (other ≡ id) → program.functions other ≡ none
+  pub has_no_foreign : (other : FunctionId) → program.foreign other ≡ no_foreign_code other
+  pub has_target : program.declarations.target ≡ the_target
+  pub is_not_generic : (function_of function).generics.parameter_count ≡ 0
+  pub makes_no_pointer : MakesNoPointer program
+  pub has_items : Includes program.declarations items  -- its types and impls
+
+pub record HasRoutineCode (parts : Parts) : Type 0 where
+  pub copy : Meets parts.copy (AfterEntry CopyRoutine)
+  pub fill : Meets parts.fill (AfterEntry FillRoutine)
+  pub compare : Meets parts.compare (AfterEntry CompareRoutine)
+  pub remainder : Meets parts.remainder (AfterEntry RemainderRoutine)
+
+pub record AreSmall (parts : Parts) : Type 0 where
+  pub function : IsSmall parts.function
+  pub copy : IsSmall parts.copy
+  pub fill : IsSmall parts.fill
+  pub compare : IsSmall parts.compare
+  pub remainder : IsSmall parts.remainder
+
+-- A direct call for a `u64`, without arguments. If the function takes arguments or gives something else,
+-- the call is ill-typed, and its MIR faults before the function's body.
+abbrev pub call_of : FunctionId → CallSite
+call_of id = record {
+  callee = record { id = id; generic_args = [] };
+  arguments = [];
+  result_type = scalar (Mir.Ty.int Mir.u64);
+  way = 0;
+  callers = [];
+}
+
+-- A state where such a call begins, on a stack of a MiB.
+abbrev pub CanStart : {linked : Linked} (around : (stack : Range) (thread_pointer : ℕ) → Surroundings linked)
+    → FunctionId
+    → Type 0
+CanStart around id =
+    let there = around (range 0x1000000 0x100000) 0 in
+    (start : State (processor_of there))
+    × IsValid (processor_of there) there.setting start
+    × IsEntry (processor_of there) there.setting (call_of id) start
+
+-- Some image holds the parts, and in it each call of the function goes as its MIR says. Nothing is
+-- assumed of what surrounds it, but that the program is as above.
+pub record RunsAlone (parts : Parts) (function : Function) (items : FixedItems) : Type 1 where
+  pub linked : Linked
+  pub is_loaded : IsLoaded linked (linked.address (Symbol.Function parts.id)) parts.function
+  pub around : (program : Program)
+      → IsAlone program parts.id function items
+      → (stack : Range) (thread_pointer : ℕ) → Surroundings linked
+  pub has_program : (program : Program) (alone : IsAlone program parts.id function items)
+      (stack : Range) (thread_pointer : ℕ)
+      → let setting = (around program alone stack thread_pointer).setting in
+        (setting.program ≡ program)
+        × (setting.stack ≡ stack)
+        × (setting.thread_pointer ≡ thread_pointer)
+  pub does_its_mir : (program : Program) (alone : IsAlone program parts.id function items)
+      (stack : Range) (thread_pointer : ℕ) (id : FunctionId)
+      → DoesItsMir (around program alone stack thread_pointer) id
+  -- This call is well-typed only for functions like the example's `answer`.
+  pub can_start : (program : Program) (alone : IsAlone program parts.id function items)
+      → CanStart (around program alone) parts.id
+
+-- A program of one function that has no types of its own.
+abbrev pub one_function : (id : FunctionId) → Mir.Function → CompilationConfig → Program
+one_function id f limits = record {
+  declarations = record {
+    target = the_target;
+    limits = limits;
+    types = λ _. none;
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ _. none;
+  };
+  functions = λ other. cond (eqb other id) (some f) none;
+  statics = [];
+  system_calls = λ _. none;
+  foreign = no_foreign_code;
+}
