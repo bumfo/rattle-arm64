@@ -7,9 +7,9 @@
 #
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
-# The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt is the one
-# that Mac builds use. The answers about x86-64's encoder are left out. The crate isn't proved in full yet: `refer`
-# and `field_for` in assembler.rt still have goals, about references to symbols.
+# The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt is
+# the one that Mac builds use. The answers about x86-64's encoder are left out. The crates aarch64, object and
+# assembler are proved in full there; the crates that use the assembler haven't been brought to this tree yet.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd) out=$1

@@ -6,11 +6,12 @@
 # the examples in src. It needs build/mounts, which bootstrap/mounts/generate.sh writes.
 #
 # The files in assembler and object take the place of those with the same path in compiler/backend/x86/assembler and
-# compiler/backend/object. All other files are the ones that x86-64's proof uses. The words that they give for an instruction are those of
-# specs/Aarch64/Sequences.antt. The compiler doesn't write these words yet, so this proves nothing about the code that it
-# writes for a Mac. The page size is still x86-64's: with `lp64 16384` in
-# compiler/backend/refinement/behavior/src/TheTarget.antt, this check passes too. It
-# says nothing about threads: the model has no order between their accesses.
+# compiler/backend/object. All other files are the ones that x86-64's proof uses. The words that they give for an
+# instruction are those of specs/Aarch64/Sequences.antt, and tree.sh makes the tree in which prove.py proves that the
+# emission functions write them. No crate that uses the assembler is proved in that tree yet, so this proves nothing
+# about a function that the compiler has compiled for a Mac. The page size is still x86-64's: with `lp64 16384` in
+# compiler/backend/refinement/behavior/src/TheTarget.antt, this check passes too. It says nothing about threads: the
+# model has no order between their accesses.
 #
 # JOBS is how many threads antt uses, 6 unless it is set.
 
