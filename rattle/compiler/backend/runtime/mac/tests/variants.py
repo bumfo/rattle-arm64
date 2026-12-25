@@ -59,6 +59,22 @@ VARIANTS = [
     ('a function of libSystem may change x19', 'src/Runs.antt', '(r : Register) → 19 ≤ x_number r → after.register r ≡ s.register r',
      '(r : Register) → 20 ≤ x_number r → after.register r ≡ s.register r', 'returns_inside'),
     ('the return address may be anything', 'src/Ready.antt', 'pub returns : IsUserAddress s.link', 'pub returns : s.link ≡ s.link', 'writes_out'),
+    ('a size of 0 is asked for', CODE, '▹ RefersToLabel (JumpIf Equal) done\n    ▹ CallsFunction Function.Unmap',
+     '▹ RefersToLabel (JumpIf NotEqual) done\n    ▹ CallsFunction Function.Unmap', 'unmaps_pages'),
+    ('mprotect in place of munmap', CODE, 'slot_of Function.Unmap = 3', 'slot_of Function.Unmap = 4', 'unmaps_pages'),
+    ('the pages may be the stack', 'src/Unmap.antt',
+     'IsApart (s.register Rsp) (s.register Rdi) (pages_for (s.register Rsi) * page_bytes)',
+     's.register Rdi ≡ s.register Rdi', 'unmaps_pages'),
+    ('the address may be inside a page', 'src/Unmap.antt', 'pub is_aligned : s.register Rdi % page_bytes ≡ 0',
+     'pub is_aligned : s.register Rdi ≡ s.register Rdi', 'unmaps_pages'),
+    ('the page where the bytes end stays', 'src/Unmap.antt',
+     '(unmap_pages (s.register Rdi / page_bytes) (pages_for (s.register Rsi)) now) s.link after',
+     '(unmap_pages (s.register Rdi / page_bytes) (s.register Rsi / page_bytes) now) s.link after', 'unmaps_pages'),
+    ("somebody else's pages may go", 'src/Unmap.antt',
+     'AreOwn (world_of now s) (s.register Rdi / page_bytes) (pages_for (s.register Rsi))',
+     'AreOwn (world_of now s) (s.register Rdi / page_bytes) 1', 'unmaps_pages'),
+    ('remap gives the address back', CODE, 'RemapCode = Enters (pos 0) ▹ Is (Mov Rax (Imm (pos 0)))',
+     'RemapCode = Enters (pos 0) ▹ Is (Mov Rax (Reg Rdi))', 'grows_nothing'),
 ]
 
 def check(scratch, change, jobs=1):
