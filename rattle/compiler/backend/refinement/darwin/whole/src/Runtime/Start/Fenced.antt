@@ -1,0 +1,296 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call right after `dmb ish`: the chip has noted that nothing can have been stored since. `Performs` doesn't say which
+-- words an instruction runs. So it is used for an image that has no other code than these two instructions.
+
+from A64.Encoding.Instruction use IsValid, decode
+from A64.Syntax.Instruction use Instruction as Word
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use
+    MayRun, Registers, Step, a64_chip, byte_or_zero, code_only, instruction_at, word_at
+from Rattle.assembler.specs.Aarch64.Registers use named, spot_number
+from Rattle.assembler.specs.Aarch64.Sequences use words_of
+from Rattle.assembler.specs.Aarch64.Waiting use is_link_wait
+from Rattle.assembler.specs.Assembler use Fragment, Is, IsWord, Placement, ◌▹◌
+from Rattle.assembler.specs.Encoding use bytes_of, encode
+from Rattle.assembler.specs.Follows use HasCode, Shows
+from Rattle.assembler.specs.Instructions use CallIndirect, R11, Rsp
+from Rattle.assembler.specs.Lemmas.Aarch64.Goes use wait_is_valid
+from Rattle.assembler.specs.Lemmas.Aarch64.Performing use count_bytes
+from Rattle.assembler.specs.Lemmas.Aarch64.Running use Holds, holds_code, item
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Linked, Text
+from Rattle.assembler.specs.Machine use Core, leave_return
+from Rattle.assembler.specs.Own use IsOwn, fence, own_words
+from Rattle.base.specs.Text use Bytes
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleWhole.Convention use SameNotes
+from RattleWhole.InWords use InWords
+from RattleWhole.Libsystem use Ghost, keeps_clean, notes
+from RattleWhole.Runtime.Start.Bridge use AreBytes, From, Task, runs, runs_own
+from RattleWhole.Runtime.Start.Rules use is_fence
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## An image with less code
+
+abbrev pub part_of : Image → Range → Image
+part_of image part = record image {
+  bytes = λ address. cond (in_range part address) (image.bytes address) none;
+}
+
+abbrev pub placed_in : Range → Placement → Placement
+placed_in part at = record at {
+  image = record at.image {
+    text = λ address. cond (in_range part address) (at.image.text address) none;
+  };
+}
+
+mod _ (image : Image) (part : Range) where
+  abbrev IsCode : Image → ℕ → Type 0
+  IsCode image address = (i : ℕ) → i < 4 → is_some ((code_only image).bytes (address + i)) ≡ true
+
+  same_byte : (address : ℕ)
+      → is_some ((code_only (part_of image part)).bytes address) ≡ true
+      → (in_range part address ≡ true)
+        × ((code_only (part_of image part)).bytes address ≡ (code_only image).bytes address)
+  same_byte address is_code = grind only is_code
+
+  still_code : (address : ℕ) → IsCode (part_of image part) address → IsCode image address
+  still_code address is_code i inside =
+      ap is_some (sym (same_byte (address + i) (is_code i inside)).1) ∙ is_code i inside
+
+  same_instruction : (address : ℕ)
+      → IsCode (part_of image part) address
+      → instruction_at (part_of image part) address ≡ instruction_at image address
+  unfolding word_at
+  same_instruction address is_code =
+      let zero_more : address + 0 ≡ address = omega in
+      let first = subst (λ it. (code_only (part_of image part)).bytes it ≡ (code_only image).bytes it)
+          zero_more (same_byte (address + 0) (is_code 0 omega)).1 in
+      rw (first, (same_byte (address + 1) (is_code 1 omega)).1,
+          (same_byte (address + 2) (is_code 2 omega)).1, (same_byte (address + 3) (is_code 3 omega)).1)
+        refl
+
+  may_widen : {rights : Rights} {cpu : Cpu Registers}
+      → MayRun (part_of image part) rights cpu
+      → MayRun image rights cpu
+  may_widen {cpu} may = record {
+    instruction = may.instruction;
+    is_aligned = may.is_aligned;
+    is_code = still_code cpu.registers.state.pc may.is_code;
+    decodes = sym (same_instruction cpu.registers.state.pc may.is_code) ∙ may.decodes;
+    is_permitted = may.is_permitted;
+    arrives = may.arrives;
+    spares_x18 = may.spares_x18;
+    is_followed = λ loads.
+        let waits = may.is_followed loads in
+        record {
+          is_code = still_code _ waits.is_code;
+          is_wait =
+              subst (λ it. elim it [ some next ↦ is_link_wait next | none ↦ false ] ≡ true)
+                (same_instruction _ waits.is_code) waits.is_wait;
+        };
+  }
+
+  step_narrows : {rights : Rights} {before after : Cpu Registers}
+      → IsCode (part_of image part) before.registers.state.pc
+      → Step image rights before after
+      → Step (part_of image part) rights before after
+  step_narrows {before} is_code it = record {
+    instruction = it.instruction;
+    decodes = same_instruction before.registers.state.pc is_code ∙ it.decodes;
+    left = it.left;
+    ends = it.ends;
+    x18 = it.x18;
+    same_but_x18 = it.same_but_x18;
+    leaves = it.leaves;
+  }
+
+has_code_in : {image : Image} {at : Placement} (part : Range)
+    → HasCode image at.image
+    → HasCode (part_of image part) (placed_in part at).image
+has_code_in {image} {at} part has_code address n = go (in_range part address)
+  where
+    go : (inside : Bool)
+        → cond inside (at.image.text address) none ≡ some n
+        → (cond inside (image.bytes address) none ≡ some n) × (in_range image.code address ≡ true)
+    go true is = has_code address n is
+    go false never = absurd (none-ne-some _ never)
+
+some_byte : (image : Image) (part : Range)
+    → ((address n : ℕ) → image.bytes address ≡ some n → n < 256)
+    → (address n : ℕ) → (part_of image part).bytes address ≡ some n → n < 256
+some_byte image part are_bytes address n = go (in_range part address)
+  where
+    go : (inside : Bool) → cond inside (image.bytes address) none ≡ some n → n < 256
+    go true is = are_bytes address n is
+    go false never = absurd (none-ne-some _ never)
+
+has_text_in : {text : Text} {from count : ℕ} (start : ℕ) (bytes : Bytes)
+    → HasText text from bytes
+    → start ≤ from
+    → from + length bytes ≤ start + count
+    → HasText (λ address. cond (in_range (range start count) address) (text address) none) from bytes
+has_text_in {text} {from} {count} start bytes it above below = record {
+  in_user_space = it.in_user_space;
+  byte = λ i inside.
+      let is_in : in_range (range start count) (from + i) ≡ true = grind only (above, below, inside) in
+      rw is_in (it.byte i inside);
+}
+
+-- ## The two instructions
+
+mod _ (task : Task) {from middle to : ℕ}
+    (has_fence : IsWord 0xD503_3BBF task.at from middle)
+    (has_call : Is (CallIndirect R11) task.at middle to) where
+  abbrev part : Range
+  part = range from 12
+
+  spans : (middle ≡ from + 4) × (to ≡ from + 12)
+  spans = (has_fence.ends,
+      has_call.ends ∙ omega only (has_fence.ends, count_bytes (words_of (CallIndirect R11))))
+
+  fence_holds : Holds task.image from (own_words fence)
+  fence_holds =
+      holds_code {linked = task.at.image} (own_words fence) from task.has_code
+        (is_fence has_fence).has_text
+
+  call_holds : Holds task.image middle (words_of (CallIndirect R11))
+  call_holds =
+      holds_code {linked = task.at.image} (words_of (CallIndirect R11)) middle task.has_code
+        has_call.has_text
+
+  its_word : (pc : ℕ)
+      → in_range part pc ≡ true
+      → pc % 4 ≡ 0
+      → (word : Word) × (instruction_at task.image pc ≡ some word) × (keeps_clean word true ≡ true)
+        × ((pc ≡ from) → (clean : Bool) → keeps_clean word clean ≡ true)
+  unfolding item
+  its_word pc inside is_aligned = go ((pc - from) / 4) (grind only (inside, is_aligned, has_fence.is_aligned))
+    where
+      go : (k : ℕ)
+          → (pc ≡ from + 4 * k) × (k < 3)
+          → (word : Word) × (instruction_at task.image pc ≡ some word) × (keeps_clean word true ≡ true)
+        × ((pc ≡ from) → (clean : Bool) → keeps_clean word clean ≡ true)
+      go zero (is_at, _) =
+          (_, ap (instruction_at task.image) is_at ∙ fence_holds.decodes 0 _ refl (refl, tt, tt),
+            refl, λ _ _. refl)
+      go (suc zero) (is_at, _) =
+          (_, ap (instruction_at task.image) (is_at ∙ omega only spans.0)
+              ∙ call_holds.decodes 0 _ refl (wait_is_valid (named R11) (omega only)),
+            refl, λ never. absurd (omega only (never, is_at)))
+      go (suc (suc zero)) (is_at, _) =
+          (_, ap (instruction_at task.image) (is_at ∙ omega only spans.0)
+              ∙ call_holds.decodes 1 _ refl (refl, (omega only, tt), tt),
+            refl, λ never. absurd (omega only (never, is_at)))
+      go (suc (suc (suc _))) (_, never) = absurd (omega only never)
+
+  abbrev IsClean : Registers → Ghost → Type 0
+  IsClean registers ghost = (registers.state.pc ≡ from) ⊎ (ghost.is_clean ≡ true)
+
+  narrowed : Task
+  narrowed = record {
+    image = part_of task.image part;
+    at = placed_in part task.at;
+    has_code = has_code_in {image = task.image} {at = task.at} part task.has_code;
+    has_bytes = some_byte task.image part task.has_bytes;
+    readable = task.readable;
+    writable = task.writable;
+    Safe = λ registers ghost bytes. IsClean registers ghost → task.Safe registers ghost bytes;
+    before_step = λ cpu ghost may then is_clean.
+        task.before_step cpu ghost (may_widen task.image part may) λ after step.
+          subst
+            (λ (later : Ghost). later.is_clean ≡ true → task.Safe after.registers later after.bytes)
+            (same_notes_in cpu ghost may.is_code)
+            (λ clean. then after (step_narrows task.image part may.is_code step) (inr clean))
+            (still_clean cpu ghost may is_clean);
+  }
+    where
+      same_notes_in : (cpu : Cpu Registers) (ghost : Ghost)
+          → IsCode task.image part (part_of task.image part) cpu.registers.state.pc
+          → notes (part_of task.image part) cpu.registers ghost ≡ notes task.image cpu.registers ghost
+      same_notes_in cpu ghost is_code =
+          ap
+            (λ it. record ghost {
+              is_clean = elim it [ some it ↦ keeps_clean it ghost.is_clean | none ↦ false ];
+            })
+            (same_instruction task.image part cpu.registers.state.pc is_code)
+
+      still_clean : {rights : Rights} (cpu : Cpu Registers) (ghost : Ghost)
+          → MayRun (part_of task.image part) rights cpu
+          → IsClean cpu.registers ghost
+          → (notes task.image cpu.registers ghost).is_clean ≡ true
+      still_clean cpu ghost may is_clean =
+          let pc = cpu.registers.state.pc in
+          let zero_more : pc + 0 ≡ pc = omega in
+          let inside : in_range part pc ≡ true =
+            subst (λ at. in_range part at ≡ true) zero_more
+              (same_byte task.image part (pc + 0) (may.is_code 0 omega)).0 in
+          let (word, found, calm, first) = its_word pc inside may.is_aligned in
+          rw found (elim is_clean [
+            | inl is_first ↦ first is_first ghost.is_clean
+            | inr clean ↦ rw clean calm
+          ])
+
+  -- What is called finds the return address in the link register, and that nothing can have been stored since the fence.
+  pub calls_after_fence : {s : Core} {noted : Ghost}
+      → IsUserAddress (s.register R11)
+      → 8 ≤ s.register Rsp
+      → is_some (task.image.bytes (s.register R11)) ≡ false
+      → ((registers : Registers) (ghost : Ghost)
+          → Shows a64_chip registers (s.register R11) (leave_return to s)
+          → InWords registers.state
+          → SameNotes noted ghost
+          → ghost.is_clean ≡ true
+          → task.Safe registers ghost s.bytes)
+      → From task noted from s
+  unfolding narrowed item
+  calls_after_fence {s} {noted} is_low has_room no_code then are_bytes registers ghost shows words same =
+      (runs_own narrowed fence_in tt tt (λ _. called) are_bytes registers ghost shows words same)
+        (inl shows.is_at)
+    where
+      in_image : (address : ℕ)
+          → is_some ((code_only task.image).bytes (address + 4 * 0 + 0)) ≡ true
+          → is_some (task.image.bytes address) ≡ true
+      in_image address is_code =
+          let same : address + 4 * 0 + 0 ≡ address = omega in
+          let there = subst (λ it. is_some ((code_only task.image).bytes it) ≡ true) same is_code in
+          grind only there
+
+      fence_in : IsOwn fence narrowed.at from middle
+      fence_in = record {
+        has_text =
+            has_text_in {text = task.at.image.text} {count = 12} from _ (is_fence has_fence).has_text omega
+              (omega only (count_bytes (own_words fence)));
+        ends = (is_fence has_fence).ends;
+        can_write = tt;
+        is_aligned = has_fence.is_aligned;
+      }
+
+      call_in : Is (CallIndirect R11) narrowed.at middle to
+      call_in = record {
+        has_text =
+            has_text_in {text = task.at.image.text} {count = 12} from _ has_call.has_text
+              (omega only spans) (omega only (spans, has_call.ends));
+        ends = has_call.ends;
+        in_range = has_call.in_range;
+        is_aligned = has_call.is_aligned;
+      }
+
+      called : From narrowed noted middle s
+      called = runs narrowed {s = s} call_in (is_low, has_room) tt λ _ _ registers ghost shows words same is_clean.
+          elim is_clean [
+            | inl never ↦
+                let same : s.register R11 ≡ from = sym shows.is_at ∙ never in
+                let is_there : is_some (task.image.bytes from) ≡ true =
+                  in_image from (fence_holds.is_code 0 _ refl 0 omega) in
+                absurd (false≢true (sym no_code ∙ rw same is_there))
+            | inr clean ↦ then registers ghost shows words same clean
+          ]
