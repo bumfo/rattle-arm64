@@ -1,0 +1,206 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the start code calls a function of libSystem: it moves the arguments to their registers, and loads the function's
+-- address from the word that dyld has filled in.
+
+from MacOS.Function use Function as MacFunction
+from MacOS.Machine.Process use is_kept
+from MacOS.Numbers use room
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Registers use is_sp, x_number
+from Rattle.assembler.specs.Assembler use Fragment, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Instructions use
+    R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.runtime.specs.Mac use CallsFunction, slot_of
+from Rattle.runtime.types use macos-library-Function as Listed
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleWhole.Libsystem use Ghost
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from RattleWhole.Runtime.Placed use slot_address
+from RattleWhole.Runtime.Start.Calls use CallsNow, IsCallable, Returned, Setting, task_of
+from RattleWhole.Runtime.Start.Rules use Goes, loads, moves, regroups, takes_address, ◌◁◌
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from native.List use get_or
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- This function will be called back to where it was called with these registers.
+pub record AtCall (target : ℕ) (s t : Core) : Type 0 where
+  pub first : t.register Rax ≡ s.register Rdi
+  pub second : t.register Rcx ≡ s.register Rsi
+  pub third : t.register Rdx ≡ s.register Rdx
+  pub fourth : t.register Rsi ≡ s.register Rcx
+  pub fifth : t.register Rdi ≡ s.register R8
+  pub sixth : t.register R8 ≡ s.register R9
+  pub is_target : t.register R11 ≡ target
+  pub keeps : (r : Register)
+      → is_sp r || is_kept (x_number r) ≡ true
+      → t.register r ≡ s.register r
+  pub keeps_bytes : t.bytes ≡ s.bytes
+
+-- What the registers hold, by their names.
+abbrev pub File : Type 0
+File = Register → ℕ
+
+-- The registers that a function gives back, in a list, so that `refl` shows of an instruction that it changes none.
+abbrev pub saved_words : File → List ℕ
+saved_words file = [ file Rsp, file Rbx, file Rbp, file R12, file R13, file R14, file R15 ]
+
+abbrev pub SameSaved : (old new : File) → Type 0
+SameSaved old new = saved_words new ≡ saved_words old
+
+mod _ {old new : File} (same : SameSaved old new) where
+  nth : (index : ℕ) → get_or (saved_words new) index 0 ≡ get_or (saved_words old) index 0
+  nth index = ap (λ words. get_or words index 0) same
+
+  pub same_rsp : new Rsp ≡ old Rsp
+  same_rsp = nth 0
+
+  pub same_rbx : new Rbx ≡ old Rbx
+  same_rbx = nth 1
+
+  pub same_r12 : new R12 ≡ old R12
+  same_r12 = nth 3
+
+  pub same_r13 : new R13 ≡ old R13
+  same_r13 = nth 4
+
+  pub same_r14 : new R14 ≡ old R14
+  same_r14 = nth 5
+
+  pub same_r15 : new R15 ≡ old R15
+  same_r15 = nth 6
+
+-- Below the stack pointer a function may change the bytes that it needs.
+abbrev pub SameButRoom : (sp : ℕ) → (old new : ℕ → ℕ) → Type 0
+SameButRoom sp old new =
+    (address : ℕ) → in_range (range (sp - room) room) address ≡ false → new address ≡ old address
+
+-- What is left of `s` after a call that began with its saved registers and its bytes.
+pub record Came (s : Core) (file : File) (bytes : ℕ → ℕ) : Type 0 where
+  pub saved : SameSaved s.register file
+  pub keeps_bytes : SameButRoom (s.register Rsp) s.bytes bytes
+
+saved_of : {old new : File}
+    → ((r : Register) → is_sp r || is_kept (x_number r) ≡ true → new r ≡ old r)
+    → SameSaved old new
+saved_of {new = new} keeps =
+    rw (keeps Rsp refl, keeps Rbx refl, keeps Rbp refl, keeps R12 refl, keeps R13 refl,
+        keeps R14 refl, keeps R15 refl)
+      refl
+
+-- `ready` is `s` with arguments, `t` has them where the function wants them, and in `after` it has returned.
+pub came_back : {target : ℕ} {s ready t after : Core}
+    → SameSaved s.register ready.register
+    → ready.bytes ≡ s.bytes
+    → AtCall target ready t
+    → Returned t after
+    → Came s after.register after.bytes
+came_back {s = s} {t = t} {after = after} same bytes call returned =
+    let before = saved_of call.keeps ∙ same in
+    record {
+      saved = saved_of returned.keeps ∙ before;
+      keeps_bytes = λ address outside.
+          returned.keeps_bytes address
+            (ap (λ sp. in_range (range (sp - room) room) address)
+                (same_rsp {old = s.register} {new = t.register} before)
+              ∙ outside)
+          ∙ ap (λ (it : ℕ → ℕ). it address) (call.keeps_bytes ∙ bytes);
+    }
+
+mod _ (setting : Setting) (Then : Range → Cpu (Registers × Ghost) → Type 0) where
+  -- The word that has a function's address.
+  pub record HasSlot (given : Option Range) (bytes : ℕ → ℕ) (listed : Listed) (function : MacFunction)
+      : Type 0 where
+    pub may_read :
+        AllPass (task_of setting Then given).readable
+          (range (slot_address setting.at.image (slot_of listed)) 8)
+    pub is_entry :
+        setting.loading.fixed.entries
+          (load 8 (slot_address setting.at.image (slot_of listed)) bytes)
+        ≡ some function
+
+  -- The stack is as every function needs it.
+  pub record CanCall (given : Option Range) (sp : ℕ) : Type 0 where
+    pub is_aligned : sp % 16 ≡ 0
+    pub has_room : room ≤ sp
+    pub may_write : (address : ℕ)
+        → in_range (range (sp - room) room) address ≡ true
+        → (task_of setting Then given).writable address ≡ true
+
+  mod _ {given : Option Range} {noted : Ghost} {Rest : Fragment} {s : Core} (listed : Listed)
+      {function : MacFunction} where
+    pub calls_function :
+        HasSlot given s.bytes listed function
+        → CanCall given (s.register Rsp)
+        → ((target : ℕ) (t : Core)
+            → AtCall target s t
+            → IsCallable setting Then given t function
+            → Goes (task_of setting Then given) noted (CallsNow setting Then Rest) t)
+        → Goes (task_of setting Then given) noted (CallsFunction listed ▹ Rest) s
+    calls_function has can next =
+        let is_low : IsUserAddress (slot_address setting.at.image (slot_of listed)) =
+          omega only has.may_read.is_low in
+        regroups
+        ◁ regroups
+        ◁ moves
+        ◁ regroups
+        ◁ moves
+        ◁ regroups
+        ◁ moves
+        ◁ regroups
+        ◁ moves
+        ◁ regroups
+        ◁ moves
+        ◁ moves
+        ◁ regroups
+        ◁ takes_address
+        ◁ regroups
+        ◁ loads (slot_address setting.at.image (slot_of listed)) (omega only is_low) has.may_read refl
+        ◁ record {
+          from = λ code. (next _ _
+            (record {
+              first = refl;
+              second = refl;
+              third = refl;
+              fourth = refl;
+              fifth = refl;
+              sixth = refl;
+              is_target = refl;
+              keeps = elim [
+                | Rbx ↦ λ _. refl
+                | Rsp ↦ λ _. refl
+                | Rbp ↦ λ _. refl
+                | R12 ↦ λ _. refl
+                | R13 ↦ λ _. refl
+                | R14 ↦ λ _. refl
+                | R15 ↦ λ _. refl
+                | _ ↦ λ never. absurd (false≢true never)
+              ];
+              keeps_bytes = refl;
+            })
+            (record {
+              is_there = has.is_entry;
+              is_aligned = can.is_aligned;
+              has_room = can.has_room;
+              may_write = can.may_write;
+            })).from (record {
+              middle = code.first.middle;
+              first = code.first.first;
+              rest = record {
+                middle = code.first.rest.middle;
+                first = code.first.rest.first;
+                rest = record {
+                  middle = code.middle;
+                  first = code.first.rest.rest;
+                  rest = code.rest;
+                };
+              };
+            });
+        }
