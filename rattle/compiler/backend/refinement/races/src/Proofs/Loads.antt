@@ -1,0 +1,243 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No thread changes a byte that another is about to load plainly. Otherwise the other could load it
+-- first, and after the change it would have read what no longer fits what it sees.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Processor, Rights, atomic, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Behavior use Source
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Proofs.Beside use Repeats, repeats
+from RattleRaces.Races use LoadsAlone, LoadsPlainly, before_it, in_instruction
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, IsPlain, Log, Patch, Permits, Store, after_action, assigned,
+    lets_read, loads, locks, moved_store, patched, replayed, seen_by, stores, through
+from RattleThreads.Kernel use Service, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Label, MayBeAlone, Phase, Process, ProcessStep, Task, UserStep, acts, begins,
+    by_kernel, by_user, clobbers, clobbers_early, copies, executing, flushes, flushes_early,
+    in_kernel, is_new, moves_pages, other_step, retires, uses_stack, with_action, with_task
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from RattleThreads.Runs use FollowsSource, ProcessSteps, is_buffered, stays, then_steps
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev has : (address : ℕ) → List Store → Bool
+has address = any λ (it : Store). is_some (it.patch address)
+
+-- A buffer without the byte doesn't change what is seen there.
+through_others : (buffer : List Store) (ram : ℕ → ℕ) (address : ℕ)
+    → has address buffer ≡ false
+    → through buffer ram address ≡ ram address
+through_others [] _ _ _ = refl
+through_others (oldest ∷ rest) ram address is_not =
+    let first : is_some (oldest.patch address) ≡ false = grind_qf only is_not in
+    let later : has address rest ≡ false = grind_qf only is_not in
+    through_others rest (patched oldest.patch ram) address later ∙ grind_qf only first
+
+-- Nor does one get the byte by a move of pages, unless it is on the new ones.
+moves_no_other : (old new : Range) (address : ℕ) (buffer : List Store)
+    → in_range new address ≡ false
+    → has address buffer ≡ false
+    → has address (map (moved_store old new) buffer) ≡ false
+moves_no_other _ _ _ [] _ _ = refl
+moves_no_other old new address (first ∷ rest) outside is_not =
+    let later = moves_no_other old new address rest outside (grind_qf only is_not) in
+    grind_qf only (outside, is_not, later)
+
+mod _ {processor : Processor} (host : Host processor) where
+  one_more :
+      {first now next : Process processor} {labels : List Label} {label : Label} (id : ThreadId)
+      → ProcessSteps host first labels now
+      → now.ended ≡ none
+      → ProcessStep host now id label next
+      → ProcessSteps host first (labels ++ [ label ]) next
+  one_more id stays goes_on step = then_steps id goes_on step stays
+  one_more id (then_steps other alive earlier rest) goes_on step =
+      then_steps other alive earlier (one_more id rest goes_on step)
+
+  mod _ (now : Process processor) (id other : ThreadId) (apart : ¬ (other ≡ id)) (address : ℕ)
+      (is_not : is_buffered now.memory id address ≡ false) where
+    -- The byte isn't in the thread's buffer after another's step, unless it is on pages that the other's
+    -- call has just got.
+    abbrev StillOut : Process processor → Type 0
+    StillOut next =
+        (is_buffered next.memory id address ≡ false) ⊎ (is_new (next.tasks other) address ≡ true)
+
+    after_theirs :
+        (buffer : List Store) → has address (assigned now.memory.buffers other buffer id) ≡ false
+    after_theirs buffer =
+        ap (has address)
+          (assigned_elsewhere now.memory.buffers other buffer id λ same. apart (sym same))
+        ∙ is_not
+
+    after_action_out :
+        (action : Action) → is_buffered (after_action now.memory other action) id address ≡ false
+    after_action_out (loads _) = is_not
+    after_action_out (stores it) = after_theirs _
+    after_action_out (locks _ _) = is_not
+
+    after_user : {theirs : Task processor} {label : Label} {next : Process processor}
+        → UserStep host now other theirs label next
+        → is_buffered next.memory id address ≡ false
+    after_user (acts action _ _) = after_action_out action
+    after_user (retires last _ _ _) = after_action_out last
+    after_user _ = is_not
+
+    after_kernel :
+        {registers : processor.Registers} {service : Service} {phase following : Phase}
+        {next : Process processor}
+        → KernelStep host now other registers service phase following next
+        → StillOut (with_task next other (in_kernel registers service following))
+    after_kernel {registers} {service} {phase} {following}
+          (moves_pages {part} {size} start _ _ _ _) =
+        let new = whole_pages (range start size) in
+        by_test (in_range new address)
+          (λ inside. inr (
+            ap (λ (it : Task processor). is_new it address)
+              (assigned_here now.tasks other (in_kernel registers service following))
+            ∙ inside))
+          λ outside.
+            inl
+              (moves_no_other (whole_pages part) new address (now.memory.buffers id) outside is_not)
+    after_kernel (uses_stack _ _ _) = inl (after_theirs _)
+    after_kernel (copies _ _ _) = inl (after_theirs _)
+    after_kernel (clobbers _ _ _) = inl (after_theirs _)
+    after_kernel (clobbers_early _ _ _) = inl (after_theirs _)
+    after_kernel _ = inl is_not
+
+    stays_out : {label : Label} {next : Process processor}
+        → ProcessStep host now other label next
+        → StillOut next
+    stays_out (by_user _ went) = inl (after_user went)
+    stays_out (by_kernel _ went) = after_kernel went
+    stays_out (flushes _ _ _) = inl (after_theirs _)
+    stays_out (flushes_early _ _ _ _ _ _) = inl (after_theirs _)
+
+  mod _ {source : Source} {first : Process processor}
+      (follows : FollowsSource host source first) where
+    -- It is within the instruction.
+    not_changed :
+        (labels : List Label) (now next : Process processor) (id other : ThreadId) (address : ℕ)
+        (start : processor.Registers) (log : Log) {label : Label}
+        → ProcessSteps host first labels now
+        → now.ended ≡ none
+        → ¬ (other ≡ id)
+        → now.tasks id ≡ executing start log
+        → LoadsPlainly host now (now.stable id) start log address
+        → is_buffered now.memory id address ≡ false
+        → ProcessStep host now other label next
+        → next.memory.ram address ≡ now.memory.ram address
+    not_changed labels now next id other address start log path goes_on apart is_task may is_not
+          step =
+        elim (repeats host now id other apart task now.stable refl step) [
+          | inl same ↦ same address
+          | inr again ↦ after_again again
+        ]
+      where
+        here : ℕ
+        here = now.memory.ram address
+
+        old : Patch
+        old = λ at. cond (eqb at address) (some here) none
+
+        task : Task processor
+        task = executing start (loads old ∷ log)
+
+        loaded : Process processor
+        loaded = with_task (with_action now id (loads old)) id task
+
+        finds : CanAct now.memory id (loads old)
+        finds = record {
+          finds = λ at n found.
+              let here_it_is : (at ≡ address) × (here ≡ n) = grind_qf only found in
+              ap (seen_by now.memory id) here_it_is.0
+              ∙ through_others (now.memory.buffers id) now.memory.ram address is_not
+              ∙ here_it_is.1;
+          writes_bytes = λ _ n never. absurd (none-ne-some n never);
+          is_drained = λ never. absurd never;
+        }
+
+        permits : (rights : Rights)
+            → IsPlain rights × (lets_read rights address ≡ true)
+            → IsPlain rights × Permits rights (loads old)
+        permits (plain _ _) (_, lets) =
+            (tt, (λ at found. grind_qf only (found, lets), λ _ never. absurd (false≢true never)))
+        permits (atomic _) (never, _) = absurd never
+
+        first_loads : ProcessStep host now id other_step loaded
+        first_loads =
+            by_user is_task
+              (acts (loads old) finds λ rights bytes alone. permits rights (may rights bytes alone))
+
+        after_again :
+            Repeats host now id other apart task now.stable refl next
+            → next.memory.ram address ≡ here
+        after_again again =
+            let there : ProcessSteps host first ((labels ++ [ other_step ]) ++ [ again.label ])
+                again.after =
+              one_more other (one_more id path goes_on first_loads) goes_on again.step in
+            let sound = follows.is_sound _ again.after there (again.same_ended ∙ goes_on) id in
+            let (rights, bytes, alone, _, _, sees, delivered) =
+              sound.instruction start (loads old ∷ log) again.same_task in
+            let earlier : MayBeAlone host (now.stable id) start log rights bytes = record {
+              may_run = alone.may_run;
+              can_read = λ at lets. grind_qf only (alone.can_read at lets, again.narrower at);
+              can_write = λ at lets. grind_qf only (alone.can_write at lets, again.narrower at);
+              reads_enough = alone.reads_enough;
+              has_bytes = alone.has_bytes;
+              has_image = alone.has_image;
+              replays = alone.replays.1;
+            } in
+            let lets = (may rights bytes earlier).1 in
+            let has_read : replayed log bytes address ≡ here =
+              alone.replays.0 address here (grind_qf only tt) in
+            let still_sees : seen_by next.memory id address ≡ here =
+              ap (λ (it : Buffered). seen_by it id address) (sym again.same_memory)
+              ∙ sym (sees address lets)
+              ∙ has_read in
+            elim (stays_out now id other apart address is_not step) [
+              | inl still_not ↦
+                  sym (through_others (next.memory.buffers id) next.memory.ram address still_not)
+                  ∙ still_sees
+              | inr is_got ↦ absurd (apart (
+                    delivered address (grind_qf only lets) other (
+                      ap (λ (it : Task processor). is_new it address) again.same_other_task
+                      ∙ is_got)))
+            ]
+
+    pub loads_are_alone : (labels : List Label) (now : Process processor)
+        → ProcessSteps host first labels now
+        → now.ended ≡ none
+        → LoadsAlone host now
+    loads_are_alone labels now path goes_on id other address label next apart
+          (in_instruction start log is_task may) is_not step =
+        not_changed labels now next id other address start log path goes_on apart is_task may is_not
+          step
+    loads_are_alone labels now path goes_on id other address label next apart
+          (before_it start is_task no_service may) is_not step =
+        let task : Task processor = executing start [] in
+        let stable = assigned now.stable id now.mapped in
+        let begun : Process processor = record (with_task now id task) { stable = stable } in
+        let begins_it : ProcessStep host now id other_step begun =
+          by_user is_task (begins no_service) in
+        let same_stable = assigned_elsewhere now.stable id now.mapped other apart in
+        elim (repeats host now id other apart task stable same_stable step) [
+          | inl same ↦ same address
+          | inr again ↦
+              ap (λ (it : Buffered). it.ram address) (sym again.same_memory)
+              ∙ not_changed _ begun again.after id other address start []
+                  (one_more id path goes_on begins_it) goes_on apart
+                  (assigned_here now.tasks id task)
+                  (subst (λ (it : ℕ → Bool). LoadsPlainly host begun it start [] address)
+                    (sym (assigned_here now.stable id now.mapped)) may)
+                  is_not again.step
+        ]

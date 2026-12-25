@@ -1,0 +1,186 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread's step that changes memory doesn't depend on what another thread is doing.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Processor, Rights
+from RattleLanguage.Bytes use in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use IsPlain, Permits, assigned, moved_memory
+from RattleThreads.Kernel use Service, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Label, MayBeAlone, MayRetire, Phase, Process, ProcessStep, Task, UserStep,
+    acts, by_kernel, by_user, charged, executing, flushes, flushes_early, grants_pages,
+    grants_stack, in_kernel, moves_pages, other_step, ready, retires, stack_above, with_action,
+    with_bytes, with_task
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor)
+    (id other : ThreadId) (apart : ¬ (other ≡ id)) (task : Task processor)
+    (stable : ThreadId → ℕ → Bool) (same_stable : stable other ≡ now.stable other) where
+  -- The same process, but for that thread's task.
+  abbrev pub beside : Process processor
+  beside = record now { tasks = assigned now.tasks id task; stable = stable }
+
+  same_other : (theirs : Task processor) → now.tasks other ≡ theirs → beside.tasks other ≡ theirs
+  same_other _ is_theirs = assigned_elsewhere now.tasks id task other apart ∙ is_theirs
+
+  -- The step can be taken there too, with the same effect on memory.
+  pub record Repeats (next : Process processor) : Type 0 where
+    pub label : Label
+    pub after : Process processor
+    pub step : ProcessStep host beside other label after
+    pub same_memory : after.memory ≡ next.memory
+    pub same_ended : after.ended ≡ now.ended
+    pub same_task : after.tasks id ≡ task
+    pub same_other_task : after.tasks other ≡ next.tasks other
+    pub narrower : (address : ℕ) → after.stable id address ≡ true → stable id address ≡ true
+
+  -- What memory holds after this step is known from the other process, or it is what it was.
+  abbrev Known : Process processor → Type 0
+  Known next = ((address : ℕ) → next.memory.ram address ≡ now.memory.ram address) ⊎ Repeats next
+
+  stays_narrow : (address : ℕ) → stable id address ≡ true → stable id address ≡ true
+  stays_narrow _ holds = holds
+
+  my_task : (theirs : Task processor) → assigned beside.tasks other theirs id ≡ task
+  my_task theirs =
+      assigned_elsewhere beside.tasks other theirs id (λ same. apart (sym same))
+      ∙ assigned_here now.tasks id task
+
+  -- The other process, after a step that gives it this memory and puts this thread at that task.
+  repeated :
+      {next : Process processor} (label : Label) (after : Process processor)
+      (theirs : Task processor)
+      → ProcessStep host beside other label after
+      → after.memory ≡ next.memory
+      → after.ended ≡ now.ended
+      → after.tasks ≡ assigned beside.tasks other theirs
+      → next.tasks other ≡ theirs
+      → ((address : ℕ) → after.stable id address ≡ true → stable id address ≡ true)
+      → Known next
+  repeated label after theirs step same_memory same_ended all_tasks is_theirs narrower =
+      inr (record {
+        label = label;
+        after = after;
+        step = step;
+        same_memory = same_memory;
+        same_ended = same_ended;
+        same_task = ap (λ (tasks : ThreadId → Task processor). tasks id) all_tasks ∙ my_task theirs;
+        same_other_task =
+            ap (λ (tasks : ThreadId → Task processor). tasks other) all_tasks
+            ∙ assigned_here beside.tasks other theirs
+            ∙ sym is_theirs;
+        narrower = narrower;
+      })
+
+  user_repeats : {theirs : Task processor} {label : Label} {next : Process processor}
+      → now.tasks other ≡ theirs
+      → UserStep host now other theirs label next
+      → Known next
+  user_repeats {label = label} is_theirs (acts {start} {log} action can may) =
+      let task_after : Task processor = executing start (action ∷ log) in
+      let after = with_task (with_action beside other action) other task_after in
+      let went : UserStep host beside other (executing start log) label after = acts action can (
+        subst
+          (λ (it : ℕ → Bool).
+            (rights : Rights) (bytes : ℕ → ℕ)
+            → MayBeAlone host it start log rights bytes
+            → IsPlain rights × Permits rights action)
+          (sym same_stable) may) in
+      repeated label after task_after (by_user (same_other _ is_theirs) went) refl refl refl
+        (assigned_here now.tasks other task_after) stays_narrow
+  user_repeats {label = label} is_theirs (retires {start} {log} last registers can may) =
+      let task_after : Task processor = ready registers in
+      let after = with_task (with_action beside other last) other task_after in
+      let went : UserStep host beside other (executing start log) label after =
+        retires last registers can (
+          subst (λ (it : ℕ → Bool). MayRetire host it start log last registers) (sym same_stable)
+            may) in
+      repeated label after task_after (by_user (same_other _ is_theirs) went) refl refl refl
+        (assigned_here now.tasks other task_after) stays_narrow
+  user_repeats _ _ = inl λ _. refl
+
+  kernel_repeats :
+      {registers : processor.Registers} {service : Service} {phase following : Phase}
+      {next : Process processor}
+      → now.tasks other ≡ in_kernel registers service phase
+      → KernelStep host now other registers service phase following next
+      → Known (with_task next other (in_kernel registers service following))
+  kernel_repeats {registers} {service} {phase} {following} is_theirs
+        (grants_pages {size} start aligned low high free) =
+      let task_after : Task processor = in_kernel registers service following in
+      let pages = in_range (whole_pages (range start size)) in
+      let middle : Process processor = record beside {
+        mapped = λ address. pages address || now.mapped address;
+        memory.ram = λ address. cond (pages address) 0 (now.memory.ram address);
+      } in
+      let went : KernelStep host beside other registers service phase following middle =
+        grants_pages start aligned low high free in
+      repeated other_step (with_task middle other task_after) task_after
+        (by_kernel (same_other _ is_theirs) went) refl refl refl
+        (assigned_here now.tasks other task_after) stays_narrow
+  kernel_repeats {registers} {service} {phase} {following} is_theirs
+        (moves_pages {part} {size} start aligned low high free) =
+      let task_after : Task processor = in_kernel registers service following in
+      let old = in_range (whole_pages part) in
+      let new = in_range (whole_pages (range start size)) in
+      let middle : Process processor = record beside {
+        ledger = charged now.ledger service;
+        mapped = λ address. new address || not (old address) && now.mapped address;
+        stable = λ any address. not (old address && not (new address)) && stable any address;
+        memory = moved_memory (whole_pages part) (whole_pages (range start size)) now.memory;
+      } in
+      let went : KernelStep host beside other registers service phase following middle =
+        moves_pages start aligned low high free in
+      repeated other_step (with_task middle other task_after) task_after
+        (by_kernel (same_other _ is_theirs) went) refl refl refl
+        (assigned_here now.tasks other task_after) λ address both. grind_qf only both
+  kernel_repeats {registers} {service} {phase} {following} is_theirs
+        (grants_stack {probe} bytes free) =
+      let task_after : Task processor = in_kernel registers service following in
+      let pages = in_range (stack_above host probe) in
+      let middle : Process processor = record beside {
+        mapped = pages;
+        stable = λ any address. pages address && stable any address;
+        memory.ram = with_bytes (stack_above host probe) bytes now.memory.ram;
+        has_stack = true;
+        main_stack = stack_above host probe;
+      } in
+      let went : KernelStep host beside other registers service phase following middle =
+        grants_stack bytes free in
+      repeated other_step (with_task middle other task_after) task_after
+        (by_kernel (same_other _ is_theirs) went) refl refl refl
+        (assigned_here now.tasks other task_after) λ address both. grind_qf only both
+  kernel_repeats _ _ = inl λ _. refl
+
+  pub repeats : {label : Label} {next : Process processor}
+      → ProcessStep host now other label next
+      → Known next
+  repeats (by_user is_theirs went) = user_repeats is_theirs went
+  repeats (by_kernel is_theirs went) = kernel_repeats is_theirs went
+  repeats {label} {next} (flushes oldest rest is_buffer) = inr (record {
+    label = label;
+    after = record beside { memory = next.memory };
+    step = flushes oldest rest is_buffer;
+    same_memory = refl;
+    same_ended = refl;
+    same_task = assigned_here now.tasks id task;
+    same_other_task = assigned_elsewhere now.tasks id task other apart;
+    narrower = stays_narrow;
+  })
+  repeats {label} {next} (flushes_early older patch newer stays is_buffer within) = inr (record {
+    label = label;
+    after = record beside { memory = next.memory };
+    step = flushes_early older patch newer stays is_buffer within;
+    same_memory = refl;
+    same_ended = refl;
+    same_task = assigned_here now.tasks id task;
+    same_other_task = assigned_elsewhere now.tasks id task other apart;
+    narrower = stays_narrow;
+  })
