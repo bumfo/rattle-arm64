@@ -32,14 +32,15 @@ It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The p
 | `has_rights` | `has_rights` | None |
 | `waits_for_return` | `waits_for_return` | It is about each state and in terms of our own contracts, so no step is left that isn't checked |
 | `follows_table` | `follows_table` | The model has no table, but the set of open descriptors at the start. It is proved for all programs, see below |
-| `is_explained` | `is_explained` | None |
-| `is_allowed` | `is_allowed` | A call that asks for the size of a page can't be one that hangs |
+| `is_explained` | `is_explained` | The memory that the start maps for itself isn't counted, see below |
+| `is_allowed` | `is_allowed` | The same. And a call that asks for the size of a page can't be one that hangs |
 | **`launched`** | `launched` | The size of a stack doesn't depend on `ulimit -s` |
 
 What a snapshot shows differs in these points ([`specs/Observe.antt`](specs/Observe.antt)):
 
 - The runtime's own calls are left out of the trace, as on Linux: memory, threads, waiting, `sigaction` for SIGPIPE, the address of `errno`, and `sysconf` for the size of a page.
 - The ledger counts what `mmap` was asked for. It leaves out `mprotect`, and the stack that `pthread_create` maps for a thread by itself, whose size Apple doesn't promise.
+- Before `main` begins, the start may map a region for the first thread: a stack of 4 GiB, the overhead of a thread, and a copy of the strings (`start_takes` in [`specs/Settings.antt`](specs/Settings.antt)). `without_start` takes these bytes off the ledger, so at any time a process may have asked for that much more than its MIR. On Linux the kernel makes the first stack, and upstream doesn't count it either.
 - `darwin_calls` ([`specs/Calls.antt`](specs/Calls.antt)) makes each call's meaning from the row of the model's table, so MIR expects no more than the model allows. `fcntl` has a name for each command. The size of each path follows the arguments, since MIR has no strings that end with a zero.
 
 ## What `main` promises
@@ -129,6 +130,7 @@ These weren't in the plan, and are assumed too:
 - `Keeps`: `tiny_meets_claim`. The program that returns 42 is verified, by hand, so its file meets the claim that it returns 42 and asks the system nothing. `tiny_meets_no_other`: it doesn't meet the same with 43.
 - `Examples`: `tiny_is_not_compiled_from_41`. The same file isn't compiled from the program that returns 41, although no premise fails.
 - `Shown`: what a snapshot has of calls, failures, panics, memory, threads, waits and ways to end, and which flags a message may have.
+- `FirstRegion`: `region_is_shown`. A process may show the region that its start maps, though its program asks for nothing. `start_takes_no_more`: it may ask for no more than that.
 - `Starts`: a run of MIR to compare with exists for every launch.
 
 What these files show is small. The model of memory is the simple one, for which nothing is claimed about a real processor. The programs of `Writes`, `GetsPage` and `StartsThread` are trees of MIR's steps, not functions with a body. They have no source in Rattle, and `has_signature` says nothing of them: it speaks only of a `main` that is among the program's functions. Upstream's has the same form. None of the four proofs uses `IsSafe`.
@@ -145,6 +147,7 @@ Faults that these proofs found in the statement or in the model, all repaired:
 - Nothing said how high the first stack may lie, and with one above 2^56 no call would have been defined. So no compiler could have met the claim. `Loaded.are_low` is the result.
 - A mapping could end at 2^47, which upstream's machine with threads refuses. Apple's last address is 0x7FFFFE000000 (`MACH_VM_MAX_ADDRESS`), and the model has that now.
 - `close` freed its number only when it returned. A `close` that hangs may have freed it before, and another thread may get it. The model changes the descriptors with the outside's answer now, before the reply shows. `tests/late.c` of the model shows it on a Mac.
+- The bytes that the start maps for the first thread's stack were counted as the program's. No program asks for any before its first step, so no file with a stack of its own could have met the claim, and the runtime of `bootstrap/darwin` makes one. The four files have none, so they didn't show it. `start_takes` is the result.
 - A refused mapping of an impossible size counted as one of no bytes, and so could excuse a refused thread. The ledger leaves it out now.
 
 ## Checking

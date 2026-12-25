@@ -1,0 +1,179 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the start of an executable may ask of the system before `main` runs. The program that returns 42
+-- asks for nothing, so all that a process shows in its ledger here is the start's own.
+
+from MacOS.Machine.Interface use mapped, noticed
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Start use IsLaunch, Launch
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌^◌, ◌≤◌
+from RattleBehavior.Behavior use
+    MayAsk, Shows, Snapshot, Source, Status, at_most, refusals_in, takes_at_most
+from RattleBehavior.Budget use
+    Resource, RuntimeConfig, Usage, asks, bytes_for, mapped_bytes, new_threads, unmappings, usage,
+    usage_after
+from RattleDarwin.Executable use MayShow, without_start
+from RattleDarwin.Observe use ledger_of
+from RattleDarwin.Settings use first_stack, inputs_of, launched, start_takes, strings_size
+from RattleDarwinLemmas.Inputs use inputs_possible
+from RattleDarwinLemmas.Simulates use ExplainsAt
+from RattleDarwinTests.Programs use
+    Invariant, Returns, after_time, at_first, gives_42, program, source
+from RattleDarwinTests.Runs use finishes
+from RattleDenotation.Operations use call, for_frame, reserve
+from RattleDenotation.Platform use Event as MirEvent, calls_in
+from RattleLanguage.Syntax use user_abort
+from RattleMachine.Fairness use Run, mover
+from RattleMachine.Machine use State, Step, is_asleep, pauses, running, schedules, wakes_up
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleTrees.Node use op, ret
+from native.Bridge use le_prop
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+mod _ (launch : Launch) (is_launch : IsLaunch launch) (locals_size : ℕ) where
+  abbrev this : Source
+  this = launched launch locals_size (source 42)
+
+  -- ## The program asks for nothing
+
+  asks_nothing : (left : ℕ) (thread : Thread) (resource : Resource)
+      → Returns 42 left thread
+      → asks this.config thread resource ≡ 0
+  asks_nothing (suc _) (at_node (op (inr (call _ _ _)) _) _) _ _ = refl
+  asks_nothing (suc _) (at_node (op (inl (reserve for_frame)) _) _) _ _ = refl
+  asks_nothing (suc _) (at_node (ret _) _) _ _ = refl
+  asks_nothing _ _ _ never = absurd never
+
+  uses_nothing : {before after : State} (step : Step (program 42) before after) (used : Usage)
+      → Invariant 42 before
+      → (resource : Resource) → used resource ≡ 0
+      → usage_after this.config (mover step) used resource ≡ 0
+  uses_nothing (schedules [ alone ] _ zero thread found _ _) used (_, left, it) resource nothing =
+      let own =
+        asks_nothing left thread resource
+          (subst (Returns 42 left) (some-injective alone thread found) it) in
+      omega (own, nothing)
+  uses_nothing (schedules [ _ ] _ (suc _) thread never _ _) _ _ _ _ =
+      absurd (none-ne-some thread never)
+  uses_nothing (schedules [] _ _ _ _ _ _) _ never _ _ = absurd never
+  uses_nothing (schedules (_ ∷ _ ∷ _) _ _ _ _ _ _) _ never _ _ = absurd never
+  uses_nothing (wakes_up _ _ _ _) _ _ _ nothing = nothing
+  uses_nothing (pauses _) _ _ _ nothing = nothing
+
+  mod _ (run : Run (program 42)) (starts : Invariant 42 (run.state 0)) where
+    has_used_nothing : (time : ℕ) (resource : Resource) → usage this.config run time resource ≡ 0
+    has_used_nothing zero _ = refl
+    has_used_nothing (suc time) resource =
+        uses_nothing (run.step time) (usage this.config run time) (after_time 42 run time starts)
+          resource (has_used_nothing time resource)
+
+  -- ## So the process may ask for the start's region, and no more
+
+  asks_within : {state : State} {status : Status} {shown : List MirEvent} (used asked : Usage)
+      → Shows state status shown
+      → status ≡ Status.running
+      → Invariant 42 state
+      → ((resource : Resource) → used resource ≡ 0)
+      → MayAsk this.config state used asked
+      → (resource : Resource) → asked resource ≡ 0
+  asks_within used asked (Shows.is_running {threads = [ alone ]} {world}) _ (same, left, it) nothing
+        may resource =
+      let own = asks_nothing left alone resource it in
+      let awake : is_asleep world 0 ≡ false = ap (λ w. is_asleep w 0) (sym same.0) in
+      let most = may resource in
+      omega
+        (subst
+            (λ sleeps.
+              asked resource
+              ≤ used resource + (cond sleeps 0 (asks this.config alone resource) + 0))
+            awake most,
+          own, nothing resource)
+  asks_within _ _ (Shows.is_running {threads = []}) _ never _ _ _ = absurd never
+  asks_within _ _ (Shows.is_running {threads = _ ∷ _ ∷ _}) _ never _ _ _ = absurd never
+  asks_within _ _ (Shows.is_deadlocked _) never _ _ _ _ = grind_qf only never
+  asks_within _ _ (Shows.has_aborted {kind = user_abort}) never _ _ _ _ = grind_qf only never
+  asks_within _ _ (Shows.has_aborted {kind}) never _ _ _ _ = grind_qf only never
+  asks_within _ _ Shows.has_returned never _ _ _ _ = grind_qf only never
+  asks_within _ _ (Shows.has_exited _ _ _ _) never _ _ _ _ = grind_qf only never
+
+  pub start_takes_no_more : {M : MemoryModel} (seen : Snapshot)
+      → MayShow {M = M} this seen
+      → seen.status ≡ Status.running
+      → (resource : Resource) → seen.ledger.asked resource ≤ start_takes this.config resource
+  start_takes_no_more seen shows runs resource =
+      ∥∥₁_elim shows le_prop λ (run, time, starts, explains).
+        let first =
+          at_first 42 gives_42 launch locals_size (inputs_possible launch is_launch) (run.state 0)
+            starts in
+        omega (
+          asks_within (usage this.config run time) (without_start this.config seen).ledger.asked
+            explains.0 runs (after_time 42 run time first) (has_used_nothing run first time)
+            explains.1 resource)
+
+  pub starts_no_thread : {M : MemoryModel} (seen : Snapshot)
+      → MayShow {M = M} this seen
+      → seen.status ≡ Status.running
+      → (seen.ledger.asked new_threads ≡ 0) × (seen.ledger.asked unmappings ≡ 0)
+  starts_no_thread {M} seen shows runs =
+      let most = start_takes_no_more {M = M} seen shows runs in
+      (omega (most new_threads), omega (most unmappings))
+
+  -- A process that has mapped this much, and whose `main` hasn't begun.
+  abbrev has_mapped : (size : ℕ) → Snapshot
+  has_mapped size = record {
+    status = Status.running;
+    trace = [];
+    ledger = ledger_of [ noticed 0 (mapped size) ];
+  }
+
+  pub start_may_map : {M : MemoryModel} (size : ℕ)
+      → bytes_for size ≤ start_takes this.config mapped_bytes
+      → MayShow {M = M} this (has_mapped size)
+  start_may_map size fits_ =
+      let is_possible = inputs_possible launch is_launch in
+      let mir = finishes 42 gives_42 launch locals_size is_possible λ _ _. false in
+      ∣ (mir.run, 0, mir.starts,
+        subst
+          (λ state. ExplainsAt this (state, λ _. 0) (without_start this.config (has_mapped size)))
+          (sym mir.at_first)
+          (looks mir.thread mir.world (sym (ap (λ w. w.trace) mir.is_fresh.0)))) ∣₁
+    where
+      looks : (thread : Thread) (world : World)
+          → world.trace ≡ []
+          → ExplainsAt this
+              (running [ thread ] world, λ _. 0)
+              (without_start this.config (has_mapped size))
+      looks thread world no_trace =
+          (subst (λ trace. Shows (running [ thread ] world) Status.running (calls_in trace))
+              no_trace Shows.is_running,
+            elim [ mapped_bytes ↦ omega fits_ | unmappings ↦ omega | new_threads ↦ omega ],
+            λ has_size.
+              subst (λ trace. refusals_in has_size (λ _. false) trace ≤ 0) (sym no_trace) omega,
+            λ most.
+              subst (λ trace. refusals_in (at_most most) (takes_at_most this.config most) trace ≤ 0)
+                (sym no_trace) omega)
+
+  -- The region has a stack, what a thread takes besides it, and the strings.
+  pub region_is_shown : {M : MemoryModel}
+      → MayShow {M = M} this
+          (has_mapped (first_stack + this.config.thread_overhead + strings_size (inputs_of launch)))
+  region_is_shown {M} = start_may_map {M = M} _ omega
+
+-- With no strings and an overhead of 144 KiB: a page that nobody may touch and 128 KiB for the runtime.
+abbrev some_sizes : RuntimeConfig
+some_sizes = record {
+  stack_size = 2 ^ 23;
+  thread_overhead = 0x24000;
+  table_space = 2 ^ 27;
+  uses_avx512 = false;
+  inputs = some (record { arguments = []; environment = [] });
+}
+
+pub region_in_bytes : start_takes some_sizes mapped_bytes ≡ 2 ^ 32 + 0x28000
+region_in_bytes = refl
