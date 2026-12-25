@@ -502,6 +502,7 @@ def moved():
 # FAIL is a list like mmap:3-5=12, which makes calls 3 to 5 of mmap fail with errno 12. A pthread function returns the number.
 LIBRARY = '''#include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -536,19 +537,22 @@ static _Atomic long mapped;
 
 PUBLIC void *my_mmap(void *at, size_t size, int rights, int flags, int file, off_t offset) REPLACE(mmap);
 PUBLIC int my_munmap(void *at, size_t size) REPLACE(munmap);
-PUBLIC int my_mprotect(void *at, size_t size, int rights) REPLACE(mprotect);
+PUBLIC long my_mprotect(void *at, size_t size, int rights) REPLACE(mprotect);
 PUBLIC long my_sysconf(int name) REPLACE(sysconf);
 PUBLIC int my_sigaction(int number, const struct sigaction *it, struct sigaction *old) REPLACE(sigaction);
 PUBLIC ssize_t my_write(long file, const void *it, size_t size) REPLACE(write);
-PUBLIC int my_pthread_attr_init(pthread_attr_t *it) REPLACE(pthread_attr_init);
-PUBLIC int my_pthread_attr_setdetachstate(pthread_attr_t *it, int state) REPLACE(pthread_attr_setdetachstate);
-PUBLIC int my_pthread_create(pthread_t *id, const pthread_attr_t *it, void *(*start)(void *), void *argument) REPLACE(pthread_create);
+PUBLIC long my_openat(int at, const char *path, int flags, ...) REPLACE(openat);
+PUBLIC long my_pthread_attr_init(pthread_attr_t *it) REPLACE(pthread_attr_init);
+PUBLIC long my_pthread_attr_setdetachstate(pthread_attr_t *it, int state) REPLACE(pthread_attr_setdetachstate);
+PUBLIC long my_pthread_create(pthread_t *id, const pthread_attr_t *it, void *(*start)(void *), void *argument) REPLACE(pthread_create);
 PUBLIC int my_wait(void *at, uint64_t value, size_t size, uint32_t flags) REPLACE(os_sync_wait_on_address);
 PUBLIC int my_wait_for(void *at, uint64_t value, size_t size, uint32_t flags, uint32_t clock, uint64_t limit) REPLACE(os_sync_wait_on_address_with_timeout);
 PUBLIC void my_exit(int status) REPLACE(_exit);
 
 // The function of libSystem.
 #define REAL(name) (__typeof__(&name))dlsym(RTLD_NEXT, #name)
+// A function whose result is an `int` may leave anything in the upper half of x0.
+#define INT(it) (7L << 32 | (uint32_t)(it))
 
 void *my_mmap(void *at, size_t size, int rights, int flags, int file, off_t offset) {
     FAILS(mmap);
@@ -577,10 +581,17 @@ int my_munmap(void *at, size_t size) {
     }
     return it;
 }
-int my_mprotect(void *at, size_t size, int rights) {
+long my_mprotect(void *at, size_t size, int rights) {
     FAILS(mprotect);
-    if (error) { errno = error; return -1; }
-    return (REAL(mprotect))(at, size, rights);
+    if (error) { errno = error; return INT(-1); }
+    return INT((REAL(mprotect))(at, size, rights));
+}
+long my_openat(int at, const char *path, int flags, ...) {
+    va_list rest;
+    va_start(rest, flags);
+    int mode = va_arg(rest, int);
+    va_end(rest);
+    return INT((REAL(openat))(at, path, flags, mode));
 }
 long my_sysconf(int name) {
     FAILS(sysconf);
@@ -606,13 +617,13 @@ ssize_t my_write(long file, const void *it, size_t size) {
     }
     return (REAL(write))((int)file, it, size);
 }
-int my_pthread_attr_init(pthread_attr_t *it) {
+long my_pthread_attr_init(pthread_attr_t *it) {
     FAILS(pthread_attr_init);
-    return error ? error : (REAL(pthread_attr_init))(it);
+    return INT(error ? error : (REAL(pthread_attr_init))(it));
 }
-int my_pthread_attr_setdetachstate(pthread_attr_t *it, int state) {
+long my_pthread_attr_setdetachstate(pthread_attr_t *it, int state) {
     FAILS(pthread_attr_setdetachstate);
-    return error ? error : (REAL(pthread_attr_setdetachstate))(it, state);
+    return INT(error ? error : (REAL(pthread_attr_setdetachstate))(it, state));
 }
 
 // Calls the thread's first code with numbers in all registers that a function has to keep, and says how many changed.
@@ -638,12 +649,12 @@ static void *first(void *it) {
     if (changed) atomic_fetch_add(&lost, (int)changed); else atomic_fetch_add(&kept, 1);
     return NULL;
 }
-int my_pthread_create(pthread_t *id, const pthread_attr_t *it, void *(*start)(void *), void *argument) {
+long my_pthread_create(pthread_t *id, const pthread_attr_t *it, void *(*start)(void *), void *argument) {
     FAILS(pthread_create);
-    if (error) return error;
+    if (error) return INT(error);
     struct call *call = malloc(sizeof *call);
     *call = (struct call){ start, argument };
-    return (REAL(pthread_create))(id, it, first, call);
+    return INT((REAL(pthread_create))(id, it, first, call));
 }
 int my_wait(void *at, uint64_t value, size_t size, uint32_t flags) {
     FAILS(os_sync_wait_on_address);
@@ -740,6 +751,23 @@ fn main() {
             for i in 0..3_000_000u64 { all[i as usize % 4].push(i); }
             println!("{}", all.iter().map(|it| it.iter().sum::<u64>()).sum::<u64>());
         }
+        "one" => {
+            // A single list has free memory behind it, so it grows where it is. Each byte of the new pages is written.
+            let mut it: Vec<u8> = Vec::with_capacity(5 << 20);
+            let (mut last, mut moved, mut sum) = (it.as_ptr() as usize, 0, 0);
+            for i in 0..40usize {
+                sum += (it.capacity() - it.len()) * i;
+                it.resize(it.capacity(), i as u8);
+                it.reserve_exact((1 << 20) + 16384 * (i % 7));
+                moved += (it.as_ptr() as usize != last) as u64;
+                last = it.as_ptr() as usize;
+            }
+            println!("{} {}", it.iter().map(|it| *it as usize).sum::<usize>() == sum, moved < 20);
+        }
+        "errors" => {
+            let error = std::fs::File::open("/a/folder/that/is/not/there").unwrap_err();
+            println!("{:?} {:?} {:?}", error.raw_os_error(), error.kind(), std::fs::read_dir("/dev/null").map(|_| ()).unwrap_err().raw_os_error());
+        }
         "places" => {
             // The heap counts on segments of 2 MiB, so all large lists start equally far into one.
             let all: Vec<Vec<u8>> = (0..40usize).map(|i| Vec::with_capacity((2 << 20) + i * 77_777)).collect();
@@ -812,6 +840,8 @@ def failures():
     says((0, '72\n', ''), 'mappings of many sizes', 'sizes', '3')
     says((0, '72\n', ''), 'unmapping fails', 'sizes', '3', FAIL='munmap:1' + always + '12')
     says((0, 'true 0\n', ''), 'the places of large lists', 'places')
+    says((0, 'true true\n', ''), 'growing in place', 'one')
+    says((0, 'Some(2) NotFound Some(20)\n', ''), 'errno', 'errors')
     # More rounds leave no more pages behind. When lists grow, the heap may keep a few.
     for which, few, more in (('sizes', 0, {}), ('grows', 1000, {}), ('grows', 1000, {'ELSEWHERE': '1'})):
         counts = [int(re.search(r'mapped (-?\d+)', says(lambda it: it[0] == 0, 'the count of pages', which, rounds, COUNTS='1', **more)[2]).group(1))
@@ -847,6 +877,15 @@ fn small(n: u64) -> u64 {
     let below = small(n + 1);
     below ^ room[(n % 9) as usize]
 }
+// Goes down by `frames` large frames, and then by small ones.
+#[inline(never)]
+fn mixed(frames: u64) -> u64 {
+    if frames == 0 { return small(0); }
+    let room = MaybeUninit::<[u8; 40_000_000]>::uninit();
+    let place = &room as *const _ as usize as u64;
+    let below = mixed(frames - 1);
+    below ^ place
+}
 fn write_nowhere() {
     use std::io::Write;
     std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap().write_all(b"x").unwrap();
@@ -857,6 +896,7 @@ fn main() {
     let on_a_thread = |work: fn() -> u64| std::thread::Builder::new().stack_size(size).spawn(work).unwrap().join().unwrap();
     let found = match which.as_str() {
         "large" => large(0),
+        "mixed" => mixed(size as u64),
         "thread" => on_a_thread(|| small(0)),
         "large thread" => on_a_thread(|| large(0)),
         "one after another" => {
@@ -874,13 +914,19 @@ def stacks():
     # A stack that is full ends the program with SIGTRAP, wherever that happens. A fault would give SIGSEGV or SIGBUS.
     for level in ('baseline', 'dev', 'o3'):
         program = build('stacks', STACKS, level)
-        for arguments in [('large',), ('large thread', str(1 << 30))] + [('thread', str(100_000 + 1040 * i)) for i in range(24)]:
+        for arguments in [('large',), ('mixed', '106'), ('large thread', str(1 << 30))] + [('thread', str(100_000 + 1040 * i)) for i in range(24)]:
             found = run(program, *arguments)
             check(found == (-signal.SIGTRAP, '', ''), 'a full stack at %s, %r: %r' % (level, arguments, found))
     program = build('stacks', STACKS)
+    # A size that no address space has is refused.
+    for size in (1 << 48, (1 << 64) - 150_000, (1 << 64) - 1):
+        found = run(program, 'write', str(size))
+        check(found[0] == -signal.SIGILL and 'code: 35' in found[2], 'a stack of %d bytes: %r' % (size, found))
     check(run(program, 'write', '1') == (0, '5\n', ''), 'a small stack')
     # std gives a thread at least 64 KiB, with 128 KiB below that for C's functions, and then a page that no one may touch.
     # The library's `write` uses most of these, and then a little more than all.
+    found = run(with_library(program), 'write', str(1 << 30), LARGEST=str(1 << 29))
+    check(found[0] == -signal.SIGILL and 'code: 35' in found[2], 'no memory for a thread: %r' % (found,))
     found = run(with_library(program), 'write', '1', DEEP='200000')
     check(found == (0, '5\n', ''), 'the reserve below a stack: %r' % (found,))
     found = run(with_library(program), 'write', '1', DEEP='215000')
