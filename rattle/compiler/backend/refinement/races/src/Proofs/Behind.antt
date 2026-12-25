@@ -1,0 +1,126 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A byte that a thread loads plainly, and that its own buffer has a store to, isn't changed by another
+-- thread's step either.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use CanAct, Log, Patch, Store, locks, patched
+from RattleThreads.Kernel use Service, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, acts, by_kernel, by_user,
+    executing, flushes, flushes_early, grants_pages, grants_stack, in_kernel, moves_pages, retires
+from RattleThreads.Races use KeepsApart, LoadsPlainly, MayLock, at_last, in_part
+from RattleThreads.Runs use IsSound, is_buffered, service_of
+from std.Bool use true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+is_in_middle : (older newer : List Store) (it : Store) (address : ℕ)
+    → is_some (it.patch address) ≡ true
+    → any (λ (it : Store). is_some (it.patch address)) (older ++ it ∷ newer) ≡ true
+is_in_middle [] _ _ _ has = grind_qf only has
+is_in_middle (_ ∷ rest) newer it address has =
+    let later = is_in_middle rest newer it address has in grind_qf only later
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor)
+    (sound : (id : ThreadId) → IsSound host now id) (apart : KeepsApart host now)
+    (id other : ThreadId) (differs : ¬ (other ≡ id)) (address : ℕ) (start : processor.Registers)
+    (log : Log) (is_task : now.tasks id ≡ executing start log)
+    (loads : LoadsPlainly host (now.stable id) start log address)
+    (mine : is_buffered now.memory id address ≡ true) where
+  is_mapped : host.is_loaded address || now.mapped address ≡ true
+  is_mapped =
+      let (rights, bytes, alone, reads, _, _, _) = (sound id).instruction start log is_task in
+      (reads address (loads rights bytes alone).1).is_mapped
+
+  locked : {theirs : processor.Registers} {their_log : Log} (old new : Patch)
+      → now.tasks other ≡ executing theirs their_log
+      → CanAct now.memory other (locks old new)
+      → MayLock host (now.stable other) theirs their_log old new
+      → patched new now.memory.ram address ≡ now.memory.ram address
+  locked {theirs} {their_log} old new is_theirs can may =
+      by_test (is_some (new address))
+        (λ hits.
+          elim (apart.locks_nothing id other address start theirs log their_log old new is_task
+            loads mine is_theirs can may hits) [
+              | inl same ↦ absurd (differs same)
+              | inr unchanged ↦ keeps (unchanged address)
+            ])
+        λ misses. grind_qf only misses
+    where
+      keeps :
+          ((n : ℕ) → new address ≡ some n → now.memory.ram address ≡ n)
+          → patched new now.memory.ram address ≡ now.memory.ram address
+      keeps unchanged =
+          elim (new address)
+              as (λ it.
+                ((n : ℕ) → it ≡ some n → now.memory.ram address ≡ n)
+                → elim it [ some n ↦ n | none ↦ now.memory.ram address ] ≡ now.memory.ram address) [
+                  | none ↦ λ _. refl
+                  | some n ↦ λ holds. sym (holds n refl)
+                ]
+            unchanged
+
+  landed : (patch : Patch)
+      → (is_some (patch address) ≡ true → is_buffered now.memory other address ≡ true)
+      → patched patch now.memory.ram address ≡ now.memory.ram address
+  landed patch is_there =
+      by_test (is_some (patch address))
+        (λ hits. absurd (differs
+            (apart.plainly_apart id other address start log is_task loads (is_there hits))))
+        λ misses. grind_qf only misses
+
+  user_keeps : {theirs : Task processor} {label : Label} {next : Process processor}
+      → now.tasks other ≡ theirs
+      → UserStep host now other theirs label next
+      → next.memory.ram address ≡ now.memory.ram address
+  user_keeps is_theirs (acts (locks old new) can may) = locked old new is_theirs can (in_part may)
+  user_keeps is_theirs (retires (locks old new) registers can may) =
+      locked old new is_theirs can (at_last registers may)
+  user_keeps _ _ = refl
+
+  kernel_keeps :
+      {registers : processor.Registers} {service : Service} {phase following : Phase}
+      {next : Process processor}
+      → now.tasks other ≡ in_kernel registers service phase
+      → KernelStep host now other registers service phase following next
+      → next.memory.ram address ≡ now.memory.ram address
+  kernel_keeps _ (grants_pages {size} start _ _ _ free) =
+      by_test (in_range (whole_pages (range start size)) address)
+        (λ inside. absurd (grind_qf only (inside, free address inside, is_mapped)))
+        λ outside. grind_qf only outside
+  kernel_keeps {registers} is_theirs (moves_pages {part} {size} start _ _ _ free) =
+      by_test (in_range (whole_pages part) address)
+        (λ is_old. absurd (differs (
+            apart.remaps_apart id other address _ registers log part size is_task loads mine
+              is_theirs is_old)))
+        λ isnt_old.
+          by_test (in_range (whole_pages (range start size)) address)
+            (λ is_new. absurd (grind_qf only (is_new, isnt_old, free address is_new, is_mapped)))
+            λ isnt_new. grind_qf only (isnt_old, isnt_new)
+  kernel_keeps {registers} is_theirs (grants_stack {probe} _ _) =
+      elim ((sound other).claims_alone probe id (ap service_of is_theirs)) [
+        | inl same ↦ absurd (differs (sym same))
+        | inr never ↦ absurd (cc only (sym is_task ∙ never))
+      ]
+  kernel_keeps _ _ = refl
+
+  pub behind_own_store : {label : Label} {next : Process processor}
+      → ProcessStep host now other label next
+      → next.memory.ram address ≡ now.memory.ram address
+  behind_own_store (by_user is_theirs went) = user_keeps is_theirs went
+  behind_own_store (by_kernel is_theirs went) = kernel_keeps is_theirs went
+  behind_own_store (flushes oldest rest is_buffer) =
+      landed oldest.patch
+        λ hits. ap (any λ (it : Store). is_some (it.patch address)) is_buffer ∙ grind_qf only hits
+  behind_own_store (flushes_early older patch newer _ is_buffer _) = landed patch λ hits.
+      ap (any λ (it : Store). is_some (it.patch address)) is_buffer
+      ∙ is_in_middle older newer (record { patch = patch; is_unordered = true }) address hits
