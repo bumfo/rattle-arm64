@@ -115,6 +115,9 @@ def make(tree):
     shutil.copyfile(
         os.path.join(ROOT, REFINEMENT, "darwin/behavior/TheTarget.antt"),
         os.path.join(tree, REFINEMENT, "behavior/src/TheTarget.antt"))
+    # The Mac's reserve below a stack's limit, as in the tree that proof-a64/tree.sh makes.
+    reserve = "compiler/backend/abi/tables/assembly/src/TheReserve.antt"
+    shutil.copyfile(os.path.join(ROOT, "rattle/bootstrap/proof-a64/tree", reserve), os.path.join(tree, "rattle", reserve))
     examples = os.path.join(tree, REFINEMENT, "darwin/tests/src/Lib.antt")
     text = "".join(
         "pub " + line if line.startswith("mod ") else line for line in open(examples))
