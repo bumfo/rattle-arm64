@@ -89,6 +89,8 @@ Which items the body holds is the linker's part. [`link/a64`](../../link/a64/tre
 
 `link/a64/check.py` proves this and refuses 23 wrong statements and lines of code. It holds of the source in that tree. There the branches for Linux and for the runtime that is made into a program by clang are left out, as `tree.py` shows. It doesn't say that `link` gives a file for each list of objects that `CanLink` allows, as upstream's contract does for Linux: the file may be too large for `macho`, an item may want more alignment than a page, or the runtime's list may be missing.
 
+The runtime's `darwin::listed` writes such a list of names as `IsList` in [`runtime/specs/Names.antt`](../../runtime/specs/Names.antt) says, and by `reads_list` in [`link/lemmas/Bound.antt`](../../link/lemmas/Bound.antt) the linker reads the same names back, if none is empty or holds a zero. That the runtime's object has the list isn't proved: `macos::object` has no contract yet.
+
 ## One file at a time
 
 [`Simulates`](lemmas/src/Simulates.antt) is a relation between states of MIR and of the process that is enough for `RunsAs`. In it each step of a thread lowers a number, so it serves programs whose runs all end or wait for ever. `tests/src/Fine` gives such a relation for a process with one thread: `Fine left here mir` says that the thread runs well from here on and ends in fewer than `left` steps, whatever the outside answers and wherever new pages lie. `Rules` has a rule for each kind of step.
