@@ -15,7 +15,8 @@ reading of Arm's rules as instructions of the small language of `bytes.cpp`. The
 
 1. clang makes the words, AnTT decodes them and evaluates `ends` of `A64Order/Examples/Listing.antt`
    for each thread and some memories. The ends must be those that `bytes.cpp` finds for the other form.
-2. The same with changes to `Arm.antt` and `Code.antt`, each of which must give other ends somewhere.
+2. The same with changes to `Arm.antt` and `Code.antt`, each of which must give other ends somewhere. If
+   the programs don't show one of them, there are new programs.
 3. With --litmus, the programs that herd7 can read are written there, with the ends that `bytes.cpp`
    finds by Arm's axioms. The second command compares them with what herd7 finds, also on another machine.
 
@@ -90,6 +91,7 @@ class Thread:
         self.is_eager = False  # Then it uses what was set last, for most of what it needs.
         self.is_apart = False  # Then it uses nothing that was loaded.
         self.address_waits = False  # Then an address uses what was set last.
+        self.wants_half = False  # Then `stp` stores one number that rests on a load, and one that doesn't.
         self.wants_flags = False  # Then it loads bytes, and sets some flags by SETF8 or RMIF.
         self.small_values = set()  # registers with a number below 256
         self.bases = {20: (self.fresh(0), 0)}  # x20 is the start of memory. The second number is the offset.
@@ -286,9 +288,10 @@ class Thread:
 
         return behind
 
-    def fence(self):
-        how = self.r.randrange(3)
-        self.line(["dmb ish", "dmb ishld", "dmb ishst"][how])
+    def fence(self, kind=None):
+        kinds = ["ish", "ishld", "ishst"]
+        how = kinds.index(kind) if kind else self.r.randrange(3)
+        self.line(f"dmb {kinds[how]}")
         self.add(FENCE, how)
 
     def arithmetic(self):
@@ -486,6 +489,11 @@ class Thread:
         size = self.r.choice([4, 4, 8])
         at = self.where(2 * size, misaligned if size == 4 else 0)
         (n, one), (m, two) = self.number_register(), self.number_register()
+        if self.wants_half:
+            k = self.r.choice(list(self.constants))
+            both = [self.loaded(), (k, self.constants[k])]
+            self.r.shuffle(both)
+            (n, one), (m, two) = both
         text, base, offset, behind = self.place(at, size, False, True)
         self.add(STORE, PLAIN, 0, size, base, offset, one)
         self.add(STORE, PLAIN, 0, size, base, offset + size, two, joined=1)
@@ -619,10 +627,14 @@ class Thread:
         loads = ["load", "vector_load", "load_pair", "ordered_load", "update", "lane", "vector_pair"]
         lasts = ["load", "store", "vector_load", "vector_store", "load_pair", "store_pair", "ordered_load",
                  "release", "update", "lane", "vector_pair"]
+        stores_behind = False  # A barrier for stores between two of them.
         if r.random() < 0.12:
             first, links, last = r.choice(["release", "store"]), 0, r.choice(["ordered_load", "store", "update"])
             if r.random() < 0.3:
                 self.fence()
+            elif r.random() < 0.3:
+                first, last = "store", "store"
+                stores_behind = True
         else:
             first = r.choices(loads, [5, 3, 3, 2, 2, 1, 1])[0]
             links = r.choice([0, 1, 1, 1, 1, 2, 2])
@@ -632,7 +644,12 @@ class Thread:
         if r.random() < 0.15:
             self.wants_flags = True
             first, links, last, weights = "load", 1, r.choice(["load", "store", "store"]), [0, 1, 0, 0, 0]
+        if r.random() < 0.06:
+            self.wants_half = True
+            first, links, last, stores_behind = "load", 0, "store_pair", False
         getattr(self, first)(0)
+        if stores_behind:
+            self.fence("ishst")
         behind = []
         for _ in range(links):
             what = r.choices(kinds, weights)[0]
@@ -802,6 +819,9 @@ CHANGES = [
 ]
 
 
+MOST_ATTEMPTS = 6  # to notice all changes, each with new programs
+
+
 def chain(items):
     return "[]" if not items else "(" + " ∷ ".join(items) + " ∷ [])"
 
@@ -819,8 +839,8 @@ class Tests:
 
     # ## Programs
 
-    def random_programs(self):
-        r = random.Random(self.options.seed)
+    def random_programs(self, seed):
+        r = random.Random(seed)
         programs = []
         while len(programs) < self.options.programs:
             accesses = r.choice([(2, 2), (2, 2), (2, 3), (3, 2), (1, 3), (3, 1), (1, 2, 2), (3, 3)])
@@ -966,8 +986,8 @@ class Tests:
         self.judge(f"{len(self.cases)} threads with a memory by AnTT, {with_end} with an end, {several} with "
                    f"several, {len(self.words)} different words", len(different), False)
 
-    def find_mistakes(self):
-        """Changes to the model, each of which has to be noticed."""
+    def find_mistakes(self, changes):
+        """Makes each of these changes to the model, and returns those that should be noticed and weren't."""
         def tried(job):
             number, (what, name, old, new, shows) = job
             folder = os.path.join(self.work, f"changed{number}")
@@ -991,8 +1011,14 @@ class Tests:
             shutil.rmtree(folder)
             return what, found, shows
 
-        for what, found, shows in map(tried, enumerate(CHANGES)):
-            self.judge(f"changed: {what}", len(found), shows)
+        missed = []
+        for change in changes:
+            what, found, shows = tried((CHANGES.index(change), change))
+            if shows and not found:
+                missed.append(change)
+            else:
+                self.judge(f"changed: {what}", len(found), shows)
+        return missed
 
     # ## herd7
 
@@ -1039,7 +1065,7 @@ if __name__ == "__main__":
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--antt")
     parser.add_argument("--work")
-    parser.add_argument("--programs", type=int, default=1000)
+    parser.add_argument("--programs", type=int, default=400)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--litmus")
@@ -1049,13 +1075,20 @@ if __name__ == "__main__":
         found = compare_with_herd(options.herd, options.litmus, options.jobs)
         sys.exit(1 if found["different"] or found["fewer by herd7"] or found["different, misaligned"] else 0)
     tests = Tests(options)
-    programs = tests.random_programs()
-    tests.follow(programs)
-    programs = [it for it in programs if it.name in tests.ends]
-    tests.decode(programs)
-    tests.evaluate()
-    tests.find_mistakes()
-    if options.litmus:
-        tests.write_litmus(programs, options.litmus)
+    missed = CHANGES
+    for attempt in range(MOST_ATTEMPTS):
+        programs = tests.random_programs(f"{options.seed}.{attempt}")
+        tests.follow(programs)
+        programs = [it for it in programs if it.name in tests.ends]
+        tests.decode(programs)
+        tests.evaluate()
+        if options.litmus and not attempt:
+            tests.write_litmus(programs, options.litmus)
+        missed = tests.find_mistakes(missed)
+        if not missed:
+            break
+        print("not noticed yet: " + ", ".join(it[0] for it in missed))
+    for change in missed:
+        tests.judge(f"changed: {change[0]}", 0, True)
     print("all as expected" if not tests.failures else f"{tests.failures} not as expected")
     sys.exit(1 if tests.failures else 0)

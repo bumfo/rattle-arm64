@@ -661,6 +661,7 @@ struct Search {
       }
     };
     function<void(int)> order = [&](int address) {
+      if (is_too_large) return;
       if (address == MEMORY) return take(0);
       auto& those = stores[address];
       sort(those.begin(), those.end());
