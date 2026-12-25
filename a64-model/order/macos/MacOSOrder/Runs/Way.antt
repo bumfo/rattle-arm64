@@ -1,0 +1,451 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the pieces of a thread in `Script.antt` go with the steps of a process. While the thread of the script
+-- is at a piece, that of the process is at a `Place`. `Way` is the rest of the thread's way: the pieces
+-- that are left, and what the process does at them. A step of the process that asks nothing of memory or
+-- can be done at any time has no piece of its own.
+
+from A64.Machine.Program use acquires, plain
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from A64Order.Proofs.Packing use first, pair
+from ByteOrder.Buffers use Store
+from MacOS.Bytes use bytes_of, repeat
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, IsFree, free_thread, map_pages
+from MacOS.Machine.Interface use Event, ThreadId, noticed, thread_ended, thread_started
+from MacOS.Machine.Process use
+    Next, Pin, Thread, absent, arguments, call, calling, ended, instruction, next_at, ready
+use MacOS.Machine.Service as Service
+from MacOS.Machine.Service use Ask, Errno, Gives, Service, ask
+from MacOS.Machine.Step use Birth, IsReturn, new_page, pins_after, with_thread
+from MacOS.Numbers use page_bytes, room
+from MacOSOrder.Buffers use filling
+from MacOSOrder.Pieces use back
+from MacOSOrder.Runs.Parting use ReadsFor, Shares, Silent, asleep
+from MacOSOrder.Runs.Script use
+    Mark, Piece, Shape, Tables, becomes, enters, idles, in_call, in_code, instruct, leaves, looks,
+    nowhere, over, passes, sets, shares, stores
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use sym, ◌≡◌
+
+-- ## Places
+
+pub data Place : Type 0 where
+  -- Before it is started, or if it never is.
+  never : Place
+  -- At an instruction, or at a function that it calls.
+  outside : Place
+  -- In a function that was called with the arguments that `those` has.
+  within : (function : Function) (those : State) (pins : List Pin) (rest : Service) → Place
+  gone : Place
+  -- Its first function has returned to `at`.
+  finishing : (at : ℕ) → Place
+  -- x17 holds the place of the next piece but one.
+  aimed : (to : ℕ) → Place → Place
+  -- The process is about to read these bytes for the function. The script has loaded the first `done` of
+  -- them.
+  reading looked :
+      (function : Function) (those : State) (pins : List Pin) (asked : Ask) (given : Gives asked)
+      (rest : Gives asked → Service) (address : ℕ) (bytes : List ℕ) (done : ℕ)
+      → Place
+  -- The process has these stores in the thread's buffer. The script is still to make them.
+  owing : (address : ℕ) (bytes : List ℕ) → Place → Place
+  -- The process is back at the caller.
+  returning : (left : State) → Place
+  -- The script has done step `j` of the two on what the threads share around a sleeper's comparison.
+  locked : (j : ℕ) → Place → Place
+  -- And the comparison: the thread of the process is at `after` if x16 is 1, and still at `before` if not.
+  decided : (j : ℕ) (before after : Place) → Place
+  slept : (j : ℕ) → Place → Place
+  -- Step `j` starts it with these registers, and these bytes on its stack.
+  newborn : (j : ℕ) (registers : State) (address : ℕ) (bytes : List ℕ) → Place
+  born : (registers : State) → Place
+
+-- Where the process can be ahead of the script by some stores.
+abbrev pub may_owe : Place → Bool
+may_owe (within _ _ _ _) = true
+may_owe (returning _) = true
+may_owe (born _) = true
+may_owe (owing _ _ place) = may_owe place
+may_owe _ = false
+
+abbrev pub is_within : Place → Bool
+is_within (within _ _ _ _) = true
+is_within _ = false
+
+-- Where a thread is that hasn't started yet.
+abbrev pub is_unborn : Place → Bool
+is_unborn never = true
+is_unborn (newborn _ _ _ _) = true
+is_unborn _ = false
+
+pub data IsAt : Mark → Place → Type 0 where
+  marks_code : IsAt in_code outside
+  marks_call : {function : Function} {those : State} {pins : List Pin} {rest : Service}
+      → IsAt (in_call function those pins rest) (within function those pins rest)
+  marks_end : IsAt over gone
+  marks_never : IsAt nowhere never
+  marks_birth : {j : ℕ} {registers : State} {address : ℕ} {bytes : List ℕ}
+      → IsAt nowhere (newborn j registers address bytes)
+
+pub unborn_at : (place : Place) → is_unborn place ≡ true → IsAt nowhere place
+unborn_at never _ = marks_never
+unborn_at (newborn _ _ _ _) _ = marks_birth
+unborn_at outside nope = absurd (true≢false (sym nope))
+unborn_at (within _ _ _ _) nope = absurd (true≢false (sym nope))
+unborn_at gone nope = absurd (true≢false (sym nope))
+unborn_at (finishing _) nope = absurd (true≢false (sym nope))
+unborn_at (aimed _ _) nope = absurd (true≢false (sym nope))
+unborn_at (reading _ _ _ _ _ _ _ _ _) nope = absurd (true≢false (sym nope))
+unborn_at (looked _ _ _ _ _ _ _ _ _) nope = absurd (true≢false (sym nope))
+unborn_at (owing _ _ _) nope = absurd (true≢false (sym nope))
+unborn_at (returning _) nope = absurd (true≢false (sym nope))
+unborn_at (locked _ _) nope = absurd (true≢false (sym nope))
+unborn_at (decided _ _ _) nope = absurd (true≢false (sym nope))
+unborn_at (slept _ _) nope = absurd (true≢false (sym nope))
+unborn_at (born _) nope = absurd (true≢false (sym nope))
+
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at [] _ = 0
+byte_at (first ∷ _) zero = first
+byte_at (_ ∷ rest) (suc n) = byte_at rest n
+
+-- ## The registers
+
+-- The same but x16, x17 and `pc`, which a function uses here for itself.
+pub record Near (s t : State) : Type 0 where
+  pub general : (n : ℕ) → eqb n 16 ≡ false → eqb n 17 ≡ false → s.x n ≡ t.x n
+  pub stack : s.sp ≡ t.sp
+  pub flags : s.flags ≡ t.flags
+  pub vectors : (n : ℕ) → s.v n ≡ t.v n
+  pub fpcr : s.fpcr ≡ t.fpcr
+  pub fpsr : s.fpsr ≡ t.fpsr
+
+-- What the script keeps of the registers of a thread that hasn't got its own yet.
+pub record IsNew (s : State) : Type 0 where
+  pub general : (n : ℕ) → 31 ≤ n → s.x n ≡ 0
+  pub vectors : (n : ℕ) → 32 ≤ n → s.v n ≡ 0
+  pub fpcr : s.fpcr ≡ 0
+
+-- ## The same place in both
+
+-- What the process has in memory now for the thread, how many steps on what the threads share the script
+-- has done, and how many the process.
+pub record Here : Type 0 where
+  pub seen : (address : ℕ) → ℕ
+  pub done : ℕ
+  pub ahead : ℕ
+
+pub record Calls (t those : State) (function : Function) (pins : List Pin) (rest : Service)
+    (thread : Thread) : Type 0 where
+  pub caller : State
+  pub is_there : thread ≡ calling function caller pins rest
+  pub near : Near t caller
+  pub same_arguments : arguments caller ≡ arguments those
+
+abbrev pub Held : (seen : ℕ → ℕ) (address : ℕ) (bytes : List ℕ) (done : ℕ) → Type 0
+Held seen address bytes done =
+    (offset : ℕ) → offset < done → seen (address + offset) ≡ byte_at bytes offset
+
+mod _ (here : Here) (t : State) where
+  -- The script's thread has the registers of `t`, and the one of the process is `thread`.
+  abbrev pub Fits : Place → Thread → Type 0
+  Fits never thread = IsNew t × (thread ≡ absent)
+  Fits outside thread = thread ≡ ready (record t { pc = first t.pc })
+  Fits (within function those pins rest) thread = Calls t those function pins rest thread
+  Fits gone thread = thread ≡ ended
+  Fits (finishing at) thread = (s : State) × (thread ≡ ready s) × (s.pc ≡ at)
+  Fits (aimed to place) thread = (t.x 17 ≡ to) × Fits place thread
+  Fits (reading function those pins asked given rest address bytes done) thread =
+      Calls t those function pins (ask asked rest) thread
+      × ReadsFor asked given address bytes
+      × (done ≤ length bytes)
+      × Held here.seen address bytes done
+  Fits (looked function those pins asked given rest address bytes done) thread =
+      Calls t those function pins (ask asked rest) thread
+      × ReadsFor asked given address bytes
+      × (done < length bytes)
+      × Held here.seen address bytes done
+      × (t.x 16 ≡ 1 → here.seen (address + done) ≡ byte_at bytes done)
+  Fits (owing _ _ place) thread = Fits place thread
+  Fits (returning left) thread = thread ≡ ready (back left t (t.x 30))
+  Fits (locked j place) thread = (here.done ≡ suc j) × (here.ahead ≡ suc j) × Fits place thread
+  Fits (decided j before after) thread =
+      (here.done ≡ suc j)
+      × (((t.x 16 ≡ 1) × (here.ahead ≡ suc (suc j)) × Fits after thread)
+          ⊎ (¬ (t.x 16 ≡ 1) × (here.ahead ≡ suc j) × Fits before thread))
+  Fits (slept j place) thread = (here.done ≡ suc j) × (here.ahead ≡ suc (suc j)) × Fits place thread
+  Fits (newborn j registers _ _) thread =
+      IsNew t
+      × (((here.ahead ≤ j) × (thread ≡ absent))
+          ⊎ ((suc j ≤ here.ahead) × (thread ≡ ready registers)))
+  Fits (born registers) thread = (thread ≡ ready registers) × IsNew t
+
+-- The stores that the process has made for the thread and the script hasn't.
+abbrev pub pending : (ahead : ℕ) → Place → List Store
+pending ahead (owing address bytes place) = filling address bytes ++ pending ahead place
+pending ahead (aimed _ place) = pending ahead place
+pending ahead (newborn j _ address bytes) = cond (leb (suc j) ahead) (filling address bytes) []
+pending _ _ = []
+
+-- ## The rest of the way
+
+abbrev pub with_event : Option Event → List Event → List Event
+with_event (some event) trace = trace ++ [ event ]
+with_event none trace = trace
+
+pub data ErrnoIs : Errno → List ℕ → Type 0 where
+  holds : {error : ℕ} → ErrnoIs (Errno.holds error) (bytes_of 4 error)
+  anything : {bytes : List ℕ} → length bytes ≡ 4 → ErrnoIs Errno.anything bytes
+  as_before : ErrnoIs Errno.as_before []
+
+-- `places` says where each thread starts.
+mod _ (T : Tables) (places : ThreadId → Place) (u : ThreadId) where
+  -- At some time in which the thread is there, this was so.
+  abbrev pub Once : (Environment → Type 0) → Type 0
+  Once Holds =
+      (steps : ℕ) × (shape : Shape) × (T.shapes steps ≡ some shape)
+      × (ltb u shape.thread_count ≡ true)
+      × Holds shape.environment
+
+  -- The thread's step number `j` on what the threads share.
+  pub record Takes (j : ℕ) (before after : Shape) : Type 0 where
+    pub is_its : T.owner j ≡ some u
+    pub was : T.shapes j ≡ some before
+    pub becomes : T.shapes (suc j) ≡ some after
+
+  -- What the thread does without a piece.
+  pub data Slips : Place → Place → Type 0 where
+    is_silent :
+        {function : Function} {those : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+        {rest : Gives asked → Service}
+        → Silent asked given
+        → Slips
+            (within function those pins (ask asked rest))
+            (within function those (pins_after asked given pins) (rest given))
+    begins_reading :
+        {function : Function} {those : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+        {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ}
+        → ReadsFor asked given address bytes
+        → Slips
+            (within function those pins (ask asked rest))
+            (reading function those pins asked given rest address bytes 0)
+    has_read :
+        {function : Function} {those : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+        {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ}
+        → Slips
+            (reading function those pins asked given rest address bytes (length bytes))
+            (within function those (pins_after asked given pins) (rest given))
+    fills :
+        {function : Function} {those : State} {pins : List Pin} {address : ℕ} {bytes : List ℕ}
+        {rest : Unit {0} → Service}
+        → Slips
+            (within function those pins (ask (Service.fill address bytes) rest))
+            (owing address bytes (within function those pins (rest tt)))
+    owes_nothing :
+        {address : ℕ} {place : Place} → may_owe place ≡ true → Slips (owing address [] place) place
+    -- Back at the caller but for the stores that a function may leave.
+    gives :
+        {function : Function} {those after : State} {pins : List Pin} {is_int : Bool} {result : ℕ}
+        {errno : Errno} {left bytes : List ℕ} {address : ℕ}
+        → IsReturn those is_int result after
+        → length left ≡ room
+        → ErrnoIs errno bytes
+        → Once (λ now. now.errno_at u ≡ address)
+        → Slips
+            (within function those pins (Service.give is_int result errno))
+            (owing (those.sp - room) left (owing address bytes (returning after)))
+
+  -- What it does at this piece, which is its number `k`.
+  pub data Does : Piece → (k : ℕ) → Place → Place → Type 0 where
+    -- ## Instructions
+    instructs : {at : ℕ} {i : Instruction} {k : ℕ}
+        → Once (λ now. next_at now u at ≡ instruction i)
+        → Does (instruct at i) k outside outside
+    -- x18 changes.
+    loses : {at value k : ℕ} → value < 2 ^ 64 → Does (sets at 18 value at) k outside outside
+    -- ## Calls
+    begins_call : {at : ℕ} {those : State} {function : Function} {k : ℕ}
+        → Once (λ now. next_at now u at ≡ call function)
+        → Does (enters at those) k outside (
+            within function those
+              [ record { address = those.sp - room; size = room; is_lent = true } ]
+              (contract function u (arguments those)))
+    aims_within : {function : Function} {those : State} {pins : List Pin} {rest : Service} {k : ℕ}
+        → Does
+            (sets 0 17 (pair 0 (suc (suc k))) 0)
+            k
+            (within function those pins rest)
+            (aimed (pair 0 (suc (suc k))) (within function those pins rest))
+    looks_next :
+        {function : Function} {those : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+        {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ} {done k : ℕ}
+        → done < length bytes
+        → Does
+            (looks plain (address + done) 1 (byte_at bytes done))
+            k
+            (reading function those pins asked given rest address bytes done)
+            (looked function those pins asked given rest address bytes done)
+    found_it :
+        {function : Function} {those : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+        {rest : Gives asked → Service} {address : ℕ} {bytes : List ℕ} {done k : ℕ}
+        → Does passes k
+            (looked function those pins asked given rest address bytes done)
+            (reading function those pins asked given rest address bytes (suc done))
+    stores_next : {address byte : ℕ} {rest : List ℕ} {place : Place} {k : ℕ}
+        → may_owe place ≡ true
+        → Does
+            (stores address byte)
+            k
+            (owing address (byte ∷ rest) place)
+            (owing (suc address) rest place)
+    returns : {left : State} {k : ℕ} → Does (leaves left) k (returning left) outside
+    -- ## Steps on what the threads share
+    shares_it :
+        {function : Function} {those : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+        {rest : Gives asked → Service} {is_drained : Bool} {event : Option Event} {j k : ℕ}
+        {before : Shape} {environment : Environment}
+        → Shares before.environment u asked given is_drained event environment
+        → Takes j before (record {
+          environment = environment;
+          thread_count = before.thread_count;
+          trace = with_event event before.trace;
+        })
+        → Does
+            (shares is_drained j)
+            k
+            (aimed (pair 0 (suc k)) (within function those pins (ask asked rest)))
+            (within function those (pins_after asked given pins) (rest given))
+    maps_pages :
+        {function : Function} {those : State} {pins : List Pin} {size count first : ℕ}
+        {rest : Option ℕ → Service} {j k : ℕ} {before : Shape}
+        → IsFree before.environment first count
+        → Takes j before
+            (record before { environment = map_pages first count (new_page u) before.environment })
+        → Does
+            (shares false j)
+            k
+            (aimed
+              (pair 0 (suc k))
+              (within function those pins (ask (Service.map size count) rest)))
+            (owing
+              (first * page_bytes)
+              (repeat (count * page_bytes) 0)
+              (within function those pins (rest (some (first * page_bytes)))))
+    starts_thread :
+        {function : Function} {those : State} {pins : List Pin} {start argument : ℕ}
+        {rest : Bool → Service} {bytes : List ℕ} {j k : ℕ} {before : Shape}
+        (birth : Birth before.environment start argument)
+        → length bytes ≡ birth.page_count * page_bytes
+        → Takes j before (record {
+          environment = with_thread before.thread_count birth;
+          thread_count = suc before.thread_count;
+          trace = before.trace ++ [ noticed u (thread_started before.thread_count) ];
+        })
+        → places before.thread_count
+          ≡ newborn j birth.registers (birth.first_page * page_bytes) bytes
+        → Does
+            (shares true j)
+            k
+            (aimed
+              (pair 0 (suc k))
+              (within function those pins (ask (Service.spawn start argument) rest)))
+            (within function those pins (rest true))
+    -- ## Falling asleep
+    locks :
+        {function : Function} {those : State} {pins : List Pin} {address value : ℕ}
+        {rest : Bool → Service} {j k : ℕ} {shape : Shape}
+        → Takes j shape shape
+        → T.owner (suc j) ≡ some u
+        → Does
+            (shares false j)
+            k
+            (aimed
+              (pair 0 (suc k))
+              (within function those pins (ask (Service.sleep address value) rest)))
+            (locked j (within function those pins (ask (Service.sleep address value) rest)))
+    compares_it :
+        {function : Function} {those : State} {pins : List Pin} {address value number : ℕ}
+        {rest : Bool → Service} {j k : ℕ} {shape : Shape}
+        → Takes
+            (suc j)
+            shape
+            (record shape { environment = asleep shape.environment u address (eqb number value) })
+        → Does
+            (looks acquires address 4 number)
+            k
+            (locked j (within function those pins (ask (Service.sleep address value) rest)))
+            (decided j
+              (within function those pins (ask (Service.sleep address value) rest))
+              (within function those pins (rest (eqb number value))))
+    goes_on :
+        {before after : Place} {j k : ℕ} → Does passes k (decided j before after) (slept j after)
+    aims_again : {place : Place} {j k : ℕ}
+        → Does
+            (sets 0 17 (pair 0 (suc (suc k))) 0)
+            k
+            (slept j place)
+            (aimed (pair 0 (suc (suc k))) (slept j place))
+    unlocks : {place : Place} {j k : ℕ} {before after : Shape}
+        → Takes (suc j) before after
+        → after.thread_count ≡ before.thread_count
+        → is_within place ≡ true
+        → Does (shares false (suc j)) k (aimed (pair 0 (suc k)) (slept j place)) place
+    -- ## The start and the end of a thread
+    aims_first : {registers : State} {address : ℕ} {bytes : List ℕ} {j k : ℕ}
+        → Does
+            (sets 0 17 (pair 0 (suc (suc k))) 0)
+            k
+            (newborn j registers address bytes)
+            (aimed (pair 0 (suc (suc k))) (newborn j registers address bytes))
+    begins_life : {registers : State} {address : ℕ} {bytes : List ℕ} {j k : ℕ} {shape : Shape}
+        → Takes (suc j) shape shape
+        → Does
+            (shares false (suc j))
+            k
+            (aimed (pair 0 (suc k)) (newborn j registers address bytes))
+            (owing address bytes (born registers))
+    is_born : {registers : State} {k : ℕ}
+        → IsNew registers
+        → Does (becomes registers) k (born registers) outside
+    aims_at_end : {at k : ℕ}
+        → Does
+            (sets at 17 (pair 0 (suc (suc k))) 0)
+            k outside
+            (aimed (pair 0 (suc (suc k))) (finishing at))
+    finishes : {at j k : ℕ} {before : Shape}
+        → next_at before.environment u at ≡ Next.finish
+        → Takes j before (record {
+          environment = free_thread u before.environment;
+          thread_count = before.thread_count;
+          trace = before.trace ++ [ noticed u thread_ended ];
+        })
+        → Does (shares true j) k (aimed (pair 0 (suc k)) (finishing at)) gone
+    -- ## Waiting
+    idles_there : {place : Place} {mark : Mark} {at k : ℕ}
+        → IsAt mark place
+        → Does (idles at mark) k place place
+
+  -- `last` is the place at which the way ends, and `k` the number of the next piece. What the thread does
+  -- without a piece comes before one, so at the end of its pieces it is at `last`.
+  pub data Way (last : Place) : Place → (k : ℕ) → Type 0 where
+    stops : {k : ℕ} → T.pieces u k ≡ none → Way last last k
+    slips : {piece : Piece} {place after : Place} {k : ℕ}
+        → T.pieces u k ≡ some piece
+        → Slips place after
+        → Way last after k
+        → Way last place k
+    then_does : {piece : Piece} {place after : Place} {k : ℕ}
+        → T.pieces u k ≡ some piece
+        → Does piece k place after
+        → Way last after (suc k)
+        → Way last place k

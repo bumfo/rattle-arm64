@@ -1,0 +1,674 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of one thread of a script on Arm, for the steps that the model of macOS says. The thread's own
+-- registers may be others, see `Owning.antt`.
+from ByteOrder.Proofs.Bytes use all_in_each
+from A64.Machine.Program use
+    Answer, LoadKind, Program, Request, ask, barrier, load, plain, ret, store, update
+from A64.Machine.State use State
+from A64.Proofs.Layout use both_true
+use A64.Syntax.Integer as Integer
+from A64.Syntax.Integer use Barrier
+from A64Order.Arm use
+    Runner, answered_in, asking, beginning, ending, fence_of, goes_on, going_on, known_from, moved,
+    next, order_of
+from A64Order.Code use Call, Item, Phase, acts, began, calls, given, inside, item_at, needs, went_on
+from A64Order.Doing use Doing, Needs
+from A64Order.Proofs.Packing use first, first_paired, pair, second, second_paired
+from A64Order.Registers use answer_to, bit, numbers
+from A64Order.Statement use GoesAlone, executes_next, no_more, promises_own, state_of
+use ByteOrder.Language as Small
+from ByteOrder.Language use Thread, Write, called, in_part, is_acquire, is_whole
+from ByteOrder.Promising use Memory, Message, Views, execute, with_message
+from ByteOrder.Statement use LoadsFrom
+from MacOS.Machine.Interface use ThreadId
+from MacOSOrder.Model use
+    Loads, LoadsAll, StoresAll, all_loaded, all_stored, always, answer_of, begun, ended, loads_next,
+    looked, passed, promised, some_state, stores_next, took_late
+from MacOSOrder.Pieces use goes_to, sets_needs, stores_needs, with_x
+from MacOSOrder.Runs.Asking use near_still, near_there
+from MacOSOrder.Runs.Log use Stand
+from MacOSOrder.Runs.Owning use
+    Follows, SameSources, asks_alike, calls_alike, finishes_alike, jumps_alike, with_own
+from MacOSOrder.Runs.Script use
+    Piece, Tables, code, does, item_of, item_there, looks, passes, place_of, sets, shares, stores
+from MacOSOrder.Runs.Way use Near
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- The pieces that load these bytes one by one, and those that store them.
+unfoldable pub loading : (address : ℕ) → List ℕ → List Piece
+loading _ [] = []
+loading address (byte ∷ rest) = looks plain address 1 byte ∷ passes ∷ loading (suc address) rest
+
+unfoldable pub storing_all : (address : ℕ) → List ℕ → List Piece
+storing_all _ [] = []
+storing_all address (byte ∷ rest) = stores address byte ∷ storing_all (suc address) rest
+
+pub to_next : {pc from to k l : ℕ} → pc ≡ pair from k → k < l → second pc < second (pair to l)
+to_next {from = from} {to} {k} {l} at later =
+    subst₂ (λ one two. one < two) (sym (ap second at ∙ second_paired from k))
+      (sym (second_paired to l)) later
+
+-- The number of the piece that the thread does or comes to.
+abbrev pub number_of : Phase → ℕ
+number_of phase = second (state_of phase).pc
+
+-- How many pieces it has begun.
+abbrev pub begun_by : Phase → ℕ
+begun_by (Phase.ready s) = second s.pc
+begun_by (inside s _ _ _) = suc (second s.pc)
+
+mod _ (T : Tables) (u : ThreadId) where
+  -- ## What holds of each of these steps
+
+  -- Every byte that a step loads, it takes as of the store at `time` or later.
+  unfoldable pub LoadsAt : {memory last : Memory} {it end : Runner} (time : ℕ)
+      → GoesAlone (code T) u memory it last end
+      → Type 0
+  LoadsAt _ no_more = Unit
+  LoadsAt time (promises_own _ _ rest) = LoadsAt time rest
+  LoadsAt time (executes_next {it = it} {instruction = instruction} choice _ _ rest) =
+      LoadsFrom time it.views.own instruction choice × LoadsAt time rest
+
+  -- No step goes back to an earlier piece, and none ends one without leaving it.
+  unfoldable pub Rises :
+      {memory last : Memory} {it end : Runner} → GoesAlone (code T) u memory it last end → Type 0
+  Rises no_more = Unit
+  Rises (promises_own _ _ rest) = Rises rest
+  Rises (executes_next {it = it} _ {after} _ _ rest) =
+      (number_of it.phase < begun_by (goes_on (code T) u it after).phase) × Rises rest
+
+  -- The thread comes from one phase to another with nobody else doing anything. If `is_late` holds of a
+  -- time, it takes all that it loads as of the store at that time or later.
+  pub record GoesLate (is_late : (time : ℕ) → Bool) (memory : Memory) (phase : Phase) (v : Views)
+      (last : Memory) (end : Phase) (after : Views) : Type 0 where
+    pub goes : (own : Thread)
+        → (own_after : Thread) × (steps : GoesAlone
+            (code T)
+            u memory
+            (record { phase = phase; views = with_own v own })
+            last
+            (record { phase = end; views = with_own after own_after }))
+          × Rises steps
+          × ((time : ℕ) → is_late time ≡ true → LoadsAt time steps)
+
+  -- It loads nothing.
+  abbrev pub Goes : Memory → Phase → Views → Memory → Phase → Views → Type 0
+  Goes = GoesLate λ _. true
+
+  pub if_late :
+      {is_late other : ℕ → Bool} {memory last : Memory} {phase end : Phase} {v after : Views}
+      → ((time : ℕ) → other time ≡ true → is_late time ≡ true)
+      → GoesLate is_late memory phase v last end after
+      → GoesLate other memory phase v last end after
+  if_late follows it = record {
+    goes = λ own.
+        let (own_after, steps, rises, loads) = it.goes own in
+        (own_after, steps, rises, λ time late. loads time (follows time late));
+  }
+
+  pub at_any_time : {other : ℕ → Bool} {memory last : Memory} {phase end : Phase} {v after : Views}
+      → Goes memory phase v last end after
+      → GoesLate other memory phase v last end after
+  at_any_time it = if_late (λ _ _. refl) it
+
+  pub stays_there :
+      {memory : Memory} {phase : Phase} {v : Views} → Goes memory phase v memory phase v
+  unfolding Rises LoadsAt
+  stays_there = record { goes = λ own. (own, no_more, tt, λ _ _. tt) }
+
+  followed_by : {one two three : Memory} {first second third : Runner}
+      → GoesAlone (code T) u one first two second
+      → GoesAlone (code T) u two second three third
+      → GoesAlone (code T) u one first three third
+  followed_by no_more rest = rest
+  followed_by (promises_own new own first) rest = promises_own new own (followed_by first rest)
+  followed_by (executes_next choice here step first) rest =
+      executes_next choice here step (followed_by first rest)
+
+  followed_rises :
+      {one two three : Memory} {first second third : Runner}
+      (before : GoesAlone (code T) u one first two second)
+      (after : GoesAlone (code T) u two second three third)
+      → Rises before
+      → Rises after
+      → Rises (followed_by before after)
+  unfolding Rises followed_by
+  followed_rises no_more _ _ rise = rise
+  followed_rises (promises_own _ _ before) after rises rise = followed_rises before after rises rise
+  followed_rises (executes_next _ _ _ before) after (first, rises) rise =
+      (first, followed_rises before after rises rise)
+
+  followed_loads :
+      {one two three : Memory} {first second third : Runner} (time : ℕ)
+      (before : GoesAlone (code T) u one first two second)
+      (after : GoesAlone (code T) u two second three third)
+      → LoadsAt time before
+      → LoadsAt time after
+      → LoadsAt time (followed_by before after)
+  unfolding LoadsAt followed_by
+  followed_loads _ no_more _ _ late = late
+  followed_loads time (promises_own _ _ before) after loads late =
+      followed_loads time before after loads late
+  followed_loads time (executes_next _ _ _ before) after (first, loads) late =
+      (first, followed_loads time before after loads late)
+
+  pub and_then :
+      {one two three : Memory} {first second third : Phase} {v w x : Views}
+      {is_late or_late : ℕ → Bool}
+      → GoesLate is_late one first v two second w
+      → GoesLate or_late two second w three third x
+      → GoesLate (λ time. is_late time && or_late time) one first v three third x
+  and_then {is_late = is_late} {or_late} before after = record {
+    goes = λ own.
+        let (own_between, first, rises, loads) = before.goes own in
+        let (own_after, second, rise, late) = after.goes own_between in
+        (own_after, followed_by first second, followed_rises first second rises rise,
+          λ time both.
+            let (one, two) = both_true (is_late time) (or_late time) both in
+            followed_loads time first second (loads time one) (late time two));
+  }
+
+  -- ## Single steps
+
+  -- What the thread's next step comes to.
+  one_step :
+      {memory : Memory} {phase next_phase : Phase} {v after : Views}
+      {instruction : Small.Instruction} (choice : ℕ → ℕ)
+      → next (code T) u phase ≡ some instruction
+      → number_of phase < begun_by next_phase
+      → (is_late : ℕ → Bool)
+      → ((own : Thread) (time : ℕ) → is_late time ≡ true → LoadsFrom time own instruction choice)
+      → ((own : Thread)
+          → Follows
+              (λ after own. moved (code T) u phase (own.registers (answered_in phase)) ≡ next_phase)
+              (execute memory u (with_own v own) instruction choice)
+              after)
+      → GoesLate is_late memory phase v memory next_phase after
+  unfolding Rises LoadsAt
+  one_step {memory} {phase} {next_phase} {v} {after} {instruction} choice here rise is_late loads
+        step =
+      record {
+        goes = λ own.
+            let (own_after, comes, moves) = step own in
+            let (steps, rises, loaded) =
+              subst
+                (λ next_phase.
+                  number_of phase < begun_by next_phase
+                  → (steps : GoesAlone (code T) u memory
+                      (record { phase = phase; views = with_own v own }) memory
+                      (record { phase = next_phase; views = with_own after own_after }))
+                    × Rises steps
+                    × ((time : ℕ) → is_late time ≡ true → LoadsAt time steps))
+                moves
+                (λ rise. (executes_next choice here comes no_more, (rise, tt),
+                  λ time late. (loads own time late, tt)))
+                rise in
+            (own_after, steps, rises, loaded);
+      }
+
+  fences_load_nothing : (own : Thread) (time : ℕ) (choice : ℕ → ℕ) (kind : Barrier)
+      → LoadsFrom time own (fence_of kind) choice
+  fences_load_nothing _ _ _ Integer.all = tt
+  fences_load_nothing _ _ _ Integer.loads = tt
+  fences_load_nothing _ _ _ Integer.stores = tt
+  fences_load_nothing _ _ _ Integer.instructions = tt
+
+  in_so : (address bytes place : ℕ) → place < bytes → in_part address bytes (address + place) ≡ true
+  unfolding in_part
+  in_so address bytes place in_it = grind
+
+  from_there :
+      (own : Thread) (time : ℕ) (it : Needs) (loaded stored : ℕ) (asked : Request) (choice : ℕ → ℕ)
+      → took_late asked choice time ≡ true
+      → LoadsFrom time own (asking it loaded stored asked) choice
+  from_there _ time it _ _ (load kind address bytes) choice late = λ place inside.
+      let there =
+        all_in_each bytes address
+          (λ place. leb time (
+            choice
+              (cond (is_acquire (order_of kind) || is_whole bytes address) 0 (place - address))))
+          late (address + place) (in_so address bytes place inside) in
+      subst
+        (λ byte. time ≤ choice (cond (is_acquire (order_of kind) || is_whole bytes address) 0 byte))
+        {x = address + place - address} omega ((leb-eq-true_iff _ _).0 there)
+  from_there _ _ _ _ _ (store _ _ _ _) _ _ = tt
+  from_there _ time _ _ _ (update _ _ _) choice late = (leb-eq-true_iff _ _).0 late
+  from_there own time _ _ _ (barrier kind) choice _ = fences_load_nothing own time choice kind
+
+  -- What an item is.
+  abbrev pub Has : (pc : ℕ) → Item → Type 0
+  Has pc it = item_at (code T) u pc ≡ some it
+
+  pub begins_on : {memory : Memory} {t : State} {v : Views} {it : Doing}
+      → Has t.pc (acts it)
+      → Goes memory (Phase.ready t) v memory (inside t 0 0 (it.step t)) (begun it.needs v)
+  begins_on {memory} {t} {v} {it} here =
+      one_step (λ _. 0)
+        (ap (λ item. elim item [ some it ↦ some (beginning it t) | none ↦ none ]) here) omega
+        (λ _. true) (λ _ _ _. tt)
+        λ own.
+          let (own_after, comes, _) =
+            jumps_alike memory u (numbers it.needs.address) 0 v own λ _. 0 in
+          (own_after, comes,
+            ap
+              (λ item. elim item [
+                | some it ↦ began it t (own_after.registers (answer_to 0))
+                | none ↦ Phase.ready t
+              ])
+              here)
+
+  pub asks_on :
+      {memory : Memory} {t : State} {v after : Views} {it : Item} {loaded stored : ℕ}
+      {asked : Request} {rest : Answer asked → Program State} (choice : ℕ → ℕ)
+      → Has t.pc it
+      → execute memory u v (asking (needs it) loaded stored asked) choice ≡ some after
+      → GoesLate
+          (took_late asked choice)
+          memory
+          (inside t loaded stored (ask asked rest))
+          v memory
+          (went_on t loaded stored (ask asked rest) (after.own.registers (answer_to loaded)))
+          after
+  asks_on {memory} {t} {it = it} {loaded} {stored} {asked} {rest} choice here step =
+      one_step choice
+        (ap
+          (λ item. elim item [
+            | some it ↦ going_on (needs it) t loaded stored (ask asked rest)
+            | none ↦ none
+          ])
+          here)
+        (rises asked rest) (took_late asked choice)
+        (λ own time. from_there own time (needs it) loaded stored asked choice)
+        λ own.
+          let (own_after, comes, same) =
+            asks_alike memory u (needs it) loaded stored choice own asked step in
+          (own_after, comes, by_kind asked rest same)
+    where
+      rises : (asked : Request) (rest : Answer asked → Program State) {answer : ℕ}
+          → second t.pc < begun_by (went_on t loaded stored (ask asked rest) answer)
+      rises (load _ _ _) _ = omega
+      rises (store _ _ _ _) _ = omega
+      rises (update _ _ _) _ = omega
+      rises (barrier _) _ = omega
+
+      by_kind : {one other : ℕ} (asked : Request) (rest : Answer asked → Program State)
+          → answer_of asked one ≡ answer_of asked other
+          → went_on t loaded stored (ask asked rest) one
+            ≡ went_on t loaded stored (ask asked rest) other
+      by_kind (load _ _ _) rest same =
+          ap (λ answer. inside t (suc loaded) stored (rest answer)) same
+      by_kind (store _ _ _ _) rest same = refl
+      by_kind (update _ _ _) rest same =
+          ap (λ answer. inside t (suc loaded) (suc stored) (rest answer)) same
+      by_kind (barrier _) rest same = refl
+
+  pub ends_on :
+      {memory : Memory} {t after : State} {v : Views} {it : Item} {loaded stored : ℕ}
+      (start end : State)
+      → Has t.pc it
+      → SameSources (needs it).puts t.flags start.flags
+      → second t.pc < second after.pc
+      → Goes memory
+          (inside t loaded stored (ret after))
+          v memory
+          (Phase.ready after)
+          (always (ending (needs it) start end) v)
+  ends_on {memory} {t} {after} {v} {it} {loaded} {stored} start end here same rise =
+      one_step (λ _. 0)
+        (ap
+          (λ item. elim item [
+            | some it ↦ going_on (needs it) t loaded stored (ret after)
+            | none ↦ none
+          ])
+          here)
+        rise (λ _. true) (λ _ _ _. tt)
+        λ own.
+          let (own_after, comes, _) =
+            finishes_alike memory u (needs it) {start = t} {other = start} {after = after}
+              {other_after = end} v own (λ _. 0) same in
+          (own_after, comes, refl)
+
+  -- Stores that others may see from now on.
+  pub keeps_on : {phase : Phase} {v : Views} (new : List Write) (memory : Memory)
+      → Goes memory phase v (promised u new memory) phase v
+  unfolding promised Rises LoadsAt
+  keeps_on [] memory = stays_there
+  keeps_on {phase} {v} (write ∷ rest) memory =
+      let new : Message = record { by = u; write = write } in
+      let after = keeps_on {phase = phase} {v = v} rest (with_message memory new) in
+      record {
+        goes = λ own.
+            let (own_after, steps, rises, loads) = after.goes own in
+            (own_after, promises_own new refl steps, rises, loads);
+      }
+
+  -- ## Pieces
+
+  pub has_piece : {k : ℕ} {piece : Piece} (at : ℕ)
+      → T.pieces u k ≡ some piece
+      → place_of piece ≡ at
+      → Has (pair at k) (item_of piece k)
+  has_piece {k} {piece} at there same_place =
+      ap₂ (λ at' k'. item_there (T.pieces u k') at' k') (first_paired at k) (second_paired at k)
+      ∙ ap (λ found. item_there found at k) there
+      ∙ ap (λ test. cond test (some (item_of piece k)) none) {x = eqb (place_of piece) at}
+          {y = true} ((eqb-eq-true_iff _ _).1 same_place)
+
+  -- One that asks memory for nothing.
+  pub alone_on : {memory : Memory} {t after : State} {v : Views} {it : Doing}
+      → Has t.pc (acts it)
+      → it.step t ≡ ret after
+      → SameSources it.needs.puts t.flags some_state.flags
+      → second t.pc < second after.pc
+      → Goes memory (Phase.ready t) v memory (Phase.ready after) (passed it.needs v)
+  alone_on {memory} {t} {after} {v} {it} here does same rise =
+      and_then (begins_on {memory = memory} {t = t} {v = v} {it = it} here) (
+        subst
+          (λ tree.
+            Goes memory (inside t 0 0 tree) (begun it.needs v) memory (Phase.ready after)
+              (passed it.needs v))
+          (sym does) (ends_on {it = acts it} some_state some_state here same rise))
+
+  -- One that asks for one thing.
+  pub asking_on :
+      {memory : Memory} {t after : State} {v between : Views} {it : Doing} {asked : Request}
+      {rest : Answer asked → Program State} (choice : ℕ → ℕ)
+      → Has t.pc (acts it)
+      → it.step t ≡ ask asked rest
+      → execute memory u (begun it.needs v) (asking it.needs 0 0 asked) choice ≡ some between
+      → rest (answer_of asked (between.own.registers (answer_to 0))) ≡ ret after
+      → SameSources it.needs.puts t.flags some_state.flags
+      → second t.pc < second after.pc
+      → GoesLate
+          (took_late asked choice)
+          memory
+          (Phase.ready t)
+          v memory
+          (Phase.ready after)
+          (ended it.needs between)
+  asking_on {memory} {t} {after} {v} {between} {it} {asked} {rest} choice here does step then same
+        rise =
+      if_late (λ time late. ap (λ late. late && true) late)
+        (and_then (begins_on {memory = memory} {t = t} {v = v} {it = it} here) (
+          and_then
+            (subst
+              (λ tree.
+                GoesLate (took_late asked choice) memory (inside t 0 0 tree) (begun it.needs v)
+                  memory (went_on t 0 0 (ask asked rest) (between.own.registers (answer_to 0)))
+                  between)
+              (sym does) (asks_on {it = acts it} choice here step))
+            (last_part asked rest then)))
+    where
+      last_part : (asked : Request) (rest : Answer asked → Program State)
+          → rest (answer_of asked (between.own.registers (answer_to 0))) ≡ ret after
+          → Goes memory
+              (went_on t 0 0 (ask asked rest) (between.own.registers (answer_to 0)))
+              between memory
+              (Phase.ready after)
+              (ended it.needs between)
+      last_part (load _ _ _) rest then =
+          subst
+            (λ tree.
+              Goes memory (inside t 1 0 tree) between memory (Phase.ready after)
+                (ended it.needs between))
+            (sym then) (ends_on {it = acts it} some_state some_state here same rise)
+      last_part (store _ _ _ _) rest then =
+          subst
+            (λ tree.
+              Goes memory (inside t 0 1 tree) between memory (Phase.ready after)
+                (ended it.needs between))
+            (sym then) (ends_on {it = acts it} some_state some_state here same rise)
+      last_part (update _ _ _) rest then =
+          subst
+            (λ tree.
+              Goes memory (inside t 1 1 tree) between memory (Phase.ready after)
+                (ended it.needs between))
+            (sym then) (ends_on {it = acts it} some_state some_state here same rise)
+      last_part (barrier _) rest then =
+          subst
+            (λ tree.
+              Goes memory (inside t 0 0 tree) between memory (Phase.ready after)
+                (ended it.needs between))
+            (sym then) (ends_on {it = acts it} some_state some_state here same rise)
+
+  -- ## Steps on what the threads share
+
+  pub sharing_on : {memory : Memory} {t : State} {v last : Views} {is_drained : Bool} {number : ℕ}
+      → Has t.pc (calls (MacOSOrder.Pieces.shares is_drained number))
+      → execute
+          (promised u [ called 0 0 ] memory)
+          u v
+          (beginning (calls (MacOSOrder.Pieces.shares is_drained number)) some_state)
+          (λ _. suc memory.length)
+        ≡ some last
+      → second t.pc < second (t.x 17)
+      → Goes memory
+          (Phase.ready t)
+          v
+          (promised u [ called 0 0 ] memory)
+          (Phase.ready (record t { pc = t.x 17 }))
+          (always
+            (ending (needs (calls (MacOSOrder.Pieces.shares is_drained 0))) some_state some_state)
+            last)
+  unfolding given SameSources
+  sharing_on {memory} {t} {v} {last} {is_drained} {number} here step rise =
+      let it : Call = MacOSOrder.Pieces.shares is_drained number in
+      let asked = known_from [] 0 in
+      and_then (keeps_on [ called 0 0 ] memory) (
+        and_then
+          (one_step (λ _. suc memory.length)
+            (ap (λ item. elim item [ some it ↦ some (beginning it t) | none ↦ none ]) here) omega
+            (λ _. true) (λ _ _ _. tt)
+            λ own.
+              let (own_after, comes, _) =
+                calls_alike (promised u [ called 0 0 ] memory) u {v = v} own (answer_to 0) 0
+                  is_drained it.allows (λ _. suc memory.length) step in
+              (own_after, comes,
+                ap
+                  (λ item. elim item [
+                    | some it ↦ began it t (own_after.registers (answer_to 0))
+                    | none ↦ Phase.ready t
+                  ])
+                  here))
+          (ends_on {it = calls it} some_state some_state here tt rise))
+
+  -- ## In a function
+
+  -- From one piece in a function to another, for a caller whose registers the function keeps.
+  pub record WalksLate (is_late : ℕ → Bool) (memory : Memory) (k : ℕ) (v : Views) (last : Memory)
+      (k_after : ℕ) (after : Views) : Type 0 where
+    pub walks : (t caller : State)
+        → Near t caller
+        → t.pc ≡ pair 0 k
+        → (t_after : State) × Near t_after caller
+          × (t_after.pc ≡ pair 0 k_after)
+          × GoesLate is_late memory (Phase.ready t) v last (Phase.ready t_after) after
+
+  abbrev pub Walks : Memory → ℕ → Views → Memory → ℕ → Views → Type 0
+  Walks = WalksLate λ _. true
+
+  pub walks_on : {one two three : Memory} {k l m : ℕ} {v w x : Views} {is_late or_late : ℕ → Bool}
+      → WalksLate is_late one k v two l w
+      → WalksLate or_late two l w three m x
+      → WalksLate (λ time. is_late time && or_late time) one k v three m x
+  walks_on first second = record {
+    walks = λ t caller near at.
+        let (t_between, near_between, at_between, before) = first.walks t caller near at in
+        let (t_after, near_after, at_after, after) =
+          second.walks t_between caller near_between at_between in
+        (t_after, near_after, at_after, and_then before after);
+  }
+
+  pub walks_if : {is_late other : ℕ → Bool} {memory last : Memory} {k l : ℕ} {v after : Views}
+      → ((time : ℕ) → other time ≡ true → is_late time ≡ true)
+      → WalksLate is_late memory k v last l after
+      → WalksLate other memory k v last l after
+  walks_if follows it = record {
+    walks = λ t caller near at.
+        let (t_after, near_after, at_after, goes) = it.walks t caller near at in
+        (t_after, near_after, at_after, if_late follows goes);
+  }
+
+  pub walks_any : {other : ℕ → Bool} {memory last : Memory} {k l : ℕ} {v after : Views}
+      → Walks memory k v last l after
+      → WalksLate other memory k v last l after
+  walks_any it = walks_if (λ _ _. refl) it
+
+  pub walks_nowhere : {memory : Memory} {k : ℕ} {v : Views} → Walks memory k v memory k v
+  walks_nowhere = record { walks = λ t _ near at. (t, near, at, stays_there) }
+
+  mod _ where
+    -- A piece that has no address.
+    pub inner : {k : ℕ} {piece : Piece} {pc : ℕ}
+        → T.pieces u k ≡ some piece
+        → place_of piece ≡ 0
+        → pc ≡ pair 0 k
+        → Has pc (item_of piece k)
+    inner there no_place at = subst (λ pc. Has pc _) (sym at) (has_piece 0 there no_place)
+
+    pub aims_on : {memory : Memory} {k to : ℕ} {v : Views}
+        → T.pieces u k ≡ some (sets 0 17 to 0)
+        → (t caller : State) → Near t caller
+        → t.pc ≡ pair 0 k
+        → Goes memory
+            (Phase.ready t)
+            v memory
+            (Phase.ready (with_x t 17 to (pair 0 (suc k))))
+            (passed (sets_needs 17) v)
+    unfolding SameSources
+    aims_on {k = k} {to} there t caller near at =
+        alone_on {it = does (sets 0 17 to 0) k} (inner there refl at) refl (refl, tt)
+          (to_next at omega)
+
+    -- One load that finds what the piece names.
+    pub looks_on :
+        {memory : Memory} {k address bytes number : ℕ} {kind : LoadKind} {v after : Views}
+        {is_late : ℕ → Bool}
+        → T.pieces u k ≡ some (looks kind address bytes number)
+        → T.pieces u (suc k) ≡ some passes
+        → Loads u memory kind address bytes number v is_late after
+        → WalksLate is_late memory k v memory (suc (suc k)) after
+    unfolding SameSources
+    looks_on {k = k} {address} {bytes} {number} {kind} there next (looked choice step found) =
+        record {
+          walks = λ t caller near at.
+              let one : State = with_x t 16 1 (pair 0 (suc k)) in
+              (goes_to one (pair 0 (suc (suc k))),
+                near_there _ (near_still 16 1 (pair 0 (suc k)) refl near), refl,
+                if_late (λ time late. ap (λ late. late && true) late)
+                  (and_then
+                    (asking_on {it = does (looks kind address bytes number) k} choice
+                      (inner there refl at) refl step
+                      (ap (λ found. ret (with_x t 16 (bit (eqb found number)) (pair 0 (suc k))))
+                          found
+                        ∙ ap (λ test. ret (with_x t 16 (bit test) (pair 0 (suc k))))
+                            {x = eqb number number} {y = true} grind_qf)
+                      (refl, tt) (to_next at omega))
+                    (alone_on {it = does passes (suc k)} (inner next refl refl) refl tt
+                      (to_next refl omega))));
+        }
+
+    pub loads_on :
+        {memory : Memory} {v after : Views} {is_late : ℕ → Bool} (address : ℕ) (bytes : List ℕ)
+        (k : ℕ)
+        → Stand T u k (loading address bytes)
+        → LoadsAll u memory address bytes v is_late after
+        → WalksLate is_late memory k v memory (length (loading address bytes) + k) after
+    unfolding Stand loading
+    loads_on {memory} {v} _ [] k _ all_loaded =
+        subst (λ end. Walks memory k v memory end v) {x = k} omega walks_nowhere
+    loads_on {memory} {v} {after} {is_late} address (byte ∷ rest) k (one, (two, more))
+          (loads_next first others) =
+        subst (λ end. WalksLate is_late memory k v memory end after) omega
+          (walks_on (looks_on one two first)
+            (loads_on (suc address) rest (suc (suc k)) more others))
+
+    stores_on : {memory : Memory} {k address byte : ℕ} {v between : Views} (choice : ℕ → ℕ)
+        → T.pieces u k ≡ some (stores address byte)
+        → execute memory u
+            (begun stores_needs v)
+            (asking stores_needs 0 0 (store plain address 1 byte))
+            choice
+          ≡ some between
+        → (t : State) → t.pc ≡ pair 0 k
+        → Goes memory
+            (Phase.ready t)
+            v memory
+            (Phase.ready (goes_to t (pair 0 (suc k))))
+            (ended stores_needs between)
+    unfolding SameSources
+    stores_on {k = k} {address} {byte} choice there step t at =
+        asking_on {it = does (stores address byte) k} choice (inner there refl at) refl step refl tt
+          (to_next at omega)
+
+    -- These leave all registers as they are.
+    pub all_stores_go : {memory : Memory} (address : ℕ) (bytes : List ℕ) (k : ℕ) {v after : Views}
+        → Stand T u k (storing_all address bytes)
+        → StoresAll u memory address bytes v after
+        → (t : State) → t.pc ≡ pair 0 k
+        → Goes memory
+            (Phase.ready t)
+            v memory
+            (Phase.ready (goes_to t (pair 0 (length (storing_all address bytes) + k))))
+            after
+    unfolding Stand storing_all
+    all_stores_go {memory} _ [] k {v} _ all_stored t at =
+        subst (λ pc. Goes memory (Phase.ready t) v memory (Phase.ready (goes_to t pc)) v)
+          (at ∙ ap (pair 0) omega) stays_there
+    all_stores_go {memory} address (byte ∷ rest) k {v} {after} (one, more)
+          (stores_next choice first others) t at =
+        subst
+          (λ end. Goes memory (Phase.ready t) v memory (Phase.ready (goes_to t (pair 0 end))) after)
+          {x = length (storing_all (suc address) rest) + suc k} omega
+          (and_then (stores_on choice one first t at) (
+            all_stores_go (suc address) rest (suc k) more others (goes_to t (pair 0 (suc k))) refl))
+
+    pub all_stores_on : {memory : Memory} (address : ℕ) (bytes : List ℕ) (k : ℕ) {v after : Views}
+        → Stand T u k (storing_all address bytes)
+        → StoresAll u memory address bytes v after
+        → Walks memory k v memory (length (storing_all address bytes) + k) after
+    all_stores_on address bytes k there all = record {
+      walks = λ t _ near at. (goes_to t (pair 0 (length (storing_all address bytes) + k)),
+          near_there _ near, refl, all_stores_go address bytes k there all t at);
+    }
+
+    -- With the promises that others may see from now on.
+    pub promises_first : {memory last : Memory} {k k_after : ℕ} {v after : Views} (new : List Write)
+        → Walks (promised u new memory) k v last k_after after
+        → Walks memory k v last k_after after
+    promises_first {memory} new it = record {
+      walks = λ t caller near at.
+          let (t_after, near_after, at_after, goes) = it.walks t caller near at in
+          (t_after, near_after, at_after, and_then (keeps_on new memory) goes);
+    }
+
+    pub shares_on : {memory : Memory} {k number : ℕ} {is_drained : Bool} {v last : Views}
+        → T.pieces u k ≡ some (sets 0 17 (pair 0 (suc (suc k))) 0)
+        → T.pieces u (suc k) ≡ some (shares is_drained number)
+        → execute
+            (promised u [ called 0 0 ] memory)
+            u
+            (passed (sets_needs 17) v)
+            (beginning (calls (MacOSOrder.Pieces.shares is_drained number)) some_state)
+            (λ _. suc memory.length)
+          ≡ some last
+        → Walks memory k v (promised u [ called 0 0 ] memory) (suc (suc k)) (
+            always
+              (ending (needs (calls (MacOSOrder.Pieces.shares is_drained 0))) some_state some_state)
+              last)
+    shares_on {k = k} there next step = record {
+      walks = λ t caller near at.
+          let one : State = with_x t 17 (pair 0 (suc (suc k))) (pair 0 (suc k)) in
+          (goes_to one (pair 0 (suc (suc k))),
+            near_there _ (near_still 17 (pair 0 (suc (suc k))) (pair 0 (suc k)) refl near), refl,
+            and_then (aims_on there t caller near at)
+              (sharing_on (inner next refl refl) step (to_next refl omega)));
+    }

@@ -1,0 +1,684 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function of libSystem does for a thread, as pieces that `A64Order` can run like instructions. The
+-- system isn't in the program's code, so nobody knows its instructions. What is assumed of them is only what
+-- these pieces do: a function loads and stores byte by byte, its stores wait for its arguments and for what it
+-- has looked at, and a step on what threads share is a call [`Call` of `A64Order.Code`].
+--
+-- x16 and x17 are free in a function, by Apple's convention. The pieces use them: x16 has the result of a
+-- comparison, and x17 the address after a call. `next` is where the thread goes on.
+
+from A64.Machine.Program use
+    LoadKind, Program, ask, exit, load, no_meaning, plain, ret, store, stuck
+from A64.Machine.State use State, change
+from A64.Meaning.Uses use
+    Register, Stored, Written, computed, counted, flag_c, flag_n, flag_v, flag_z, fpsr, general, sp,
+    these, vector
+use A64.Proofs.Uses.Statement as Uses
+from A64.Proofs.Uses.Statement use
+    Agree, AgreeLoads, IfEnded, NotWritten, Run, SameResults, SameStored, Unwritten, ended, run
+from A64Order.Code use Call
+from A64Order.Doing use Doing, Finishes, IsSound, Needs, Put, nth, put, written_by
+from ByteOrder.Buffers use is_some
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev bit : Bool → ℕ
+bit it = cond it 1 0
+
+-- ## One register
+
+-- A register gets a number that comes from nothing. x18 changes like this at any time.
+abbrev pub sets_needs : (register : ℕ) → Needs
+sets_needs register = record {
+  address = [];
+  stored = [];
+  puts = [ put (computed (general register) []) ];
+  target = [];
+  control = [];
+}
+
+abbrev pub with_x : State → (register value next : ℕ) → State
+with_x s register value next = record s { x = change s.x register value; pc = next }
+
+other_register : (n register : ℕ) → general n ≢ general register → eqb n register ≡ false
+other_register n register other = grind other
+
+pub sets_soundly : (register value next : ℕ)
+    → IsSound (λ s. ret (with_x s register value next)) (sets_needs register)
+sets_soundly register value next = record {
+  sound = record {
+    alike = λ s t _ _. record {
+      way = λ _ _ _. (refl, tt);
+      stored = λ _ _. tt;
+      results = λ _ _.
+          (λ _ _ _.
+              ap (λ test. cond test value (s.x register)) (same register)
+              ∙ sym (ap (λ test. cond test value (t.x register)) (same register)),
+            tt);
+      target = λ _ _ _. refl;
+    };
+    unwritten = λ s _. (λ r free. unwritten s r free, refl);
+  };
+  finishes = λ s _. inr (_, refl);
+  decides = λ _ _ _ _ _ _ _ _ _ _. refl;
+}
+  where
+    same : (n : ℕ) → eqb n n ≡ true
+    same n = grind_qf
+
+    unwritten : (s : State) (r : Register)
+        → NotWritten (written_by (sets_needs register)) r
+        → A64.Proofs.Uses.Statement.read (with_x s register value next) r
+          ≡ A64.Proofs.Uses.Statement.read s r
+    unwritten s (general n) free =
+        ap (λ test. cond test value (s.x n)) (other_register n register free.0)
+    unwritten s (vector _) _ = refl
+    unwritten s sp _ = refl
+    unwritten s flag_n _ = refl
+    unwritten s flag_z _ = refl
+    unwritten s flag_c _ = refl
+    unwritten s flag_v _ = refl
+    unwritten s fpsr _ = refl
+
+abbrev pub sets : (register value next : ℕ) → Doing
+sets register value next = record {
+  step = λ s. ret (with_x s register value next);
+  needs = sets_needs register;
+  is_sound = sets_soundly register value next;
+}
+
+-- ## The way into a function
+
+-- Whether the function gets the arguments that `those` has in x0 to x7, and the same `sp`.
+unfoldable pub same_x : (count : ℕ) (s those : State) → Bool
+same_x zero _ _ = true
+same_x (suc n) s those = eqb (s.x n) (those.x n) && same_x n s those
+
+abbrev pub has_arguments : (s those : State) → Bool
+has_arguments s those = same_x 8 s those && eqb s.sp those.sp
+
+unfoldable pub first_x : (count : ℕ) → List Register
+first_x zero = []
+first_x (suc n) = general n ∷ first_x n
+
+abbrev pub looks_only : List Register → Needs
+looks_only registers = record {
+  address = registers;
+  stored = [];
+  puts = [];
+  target = [];
+  control = [];
+}
+
+abbrev pub enters_needs : Needs
+enters_needs = looks_only (sp ∷ first_x 8)
+
+abbrev pub goes_to : (s : State) (next : ℕ) → State
+goes_to s next = record s { pc = next }
+
+-- What only goes on if a test succeeds, which looks at the registers in `needs.address`.
+abbrev goes_if : Bool → State → (next : ℕ) → Program State
+goes_if it s next = cond it (ret (goes_to s next)) (exit (stuck no_meaning))
+
+abbrev passes_if : (test : State → Bool) (next : ℕ) → State → Program State
+passes_if test next s = goes_if (test s) s next
+
+abbrev Looks : (test : State → Bool) → List Register → Type 0
+Looks test registers = (s t : State) → Agree registers s t → test s ≡ test t
+
+nothing_written :
+    (s : State) (next : ℕ) (r : Register) → Uses.read (goes_to s next) r ≡ Uses.read s r
+nothing_written _ _ (general _) = refl
+nothing_written _ _ (vector _) = refl
+nothing_written _ _ sp = refl
+nothing_written _ _ flag_n = refl
+nothing_written _ _ flag_z = refl
+nothing_written _ _ flag_c = refl
+nothing_written _ _ flag_v = refl
+nothing_written _ _ fpsr = refl
+
+pub tests_soundly : (test : State → Bool) (next : ℕ) (registers : List Register)
+    → Looks test registers
+    → IsSound (passes_if test next) (looks_only registers)
+unfolding nth
+tests_soundly test next registers looks = record {
+  sound = record {
+    alike = λ s t _ _. record {
+      way = λ same a b. way s t a b (test s) (test t) (looks s t same);
+      stored = λ a b. stored s t a b (test s) (test t);
+      results = λ a b. results s t a b (test s) (test t);
+      target = λ _ a b. target s t a b (test s) (test t);
+    };
+    unwritten = λ s a. unwritten s a (test s);
+  };
+  finishes = λ s a. finishes s a (test s);
+  decides = λ s t _ _ _ place _ a b found. decides s t a b place found (test s) (test t);
+}
+  where
+    way : (s t : State) (a b : ℕ → ℕ) (one two : Bool)
+        → one ≡ two
+        → ((run (goes_if one s next) a).asked ≡ (run (goes_if two t next) b).asked)
+          × Uses.SameWay (run (goes_if one s next) a).end (run (goes_if two t next) b).end
+    way _ _ _ _ true true _ = (refl, tt)
+    way _ _ _ _ false false _ = (refl, refl)
+    way _ _ _ _ true false never = grind_qf only never
+    way _ _ _ _ false true never = grind_qf only never
+
+    stored : (s t : State) (a b : ℕ → ℕ) (one two : Bool)
+        → IfEnded (run (goes_if one s next) a).end (run (goes_if two t next) b).end λ _ _.
+          SameStored [] s t (run (goes_if one s next) a).stored (run (goes_if two t next) b).stored
+    stored _ _ _ _ true true = tt
+    stored _ _ _ _ true false = tt
+    stored _ _ _ _ false _ = tt
+
+    results : (s t : State) (a b : ℕ → ℕ) (one two : Bool)
+        → IfEnded
+            (run (goes_if one s next) a).end
+            (run (goes_if two t next) b).end
+            (SameResults [] s t a b)
+    results _ _ _ _ true true = tt
+    results _ _ _ _ true false = tt
+    results _ _ _ _ false _ = tt
+
+    target : (s t : State) (a b : ℕ → ℕ) (one two : Bool)
+        → IfEnded
+            (run (goes_if one s next) a).end
+            (run (goes_if two t next) b).end
+            λ after other. after.pc ≡ other.pc
+    target _ _ _ _ true true = refl
+    target _ _ _ _ true false = tt
+    target _ _ _ _ false _ = tt
+
+    unwritten : (s : State) (a : ℕ → ℕ) (it : Bool) → Unwritten [] s (run (goes_if it s next) a).end
+    unwritten s _ true = (λ r _. nothing_written s next r, refl)
+    unwritten _ _ false = tt
+
+    finishes : (s : State) (a : ℕ → ℕ) (it : Bool) → Finishes (run (goes_if it s next) a)
+    finishes _ _ true = inr (_, refl)
+    finishes _ _ false =
+        inl (record { why = _; stops = refl; asked_nothing = refl; stored_nothing = refl })
+
+    decides : (s t : State) (a b : ℕ → ℕ) (place found : ℕ) (one two : Bool)
+        → is_some (nth (run (goes_if one s next) a).stored place found)
+          ≡ is_some (nth (run (goes_if two t next) b).stored place found)
+    decides _ _ _ _ _ _ true true = refl
+    decides _ _ _ _ _ _ true false = refl
+    decides _ _ _ _ _ _ false true = refl
+    decides _ _ _ _ _ _ false false = refl
+
+same_x_looks : (count : ℕ) (those : State) → Looks (λ s. same_x count s those) (first_x count)
+unfolding same_x first_x
+same_x_looks zero _ _ _ _ = refl
+same_x_looks (suc n) those s t (same, more) =
+    ap₂ (λ value rest. eqb value (those.x n) && rest) same (same_x_looks n those s t more)
+
+-- The function's arguments are those of `those`.
+pub enters_soundly :
+    (those : State) (next : ℕ) → IsSound (passes_if (λ s. has_arguments s those) next) enters_needs
+enters_soundly those next =
+    tests_soundly (λ s. has_arguments s those) next (sp ∷ first_x 8)
+      λ s t (same, more).
+        ap₂ (λ found stack. found && eqb stack those.sp) (same_x_looks 8 those s t more) same
+
+abbrev pub enters : (those : State) (next : ℕ) → Doing
+enters those next = record {
+  step = passes_if (λ s. has_arguments s those) next;
+  needs = enters_needs;
+  is_sound = enters_soundly those next;
+}
+
+-- ## After a comparison
+
+abbrev pub passes_needs : Needs
+passes_needs = looks_only [ general 16 ]
+
+pub passes_soundly : (next : ℕ) → IsSound (passes_if (λ s. eqb (s.x 16) 1) next) passes_needs
+passes_soundly next =
+    tests_soundly (λ s. eqb (s.x 16) 1) next [ general 16 ]
+      λ s t (same, _). ap (λ value. eqb value 1) same
+
+abbrev pub passes : (next : ℕ) → Doing
+passes next = record {
+  step = passes_if (λ s. eqb (s.x 16) 1) next;
+  needs = passes_needs;
+  is_sound = passes_soundly next;
+}
+
+-- ## What a function reads and writes
+
+abbrev pub from_load : (register : ℕ) → Put
+from_load register =
+    put (record { to = general register; from = these []; picked_by = []; loaded = [ 0 ] })
+
+abbrev pub looks_needs : Needs
+looks_needs = record {
+  address = [];
+  stored = [];
+  puts = [ from_load 16 ];
+  target = [];
+  control = [];
+}
+
+-- One load, and then x16 says whether it found this number.
+abbrev pub looking : LoadKind → (address bytes number next : ℕ) → State → Program State
+looking kind address bytes number next s =
+    ask (load kind address bytes) λ found. ret (with_x s 16 (bit (eqb found number)) next)
+
+abbrev pub from_nothing : Stored
+from_nothing = record { from = []; picked_by = [] }
+
+abbrev pub stores_needs : Needs
+stores_needs = record {
+  address = [];
+  stored = [ from_nothing ];
+  puts = [];
+  target = [];
+  control = [];
+}
+
+-- One plain store of a byte.
+abbrev pub storing : (address byte next : ℕ) → State → Program State
+storing address byte next s = ask (store plain address 1 byte) λ _. ret (goes_to s next)
+
+-- What `IsSound` asks, of runs that are known.
+abbrev Matches : Needs → (s t : State) (a b : ℕ → ℕ) → Run → Run → Type 0
+Matches needs s t a b one two =
+    (one.asked ≡ two.asked)
+    × Uses.SameWay one.end two.end
+    × IfEnded one.end two.end (λ _ _. SameStored needs.stored s t one.stored two.stored)
+    × IfEnded one.end two.end (SameResults (written_by needs) s t a b)
+    × IfEnded one.end two.end (λ after other. after.pc ≡ other.pc)
+    × ((place found : ℕ)
+        → is_some (nth one.stored place found) ≡ is_some (nth two.stored place found))
+
+soundly : (step : State → Program State) (needs : Needs)
+    → ((s t : State) (a b : ℕ → ℕ) → Matches needs s t a b (run (step s) a) (run (step t) b))
+    → ((s : State) (a : ℕ → ℕ)
+        → (after : State) × ((run (step s) a).end ≡ ended after)
+          × Unwritten (written_by needs) s (ended after))
+    → IsSound step needs
+soundly step needs matches comes_to = record {
+  sound = record {
+    alike = λ s t _ _. record {
+      way = λ _ a b. ((matches s t a b).0, (matches s t a b).1);
+      stored = λ a b. (matches s t a b).2;
+      results = λ a b. (matches s t a b).3;
+      target = λ _ a b. (matches s t a b).4;
+    };
+    unwritten = λ s a.
+        let (after, there, free) = comes_to s a in
+        subst (Unwritten (written_by needs) s) (sym there) free;
+  };
+  finishes = λ s a. let (after, there, _) = comes_to s a in inr (after, there);
+  decides = λ s t _ _ _ place _ a b found. (matches s t a b).5 place found;
+}
+
+sets_16 : (value next : ℕ) (s : State)
+    → Unwritten (written_by looks_needs) s (ended (with_x s 16 value next))
+sets_16 value next s = (λ r free. stays r free.0, refl)
+  where
+    stays : (r : Register) → r ≢ general 16 → Uses.read (with_x s 16 value next) r ≡ Uses.read s r
+    stays (general n) other = ap (λ test. cond test value (s.x n)) (other_register n 16 other)
+    stays (vector _) _ = refl
+    stays sp _ = refl
+    stays flag_n _ = refl
+    stays flag_z _ = refl
+    stays flag_c _ = refl
+    stays flag_v _ = refl
+    stays fpsr _ = refl
+
+pub looks_soundly : (kind : LoadKind) (address bytes number next : ℕ)
+    → IsSound (looking kind address bytes number next) looks_needs
+looks_soundly kind address bytes number next =
+    soundly (looking kind address bytes number next) looks_needs matches
+      λ s a. (_, refl, sets_16 (bit (eqb (a 0) number)) next s)
+  where
+    matches : (s t : State) (a b : ℕ → ℕ)
+        → Matches looks_needs s t a b
+            (run (looking kind address bytes number next s) a)
+            (run (looking kind address bytes number next t) b)
+    matches s t a b = (refl, tt, tt, (λ _ _ same. ap (λ found. bit (eqb found number)) same.0, tt),
+        refl, λ _ _. refl)
+
+abbrev pub looks : LoadKind → (address bytes number next : ℕ) → Doing
+looks kind address bytes number next = record {
+  step = looking kind address bytes number next;
+  needs = looks_needs;
+  is_sound = looks_soundly kind address bytes number next;
+}
+
+pub stores_soundly : (address byte next : ℕ) → IsSound (storing address byte next) stores_needs
+stores_soundly address byte next =
+    soundly (storing address byte next) stores_needs matches
+      λ s a. (_, refl, (λ r _. nothing_written s next r, refl))
+  where
+    matches : (s t : State) (a b : ℕ → ℕ)
+        → Matches stores_needs s t a b
+            (run (storing address byte next s) a)
+            (run (storing address byte next t) b)
+    matches s t a b = (refl, tt, (λ _ _ _. refl, tt), tt, refl, λ _ _. refl)
+
+abbrev pub stores : (address byte next : ℕ) → Doing
+stores address byte next = record {
+  step = storing address byte next;
+  needs = stores_needs;
+  is_sound = stores_soundly address byte next;
+}
+
+-- ## The way back
+
+abbrev pub each : (count : ℕ) → (ℕ → Written) → List Put
+each zero _ = []
+each (suc n) of_register = put (of_register n) ∷ each n of_register
+
+-- x19 to x29, and the low halves of v8 to v15. There are no registers from x31 and v32 on.
+abbrev pub stays_x : (n : ℕ) → Bool
+stays_x n = (leb 19 n && leb n 29) || leb 31 n
+
+abbrev pub stays_low : (n : ℕ) → Bool
+stays_low n = leb 8 n && leb n 15
+
+-- The registers after a function that was called with those of `s`. It puts anything into the ones that
+-- it doesn't keep, here what `left` has.
+abbrev pub back : (left s : State) (next : ℕ) → State
+back left s next = record {
+  x = λ n. cond (stays_x n) (s.x n) (left.x n);
+  sp = s.sp;
+  pc = next;
+  flags = left.flags;
+  v = λ n.
+      cond (leb 32 n) (s.v n)
+        (cond (stays_low n) (s.v n % 2 ^ 64 + 2 ^ 64 * (left.v n / 2 ^ 64)) (left.v n));
+  fpcr = s.fpcr;
+  fpsr = left.fpsr;
+}
+
+abbrev pub of_x : ℕ → Written
+of_x n = computed (general n) (cond (stays_x n) [ general n ] [])
+
+abbrev pub of_v : ℕ → Written
+of_v n = computed (vector n) (cond (stays_low n) [ vector n ] [])
+
+unfoldable pub the_rest : List Put
+the_rest = [ put (computed flag_n []), put (computed flag_z []), put (computed flag_c []),
+    put (computed flag_v []), put (computed fpsr []) ]
+
+unfoldable pub leaves_puts : List Put
+leaves_puts = each 31 of_x ++ each 32 of_v ++ the_rest
+
+-- The caller goes on at the address in x30, for which later stores don't wait.
+
+abbrev pub leaves_needs : Needs
+leaves_needs = record {
+  address = [];
+  stored = [];
+  puts = leaves_puts;
+  target = [ general 30 ];
+  control = [];
+}
+
+-- One result of the two runs.
+abbrev Same : Written → (s t : State) (a b : ℕ → ℕ) (after other : State) → Type 0
+Same it s t a b after other =
+    Agree (counted s.flags it.from) s t
+    → Agree it.picked_by s t
+    → AgreeLoads it.loaded a b
+    → Uses.read after it.to ≡ Uses.read other it.to
+
+abbrev written_in : List Put → List Written
+written_in = map λ it. it.written
+
+each_same :
+    (count : ℕ) (f : ℕ → Written) (rest : List Put) (s t : State) (a b : ℕ → ℕ)
+    (after other : State)
+    → ((n : ℕ) → n < count → Same (f n) s t a b after other)
+    → SameResults (written_in rest) s t a b after other
+    → SameResults (written_in (each count f ++ rest)) s t a b after other
+each_same zero _ _ _ _ _ _ _ _ _ more = more
+each_same (suc n) f rest s t a b after other same more =
+    (same n omega, each_same n f rest s t a b after other (λ m less. same m (omega less)) more)
+
+not_rest : (count : ℕ) (f : ℕ → Written) (rest : List Put) (r : Register)
+    → NotWritten (written_in (each count f ++ rest)) r
+    → NotWritten (written_in rest) r
+not_rest zero _ _ _ free = free
+not_rest (suc n) f rest r (_, free) = not_rest n f rest r free
+
+not_each : (count : ℕ) (f : ℕ → Written) (rest : List Put) (r : Register)
+    → NotWritten (written_in (each count f ++ rest)) r
+    → (n : ℕ) → n < count
+    → r ≢ (f n).to
+not_each zero _ _ _ _ _ never = absurd (omega never)
+not_each (suc count) f rest r (first, free) n less =
+    go (eqb n count) refl λ smaller. not_each count f rest r free n smaller
+  where
+    go : (it : Bool) → eqb n count ≡ it → (n < count → r ≢ (f n).to) → r ≢ (f n).to
+    go true same _ = subst (λ n. r ≢ (f n).to) (sym let e : n ≡ count = grind same in e) first
+    go false other before = before (grind (other, less))
+
+stays_general : (left s : State) (next n : ℕ) → (n < 31 → ⊥) → (back left s next).x n ≡ s.x n
+stays_general left s next n late =
+    ap (λ stays. cond stays (s.x n) (left.x n)) let e : stays_x n ≡ true = grind late in e
+
+stays_vector : (left s : State) (next n : ℕ) → (n < 32 → ⊥) → (back left s next).v n ≡ s.v n
+stays_vector left s next n late =
+    ap
+      (λ stays.
+        cond stays (s.v n)
+          (cond (stays_low n) (s.v n % 2 ^ 64 + 2 ^ 64 * (left.v n / 2 ^ 64)) (left.v n)))
+      let e : leb 32 n ≡ true = grind late in e
+
+after_all :
+    (r : Register) → NotWritten (written_in leaves_puts) r → NotWritten (written_in the_rest) r
+unfolding leaves_puts
+after_all r free = not_rest 32 of_v the_rest r (not_rest 31 of_x (each 32 of_v ++ the_rest) r free)
+
+leaves_rest : (left s : State) (next : ℕ) (r : Register)
+    → NotWritten (written_in leaves_puts) r
+    → Uses.read (back left s next) r ≡ Uses.read s r
+unfolding leaves_puts the_rest
+leaves_rest left s next (general n) free =
+    stays_general left s next n
+      λ less. not_each 31 of_x (each 32 of_v ++ the_rest) (general n) free n less refl
+leaves_rest left s next (vector n) free = stays_vector left s next n λ less.
+    not_each 32 of_v the_rest (vector n)
+      (not_rest 31 of_x (each 32 of_v ++ the_rest) (vector n) free) n less refl
+leaves_rest _ _ _ sp _ = refl
+leaves_rest left s next flag_n free = absurd ((after_all flag_n free).0 refl)
+leaves_rest left s next flag_z free = absurd ((after_all flag_z free).1.0 refl)
+leaves_rest left s next flag_c free = absurd ((after_all flag_c free).1.1.0 refl)
+leaves_rest left s next flag_v free = absurd ((after_all flag_v free).1.1.1.0 refl)
+leaves_rest left s next fpsr free = absurd ((after_all fpsr free).1.1.1.1.0 refl)
+
+-- What two runs that agree on the listed registers put there is the same.
+leaves_same : (left s t : State) (next other : ℕ) (a b : ℕ → ℕ)
+    → SameResults (written_in leaves_puts) s t a b (back left s next) (back left t other)
+unfolding leaves_puts the_rest
+leaves_same left s t next other a b =
+    each_same 31 of_x (each 32 of_v ++ the_rest) s t a b (back left s next) (back left t other)
+      (λ n _. general_same n (stays_x n))
+      (each_same 32 of_v the_rest s t a b (back left s next) (back left t other)
+        (λ n less.
+          vector_same n (leb 32 n) (let e : leb 32 n ≡ false = grind less in e) (stays_low n))
+        (λ _ _ _. refl, (λ _ _ _. refl, (λ _ _ _. refl, (λ _ _ _. refl, (λ _ _ _. refl, tt))))))
+  where
+    general_same : (n : ℕ) (stays : Bool)
+        → Agree (cond stays [ general n ] []) s t
+        → Unit {0}
+        → Unit {0}
+        → cond stays (s.x n) (left.x n) ≡ cond stays (t.x n) (left.x n)
+    general_same _ true (same, _) _ _ = same
+    general_same _ false _ _ _ = refl
+
+    vector_same : (n : ℕ) (is_none : Bool)
+        → is_none ≡ false
+        → (stays : Bool) → Agree (cond stays [ vector n ] []) s t
+        → Unit {0}
+        → Unit {0}
+        → cond is_none
+            (s.v n)
+            (cond stays (s.v n % 2 ^ 64 + 2 ^ 64 * (left.v n / 2 ^ 64)) (left.v n))
+          ≡ cond is_none
+              (t.v n)
+              (cond stays (t.v n % 2 ^ 64 + 2 ^ 64 * (left.v n / 2 ^ 64)) (left.v n))
+    vector_same _ true never _ _ _ _ = absurd grind_qf
+    vector_same n false _ true (same, _) _ _ =
+        ap (λ value. value % 2 ^ 64 + 2 ^ 64 * (left.v n / 2 ^ 64)) same
+    vector_same _ false _ false _ _ _ = refl
+
+-- The function returns.
+pub leaves_soundly :
+    (left : State) (to : ℕ → ℕ) → IsSound (λ s. ret (back left s (to (s.x 30)))) leaves_needs
+leaves_soundly left to = record {
+  sound = record {
+    alike = λ s t _ _. record {
+      way = λ _ _ _. (refl, tt);
+      stored = λ _ _. tt;
+      results = λ a b. leaves_same left s t (to (s.x 30)) (to (t.x 30)) a b;
+      target = λ same _ _. ap to same.0;
+    };
+    unwritten = λ s _. (leaves_rest left s (to (s.x 30)), refl);
+  };
+  finishes = λ _ _. inr (_, refl);
+  decides = λ _ _ _ _ _ _ _ _ _ _. refl;
+}
+
+abbrev pub leaves : (left : State) (to : ℕ → ℕ) → Doing
+leaves left to = record {
+  step = λ s. ret (back left s (to (s.x 30)));
+  needs = leaves_needs;
+  is_sound = leaves_soundly left to;
+}
+
+-- ## A step that does nothing
+
+abbrev pub idles_needs : Needs
+idles_needs = looks_only []
+
+abbrev pub idles : (next : ℕ) → Doing
+idles next = record {
+  step = λ s. ret (goes_to s next);
+  needs = idles_needs;
+  is_sound = tests_soundly (λ _. true) next [] λ _ _ _. refl;
+}
+
+-- ## All registers
+
+-- A new thread gets the registers of `new`. FPCR and the numbers that stand for no register stay as they are.
+abbrev pub became : (new s : State) (next : ℕ) → State
+became new s next = record {
+  x = λ n. cond (leb 31 n) (s.x n) (new.x n);
+  sp = new.sp;
+  pc = next;
+  flags = new.flags;
+  v = λ n. cond (leb 32 n) (s.v n) (new.v n);
+  fpcr = s.fpcr;
+  fpsr = new.fpsr;
+}
+
+abbrev pub new_x : ℕ → Written
+new_x n = computed (general n) []
+
+abbrev pub new_v : ℕ → Written
+new_v n = computed (vector n) []
+
+unfoldable pub becomes_rest : List Put
+becomes_rest = put (computed sp []) ∷ the_rest
+
+unfoldable pub becomes_puts : List Put
+becomes_puts = each 31 new_x ++ each 32 new_v ++ becomes_rest
+
+abbrev pub becomes_needs : Needs
+becomes_needs = record { address = []; stored = []; puts = becomes_puts; target = []; control = [] }
+
+after_both :
+    (r : Register) → NotWritten (written_in becomes_puts) r → NotWritten (written_in becomes_rest) r
+unfolding becomes_puts
+after_both r free =
+    not_rest 32 new_v becomes_rest r (not_rest 31 new_x (each 32 new_v ++ becomes_rest) r free)
+
+becomes_others : (new s : State) (next : ℕ) (r : Register)
+    → NotWritten (written_in becomes_puts) r
+    → Uses.read (became new s next) r ≡ Uses.read s r
+unfolding becomes_puts becomes_rest the_rest
+becomes_others new s next (general n) free = go (leb 31 n) refl
+  where
+    go : (late : Bool) → leb 31 n ≡ late → cond late (s.x n) (new.x n) ≡ s.x n
+    go true _ = refl
+    go false early =
+        absurd
+          (not_each 31 new_x (each 32 new_v ++ becomes_rest) (general n) free n (grind early) refl)
+becomes_others new s next (vector n) free = go (leb 32 n) refl
+  where
+    go : (late : Bool) → leb 32 n ≡ late → cond late (s.v n) (new.v n) ≡ s.v n
+    go true _ = refl
+    go false early = absurd (
+        not_each 32 new_v becomes_rest (vector n)
+          (not_rest 31 new_x (each 32 new_v ++ becomes_rest) (vector n) free) n (grind early) refl)
+becomes_others _ _ _ sp free = absurd ((after_both sp free).0 refl)
+becomes_others _ _ _ flag_n free = absurd ((after_both flag_n free).1.0 refl)
+becomes_others _ _ _ flag_z free = absurd ((after_both flag_z free).1.1.0 refl)
+becomes_others _ _ _ flag_c free = absurd ((after_both flag_c free).1.1.1.0 refl)
+becomes_others _ _ _ flag_v free = absurd ((after_both flag_v free).1.1.1.1.0 refl)
+becomes_others _ _ _ fpsr free = absurd ((after_both fpsr free).1.1.1.1.1.0 refl)
+
+becomes_same : (new s t : State) (next : ℕ) (a b : ℕ → ℕ)
+    → SameResults (written_in becomes_puts) s t a b (became new s next) (became new t next)
+unfolding becomes_puts becomes_rest the_rest
+becomes_same new s t next a b =
+    each_same 31 new_x (each 32 new_v ++ becomes_rest) s t a b (became new s next)
+      (became new t next) (λ n less _ _ _. early 31 n (new.x n) less)
+      (each_same 32 new_v becomes_rest s t a b (became new s next) (became new t next)
+        (λ n less _ _ _. early 32 n (new.v n) less) (λ _ _ _. refl, (λ _ _ _. refl, (λ _ _ _. refl,
+          (λ _ _ _. refl, (λ _ _ _. refl, (λ _ _ _. refl, tt)))))))
+  where
+    early : (count n value : ℕ) {one two : ℕ}
+        → n < count
+        → cond (leb count n) one value ≡ cond (leb count n) two value
+    early count n value {one} {two} less =
+        ap (λ late. cond late one value) {y = false} (grind less)
+        ∙ sym (ap (λ late. cond late two value) {y = false} (grind less))
+
+pub becomes_soundly :
+    (new : State) (next : ℕ) → IsSound (λ s. ret (became new s next)) becomes_needs
+becomes_soundly new next = record {
+  sound = record {
+    alike = λ s t _ _. record {
+      way = λ _ _ _. (refl, tt);
+      stored = λ _ _. tt;
+      results = λ a b. becomes_same new s t next a b;
+      target = λ _ _ _. refl;
+    };
+    unwritten = λ s _. (becomes_others new s next, refl);
+  };
+  finishes = λ _ _. inr (_, refl);
+  decides = λ _ _ _ _ _ _ _ _ _ _. refl;
+}
+
+abbrev pub becomes : (new : State) (next : ℕ) → Doing
+becomes new next = record {
+  step = λ s. ret (became new s next);
+  needs = becomes_needs;
+  is_sound = becomes_soundly new next;
+}
+
+-- ## A step on what threads share
+
+-- It has a number, and the outside lets it be done if there were as many before. The thread goes on at the
+-- address in x17.
+abbrev pub shares : (is_drained : Bool) (number : ℕ) → Call
+shares is_drained number = record {
+  asks = [];
+  asked = λ _. 0;
+  is_drained = is_drained;
+  allows = λ before _ answer. eqb (length before) number && eqb answer 0;
+  gives = [];
+  returns = 17;
+}

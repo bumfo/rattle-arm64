@@ -1,0 +1,414 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The end of a run on Arm and the end of the script's run on the machine with store buffers: the process
+-- with store buffers beside the script is where the one on Arm is.
+from A64.Machine.Program use Program, ask, bind, exit, ret
+from A64.Machine.State use State
+from A64Order.Arm use Arm, ArmReaches
+from A64Order.Buffers use Buffered
+from A64Order.Code use Phase, inside
+from A64Order.Proofs.Cutting use reaches
+from A64Order.Proofs.Hiding use hides_runs
+from A64Order.Proofs.Packing use first, first_paired, pair, second, second_paired
+from A64Order.Statement use RunWaits, SameEnd, state_of
+from ByteOrder.Buffers use Store, through
+from ByteOrder.Promising use Memory, seen
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, Thread, absent, calling, ended, ready, running
+from MacOS.Machine.Run use Reachable
+from MacOS.Machine.Service use Service
+from MacOSOrder.Buffers use buffers
+from MacOSOrder.Model use arm, calls_in
+from MacOSOrder.Runs.Beside use
+    Stage, begun, idling, in_instruction, is_instruct, is_quick, is_straight, rests
+from MacOSOrder.Runs.Calm use IsRaceFree
+from MacOSOrder.Runs.Closing use
+    Closed, Ends, any_place, at_end, at_instruction, closed, in_function, in_reading, last_pieces,
+    not_started, nothing_late, within_instruction
+from MacOSOrder.Runs.Constant use IsFrom
+from MacOSOrder.Runs.Covered use Starts, first_log
+from MacOSOrder.Runs.Covering use Covered
+use MacOSOrder.Runs.Longer as Longer
+from MacOSOrder.Runs.Longer use no_gap, script, script_from, shape_so, steady_script
+from MacOSOrder.Runs.Opening use buffered_start, first_beside
+from MacOSOrder.Runs.Placed use at_pc, relabelled
+from MacOSOrder.Runs.Script use Piece, Tables, code, idles, instruct, shape_of
+from MacOSOrder.Runs.Slipping use Steady
+from MacOSOrder.Runs.Stepping use Advanced
+from MacOSOrder.Runs.Walking use races_free, walks
+from MacOSOrder.Runs.Way use
+    Does, Fits, Held, Here, Near, Place, Way, aimed, gone, never, outside, pending, reading, within
+from MacOSOrder.Runs.Way.Way use slips, stops, then_does
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], ◌++◌
+from std.Option use none, some, some-injective, some-ne-none
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What is the same
+
+-- A function's caller may have other values in x16 and x17. No function reads them.
+pub data Alike : Thread → Thread → Type 0 where
+  same : {thread : Thread} → Alike thread thread
+  same_call : {function : Function} {caller caller' : State} {pins : List Pin} {rest : Service}
+      → Near caller caller'
+      → Alike (calling function caller pins rest) (calling function caller' pins rest)
+
+pub record SameAs (now : Process arm) (there : Process buffers) : Type 0 where
+  pub status : there.status ≡ now.status
+  pub shape : shape_of there ≡ shape_of now
+  pub threads : (u : ThreadId) → Alike (now.threads u) (there.threads u)
+  -- What a thread would load on Arm now if it had seen every store.
+  pub memory : (address : ℕ) → there.memory address ≡ seen now.memory now.memory.length address
+  pub no_buffers : (u : ThreadId) → there.views u ≡ []
+
+-- ## The end of a way
+
+mod _ {T : Tables} {places : ThreadId → Place} {u : ThreadId} where
+  -- What the thread does without a piece comes before one.
+  pub only_there : {last place : Place} {k : ℕ}
+      → Way T places u last place k
+      → T.pieces u k ≡ none
+      → place ≡ last
+  only_there (stops _) _ = refl
+  only_there (slips there _ _) none_left = absurd (some-ne-none _ (sym there ∙ none_left))
+  only_there (then_does there _ _) none_left = absurd (some-ne-none _ (sym there ∙ none_left))
+
+-- A thread that has just loaded for a function has found what memory has now.
+abbrev pub Found : (seen : ℕ → ℕ) → Place → Type 0
+Found seen (reading _ _ _ _ _ _ address bytes done) = Held seen address bytes done
+Found _ _ = Unit
+
+-- ## Phases
+
+abbrev is_inside : Phase → Bool
+is_inside (Phase.ready _) = false
+is_inside (inside _ _ _ _) = true
+
+abbrev tree_of : Phase → Program State
+tree_of (Phase.ready s) = ret s
+tree_of (inside _ _ _ rest) = rest
+
+-- Two changes of the place at the end of an instruction, one after the other.
+relabelled_back : (back to : ℕ → ℕ)
+    → ((n : ℕ) → back (to n) ≡ n)
+    → (tree : Program State) → relabelled back (relabelled to tree) ≡ tree
+unfolding bind
+relabelled_back back to undone (ret after) =
+    ap (λ pc. ret (record after { pc = pc })) (undone after.pc)
+relabelled_back _ _ _ (exit _) = refl
+relabelled_back back to undone (ask asked rest) =
+    λ i. ask asked λ given. relabelled_back back to undone (rest given) i
+
+same_tree : (n : ℕ) (one two : Program State)
+    → relabelled (λ to. pair to n) one ≡ relabelled (λ to. pair to n) two
+    → one ≡ two
+same_tree n one two equal =
+    sym (relabelled_back first (λ to. pair to n) (λ to. first_paired to n) one)
+    ∙ ap (relabelled first) equal
+    ∙ relabelled_back first (λ to. pair to n) (λ to. first_paired to n) two
+
+no_phase :
+    {A : Type 0} {one two : Phase} → one ≡ two → is_inside one ≡ true → is_inside two ≡ false → A
+no_phase equal one two = absurd (true≢false (sym one ∙ ap is_inside equal ∙ two))
+
+pc_of : {t s : State} → t ≡ s → second t.pc ≡ second s.pc
+pc_of = ap λ (s : State). second s.pc
+
+near_both : {t one two : State} → Near t one → Near t two → Near one two
+near_both first second = record {
+  general = λ n not_16 not_17. sym (first.general n not_16 not_17) ∙ second.general n not_16 not_17;
+  stack = sym first.stack ∙ second.stack;
+  flags = sym first.flags ∙ second.flags;
+  vectors = λ n. sym (first.vectors n) ∙ second.vectors n;
+  fpcr = sym first.fpcr ∙ second.fpcr;
+  fpsr = sym first.fpsr ∙ second.fpsr;
+}
+
+-- ## One thread
+
+mod _ {T : Tables} {places : ThreadId → Place} {u : ThreadId} {here : Here} {there : Thread}
+    {owed : List Store} where
+  -- Nothing is owed at a place from which the thread does nothing without a piece.
+  abbrev At_last : Thread → Place → Type 0
+  At_last thread last = Alike thread there × (owed ≡ []) × Found here.seen last
+
+  at_last_place : {last place : Place} {k n : ℕ}
+      → Way T places u last place n
+      → n ≡ k
+      → T.pieces u k ≡ none
+      → place ≡ last
+  at_last_place way same_number none_left = only_there way (ap (T.pieces u) same_number ∙ none_left)
+
+  the_piece : {n k : ℕ} {one two : Piece}
+      → T.pieces u n ≡ some one
+      → T.pieces u k ≡ some two
+      → n ≡ k
+      → one ≡ two
+  the_piece one two same_number = some-injective _ _ (sym one ∙ ap (T.pieces u) same_number ∙ two)
+
+  alike_at : {thread : Thread} {phase : Phase} {last : Place}
+      → Ends T places u thread phase last
+      → Stage T places last u here phase there owed
+      → At_last thread last
+  alike_at (at_instruction {s} {k} none_left) (rests {t} {place} is_ready way at) =
+      let state : t ≡ record s { pc = pair s.pc k } = sym (ap state_of is_ready) in
+      let is_last : place ≡ outside =
+        at_last_place way (pc_of state ∙ second_paired s.pc k) none_left in
+      let fits : there ≡ ready (record t { pc = first t.pc }) =
+        subst (λ place. Fits here t place there) is_last at.fits in
+      (subst (Alike (ready s))
+          (sym (
+            fits
+            ∙ ap (λ (s : State). ready (record s { pc = first s.pc })) state
+            ∙ ap (λ pc. ready (record s { pc = pc })) (first_paired s.pc k)))
+          same,
+        at.owes ∙ ap (pending here.ahead) is_last, tt)
+  alike_at (at_instruction _) (idling _ _ is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (at_instruction _) (begun _ _ _ is_inside _ _) = no_phase (sym is_inside) refl refl
+  alike_at (at_instruction _) (in_instruction _ is_inside _ _ _ _) =
+      no_phase (sym is_inside) refl refl
+  alike_at (at_instruction _) (Stage.done is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (within_instruction _ _) (rests is_ready _ _) = no_phase is_ready refl refl
+  alike_at (within_instruction {s} {i} {k = k} piece_so _)
+        (begun {t} {piece = piece} there_too _ straight is_inside _ _) =
+      let state : record s { pc = pair s.pc k } ≡ t = ap state_of is_inside in
+      let is_it : piece ≡ instruct s.pc i =
+        the_piece there_too piece_so (sym (pc_of state) ∙ second_paired s.pc k) in
+      absurd (true≢false (sym straight ∙ ap is_straight is_it))
+  alike_at (within_instruction {s} {i} {rest} {k = k} piece_so _)
+        (in_instruction {t} {rest = rest'} _ is_inside runs _ _ none_owed) =
+      let state : record s { pc = pair s.pc k } ≡ t = ap state_of is_inside in
+      let number : second t.pc ≡ k = sym (pc_of state) ∙ second_paired s.pc k in
+      let same_rest : rest ≡ rest' =
+        same_tree (suc k) rest rest'
+          (ap tree_of is_inside ∙ ap (λ n. relabelled (λ to. pair to (suc n)) rest') number) in
+      let same_state : s ≡ at_pc (first t.pc) t =
+        sym (ap (λ pc. record s { pc = pc }) (first_paired s.pc k))
+        ∙ ap (λ (s : State). at_pc (first s.pc) s) state in
+      (subst (Alike (running s rest)) (ap₂ running same_state same_rest ∙ sym runs) same, none_owed,
+        tt)
+  alike_at (within_instruction {s} {i} {k = k} piece_so _)
+        (idling {t} {mark = mark} {at = at} there_too _ is_inside _ _ _) =
+      let state : record s { pc = pair s.pc k } ≡ t = ap state_of is_inside in
+      let is_it : idles at mark ≡ instruct s.pc i =
+        the_piece there_too piece_so (sym (pc_of state) ∙ second_paired s.pc k) in
+      absurd (true≢false (sym (ap is_instruct is_it)))
+  alike_at (within_instruction {s} {i} {k = k} piece_so _) (Stage.done {start} is_inside own _ _) =
+      let state : record s { pc = pair s.pc k } ≡ start = ap state_of is_inside in
+      let is_it : own.piece ≡ instruct s.pc i =
+        the_piece own.there piece_so (sym (pc_of state) ∙ second_paired s.pc k) in
+      absurd (true≢false (sym own.is_none ∙ ap is_quick is_it))
+  alike_at (in_function {t = t} {caller} {function} {pins} {rest} {k} {to} near at_k none_left)
+        (rests {t = t'} {place} is_ready way at) =
+      let state : t ≡ t' = ap state_of is_ready in
+      let is_last : place ≡ aimed to (within function caller pins rest) =
+        at_last_place way (sym (pc_of state) ∙ ap second at_k ∙ second_paired 0 k) none_left in
+      let fits = subst (λ place. Fits here t' place there) is_last at.fits in
+      let calls = fits.1 in
+      (subst (Alike (calling function caller pins rest)) (sym calls.is_there)
+          (same_call (near_both (subst (λ t. Near t caller) state near) calls.near)),
+        at.owes ∙ ap (pending here.ahead) is_last, tt)
+  alike_at (in_function _ _ _) (idling _ _ is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (in_function _ _ _) (begun _ _ _ is_inside _ _) = no_phase (sym is_inside) refl refl
+  alike_at (in_function _ _ _) (in_instruction _ is_inside _ _ _ _) =
+      no_phase (sym is_inside) refl refl
+  alike_at (in_function _ _ _) (Stage.done is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at
+        (in_reading {t = t} {caller} {function} {pins} {asked} {given} {rest} {address} {bytes} {k}
+          near at_k none_left long)
+        (rests {t = t'} {place} is_ready way at) =
+      let state : t ≡ t' = ap state_of is_ready in
+      let is_last : place ≡ reading function caller pins asked given rest address bytes
+            (length bytes) =
+        at_last_place way (sym (pc_of state) ∙ ap second at_k ∙ second_paired 0 k) none_left in
+      let (calls, _, _, held) = subst (λ place. Fits here t' place there) is_last at.fits in
+      (subst (Alike (calling function caller pins (Service.ask asked rest))) (sym calls.is_there)
+          (same_call (near_both (subst (λ t. Near t caller) state near) calls.near)),
+        at.owes ∙ ap (pending here.ahead) is_last, held)
+  alike_at (in_reading _ _ _ _) (idling _ _ is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (in_reading _ _ _ _) (begun _ _ _ is_inside _ _) = no_phase (sym is_inside) refl refl
+  alike_at (in_reading _ _ _ _) (in_instruction _ is_inside _ _ _ _) =
+      no_phase (sym is_inside) refl refl
+  alike_at (in_reading _ _ _ _) (Stage.done is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (at_end {k = k} at_k none_left) (rests {t} {place} is_ready way at) =
+      let is_last : place ≡ gone =
+        at_last_place way (sym (pc_of (ap state_of is_ready)) ∙ ap second at_k ∙ second_paired 0 k)
+          none_left in
+      let fits : there ≡ ended = subst (λ place. Fits here t place there) is_last at.fits in
+      (subst (Alike ended) (sym fits) same, at.owes ∙ ap (pending here.ahead) is_last, tt)
+  alike_at (at_end _ _) (idling _ _ is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (at_end _ _) (begun _ _ _ is_inside _ _) = no_phase (sym is_inside) refl refl
+  alike_at (at_end _ _) (in_instruction _ is_inside _ _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (at_end _ _) (Stage.done is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (not_started {k = k} at_k none_left _) (rests {t} {place} is_ready way at) =
+      let is_last : place ≡ never =
+        at_last_place way (sym (pc_of (ap state_of is_ready)) ∙ ap second at_k ∙ second_paired 0 k)
+          none_left in
+      let fits : there ≡ absent = (subst (λ place. Fits here t place there) is_last at.fits).1 in
+      (subst (Alike absent) (sym fits) same, at.owes ∙ ap (pending here.ahead) is_last, tt)
+  alike_at (not_started _ _ _) (idling _ _ is_inside _ _ _) = no_phase (sym is_inside) refl refl
+  alike_at (not_started _ _ _) (begun _ _ _ is_inside _ _) = no_phase (sym is_inside) refl refl
+  alike_at (not_started _ _ _) (in_instruction _ is_inside _ _ _ _) =
+      no_phase (sym is_inside) refl refl
+  alike_at (not_started _ _ _) (Stage.done is_inside _ _ _) = no_phase (sym is_inside) refl refl
+
+-- ## The process
+
+-- Each piece is something that its thread can do at that place.
+abbrev pub EachDoes : (T : Tables) (places : ThreadId → Place) → Type 0
+EachDoes T places =
+    (u : ThreadId) (k : ℕ) (piece : Piece)
+    → T.pieces u k ≡ some piece
+    → (before after : Place) × Does T places u piece k before after
+
+pub each_does : {T : Tables} {places : ThreadId → Place}
+    → ((u : ThreadId) (k : ℕ) → T.pieces u k ≡ none → T.pieces u (suc k) ≡ none)
+    → ((u : ThreadId) → (last : Place) × Way T places u last (places u) 0)
+    → EachDoes T places
+each_does {T} {places} no_gap ways u k piece there =
+    go k (let level : k + 0 ≡ k = omega in level) (ways u).1
+      (subst (λ k. T.pieces u k ≡ some piece) {x = k} {y = k + 0} omega there)
+  where
+    ends : (k n : ℕ) → T.pieces u k ≡ none → T.pieces u (n + k) ≡ none
+    ends k zero nothing = subst (λ k. T.pieces u k ≡ none) {x = k} omega nothing
+    ends k (suc n) nothing =
+        subst (λ k. T.pieces u k ≡ none) {x = suc (n + k)} omega
+          (no_gap u (n + k) (ends k n nothing))
+
+    go : {last place : Place} {from : ℕ} (n : ℕ)
+        → n + from ≡ k
+        → Way T places u last place from
+        → T.pieces u (n + from) ≡ some piece
+        → (before after : Place) × Does T places u piece k before after
+    go n _ (stops nothing) here = absurd (some-ne-none _ (sym here ∙ ends _ n nothing))
+    go n so_far (slips _ _ way) here = go n so_far way here
+    go {from = from} zero so_far (then_does {piece = other} {place} {after} it does _) here =
+        let same : k ≡ from = omega so_far in
+        let is_it : other ≡ piece = some-injective _ _ (sym it ∙ ap (T.pieces u) omega ∙ here) in
+        (place, after,
+          subst (λ k. Does T places u piece k place after) (sym same)
+            (subst (λ piece. Does T places u piece from place after) is_it does))
+    go {from = from} (suc n) so_far (then_does _ _ way) here =
+        go n (omega so_far) way
+          (subst (λ k. T.pieces u k ≡ some piece) {x = suc n + from} {y = n + suc from} omega here)
+
+-- The premise on waiting. It is asked of the code that stands for a run: the instructions of the program
+-- that each thread takes in the run, with what the functions of libSystem do as pieces of their own.
+abbrev pub WaitsOnArm : Process buffers → Type 0
+WaitsOnArm start =
+    (T : Tables) (places lasts : ThreadId → Place)
+    → Steady T
+    → IsFrom (shape_of start) T
+    → EachDoes T places
+    → Advanced T places lasts start (A64Order.Buffers.start (code T))
+    → (arm : Arm) (reached : ArmReaches (code T) arm) → A64Order.Arm.IsSettled arm
+    → RunWaits reached
+
+pub record Shown (start : Process buffers) (now : Process arm) : Type 0 where
+  pub there : Process buffers
+  pub reached : Reachable start there
+  pub same_as : SameAs now there
+
+mod _ {start now : Process arm} (it : Starts start) (before : Covered (first_log it) now)
+    (extra : ThreadId → List Piece) (Wanted : ThreadId → Place → Type 0)
+    (late_so : (u : ThreadId) → ltb u before.log.count ≡ false → (extra u ≡ []) × Wanted u never)
+    (end : Closed before extra Wanted late_so)
+    (settled : MacOSOrder.Model.IsSettled now.memory now.views) where
+  abbrev T : Tables
+  T = script before extra
+
+  abbrev places : ThreadId → Place
+  places = Longer.places before extra
+
+  abbrev lasts : ThreadId → Place
+  lasts u = (end.threads u).last
+
+  beside : Advanced T places lasts (buffered_start it) (A64Order.Buffers.start (code T))
+  beside = first_beside it before extra lasts λ u. (end.threads u).way
+
+  arm_settled : A64Order.Arm.IsSettled end.on_arm
+  arm_settled time from_one there =
+      ap (λ (made : ℕ → Bool). made time) (end.threads _).same_made
+      ∙ ap (λ (memory : Memory). (now.views (memory.message time).by).views.made time)
+          end.same_memory
+      ∙ settled time from_one
+          (subst (λ (memory : Memory). time ≤ memory.length) end.same_memory there)
+
+  pub shown_with :
+      WaitsOnArm (buffered_start it)
+      → IsRaceFree (buffered_start it)
+      → (all : Shown (buffered_start it) now) × ((u : ThreadId)
+          → (last : Place) × Wanted u last
+            × Found (through (all.there.views u) all.there.memory) last)
+  shown_with waits calm =
+      let free =
+        races_free T (steady_script before extra) places lasts (buffered_start it) calm beside in
+      let (one, shows, same_end) =
+        (hides_runs (code T) free).0 end.on_arm end.reached
+          (waits T places lasts (steady_script before extra) (script_from before extra)
+            (each_does (no_gap before extra) λ u. (lasts u, (end.threads u).way)) beside end.on_arm
+            end.reached arm_settled)
+          arm_settled in
+      let at =
+        walks T (steady_script before extra) places lasts (buffered_start it) calm beside
+          (reaches (code T) shows) in
+      (record { there = at.now; reached = at.reached; same_as = same_as one same_end at },
+        λ u. (lasts u, (end.threads u).wanted, (alike one same_end at u).2))
+    where
+      alike : (one : Buffered)
+          → SameEnd end.on_arm one
+          → (at : Advanced T places lasts (buffered_start it) one) (u : ThreadId)
+          → Alike (now.threads u) (at.now.threads u)
+            × (at.beside.owed u ≡ [])
+            × Found (through (at.now.views u) at.now.memory) (lasts u)
+      alike one same_end at u =
+          alike_at
+            {here = record {
+              seen = through (at.now.views u) at.now.memory;
+              done = length one.trace;
+              ahead = at.beside.ahead;
+            }}
+            (end.threads u).ends
+            (subst
+              (λ phase.
+                Stage T places (lasts u) u
+                  (record {
+                    seen = through (at.now.views u) at.now.memory;
+                    done = length one.trace;
+                    ahead = at.beside.ahead;
+                  })
+                  phase (at.now.threads u) (at.beside.owed u))
+              (same_end.same_threads u) (at.beside.stages u))
+
+      same_as : (one : Buffered)
+          → SameEnd end.on_arm one
+          → (at : Advanced T places lasts (buffered_start it) one) → SameAs now at.now
+      same_as one same_end at = record {
+        status = at.beside.is_on ∙ sym before.is_log.is_on;
+        shape = shape_so before extra at.beside.shape as_many at.beside.is_near;
+        threads = λ u. (alike one same_end at u).0;
+        memory = λ address.
+            ap (λ (ram : ℕ → ℕ). ram address) at.beside.same_memory
+            ∙ same_end.same_memory address
+            ∙ ap (λ (memory : Memory). seen memory memory.length address) end.same_memory;
+        no_buffers = λ u.
+            at.beside.buffers_so u
+            ∙ ap₂ (λ one owed. one ++ owed) (same_end.no_buffers u) (alike one same_end at u).1;
+      }
+        where
+          as_many : length one.trace ≡ calls_in now.memory
+          as_many = ap length same_end.same_trace ∙ ap calls_in end.same_memory
+
+pub shown : {start now : Process arm} (it : Starts start) (before : Covered (first_log it) now)
+    → MacOSOrder.Model.IsSettled now.memory now.views
+    → WaitsOnArm (buffered_start it)
+    → IsRaceFree (buffered_start it)
+    → Shown (buffered_start it) now
+shown it before settled waits calm =
+    (shown_with it before (last_pieces before) (any_place before) (nothing_late before)
+      (closed before) settled waits calm).0

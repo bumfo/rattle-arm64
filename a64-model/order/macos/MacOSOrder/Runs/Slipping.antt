@@ -1,0 +1,402 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of a process for which the script has no piece: they ask nothing of memory, read what the
+-- script has loaded byte by byte, or put stores into a buffer that the script is still to make. The process
+-- takes them just before the thread of the script begins its next piece.
+
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from A64Order.Buffers use Buffered
+from A64Order.Proofs.Packing use second
+from ByteOrder.Buffers use Store, through
+from ByteOrder.Language use set
+from MacOS.Bytes use bytes_at
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, Thread, call, calling, instruction, next_at, ready
+from MacOS.Machine.Run use Reachable, later
+from MacOS.Machine.Service use Ask, Errno, Gives, Service, ask
+from MacOS.Machine.Step use
+    RawStep, Serves, SetsErrno, leave, pins_after, progress, serve, set_all, takes
+from MacOS.Numbers use room
+from MacOSOrder.Buffers use Fills, Reads, buffers, filling
+from MacOSOrder.Pieces use back
+from MacOSOrder.Runs.Beside use At, Beside, Stage, is_there, same
+from MacOSOrder.Runs.Calm use seen_by
+from MacOSOrder.Runs.Changing use Changed, at_at, beside_after, for_all, is_set, stays_so
+from MacOSOrder.Runs.Parting use reads_for, silent
+from MacOSOrder.Runs.Returning use is_return
+from MacOSOrder.Runs.Script use Piece, Shape, Tables, shape_of
+from MacOSOrder.Runs.Way use
+    Calls, Does, ErrnoIs, Held, Here, Place, Slips, Way, anything, as_before, begins_reading, fills,
+    gives, has_read, holds, is_silent, owes_nothing, pending, slips, then_does, within
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use true, true≢false
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What stays as it is for a thread, once it has started.
+pub record Steady (T : Tables) : Type 0 where
+  pub same_instruction :
+      {first second : ℕ} {one two : Shape} {u : ThreadId} {at : ℕ} {i : Instruction}
+      → T.shapes first ≡ some one
+      → T.shapes second ≡ some two
+      → ltb u one.thread_count ≡ true
+      → ltb u two.thread_count ≡ true
+      → next_at one.environment u at ≡ instruction i
+      → next_at two.environment u at ≡ instruction i
+  pub same_call : {first second : ℕ} {one two : Shape} {u : ThreadId} {at : ℕ} {function : Function}
+      → T.shapes first ≡ some one
+      → T.shapes second ≡ some two
+      → ltb u one.thread_count ≡ true
+      → ltb u two.thread_count ≡ true
+      → next_at one.environment u at ≡ call function
+      → next_at two.environment u at ≡ call function
+  pub same_errno : {first second : ℕ} {one two : Shape} {u : ThreadId}
+      → T.shapes first ≡ some one
+      → T.shapes second ≡ some two
+      → ltb u one.thread_count ≡ true
+      → ltb u two.thread_count ≡ true
+      → one.environment.errno_at u ≡ two.environment.errno_at u
+
+-- The same caller, further in the function.
+pub further :
+    {t those : State} {function : Function} {pins pins' : List Pin} {rest rest' : Service}
+    {thread : Thread} (it : Calls t those function pins rest thread)
+    → Calls t those function pins' rest' (calling function it.caller pins' rest')
+further it = record {
+  caller = it.caller;
+  is_there = refl;
+  near = it.near;
+  same_arguments = it.same_arguments;
+}
+
+changed_from : {A : Type 0} {before between : ThreadId → A} {u : ThreadId} {new : A}
+    → between ≡ before
+    → Changed before u new (set between u new)
+changed_from {between} {u} {new} equal =
+    subst (λ before. Changed before u new (set between u new)) equal is_set
+
+-- What was held byte by byte is there together.
+all_held : (seen : ℕ → ℕ) (address : ℕ) (bytes : List ℕ)
+    → Held seen address bytes (length bytes)
+    → bytes_at seen address (length bytes) ≡ bytes
+all_held _ _ [] _ = refl
+all_held seen address (byte ∷ rest) held =
+    ap₂ (λ first more. first ∷ more) (ap seen omega ∙ held 0 omega)
+      (all_held seen (suc address) rest
+        λ offset early. ap seen omega ∙ held (suc offset) (omega early))
+
+pub with_none : {views after : ThreadId → List Store} {u : ThreadId}
+    → Changed views u (views u) after
+    → Changed views u (views u ++ []) after
+with_none {views} {after} {u} it =
+    subst (λ new. Changed views u new after) (sym (append-nil (views u))) it
+
+no_filling : (address : ℕ) (rest : List Store) → filling address [] ++ rest ≡ rest
+unfolding filling
+no_filling _ _ = refl
+
+sets_errno :
+    {errno : Errno} {bytes : List ℕ} (u : ThreadId) (address : ℕ) (ram : ℕ → ℕ) (view : List Store)
+    → ErrnoIs errno bytes
+    → SetsErrno {M = buffers} u address ram view errno ram (view ++ filling address bytes)
+unfolding filling
+sets_errno u address ram view holds = SetsErrno.holds Fills.fills
+sets_errno u address ram view (anything long) = SetsErrno.anything long Fills.fills
+sets_errno u address ram view as_before =
+    subst (λ seen. SetsErrno {M = buffers} u address ram view Errno.as_before ram seen)
+      (sym (append-nil view)) SetsErrno.as_before
+
+-- The rest of a way at the next piece.
+pub data Head (T : Tables) (places : ThreadId → Place) (u : ThreadId) (last : Place)
+    : Place → (k : ℕ) → Type 0 where
+  stops : {k : ℕ} → T.pieces u k ≡ none → Head T places u last last k
+  does_next : {piece : Piece} {place after : Place} {k : ℕ}
+      → T.pieces u k ≡ some piece
+      → Does T places u piece k place after
+      → Way T places u last after (suc k)
+      → Head T places u last place k
+
+pub way_of : {T : Tables} {places : ThreadId → Place} {u : ThreadId} {last place : Place} {k : ℕ}
+    → Head T places u last place k
+    → Way T places u last place k
+way_of (stops none_left) = Way.stops none_left
+way_of (does_next there it way) = then_does there it way
+
+mod _ (T : Tables) (steady : Steady T) (places lasts : ThreadId → Place) (start : Process buffers)
+    (one : Buffered) (u : ThreadId) where
+  abbrev pub here_of : (now : Process buffers) → Beside T places lasts one now → Here
+  here_of now beside = record {
+    seen = seen_by now u;
+    done = length one.trace;
+    ahead = beside.ahead;
+  }
+
+  -- A step of the process's thread that leaves all but the thread and its buffer as it was.
+  pub record Slipped (now after : Process buffers) (thread : Thread) (added : List Store)
+      : Type 0 where
+    pub threads : Changed now.threads u thread after.threads
+    pub views : Changed now.views u (now.views u ++ added) after.views
+    pub same_memory : after.memory ≡ now.memory
+    pub same_shape : shape_of after ≡ shape_of now
+    pub is_on : after.status ≡ none
+    pub step : RawStep now (record { activity = progress u; event = none }) after
+
+  -- The process at the place of the thread whose registers are those of `t`.
+  pub record Found (t : State) (place : Place) : Type 0 where
+    pub now : Process buffers
+    pub reached : Reachable start now
+    pub beside : Beside T places lasts one now
+    pub at : At T places u (here_of now beside) place t (now.threads u) (beside.owed u)
+
+  pub record Caught (t : State) : Type 0 where
+    pub place : Place
+    pub found : Found t place
+    pub head : Head T places u (lasts u) place (second t.pc)
+
+  mod _ {t : State}
+      (stage : (here : Here) (place : Place) (thread : Thread) (owed : List Store)
+        → Way T places u (lasts u) place (second t.pc)
+        → At T places u here place t thread owed
+        → Stage T places (lasts u) u here (one.threads u) thread owed) where
+    goes :
+        {after : Process buffers} {place place_after : Place} {thread : Thread} {added : List Store}
+        (it : Found t place)
+        → is_there (it.now.threads u) ≡ true
+        → is_there thread ≡ true
+        → Slipped it.now after thread added
+        → Way T places u (lasts u) place_after (second t.pc)
+        → At T places u
+            (record {
+              seen = through (it.now.views u ++ added) it.now.memory;
+              done = length one.trace;
+              ahead = it.beside.ahead;
+            })
+            place_after t thread
+            (it.beside.owed u ++ added)
+        → Found t place_after
+    unfolding beside_after
+    goes {after} {place_after = place_after} {thread = thread} {added = added} it lives still
+          slipped way at =
+        record {
+          now = after;
+          reached = later it.reached (takes it.beside.is_on slipped.step tt);
+          beside = beside_now;
+          at =
+              at_at T places u (length one.trace) it.beside.ahead slipped.same_memory
+                slipped.threads.here slipped.views.here
+                (is_set {before = it.beside.owed} {u = u} {new = it.beside.owed u ++ added}).here
+                at;
+        }
+      where
+        count_so : after.thread_count ≡ it.now.thread_count
+        count_so = ap (λ (shape : Shape). shape.thread_count) slipped.same_shape
+
+        beside_now : Beside T places lasts one after
+        beside_now =
+            beside_after T places lasts it.beside u stays_so stays_so slipped.threads slipped.views
+              slipped.is_on (slipped.same_memory ∙ it.beside.same_memory) it.beside.ahead
+              (it.beside.shape ∙ ap some (sym slipped.same_shape)) it.beside.is_near
+              {owed = it.beside.owed u ++ added}
+              (ap (λ view. view ++ added) (it.beside.buffers_so u)
+                ∙ append_assoc (one.buffers u) (it.beside.owed u) added)
+              (stage _ _ _ _ way (
+                at_at T places u (length one.trace) it.beside.ahead slipped.same_memory refl refl
+                  refl at))
+              (λ _. ap (ltb u) count_so ∙ it.beside.alive u lives)
+              (λ gone. absurd (true≢false (sym still ∙ gone))) (omega count_so)
+              (record {
+                passes = λ _ _. same;
+                same_bytes = λ _ address _ _. ap (λ memory. memory address) slipped.same_memory;
+              })
+
+    -- Nothing changes but the place that says where the thread is.
+    looks_again : {place place_after : Place} (it : Found t place)
+        → Way T places u (lasts u) place_after (second t.pc)
+        → At T places u
+            (here_of it.now it.beside)
+            place_after t
+            (it.now.threads u)
+            (it.beside.owed u)
+        → Found t place_after
+    looks_again it way at = record {
+      now = it.now;
+      reached = it.reached;
+      beside = record it.beside {
+        stages =
+            for_all
+              (λ id.
+                Stage T places (lasts id) id
+                  (record {
+                    seen = seen_by it.now id;
+                    done = length one.trace;
+                    ahead = it.beside.ahead;
+                  })
+                  (one.threads id) (it.now.threads id) (it.beside.owed id))
+              u (stage _ _ _ _ way at) λ id _. it.beside.stages id;
+      };
+      at = at;
+    }
+
+    -- A step of a function that leaves memory as it is, and puts `added` into the buffer.
+    serves :
+        {function : Function} {those : State} {pins : List Pin} {asked : Ask} {given : Gives asked}
+        {rest : Gives asked → Service} {between : Process buffers} {place_after : Place}
+        (added : List Store) (it : Found t (within function those pins (ask asked rest)))
+        → Serves it.now u asked given none between
+        → (between.threads ≡ it.now.threads)
+        → Changed it.now.views u (it.now.views u ++ added) between.views
+        → between.memory ≡ it.now.memory
+        → shape_of between ≡ shape_of it.now
+        → between.status ≡ none
+        → Way T places u (lasts u) place_after (second t.pc)
+        → ((caller : Calls t those function pins (ask asked rest) (it.now.threads u))
+            → At T places u
+                (record {
+                  seen = through (it.now.views u ++ added) it.now.memory;
+                  done = length one.trace;
+                  ahead = it.beside.ahead;
+                })
+                place_after t
+                (calling function caller.caller (pins_after asked given pins) (rest given))
+                (it.beside.owed u ++ added))
+        → Found t place_after
+    serves {function} {pins = pins} {asked = asked} {given = given} {rest = rest} added it step
+          same_threads views same_memory same_shape is_on way at =
+        let caller : Calls _ _ function pins (ask asked rest) (it.now.threads u) = it.at.fits in
+        goes {thread = calling function caller.caller (pins_after asked given pins) (rest given)} it
+          (ap is_there caller.is_there) refl
+          (record {
+            threads = changed_from same_threads;
+            views = views;
+            same_memory = same_memory;
+            same_shape = same_shape;
+            is_on = is_on;
+            step = serve caller.is_there step;
+          })
+          way (at caller)
+
+    slip : {place after : Place}
+        → Slips T places u place after
+        → Way T places u (lasts u) after (second t.pc)
+        → Found t place
+        → Found t after
+    slip (is_silent quietly) way it =
+        serves [] it (silent it.now u quietly) refl (with_none stays_so) refl refl it.beside.is_on
+          way
+          λ caller. record {
+            fits = further caller;
+            level = it.at.level;
+            owes = append-nil _ ∙ it.at.owes;
+          }
+    slip (begins_reading for_it) way it = looks_again it way (record {
+      fits = (it.at.fits, for_it, omega, λ _ never. absurd (omega never));
+      level = it.at.level;
+      owes = it.at.owes;
+    })
+    slip (has_read {asked = asked} {given} {address = address} {bytes}) way it =
+        let (caller, for_it, _, held) = it.at.fits in
+        serves []
+          (record {
+            now = it.now;
+            reached = it.reached;
+            beside = it.beside;
+            at = record { fits = caller; level = it.at.level; owes = it.at.owes };
+          })
+          (reads_for it.now u for_it (
+            subst
+              (λ found.
+                MacOSOrder.Buffers.Reads it.now.memory (it.now.views u) address found it.now.memory
+                  (it.now.views u))
+              (all_held (seen_by it.now u) address bytes held)
+              (MacOSOrder.Buffers.Reads.reads (length bytes))))
+          refl (with_none is_set) refl refl it.beside.is_on way
+          λ caller. record {
+            fits = further caller;
+            level = it.at.level;
+            owes = append-nil _ ∙ it.at.owes;
+          }
+    slip (fills {address = address} {bytes}) way it =
+        serves (filling address bytes) it (MacOS.Machine.Step.fill Fills.fills) refl is_set refl
+          refl it.beside.is_on way
+          λ caller. record {
+            fits = further caller;
+            level = it.at.level;
+            owes = ap (λ owed. owed ++ filling address bytes) it.at.owes ∙ sym (append-nil _);
+          }
+    slip (owes_nothing {address} {place} _) way it = looks_again it way (record {
+      fits = it.at.fits;
+      level = it.at.level;
+      owes = it.at.owes ∙ no_filling address (pending it.beside.ahead place);
+    })
+    slip
+          (gives {function} {those} {after} {pins} {is_int} {result} {errno} {left} {bytes}
+            {address} returns long errno_so there)
+          way it =
+        let caller : Calls t those function pins (Service.give is_int result errno)
+            (it.now.threads u) =
+          it.at.fits in
+        let (_, _, was_so, lived, at_errno) = there in
+        let lives : ltb u it.now.thread_count ≡ true =
+          it.beside.alive u (ap is_there caller.is_there) in
+        let errno_there : address ≡ it.now.environment.errno_at u =
+          sym at_errno ∙ steady.same_errno was_so it.beside.shape lived lives in
+        let stack : caller.caller.sp ≡ those.sp = ap (λ (s : State). s.sp) caller.same_arguments in
+        goes it (ap is_there caller.is_there) refl
+          (record {
+            threads = is_set;
+            views = is_set;
+            same_memory = refl;
+            same_shape = refl;
+            is_on = it.beside.is_on;
+            step =
+                subst
+                  (λ view.
+                    RawStep it.now (record { activity = progress u; event = none })
+                      (set_all it.now u (ready (back after t (t.x 30))) it.now.memory view))
+                  (append_assoc (it.now.views u) (filling (caller.caller.sp - room) left)
+                      (filling address bytes)
+                    ∙ ap
+                        (λ sp.
+                          it.now.views u ++ (filling (sp - room) left ++ filling address bytes))
+                        stack)
+                  (leave caller.is_there (is_return caller.near after returns) long Fills.fills (
+                    subst
+                      (λ at.
+                        SetsErrno {M = buffers} u at it.now.memory
+                          (it.now.views u ++ filling (caller.caller.sp - room) left) errno
+                          it.now.memory
+                          (it.now.views u
+                            ++ filling (caller.caller.sp - room) left
+                            ++ filling address bytes))
+                      errno_there (sets_errno u address it.now.memory _ errno_so)));
+          })
+          way
+          (record {
+            fits = refl;
+            level = it.at.level;
+            owes =
+                ap (λ owed. owed ++ (filling (those.sp - room) left ++ filling address bytes))
+                  it.at.owes
+                ∙ ap (λ rest. filling (those.sp - room) left ++ rest) (sym (append-nil _));
+          })
+
+    -- The process takes all steps before the next piece.
+    pub catch_up :
+        {place : Place} → Way T places u (lasts u) place (second t.pc) → Found t place → Caught t
+    catch_up (Way.stops none_left) it = record {
+      place = _;
+      found = it;
+      head = Head.stops none_left;
+    }
+    catch_up (then_does there does way) it = record {
+      place = _;
+      found = it;
+      head = does_next there does way;
+    }
+    catch_up (slips _ first way) it = catch_up way (slip first way it)
