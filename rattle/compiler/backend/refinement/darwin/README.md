@@ -7,6 +7,7 @@
 | [`specs`](specs) | The claim. A user has to read these files |
 | [`lemmas`](lemmas/src) | What a proof about generated code can start from. It holds for every program and every model of memory |
 | [`tests`](tests/src) | Examples, and wrong statements that are refused |
+| [`file`](file/src) | That a file which the linker's crate `macho` writes is one of the model's plain files |
 
 It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The process is the one of [`a64-model/macos`](../../../../../a64-model/macos/README.md). `Behavior.antt` names its target in one line, so `check.py` builds the same library with `lp64 16384` in place of `x86_64` and leaves everything else as it is.
 
@@ -73,6 +74,12 @@ The same threads sleep at each address on both sides (`Agree` in `Kernel`), and 
 A refused `munmap` isn't in the ledger, nor is `mprotect` or the stack that libpthread maps.
 
 `munmap` is the other way round than `mmap`: the pages are gone at the model's `unmap`, and another thread may get them, before the unmapping shows in the ledger. So MIR has to unmap at the first of the two steps. Its ledger is one ahead until the second, which `MayAsk` allows.
+
+## The linker's file
+
+`written-is-plain` in [`file/src/Plain.antt`](file/src/Plain.antt) says that a file which meets `IsWritten` of the crate [`macho`](../../link/macho/specs/File.antt) is `encode` of a plain file that meets `is_valid`, if its imports are the symbols of listed functions. The contract of the crate's `write` promises `IsWritten` of each file that it gives, whatever places, stack, imports and body it is asked for, and the crate's own theorem proves that. The definitions of the crate name no part of the model, so they can't have been fitted to it: this library loads them beside the model and proves them equal, SHA-256 among them (`digest-is-sha256`). `Example` has a file that meets the premises.
+
+It says nothing yet of what the body holds, nor that `write` gives a file at all for the programs that the compiler builds.
 
 ## One file at a time
 

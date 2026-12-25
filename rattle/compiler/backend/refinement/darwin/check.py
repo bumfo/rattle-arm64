@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Checks the statement about programs for macOS, the lemmas about it and the examples in tests, with
-plain antt.
+"""Checks the statement about programs for macOS, the proof about the linker's files, the lemmas about the
+statement and the examples in tests, with plain antt.
 
 usage: check.py [arguments of `antt check`]
        check.py --calls FILE [COUNT]
@@ -207,7 +207,7 @@ if sys.argv[1:] == ["--only-write"]:
 antt = os.environ.get("ANTT", os.path.join(RATTLE, "../antt/target/release/antt"))
 if sys.argv[1:2] == ["--calls"]:
     sys.exit(compare_calls(antt, sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0))
-for folder in (HERE, os.path.join(HERE, "lemmas"), os.path.join(HERE, "tests")):
+for folder in (HERE, *(os.path.join(HERE, name) for name in ("file", "lemmas", "tests"))):
     result = subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=folder)
     if result.returncode:
         sys.exit(result.returncode)

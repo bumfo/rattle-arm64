@@ -1,0 +1,961 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the crate macho writes is a plain file of the model of macOS.
+
+from MacOS.Bytes use are_bytes, bytes_of, padded_to, repeat, text
+use MacOS.File.Plain as model
+from MacOS.File.Plain use IsPlainMachO, Plain, Segment, only_reading, read_execute
+from MacOS.File.Sha256 use sha256
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, chdir, chmod, chown, clock_gettime, close,
+    create_thread, errno_address, executable_path, exit, fchmod, fchown, fcntl, flock, fstat,
+    fstatat, fsync, ftruncate, futimens, getcwd, getdirentries, getentropy, getpid, getuid, isatty,
+    lchown, linkat, lseek, mkdirat, mmap, mprotect, munmap, nanosleep, openat, pipe, pread, preadv,
+    pwrite, pwritev, read, readlink, readv, recvmsg, renameat, rmdir, sched_yield, sendmsg,
+    sigaction, symbol, symlink, sysconf, unlinkat, wait_on, wait_on_with_timeout, wake_all,
+    wake_any, write, writev
+from MacOS.Machine.Environment use Rights, read_write
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.macho.specs.File as spec
+from Rattle.macho.specs.File use IsWritten
+from Rattle.macho.specs.Layout use Layout
+from RattleDarwinFile.Sha256 use big-same, digest-is-sha256, of_sixteen, repeat-same
+from RattleLemmas.Proofs.Lists.Maps use flat_map-append
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleLemmas.Quantifiers use All
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, drop-replicate, length, length-append, length-drop, length-map, length-replicate,
+    length-take_of_le, replicate, take, take-append-drop
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The same notions
+
+joined-same : (parts : List (List ℕ)) → model.join parts ≡ spec.joined parts
+joined-same [] = refl
+joined-same (first ∷ rest) = ap (λ more. first ++ more) (joined-same rest)
+
+joined-append : (front back : List (List ℕ))
+    → spec.joined (front ++ back) ≡ spec.joined front ++ spec.joined back
+joined-append = flat_map-append λ part. part
+
+filled-same : (unit : ℕ) (bytes : List ℕ) → model.filled_up unit bytes ≡ spec.filled unit bytes
+unfolding spec.extended
+filled-same unit bytes =
+    ap (λ zeros. bytes ++ zeros) (repeat-same (spec.round_up unit (length bytes) - length bytes) 0)
+
+padded-same : (size : ℕ) (bytes : List ℕ) → padded_to size bytes ≡ spec.extended size bytes
+unfolding spec.extended
+padded-same size bytes = ap (λ zeros. bytes ++ zeros) (repeat-same (size - length bytes) 0)
+
+-- ## Bytes
+
+both : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+both {b} first second = ap (λ a. a && b) first ∙ second
+
+below : (a b : ℕ) → a < b → ltb a b ≡ true
+below a b is = grind is
+
+at-most : (a b : ℕ) → a ≤ b → leb a b ≡ true
+at-most a b is = grind is
+
+equal : (a b : ℕ) → a ≡ b → eqb a b ≡ true
+equal a b is = grind is
+
+either : (a b : Bool) → b ≡ true → (a || b) ≡ true
+either true _ _ = refl
+either false _ is = is
+
+-- All that `is_segment` asks after the name and the rights.
+whole-pages : (front : Bool) (content : List ℕ)
+    → front ≡ true
+    → are_bytes content ≡ true
+    → 0 < length content
+    → length content % 16384 ≡ 0
+    → (front && are_bytes content && ltb 0 (length content) && eqb (length content % 16384) 0)
+      ≡ true
+whole-pages _ content front are some whole =
+    both (both (both front are) (below 0 (length content) some))
+      (equal (length content % 16384) 0 whole)
+
+parts : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+parts true _ is = (refl, is)
+parts false _ is = absurd (grind is)
+
+bytes-append : (front back : List ℕ)
+    → are_bytes front ≡ true
+    → are_bytes back ≡ true
+    → are_bytes (front ++ back) ≡ true
+bytes-append [] _ _ are = are
+bytes-append (byte ∷ front) back are also =
+    let (first, rest) = parts (ltb byte 256) (are_bytes front) are in
+    both first (bytes-append front back rest also)
+
+bytes-take :
+    (count : ℕ) (bytes : List ℕ) → are_bytes bytes ≡ true → are_bytes (take count bytes) ≡ true
+bytes-take zero _ _ = refl
+bytes-take (suc _) [] _ = refl
+bytes-take (suc count) (byte ∷ bytes) are =
+    let (first, rest) = parts (ltb byte 256) (are_bytes bytes) are in
+    both first (bytes-take count bytes rest)
+
+bytes-drop :
+    (count : ℕ) (bytes : List ℕ) → are_bytes bytes ≡ true → are_bytes (drop count bytes) ≡ true
+bytes-drop zero _ are = are
+bytes-drop (suc _) [] _ = refl
+bytes-drop (suc count) (byte ∷ bytes) are =
+    bytes-drop count bytes (parts (ltb byte 256) (are_bytes bytes) are).1
+
+bytes-of-all : (bytes : List ℕ) → All (λ byte. byte < 256) bytes → are_bytes bytes ≡ true
+bytes-of-all [] _ = refl
+bytes-of-all (byte ∷ bytes) all =
+    let small : byte < 256 = All-head (λ byte. byte < 256) byte bytes all in
+    both (grind small) (bytes-of-all bytes (All-tail (λ byte. byte < 256) byte bytes all))
+
+bytes-zeros : (count : ℕ) → are_bytes (replicate count 0) ≡ true
+unfolding replicate
+bytes-zeros zero = refl
+bytes-zeros (suc count) = bytes-zeros count
+
+-- One of eight bits, whatever number it comes from.
+digits-bytes : (count number : ℕ) → are_bytes (bytes_of count number) ≡ true
+digits-bytes zero _ = refl
+digits-bytes (suc count) number =
+    let small : number % 256 < 256 = omega in both (grind small) (digits-bytes count (number / 256))
+
+halves-bytes : (numbers : List ℕ) → are_bytes (spec.halves numbers) ≡ true
+halves-bytes [] = refl
+halves-bytes (first ∷ rest) =
+    bytes-append (bytes_of 2 first) (spec.halves rest) (digits-bytes 2 first) (halves-bytes rest)
+
+words-bytes : (numbers : List ℕ) → are_bytes (spec.words numbers) ≡ true
+words-bytes [] = refl
+words-bytes (first ∷ rest) =
+    bytes-append (bytes_of 4 first) (spec.words rest) (digits-bytes 4 first) (words-bytes rest)
+
+longs-bytes : (numbers : List ℕ) → are_bytes (spec.longs numbers) ≡ true
+longs-bytes [] = refl
+longs-bytes (first ∷ rest) =
+    bytes-append (bytes_of 8 first) (spec.longs rest) (digits-bytes 8 first) (longs-bytes rest)
+
+extended-bytes : (size : ℕ) (bytes : List ℕ)
+    → are_bytes bytes ≡ true
+    → are_bytes (spec.extended size bytes) ≡ true
+unfolding spec.extended
+extended-bytes size bytes are =
+    bytes-append bytes (replicate (size - length bytes) 0) are (bytes-zeros (size - length bytes))
+
+command-bytes : (kind : ℕ) (contents : List ℕ)
+    → are_bytes contents ≡ true
+    → are_bytes (spec.command kind contents) ≡ true
+unfolding spec.command
+command-bytes kind contents are =
+    let whole = spec.filled 8 contents in
+    bytes-append (spec.words [ kind, length whole + 8 ]) whole
+      (words-bytes [ kind, length whole + 8 ])
+      (extended-bytes (spec.round_up 8 (length contents)) contents are)
+
+segment-bytes : (name : List ℕ) (address memory_size offset file_size rights : ℕ)
+    → are_bytes name ≡ true
+    → are_bytes (spec.segment name address memory_size offset file_size rights) ≡ true
+unfolding spec.segment
+segment-bytes name address memory_size offset file_size rights are =
+    let longs = spec.longs [ address, memory_size, offset, file_size ] in
+    let words = spec.words [ rights, rights, 0, 0 ] in
+    command-bytes 0x19 (name ++ (longs ++ words)) (
+      bytes-append name (longs ++ words) are (
+        bytes-append longs words (longs-bytes [ address, memory_size, offset, file_size ])
+          (words-bytes [ rights, rights, 0, 0 ])))
+
+abbrev AllBytes : List (List ℕ) → Type 0
+AllBytes [] = Unit {0}
+AllBytes (first ∷ rest) = (are_bytes first ≡ true) × AllBytes rest
+
+joined-bytes : (parts : List (List ℕ)) → AllBytes parts → are_bytes (spec.joined parts) ≡ true
+joined-bytes [] _ = refl
+joined-bytes (first ∷ rest) are =
+    bytes-append first (spec.joined rest) are.0 (joined-bytes rest are.1)
+
+first-page-bytes : (places : Layout) (fixups signature stack : ℕ) (identifier : List ℕ)
+    → are_bytes identifier ≡ true
+    → are_bytes (spec.first_page places fixups signature stack identifier) ≡ true
+unfolding spec.first_page spec.commands spec.segments spec.other_commands replicate
+first-page-bytes places fixups signature stack identifier are =
+    let segments = spec.segments places fixups signature stack identifier in
+    let others = spec.other_commands places fixups signature stack identifier in
+    let rights = λ (name : List ℕ) (rights start end : ℕ).
+      segment-bytes name (2 ^ 32 + start) (end - start) start (end - start) rights in
+    let of_segments : are_bytes (spec.joined segments) ≡ true =
+      joined-bytes segments (segment-bytes spec.pagezero_name 0 (2 ^ 32) 0 0 0 refl,
+        (rights spec.text_name 5 0 16384 refl, (rights spec.data_const_name 3 16384 32768 refl,
+        (rights spec.const_name 1 32768 places.code refl,
+        (rights spec.code_name 5 places.code places.variables refl,
+        (segment-bytes spec.data_name (2 ^ 32 + places.variables) (places.end - places.variables)
+          places.variables (places.zeros - places.variables) 3 refl,
+        (segment-bytes spec.linkedit_name (2 ^ 32 + places.end)
+          (spec.round_up 16384 (fixups + signature)) places.zeros (fixups + signature) 1 refl,
+        tt))))))) in
+    let of_others : are_bytes (spec.joined others) ≡ true =
+      joined-bytes others
+        (command-bytes 0x80000034 (spec.words [ places.zeros, fixups ])
+            (words-bytes [ places.zeros, fixups ]),
+          (command-bytes 0x2 (spec.words (replicate 4 0)) refl,
+          (command-bytes 0xb (spec.words (replicate 18 0)) refl,
+          (command-bytes 0xe (spec.words [ 12 ] ++ spec.dyld_path) refl,
+          (command-bytes 0x1b identifier are,
+          (command-bytes 0x32 (spec.words [ 1, 0xe0400, 0xe0400, 0 ]) refl,
+          (command-bytes 0x80000028 (spec.longs [ places.entry, stack ])
+            (longs-bytes [ places.entry, stack ]),
+          (command-bytes 0xc (spec.words [ 24, 2, 0x5000000, 0x10000 ] ++ spec.library_path) refl,
+          (command-bytes 0x1d (spec.words [ places.zeros + fixups, signature ])
+            (words-bytes [ places.zeros + fixups, signature ]),
+          tt))))))))) in
+    let all = spec.joined segments ++ spec.joined others in
+    let of_all : are_bytes all ≡ true =
+      bytes-append (spec.joined segments) (spec.joined others) of_segments of_others in
+    let one = spec.words [ 0xfeedfacf, 0x100000c, 0, 2 ] in
+    let two = spec.words [ 16, length all ] in
+    let three = spec.words [ 0x200085, 0 ] in
+    extended-bytes 16384 (one ++ (two ++ (three ++ all))) (
+      bytes-append one (two ++ (three ++ all)) refl (
+        bytes-append two (three ++ all) (words-bytes [ 16, length all ])
+          (bytes-append three all refl of_all)))
+
+slots-bytes : (count index : ℕ) → are_bytes (spec.first_slots count index) ≡ true
+unfolding spec.first_slots
+slots-bytes _ zero = refl
+slots-bytes count (suc index) =
+    bytes-append (spec.first_slots count index) (spec.slot count index) (slots-bytes count index)
+      (digits-bytes 8 (2 ^ 63 + (cond (ltb (index + 1) count) (2 * 2 ^ 51) 0 + index)))
+
+entries-bytes : (start : ℕ) (names : List (List ℕ)) → are_bytes (spec.entries start names) ≡ true
+unfolding spec.entries
+entries-bytes _ [] = refl
+entries-bytes start (name ∷ names) =
+    let next = start + length (spec.symbol name) in
+    bytes-append (bytes_of 4 (1 + start * 2 ^ 9)) (spec.entries next names)
+      (digits-bytes 4 (1 + start * 2 ^ 9)) (entries-bytes next names)
+
+symbol-bytes : (it : Function) → are_bytes (text (symbol it) ++ [ 0 ]) ≡ true
+unfolding text
+symbol-bytes read = refl
+symbol-bytes write = refl
+symbol-bytes pread = refl
+symbol-bytes pwrite = refl
+symbol-bytes readv = refl
+symbol-bytes writev = refl
+symbol-bytes preadv = refl
+symbol-bytes pwritev = refl
+symbol-bytes openat = refl
+symbol-bytes close = refl
+symbol-bytes fstat = refl
+symbol-bytes fstatat = refl
+symbol-bytes fsync = refl
+symbol-bytes fcntl = refl
+symbol-bytes ftruncate = refl
+symbol-bytes lseek = refl
+symbol-bytes renameat = refl
+symbol-bytes unlinkat = refl
+symbol-bytes mkdirat = refl
+symbol-bytes getdirentries = refl
+symbol-bytes recvmsg = refl
+symbol-bytes sendmsg = refl
+symbol-bytes rmdir = refl
+symbol-bytes linkat = refl
+symbol-bytes symlink = refl
+symbol-bytes readlink = refl
+symbol-bytes chmod = refl
+symbol-bytes fchmod = refl
+symbol-bytes chown = refl
+symbol-bytes fchown = refl
+symbol-bytes lchown = refl
+symbol-bytes flock = refl
+symbol-bytes futimens = refl
+symbol-bytes getcwd = refl
+symbol-bytes chdir = refl
+symbol-bytes executable_path = refl
+symbol-bytes isatty = refl
+symbol-bytes pipe = refl
+symbol-bytes clock_gettime = refl
+symbol-bytes nanosleep = refl
+symbol-bytes getentropy = refl
+symbol-bytes sysconf = refl
+symbol-bytes exit = refl
+symbol-bytes getpid = refl
+symbol-bytes getuid = refl
+symbol-bytes mmap = refl
+symbol-bytes munmap = refl
+symbol-bytes mprotect = refl
+symbol-bytes attribute_init = refl
+symbol-bytes attribute_set_detached = refl
+symbol-bytes create_thread = refl
+symbol-bytes wait_on = refl
+symbol-bytes wait_on_with_timeout = refl
+symbol-bytes wake_any = refl
+symbol-bytes wake_all = refl
+symbol-bytes sched_yield = refl
+symbol-bytes sigaction = refl
+symbol-bytes errno_address = refl
+
+symbols-bytes :
+    (functions : List Function) → are_bytes (model.join (model.symbols functions)) ≡ true
+symbols-bytes [] = refl
+symbols-bytes (first ∷ rest) =
+    bytes-append (text (symbol first) ++ [ 0 ]) (model.join (model.symbols rest))
+      (symbol-bytes first) (symbols-bytes rest)
+
+table-bytes : (names : List (List ℕ))
+    → are_bytes (spec.symbols names) ≡ true
+    → are_bytes (spec.table names) ≡ true
+unfolding spec.table spec.table_start
+table-bytes names are =
+    let count = length names in
+    let start = spec.words [ 0, 32, 88, 88 + 4 * count, count, 1, 0, 0 ] in
+    let rest =
+      spec.words [ 7, 0, 0, 32, 0, 0, 0, 0 ]
+      ++ (spec.words [ 24 ]
+          ++ (spec.halves [ 16384, 6 ]
+              ++ (spec.longs [ 16384 ] ++ (spec.words [ 0 ] ++ spec.halves [ 1, 0 ])))) in
+    let entries = spec.entries 1 names in
+    let all = start ++ rest ++ (entries ++ 0 ∷ spec.symbols names) in
+    extended-bytes (spec.round_up 16 (length all)) all (
+      bytes-append (start ++ rest) (entries ++ 0 ∷ spec.symbols names)
+        (bytes-append start rest (words-bytes [ 0, 32, 88, 88 + 4 * count, count, 1, 0, 0 ]) refl)
+        (bytes-append entries (0 ∷ spec.symbols names) (entries-bytes 1 names) are))
+
+-- ## The hashes
+
+hashes-same : (file : Plain) (count : ℕ) (bytes : List ℕ)
+    → file.hash_bits ≡ 14
+    → are_bytes bytes ≡ true
+    → model.hashes file count bytes ≡ spec.joined (spec.hashes count bytes)
+unfolding model.hashes spec.hashes
+hashes-same _ zero _ _ _ = refl
+hashes-same file (suc count) bytes bits are =
+    ap (λ bits. sha256 (take (2 ^ bits) bytes) ++ model.hashes file count (drop (2 ^ bits) bytes))
+      bits
+    ∙ ap₂ (λ first rest. first ++ rest)
+        (sym (digest-is-sha256 (take 16384 bytes) (bytes-take 16384 bytes are)))
+        (hashes-same file count (drop 16384 bytes) bits (bytes-drop 16384 bytes are))
+
+hashes-length : (count : ℕ) (bytes : List ℕ) → length (spec.hashes count bytes) ≡ count
+unfolding spec.hashes
+hashes-length zero _ = refl
+hashes-length (suc count) bytes = ap suc (hashes-length count (drop 16384 bytes))
+
+bigs-same : (file : Plain) (numbers : List ℕ) → model.bigs file numbers ≡ spec.big_words numbers
+bigs-same _ [] = refl
+bigs-same file (first ∷ rest) =
+    ap₂ (λ first rest. first ++ rest) (big-same 4 first) (bigs-same file rest)
+
+big-longs-same :
+    (file : Plain) (numbers : List ℕ) → model.big_longs file numbers ≡ spec.big_longs numbers
+big-longs-same _ [] = refl
+big-longs-same file (first ∷ rest) =
+    ap₂ (λ first rest. first ++ rest) (big-same 8 first) (big-longs-same file rest)
+
+-- ## The slots
+
+-- `first_slots` starts with the first slot, and `slot_pointers` ends with the last one.
+slots-from : (count index : ℕ) (rest : List Function)
+    → index + length rest ≡ count
+    → spec.first_slots count index ++ model.slot_pointers index rest ≡ spec.first_slots count count
+unfolding spec.first_slots
+slots-from count index [] all =
+    let end : index ≡ count = omega all in
+    append-nil (spec.first_slots count index) ∙ ap (spec.first_slots count) end
+slots-from count index [ _ ] all =
+    let last : ltb (index + 1) count ≡ false = grind all in
+    let end : suc index ≡ count = omega all in
+    let value : 2 ^ 63 + index ≡ 2 ^ 63 + (0 + index) = omega in
+    ap (λ value. spec.first_slots count index ++ bytes_of 8 value) value
+    ∙ ap
+        (λ further.
+          spec.first_slots count index
+          ++ bytes_of 8 (2 ^ 63 + (cond further (2 * 2 ^ 51) 0 + index)))
+        (sym last)
+    ∙ ap (spec.first_slots count) end
+slots-from count index (_ ∷ second ∷ rest) all =
+    let more : ltb (index + 1) count ≡ true = grind all in
+    let slot = bytes_of 8 (2 ^ 63 + (2 * 2 ^ 51 + index)) in
+    let others = model.slot_pointers (suc index) (second ∷ rest) in
+    let value : 2 ^ 63 + 2 * 2 ^ 51 + index ≡ 2 ^ 63 + (2 * 2 ^ 51 + index) = omega in
+    ap (λ value. spec.first_slots count index ++ (bytes_of 8 value ++ others)) value
+    ∙ sym (append_assoc (spec.first_slots count index) slot others)
+    ∙ ap
+        (λ further.
+          (spec.first_slots count index
+            ++ bytes_of 8 (2 ^ 63 + (cond further (2 * 2 ^ 51) 0 + index)))
+          ++ others)
+        (sym more)
+    ∙ slots-from count (suc index) (second ∷ rest) (omega all)
+
+slots-length : (index : ℕ) (functions : List Function)
+    → length (model.slot_pointers index functions) ≡ 8 * length functions
+slots-length _ [] = refl
+slots-length _ [ _ ] = refl
+slots-length index (_ ∷ second ∷ rest) =
+    length-append (bytes_of 8 (2 ^ 63 + 2 * 2 ^ 51 + index))
+      (model.slot_pointers (suc index) (second ∷ rest))
+    ∙ omega (slots-length (suc index) (second ∷ rest))
+
+slots-same : (functions : List Function)
+    → 8 * length functions ≤ 16384
+    → model.slot_pointers 0 functions ++ drop (8 * length functions) (replicate 16384 0)
+      ≡ spec.slots (length functions)
+unfolding spec.extended spec.first_slots
+slots-same functions few =
+    let count = length functions in
+    let slots = model.slot_pointers 0 functions in
+    let same : slots ≡ spec.first_slots count count = slots-from count 0 functions omega in
+    ap (λ zeros. slots ++ zeros) (drop-replicate (8 * count) 16384 0)
+    ∙ ap (λ size. slots ++ replicate (16384 - size) 0) (sym (slots-length 0 functions))
+    ∙ ap (λ slots. slots ++ replicate (16384 - length slots) 0) same
+
+-- ## What dyld binds
+
+entries-same : (start : ℕ) (names : List (List ℕ))
+    → model.import_entries start (map spec.symbol names) ≡ spec.entries start names
+unfolding spec.entries
+entries-same _ [] = refl
+entries-same start (name ∷ names) =
+    ap (λ rest. bytes_of 4 (1 + start * 2 ^ 9) ++ rest)
+      (entries-same (start + length (spec.symbol name)) names)
+
+symbols-same : (names : List (List ℕ)) → model.join (map spec.symbol names) ≡ spec.symbols names
+symbols-same [] = refl
+symbols-same (name ∷ names) = ap (λ rest. spec.symbol name ++ rest) (symbols-same names)
+
+-- ## The description of the file
+
+-- The linker gives the constants a segment of their own, so that the first has the head only.
+mod _ (places : Layout) (functions : List Function) (stack : ℕ) (body identifier : List ℕ) where
+  abbrev pub segments : List Segment
+  segments = [
+    record { name = text "__DATA_CONST"; rights = read_write; content = replicate 16384 0 },
+    record {
+      name = text "__CONST";
+      rights = only_reading;
+      content = take (places.code - 32768) body;
+    },
+    record {
+      name = text "__CODE";
+      rights = read_execute;
+      content = take (places.variables - places.code) (drop (places.code - 32768) body);
+    },
+    record {
+      name = text "__DATA";
+      rights = read_write;
+      content = drop (places.variables - places.code) (drop (places.code - 32768) body);
+    },
+  ]
+
+  abbrev pub plain : Plain
+  plain = record {
+    constants_at = 16384;
+    constants = [];
+    segments = segments;
+    zero_pages = (places.end - places.zeros) / 16384;
+    imports = functions;
+    slots_in = 0;
+    entry = places.entry;
+    stack_bytes = stack;
+    uuid = identifier;
+    identifier = text "rattle";
+    hash_bits = 14;
+  }
+
+  fixups-same : (names : List (List ℕ))
+      → map spec.symbol names ≡ model.symbols functions
+      → model.fixups plain ≡ spec.table names
+  unfolding spec.table spec.table_start
+  fixups-same names same =
+      let count : length functions ≡ length names =
+        sym (length-map functions λ (it : Function). text (symbol it) ++ [ 0 ])
+        ∙ ap length (sym same)
+        ∙ length-map names spec.symbol in
+      ap₂
+        (λ count symbols.
+          model.filled_up 16
+            (spec.table_start count ++ (model.import_entries 1 symbols ++ 0 ∷ model.join symbols)))
+        count (sym same)
+      ∙ ap₂
+          (λ entries symbols.
+            model.filled_up 16 (spec.table_start (length names) ++ (entries ++ 0 ∷ symbols)))
+          (entries-same 1 names) (symbols-same names)
+      ∙ filled-same 16
+          (spec.table_start (length names) ++ (spec.entries 1 names ++ 0 ∷ spec.symbols names))
+
+-- ## The commands
+
+command-same :
+    (kind : ℕ) (contents : List ℕ) → model.command kind contents ≡ spec.command kind contents
+unfolding spec.command
+command-same kind contents =
+    let whole = spec.filled 8 contents in
+    ap (λ whole. model.words [ kind, 8 + length whole ] ++ whole) (filled-same 8 contents)
+    ∙ ap (λ size. spec.words [ kind, size ] ++ whole) omega
+
+-- A segment whose name fills its 16 bytes.
+segment-same : (name filled : List ℕ) (address memory_size offset file_size : ℕ) (rights : Rights)
+    → padded_to 16 name ≡ filled
+    → model.segment_command name address memory_size offset file_size rights
+      ≡ spec.segment filled address memory_size offset file_size (model.protection rights)
+unfolding spec.segment
+segment-same name filled address memory_size offset file_size rights is =
+    ap
+      (λ name. model.command 0x19 (
+        name
+        ++ (model.longs [ address, memory_size, offset, file_size ]
+            ++ model.words [ model.protection rights, model.protection rights, 0, 0 ])))
+      is
+    ∙ command-same 0x19 (
+        filled
+        ++ (model.longs [ address, memory_size, offset, file_size ]
+            ++ model.words [ model.protection rights, model.protection rights, 0, 0 ]))
+
+between-same : (name filled : List ℕ) (at size start end : ℕ) (rights : Rights)
+    → padded_to 16 name ≡ filled
+    → at ≡ start
+    → size ≡ end - start
+    → model.segment_command name (model.base_address + at) size at size rights
+      ≡ spec.segment_between filled (model.protection rights) start end
+between-same name filled at size start end rights is starts sizes =
+    ap₂ (λ at size. model.segment_command name (model.base_address + at) size at size rights) starts
+      sizes
+    ∙ segment-same name filled (2 ^ 32 + start) (end - start) start (end - start) rights is
+
+-- The sizes of the segments, and where they start.
+record Sizes (places : Layout) (body : List ℕ) : Type 0 where
+  zeros : length (replicate {A = ℕ} 16384 0) ≡ 16384
+  constants : length (take (places.code - 32768) body) ≡ places.code - 32768
+  code :
+      length (take (places.variables - places.code) (drop (places.code - 32768) body))
+      ≡ places.variables - places.code
+  variables :
+      length (drop (places.variables - places.code) (drop (places.code - 32768) body))
+      ≡ places.zeros - places.variables
+
+sizes-of : (places : Layout) (names : List (List ℕ)) (stack : ℕ) (body bytes : List ℕ)
+    → IsWritten places names stack body bytes
+    → Sizes places body
+sizes-of places _ _ body _ it =
+    let order = it.in_order in
+    let size = it.body_fits in
+    let rest = drop (places.code - 32768) body in
+    let left : length rest ≡ places.zeros - places.code =
+      length-drop (places.code - 32768) body
+      ∙ omega (size, order.constants_first, order.code_first, order.variables_first) in
+    record {
+      zeros = length-replicate 16384 0;
+      constants =
+          length-take_of_le (places.code - 32768) body
+            (omega (size, order.constants_first, order.code_first, order.variables_first));
+      code =
+          length-take_of_le (places.variables - places.code) rest
+            (omega (left, order.code_first, order.variables_first));
+      variables =
+          length-drop (places.variables - places.code) rest
+          ∙ omega (left, order.code_first, order.variables_first);
+    }
+
+mod _ (places : Layout) (functions : List Function) (stack : ℕ) (names : List (List ℕ))
+    (body bytes : List ℕ) (it : IsWritten places names stack body bytes)
+    (same : map spec.symbol names ≡ model.symbols functions) where
+  abbrev identifier : List ℕ
+  identifier = it.identifier
+
+  file : Plain
+  file = plain places functions stack body identifier
+
+  sizes : Sizes places body
+  sizes = sizes-of places names stack body bytes it
+
+  signed : ℕ
+  signed = spec.signed_size places names
+
+  link-same : model.link_at file ≡ places.zeros
+  unfolding file
+  link-same =
+      let order = it.in_order in
+      omega (sizes.zeros, sizes.constants, sizes.code, sizes.variables, order.constants_first,
+        order.code_first, order.variables_first)
+
+  signature-at-same : model.signature_at file ≡ signed
+  unfolding file signed
+  signature-at-same =
+      ap₂ (λ at fixups. at + length fixups) link-same
+        (fixups-same places functions stack body identifier names same)
+
+  signature-bytes-same : model.signature_bytes file ≡ spec.signature_size signed
+  unfolding file text
+  signature-bytes-same =
+      ap
+        (λ signed. spec.round_up 16 (20 + (88 + 7 + 32 * (spec.round_up (2 ^ 14) signed / 2 ^ 14))))
+        signature-at-same
+      ∙ omega
+
+  tables : ℕ
+  tables = length (spec.table names)
+
+  signing : ℕ
+  signing = spec.signature_size signed
+
+  tables-same : length (model.fixups file) ≡ tables
+  unfolding file tables
+  tables-same = ap length (fixups-same places functions stack body identifier names same)
+
+  commands-same :
+      model.commands file
+      ≡ spec.segments places tables signing stack identifier
+        ++ spec.other_commands places tables signing stack identifier
+  unfolding file spec.segments spec.other_commands spec.extended replicate text signing signed
+      tables spec.command
+  commands-same =
+      let order = it.in_order in
+      let constants_end : 32768 + (places.code - 32768) ≡ places.code =
+        omega order.constants_first in
+      let consts = take (places.code - 32768) body in
+      let after = drop (places.code - 32768) body in
+      let code = take (places.variables - places.code) after in
+      let variables = drop (places.variables - places.code) after in
+      let zeros = length (replicate {A = ℕ} 16384 0) in
+      let consts_at : 16384 + zeros ≡ 32768 = omega sizes.zeros in
+      let code_at : 16384 + zeros + length consts ≡ places.code =
+        omega (sizes.zeros, sizes.constants, order.constants_first) in
+      let variables_at : 16384 + zeros + length consts + length code ≡ places.variables =
+        omega (code_at, sizes.code, order.code_first) in
+      λ i.
+        [ segment-same (text "__PAGEZERO") spec.pagezero_name 0 (2 ^ 32) 0 0 model.nothing_allowed
+            refl i,
+          between-same (text "__TEXT") spec.text_name 0 16384 0 16384 read_execute refl refl refl i,
+          between-same (text "__DATA_CONST") spec.data_const_name 16384 zeros 16384 32768 read_write
+            refl refl sizes.zeros i,
+          between-same (text "__CONST") spec.const_name (16384 + zeros) (length consts) 32768
+            places.code only_reading refl consts_at sizes.constants i,
+          between-same (text "__CODE") spec.code_name (16384 + zeros + length consts) (length code)
+            places.code places.variables read_execute refl code_at sizes.code i,
+          (ap₂
+                (λ at size.
+                  model.segment_command (text "__DATA") (model.base_address + at)
+                    (size + (places.end - places.zeros) / 16384 * 16384) at size read_write)
+                variables_at sizes.variables
+              ∙ ap
+                  (λ memory.
+                    model.segment_command (text "__DATA") (2 ^ 32 + places.variables) memory
+                      places.variables (places.zeros - places.variables) read_write)
+                  (omega (order.variables_first, order.zeros_first, order.zeros_on_page,
+                    order.end_on_page))
+              ∙ segment-same (text "__DATA") spec.data_name (2 ^ 32 + places.variables)
+                  (places.end - places.variables) places.variables (places.zeros - places.variables)
+                  read_write refl)
+            i,
+          (ap₂
+                (λ at size.
+                  model.segment_command (text "__LINKEDIT")
+                    (model.base_address + at + (places.end - places.zeros) / 16384 * 16384)
+                    (spec.round_up 16384 size) at size only_reading)
+                link-same (ap₂ (λ a b. a + b) tables-same signature-bytes-same)
+              ∙ ap
+                  (λ address.
+                    model.segment_command (text "__LINKEDIT") address
+                      (spec.round_up 16384 (tables + signing)) places.zeros (tables + signing)
+                      only_reading)
+                  (omega (order.zeros_first, order.zeros_on_page, order.end_on_page))
+              ∙ segment-same (text "__LINKEDIT") spec.linkedit_name (2 ^ 32 + places.end)
+                  (spec.round_up 16384 (tables + signing)) places.zeros (tables + signing)
+                  only_reading refl)
+            i,
+          (ap₂ (λ at size. model.command 0x80000034 (model.words [ at, size ])) link-same
+                tables-same
+              ∙ command-same 0x80000034 (spec.words [ places.zeros, tables ]))
+            i,
+          command-same 0x2 (repeat 16 0) i, command-same 0xb (repeat 72 0) i,
+          command-same 0xe (bytes_of 4 12 ++ text "/usr/lib/dyld" ++ [ 0 ]) i,
+          command-same 0x1b identifier i,
+          command-same 0x32 (spec.words [ 1, 0xe0400, 0xe0400, 0 ]) i,
+          command-same 0x80000028 (spec.longs [ places.entry, stack ]) i,
+          command-same 0xc
+            (spec.words [ 24, 2, 0x5000000, 0x10000 ] ++ text "/usr/lib/libSystem.B.dylib" ++ [ 0 ])
+            i,
+          (ap₂ (λ at size. model.command 0x1d (model.words [ at, size ])) signature-at-same
+                signature-bytes-same
+              ∙ command-same 0x1d (spec.words [ places.zeros + tables, signing ]))
+            i ]
+
+  -- ## The first page
+
+  first-page-same :
+      padded_to 16384 (model.header file) ≡ spec.first_page places tables signing stack identifier
+  unfolding spec.first_page spec.commands file
+  first-page-same =
+      let segments = spec.segments places tables signing stack identifier in
+      let others = spec.other_commands places tables signing stack identifier in
+      let head = λ (count : ℕ) (all : List ℕ).
+        spec.words [ 0xfeedfacf, 0x100000c, 0, 2 ]
+        ++ (spec.words [ count, length all ] ++ (spec.words [ 0x200085, 0 ] ++ all)) in
+      let all : model.join (model.commands file) ≡ spec.joined segments ++ spec.joined others =
+        joined-same (model.commands file)
+        ∙ ap spec.joined commands-same
+        ∙ joined-append segments others in
+      let count : length (model.commands file) ≡ 16 = refl in
+      padded-same 16384 (model.header file)
+      ∙ ap₂ (λ count all. spec.extended 16384 (head count all)) count all
+
+  -- ## All but the signature
+
+  body-same :
+      take (places.code - 32768) body
+        ++ (take (places.variables - places.code) (drop (places.code - 32768) body)
+            ++ (drop (places.variables - places.code) (drop (places.code - 32768) body) ++ []))
+      ≡ body
+  body-same =
+      let after = drop (places.code - 32768) body in
+      let consts = take (places.code - 32768) body in
+      ap (λ last. consts ++ (take (places.variables - places.code) after ++ last))
+        (append-nil (drop (places.variables - places.code) after))
+      ∙ ap (λ after. consts ++ after) (take-append-drop (places.variables - places.code) after)
+      ∙ take-append-drop (places.code - 32768) body
+
+  count-same : length functions ≡ length names
+  count-same =
+      sym (length-map functions λ (it : Function). text (symbol it) ++ [ 0 ])
+      ∙ ap length (sym same)
+      ∙ length-map names spec.symbol
+
+  -- The contents of the segments are the slots and the body.
+  contents-are :
+      model.join (model.segment_contents file 0 file.segments)
+      ≡ (model.slot_pointers 0 functions ++ drop (8 * length functions) (replicate 16384 0))
+        ++ (take (places.code - 32768) body
+            ++ (take (places.variables - places.code) (drop (places.code - 32768) body)
+                ++ (drop (places.variables - places.code) (drop (places.code - 32768) body) ++ [])))
+  unfolding file
+  contents-are = refl
+
+  unsigned-is :
+      model.unsigned file
+      ≡ padded_to 16384 (model.header file)
+        ++ (model.join (model.segment_contents file 0 file.segments) ++ model.fixups file)
+  unfolding file
+  unsigned-is =
+      let first = padded_to 16384 (model.header file) in
+      let contents = model.join (model.segment_contents file 0 file.segments) in
+      ap (λ first. first ++ contents ++ model.fixups file) (append-nil first)
+      ∙ append_assoc first contents (model.fixups file)
+
+  signed-is :
+      spec.first_page places tables signing stack identifier
+        ++ (spec.slots (length names) ++ (body ++ spec.table names))
+      ≡ spec.signed places names stack body identifier
+  unfolding spec.signed tables signing signed
+  signed-is = refl
+
+  unsigned-same : model.unsigned file ≡ spec.signed places names stack body identifier
+  unfolding spec.signed file tables signing signed
+  unsigned-same =
+      let first = padded_to 16384 (model.header file) in
+      let fixups = model.fixups file in
+      let table = fixups-same places functions stack body identifier names same in
+      let few : 8 * length functions ≤ 16384 = omega (count-same, it.few_names) in
+      let slots : model.slot_pointers 0 functions ++ drop (8 * length functions) (replicate 16384 0)
+          ≡ spec.slots (length names) =
+        slots-same functions few ∙ ap spec.slots count-same in
+      unsigned-is
+      ∙ ap (λ contents. first ++ (contents ++ fixups)) contents-are
+      ∙ ap₂ (λ slots body. first ++ ((slots ++ body) ++ fixups)) slots body-same
+      ∙ ap (λ rest. first ++ rest) (append_assoc (spec.slots (length names)) body fixups)
+      ∙ ap₂ (λ first table. first ++ (spec.slots (length names) ++ (body ++ table))) first-page-same
+          table
+      ∙ signed-is
+
+  -- ## The signature
+
+  hash-count-same : model.hash_count file ≡ spec.page_count signed
+  unfolding file
+  hash-count-same = ap (λ at. spec.round_up (2 ^ 14) at / 2 ^ 14) signature-at-same ∙ omega
+
+  directory-same : model.directory_bytes file ≡ 95 + 32 * spec.page_count signed
+  unfolding file text
+  directory-same = ap (λ count. 95 + 32 * count) hash-count-same
+
+  unsigned-bytes : are_bytes (spec.signed places names stack body identifier) ≡ true
+  unfolding spec.signed spec.table tables signing spec.extended signed
+  unsigned-bytes =
+      let table = spec.table names in
+      let slots = spec.slots (length names) in
+      let of_symbols : are_bytes (spec.symbols names) ≡ true =
+        ap are_bytes (sym (symbols-same names) ∙ ap model.join same) ∙ symbols-bytes functions in
+      let of_table = table-bytes names of_symbols in
+      let of_body = bytes-of-all body it.body_bytes in
+      bytes-append (spec.first_page places tables signing stack identifier)
+        (slots ++ (body ++ table))
+        (first-page-bytes places tables signing stack identifier
+          (bytes-of-all identifier it.identifier_bytes))
+        (bytes-append slots (body ++ table)
+          (extended-bytes 16384 (spec.first_slots (length names) (length names))
+            (slots-bytes (length names) (length names)))
+          (bytes-append body table of_body of_table))
+
+  signature-same :
+      model.signature file
+      ≡ spec.signature signed
+          (spec.hashes (spec.page_count signed) (spec.signed places names stack body identifier))
+  unfolding file text spec.signature spec.signature_start
+  signature-same =
+      let count = spec.page_count signed in
+      let bytes = spec.signed places names stack body identifier in
+      let digests = spec.hashes count bytes in
+      let whole : 20 + model.directory_bytes file ≡ 115 + 32 * count = omega directory-same in
+      let hashed : model.hashes file (model.hash_count file) (model.unsigned file)
+          ≡ spec.joined digests =
+        ap₂ (model.hashes file) hash-count-same unsigned-same
+        ∙ hashes-same file count bytes refl unsigned-bytes in
+      (λ i. padded_to (signature-bytes-same i) (
+        bigs-same file [ 0xfade0cc0, whole i, 1, 0, 20 ] i
+        ++ (bigs-same file [ 0xfade0c02, directory-same i, 0x20400, 0x10002, 95, 88, 0,
+                hash-count-same i, signature-at-same i ]
+              i
+            ++ [ 32, 2, 0, 14 ]
+            ++ bigs-same file [ 0, 0, 0, 0 ] i
+            ++ big-longs-same file [ 0, 0, 16384, 1 ] i
+            ++ text "rattle"
+            ++ 0 ∷ hashed i)))
+      ∙ padded-same (spec.signature_size signed)
+          (spec.signature_start signed count ++ spec.joined digests)
+      ∙ ap
+          (λ count.
+            spec.extended (spec.signature_size signed)
+              (spec.signature_start signed count ++ spec.joined digests))
+          (sym (hashes-length count bytes))
+
+  -- ## What makes sense
+
+  is-small : places.end + tables + signing < 2 ^ 32
+  unfolding tables signing signed
+  is-small = it.is_small
+
+  fits :
+      model.link_at file
+        + (length (model.fixups file) + model.signature_bytes file)
+        + (places.end - places.zeros) / 16384 * 16384
+      < 2 ^ 32
+  unfolding signed signing
+  fits =
+      let order = it.in_order in
+      let left : places.zeros + (tables + signing) + (places.end - places.zeros) / 16384 * 16384
+          < 2 ^ 32 =
+        omega only (is-small, order.zeros_first, order.zeros_on_page, order.end_on_page) in
+      subst (λ size. size + (places.end - places.zeros) / 16384 * 16384 < 2 ^ 32)
+        (sym λ i. link-same i + (tables-same i + signature-bytes-same i)) left
+
+  is-valid : model.is_valid file ≡ true
+  unfolding file text
+  is-valid =
+      let order = it.in_order in
+      let zero_pages = (places.end - places.zeros) / 16384 in
+      let zeros = replicate {A = ℕ} 16384 0 in
+      let consts = take (places.code - 32768) body in
+      let after = drop (places.code - 32768) body in
+      let code = take (places.variables - places.code) after in
+      let variables = drop (places.variables - places.code) after in
+      let of_body = bytes-of-all body it.body_bytes in
+      let of_after = bytes-drop (places.code - 32768) body of_body in
+      let some : 0 < length functions = omega (count-same, it.some_names) in
+      let few : length functions ≤ 2048 = omega (count-same, it.few_names) in
+      let head : leb (length (model.header file)) 16384 ≡ true =
+        of_sixteen
+          (λ identifier.
+            leb (length (model.header (plain places functions stack body identifier))) 16384 ≡ true)
+          (λ a b c d e f g h i j k l m n o p. refl) identifier it.identifier_size in
+      let segments : model.are_segments file file.segments ≡ true =
+        both
+          (whole-pages true zeros refl (bytes-zeros 16384) (omega sizes.zeros) (omega sizes.zeros))
+          (both
+            (whole-pages true consts refl (bytes-take (places.code - 32768) body of_body)
+              (omega (sizes.constants, order.constants_first))
+              (omega (sizes.constants, order.constants_first, order.code_on_page)))
+            (both
+              (whole-pages true code refl
+                (bytes-take (places.variables - places.code) after of_after)
+                (omega (sizes.code, order.code_first))
+                (omega (sizes.code, order.code_first, order.code_on_page, order.variables_on_page)))
+              (both
+                (whole-pages true variables refl
+                  (bytes-drop (places.variables - places.code) after of_after)
+                  (omega (sizes.variables, order.variables_first))
+                  (omega (sizes.variables, order.variables_first, order.zeros_on_page,
+                    order.variables_on_page)))
+                refl))) in
+      let code_at = 16384 + length zeros + length consts in
+      let in_code : model.is_in_code file 16384 file.segments ≡ true =
+        ap
+          (λ inside. inside || model.is_in_code file (code_at + length code) (drop 3 file.segments))
+          (both
+            (at-most code_at places.entry
+              (omega (sizes.zeros, sizes.constants, order.constants_first, order.entry_after)))
+            (below places.entry (code_at + length code) (
+              omega (sizes.zeros, sizes.constants, sizes.code, order.constants_first,
+                order.code_first, order.entry_before)))) in
+      let stack_fits : (eqb stack 0 || (leb (2 ^ 21) stack && leb stack (2 ^ 28))) ≡ true =
+        elim it.has_stack [
+          | inl none ↦
+              ap (λ usual. usual || (leb (2 ^ 21) stack && leb stack (2 ^ 28))) (equal stack 0 none)
+          | inr range ↦
+              either (eqb stack 0) (leb (2 ^ 21) stack && leb stack (2 ^ 28))
+                (both (at-most (2 ^ 21) stack range.0) (at-most stack (2 ^ 28) range.1))
+        ] in
+      both
+        (both
+          (both
+            (both
+              (both
+                (both
+                  (both
+                    (both
+                      (both
+                        (both
+                          (both
+                            (both
+                              (both
+                                (both
+                                  (both
+                                    (both
+                                      (both (both (either (eqb zero_pages 0) true refl) refl) head)
+                                      refl)
+                                    segments)
+                                  (below 0 (length functions) some))
+                                (at-most (length functions) 2048 few))
+                              (at-most (8 * length functions) (length zeros)
+                                (omega (few, sizes.zeros))))
+                            (equal (places.entry % 4) 0 order.entry_on_word))
+                          (either (ltb places.entry 16384)
+                            (model.is_in_code file 16384 file.segments) in_code))
+                        (equal (stack % 16384) 0 it.stack_on_page))
+                      stack_fits)
+                    (equal (length identifier) 16 it.identifier_size))
+                  (bytes-of-all identifier it.identifier_bytes))
+                refl)
+              refl)
+            refl)
+          refl)
+        (below
+          (model.link_at file
+            + (length (model.fixups file) + model.signature_bytes file)
+            + zero_pages * 16384)
+          (2 ^ 32) fits)
+
+  -- `names` are the symbols without their first `_`.
+  pub written-is-plain : IsPlainMachO bytes
+  unfolding spec.file file signed
+  written-is-plain = record {
+    plain = file;
+    has_bytes =
+        it.is_file
+        ∙ sym (ap₂ (λ unsigned signature. unsigned ++ signature) unsigned-same signature-same);
+    is_valid = is-valid;
+  }
