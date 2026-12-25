@@ -94,6 +94,9 @@ def main():
     commit = None
     if arguments[:1] == ["--next"]:
         commit, arguments = arguments[1], arguments[2:]
+    antt = os.environ.get("ANTT", os.path.join(ROOT, "antt/target/release/antt"))
+    if not os.path.exists(antt):
+        sys.exit("no antt at " + antt + ": set ANTT")
     tree = os.path.join(ROOT, "rattle/build", "trial-next" if commit else "trial")
     if os.path.isdir(tree):
         shutil.rmtree(tree)
@@ -131,7 +134,6 @@ def main():
         "pub " + line if line.startswith("mod ") else line for line in open(examples))
     open(examples, "w").write(text)
     join(tree)
-    antt = os.environ.get("ANTT", os.path.join(ROOT, "antt/target/release/antt"))
     done = subprocess.run([antt, "check", *arguments, "."], cwd=os.path.join(tree, TRIAL))
     sys.exit(done.returncode)
 
