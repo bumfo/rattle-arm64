@@ -41,8 +41,10 @@ put('bootstrap/proof-a64/object', 'compiler/backend/object')
 put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
-# The crate with the theorem about compiled functions.
-shutil.copyfile('bootstrap/proof-a64/functions/BUILD.a64', 'bootstrap/proof-a64/functions/BUILD.bazel')
+# The crate with the theorem about compiled functions, and a program that uses it.
+for folder in ('', '/example'):
+    folder = 'bootstrap/proof-a64/functions' + folder
+    shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
 # The files about the tables name x86-64's target, whose pages have 4 KiB, and all other files `the_target`, which
 # has 16 KiB in this tree. With both, no program could meet the premises of the theorem in functions, since it
 # would need two targets.
