@@ -97,7 +97,7 @@ VARIANTS = [
      "        crate::settings(tables),\n", "",
      "no field `vec!settings`"),
     ("the runtime lists a function that the model of macOS lacks", RUNTIME, B + "runtime/src/system_library.rt",
-     'of("fsync", Answer::Int)', 'of("fork", Answer::Int)', "`are_checked (system_library-FUNCTIONS-value"),
+     'of("fsync", Answer::Int)', 'of("fork", Answer::Int)', "one has `services` (expected)"),
     ("the pass keeps what main can't reach", PRUNED, B + "passes/prune/executable/specs/Kept.antt",
      "→ Reaches (program_of limits crates) main id", "→ Unit {0}", "this has type `Unit {0}`"),
     ("the pass starts at another function than main", EXAMPLE, "bootstrap/proof-a64/program/src/lib.rt",

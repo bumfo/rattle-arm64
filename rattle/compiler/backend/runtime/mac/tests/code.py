@@ -114,10 +114,10 @@ def refusals(variants, right):
     with open(log) as f:
         said = f.read()
     refused = set(re.findall(r'^error: `([\w-]+)` has goals', said, flags=re.M))
-    # The log names the place of a written proof, and the proof's name is the last above it.
+    # The log names the place of a written proof or invariant, and its name is the last above it.
     for file, line in re.findall(r'(proofs/[\w/]+\.antt):(\d+):', said):
         with open(os.path.join(TREE, 'rattle', CRATE, file)) as f:
-            names = re.findall(r'^(?:pub )?([\w-]+) :', ''.join(f.readlines()[:int(line)]), flags=re.M)
+            names = re.findall(r'^(?:abbrev )?(?:pub )?([\w-]+) :', ''.join(f.readlines()[:int(line)]), flags=re.M)
         refused.update(names[-1:])
     return refused, said
 
