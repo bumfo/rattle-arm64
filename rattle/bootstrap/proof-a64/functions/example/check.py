@@ -2,10 +2,10 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""check.py OUT LIBRARY: builds and runs the program in this folder on a Mac, and checks that it compiles `answer`,
-`sum` and `twice` to the words that bootstrap/proof-a64/src runs in the model, but for those that the linker fills in,
-and that it refuses a function that needs a table. OUT is a folder that tree.sh made, LIBRARY has the standard
-library's outputs for build-target.py, and RATTLE is the compiler."""
+"""check.py OUT LIBRARY: builds and runs the program in this folder on a Mac. It checks that the generator gives for
+`answer`, `sum`, `twice` and the four routines the words that bootstrap/proof-a64/src runs in the model, but for those
+that the linker fills in, and that it refuses a function that needs a table. OUT is a folder that tree.sh made, LIBRARY
+has the standard library's outputs for build-target.py, and RATTLE is the compiler."""
 
 import os
 import re
@@ -29,9 +29,12 @@ for line in subprocess.run([PROGRAM], check=True, capture_output=True, text=True
 
 good = found.pop("generic") == ["None"]
 print("generic:", "refused" if good else "NOT REFUSED")
-for name, file, there in ("answer", "Constant", "answer_code"), ("sum", "Sum", "sum_code"), ("twice", "Twice", "join twice_pieces"):
+PLACES = {"answer": ("Constant", "answer_code"), "sum": ("Sum", "sum_code"), "twice": ("Twice", "join twice_pieces")}
+for name in "answer", "sum", "twice", "copy", "fill", "compare", "remainder":
+    file, code = PLACES.get(name, ("Routines", None))
     text = open("%s/rattle/bootstrap/proof-a64/src/%s.antt" % (OUT, file)).read()
-    words = re.search(re.escape(there) + r"\s*\u2261 flat_map \(little_endian 4\) \[([^]]*)\]", text).group(1)
+    start = re.escape(code) + r"\s*\u2261 flat_map \(little_endian 4\)" if code else name + "_words ="
+    words = re.search(start + r" \[([^]]*)\]", text).group(1)
     words = [it.strip()[2:] for it in words.split(",")]
     filled = {place + number for place in places[name] for number in range(UNFILLED)}
     same = len(words) == len(found[name]) and all(
