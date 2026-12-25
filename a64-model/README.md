@@ -162,8 +162,8 @@ Then, with nothing else asked of the process on Arm:
 
 | Theorem | For |
 |---|---|
-| `shown_settled` in [`Runs/Stopped.antt`](order/macos/MacOSOrder/Runs/Stopped.antt) | a state with all promised stores made, also one after an exit, a fault or a signal: with store buffers a state is reached with the same threads, memory, environment, trace and status |
-| `seen_any` in [`Runs/Hidden.antt`](order/macos/MacOSOrder/Runs/Hidden.antt) | any state: one is reached with the same environment, count of threads, trace and status. So the calls, their bytes and their replies are the same |
+| `shown_settled` in [`Runs/Stopped.antt`](order/macos/MacOSOrder/Runs/Stopped.antt) | a state with all promised stores made, also one after an exit, a fault or a signal: with store buffers a state is reached with the same memory, environment, trace and status and with empty buffers, in which each thread is at the same place with the same registers, but for x16 and x17 of a caller that is in a function |
+| `seen_any` in [`Runs/Hidden.antt`](order/macos/MacOSOrder/Runs/Hidden.antt) | any state: one is reached with the same environment, count of threads, trace and status, whose memory has each store that is in Arm's, promised ones too. So the calls, their bytes and their replies are the same |
 | `shown_reading` in [`Runs/Found.antt`](order/macos/MacOSOrder/Runs/Found.antt) | a settled state in which a function is still to read a buffer |
 | `runs_beside` in [`Endless/Final.antt`](order/macos/MacOSOrder/Endless/Final.antt), stated in [`Statement.antt`](order/macos/MacOSOrder/Endless/Statement.antt) | a fair run, which need not end: there is a fair run with store buffers, and for each time on Arm a time there at which the two look the same. The times never go back and never stop. A thread that only another can wake is one there too. The run there ends if and as the one on Arm does |
 
