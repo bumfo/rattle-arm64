@@ -4,7 +4,7 @@
 
 """waits.py PROGRAM.. looks at each word that the compiler has written into a program for the Mac, and says where one
 stands that Aarch64/Waiting.antt of the assembler doesn't let run there: behind another word than the one that it
-needs, or as the target of a branch. It is written from Arm's encodings and shares nothing with the proof. A place that
+needs, or as the target of a branch. No word may read x18 either, which macOS may change. It is written from Arm's encodings and shares nothing with the proof. A place that
 only a register gives is not seen. The section has constants too. A place with a word near it that Arm gives to no
 instruction is taken for one of them, and only counted."""
 
@@ -130,6 +130,46 @@ def target(w):
     return far - (1 << bits) if far >> bits - 1 else far
 
 
+def reads(w):
+    """The general registers that the word reads, among those that the compiler has."""
+    d, n, a, m = w & 31, w >> 5 & 31, w >> 10 & 31, w >> 16 & 31
+    group = w >> 25 & 15
+    if group in (8, 9):
+        kind = w >> 23 & 7
+        if kind < 2:  # adr, adrp
+            return ()
+        if kind == 5:  # movk keeps the rest of its register
+            return (d,) if w >> 29 & 3 == 3 else ()
+        if kind == 6:  # bfm keeps bits
+            return (n, d) if w >> 29 & 3 == 1 else (n,)
+        return (n, m) if kind == 7 else (n,)
+    if group in (10, 11):
+        if w & 0x7E000000 in (0x34000000, 0x36000000):  # cbz, cbnz, tbz, tbnz
+            return (d,)
+        return (n,) if w & 0xFE000000 == 0xD6000000 else ()
+    if group in (5, 13):
+        if w & 0x5FE00000 == 0x5AC00000 or w & 0x1FE00800 == 0x1A400800:  # one source, and ccmp with a number
+            return (n,)
+        return (n, m, a) if w & 0x1F000000 == 0x1B000000 else (n, m)
+    if group in (4, 6, 12, 14):
+        vector, loads = w >> 26 & 1, w >> 22 & 1
+        if w & 0x3B000000 == 0x18000000:  # from a place near the code
+            return ()
+        if w & 0x3F000000 == 0x08000000:  # exclusive, ordered and cas
+            return (n, d, m, a) if w >> 21 & 1 or not loads else (n,)
+        if w & 0x3A000000 == 0x28000000:  # pairs
+            return (n,) if vector or loads else (n, d, a)
+        if w & 0x3B200C00 == 0x38200000:  # swp, ldadd and the others
+            return (n, m)
+        moved = () if vector or w >> 22 & 3 else (d,)
+        return (n, m, *moved) if w & 0x3B200C00 == 0x38200800 else (n, *moved)
+    if group in (7, 15) and w & 0x5F20FC00 == 0x1E200000:  # between general and vector registers
+        return (n,)
+    if w & 0xBFE0FC00 in (0x0E000C00, 0x4E001C00):  # dup, ins
+        return (n,)
+    return ()
+
+
 def is_data(words, i):
     return any(w >> 25 & 15 < 4 for w in words[max(i - 8, 0) : i + 9])
 
@@ -153,6 +193,8 @@ def check(path, show=10):
         if loads_link(before) and w != LINK_WAIT:
             wrong.append((i, "comes after a load of x30"))
         before = w
+    readers = {w for w in memo if 18 in reads(w)}
+    wrong += [(i, "reads x18") for i, w in enumerate(words) if w in readers]
     for i, w in enumerate(words):
         far = target(w)
         if far is not None and far != 1 and i + far in needy:
