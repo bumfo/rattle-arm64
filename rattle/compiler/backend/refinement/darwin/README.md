@@ -106,7 +106,8 @@ The fields that are asked of a state with all promised stores made come from a s
 [`OnArm`](order/tests/src/OnArm.antt) takes the file of `Meets` in the tests:
 
 - With store buffers it is compiled from `fn main() -> u8 { 42 }` (`tiny_is_compiled_with_buffers`), and no start of it leads to a race (`tiny_has_no_races`).
-- So with Arm's memory it is compiled from that program if each start meets `waits` (`tiny_is_compiled_on_arm`). **This last premise isn't proved of any file yet.** The simple test for it (`Runs/Simple.antt`) refuses one word of this file, the `blr x16` that calls `exit` through the slot which the instruction before has loaded.
+- Each start meets `waits` (`tiny_waits` in `Examples/Ordered.antt` of the order model). The file loads the address of `_exit` and calls it between two `dmb ish`, as the compiler's runtime does. The barrier before the call is what makes later stores wait for the load.
+- So with Arm's memory it is compiled from that program (`tiny_is_compiled_on_arm`), with nothing left to assume about the file. It is the only file of which this is proved. It has one thread, which stores nothing.
 - With Arm's memory it isn't compiled from the program that returns 41 (`tiny_is_not_compiled_from_41_on_arm`). For that a run on Arm up to the exit is written down (`Examples/Tiny.antt` of the order model).
 
 ## One file at a time

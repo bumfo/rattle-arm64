@@ -179,7 +179,12 @@ Two things are asked of a process that starts as `Starts` says, which each start
 | Premise | |
 |---|---|
 | [`IsRaceFree`](order/macos/MacOSOrder/Runs/Calm.antt) | In each state that the process with store buffers reaches, no other thread has a store in its buffer to a byte of a plain one that waits in this thread's, or is about to load such a byte, and no other thread's next step changes a byte that a thread may load plainly next. A thread in a function loads what the function reads next. Also each access of an instruction is one that the process may make |
-| [`WaitsOnArm`](order/macos/MacOSOrder/Runs/Same.antt) | The code that stands for a run, the instructions with the pieces of the functions between them, meets `RunWaits` in its settled runs on Arm. This is about `A64Order.Arm`, but it can be proved from the code alone, by the tests of `Proofs/Waiting.antt` in `A64Order` |
+| [`WaitsOnArm`](order/macos/MacOSOrder/Runs/Same.antt) | The code that stands for a run, the instructions with the pieces of the functions between them, meets `RunWaits` in its settled runs on Arm. This is about `A64Order.Arm`, but it can be proved from the code alone, by the tests of `Proofs/Waiting.antt` in `A64Order` or by one of the two below |
+
+Two theorems give `WaitsOnArm` from a test of each instruction that the program has:
+
+- `waits_if_simple` in [`Runs/Simple.antt`](order/macos/MacOSOrder/Runs/Simple.antt): no instruction decides about a CASAL, or about the address after a RET, BR or BLR, by what it loaded.
+- `waits_if_ordered` in [`Runs/Ordered.antt`](order/macos/MacOSOrder/Runs/Ordered.antt): the same, but at given addresses x16 may come from a load, if the instruction before is a `dmb ish` or `dmb ishld`. A call through a slot has this form. It uses that after such a barrier all later stores wait for what any register rests on ([`Ordering.antt`](order/instructions/A64Order/Proofs/Ordering.antt)).
 
 Then, with nothing else asked of the process on Arm:
 
@@ -202,6 +207,7 @@ The proof writes the run on Arm down as code of `A64Order` without an environmen
 | `Once`, `Forever` | A fair run on Arm of that program, which never ends. So all premises of `runs_beside` hold together |
 | `Racing` | The same program with another line has a race |
 | `Tiny` | A run on Arm of the file of `a64-model/macos/antt/MacOS/Proofs/Tiny.antt`, up to its end with status 42 |
+| `Ordered` | That file meets the test of `waits_if_ordered`, which is computed for the 4,096 words of the page that may be run. With the load directly before the call it doesn't |
 | `Barriers` | What `arm` assumes of a step on what the threads share: that it is a full barrier |
 | `Overtaking` | Why fairness of the store buffers speaks of the oldest store of each: with "some store" one store could wait for ever |
 

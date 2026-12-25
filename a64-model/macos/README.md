@@ -64,7 +64,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 |---|---|
 | `Loading` | Every valid file has a `Loaded` state, for every launch and model of memory |
 | `Reading` | A file has only one layout, whichever description it came from |
-| `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them |
+| `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them. It calls `_exit` between two `dmb ish` |
 | `Hello`, `Maps`, `Threaded` | Three more descriptions with their bytes: a file that writes a line, one that maps a page and uses it, and one that starts a thread and waits for it. macOS runs all three |
 | `Placed` | Where the parts of such a small file lie, whatever launch it has: which pages are mapped, what they hold, that the 64 KiB below the first `sp` are apart from them, and the same of a page that `mmap` gave |
 | `Running` | In the model the file of `Tiny` can end with status 42 |
