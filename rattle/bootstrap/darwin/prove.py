@@ -287,7 +287,7 @@ def crate_of(label, package=''):
     deps = [crate_of(dep, label_at) for dep in deps]
     is_library = label_at == 'library/' + short
 
-    if printed or rules_of(at).get(rule.get('root')):
+    if printed or rules_of(label_at).get(rule.get('root')):
         root = generated(at, name)
         sources = [root]
     else:

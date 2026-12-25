@@ -12,8 +12,10 @@ cd "$(dirname "$0")"
 
 platform=${1:-linux}
 case $platform in
-linux) library=RattleLinuxSignatures module=os-linux text=src/os/linux.rt wrote=proofs/System/Linux/Wrappers.antt ;;
-darwin) library=RattleDarwinSignatures module=os-macos-calls text=src/os/macos/calls.rt wrote=proofs/System/Macos/Wrappers.antt ;;
+linux) library=RattleLinuxSignatures module=os-linux text=src/os/linux.rt named=call_named wrote=proofs/System/Linux/Wrappers.antt ;;
+darwin)
+  library=RattleDarwinSignatures module=os-macos-calls text=src/os/macos/calls.rt named=specs.linux.call_named
+  wrote=proofs/System/Macos/Wrappers.antt ;;
 esac
 signatures=$(realpath ../../logic/$platform/signatures) project=$(mktemp -d)
 [ $platform = linux ] || cd ../../build/library/darwin/std
@@ -458,7 +460,7 @@ wrap() {
   fi
 
   # io's read and write are written over these two, which therefore say more.
-  local limit="λ _$(for _ in "${inputs[@]}"; do printf ' _'; done). call_named \"$call\"" step="Appends $request"
+  local limit="λ _$(for _ in "${inputs[@]}"; do printf ' _'; done). $named \"$call\"" step="Appends $request"
   case $call in
   read) step="AppendsWithin $request (length buffer_2.old)" ;;
   write) limit='λ _ number_1 _. call_on "write" number_1' ;;
