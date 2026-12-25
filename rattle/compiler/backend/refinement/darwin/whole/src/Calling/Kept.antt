@@ -1,0 +1,1324 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread in a call to the outside, on the machine beside the Mac: whatever the kernel, the function and the other
+-- thread do from there, no state is unsound and none has a race. So the premises of `Goals.Transfers` can hold together.
+-- The call returns to `brk #1`, where the process ends. The other thread is there already.
+
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi
+from RattleBehavior.Behavior use overflowed
+from RattleFunction.Processor use Rights, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some
+use RattleRaces.Races as Calm
+use RattleThreads.Buffers
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, IsWithin, Log, Patch, Permits, Replays, Store, after_action,
+    assigned, lets_read, lets_write, locks, no_patch, patched, read_by, replayed, seen_by, through,
+    written_by
+use RattleThreads.Kernel
+from RattleThreads.Kernel use
+    Service, Transfer, changes_pages, ends_process, ends_thread, finds_transfer, found_in, in_lent,
+    in_ranges, kernel_writes, sent_from, transfers
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    HasReturn, Label, MayBeAlone, ProcessStep, Task, UserStep, code_bytes, in_kernel
+from RattleThreads.Proofs.Protocol use same_sent
+from RattleThreads.Proofs.Solo.Buffer use not_main, seen_after, through_leak
+use RattleThreads.Races
+from RattleThreads.Runs use
+    IsDelivered, IsSound, MayRead, MayWrite, ProcessSteps, is_being_filled, is_leaving, is_pinned,
+    is_unmapping, is_update, is_waiting_on, service_of, stays, then_steps
+from RattleWhole.Examples use P, in_regions
+from RattleWhole.Frames use or_left, or_right
+from RattleWhole.Host use resumed, service_at
+use RattleWhole.Kept
+from RattleWhole.Kept use
+    Is, asks, ends_only, for_each, has_trapped, host, is_ready, isnt_executing, its_loose,
+    just_ends, traps, uses_nothing
+from RattleWhole.Libsystem use
+    Ghost, Goes, comes_back, is_at_code, mac_chip, may_change, quiet_at, returns, room_of
+from RattleWhole.Scene use code_at, fixed, image, loading, other_region, region_at
+from RattleWhole.Sides use Keeps
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+use std.Option
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub area : ThreadId → (address : ℕ) → Bool
+area zero = in_range (range (region_at + 2 ^ 14) (7 * 2 ^ 14))
+area (suc zero) = in_range (range other_region (2 ^ 17))
+area (suc (suc _)) = λ _. false
+
+is_mapped : (id : ThreadId) (address : ℕ) → area id address ≡ true → in_regions address ≡ true
+is_mapped zero address is = grind only is
+is_mapped (suc zero) address is = grind only is
+is_mapped (suc (suc _)) _ never = absurd (false≢true never)
+
+are_apart : (id other : ThreadId) (address : ℕ)
+    → area id address ≡ true
+    → area other address ≡ true
+    → other ≡ id
+are_apart zero zero _ _ _ = refl
+are_apart (suc zero) (suc zero) _ _ _ = refl
+are_apart zero (suc zero) address one two = absurd (grind only (one, two))
+are_apart (suc zero) zero address one two = absurd (grind only (one, two))
+are_apart (suc (suc _)) _ _ never _ = absurd (false≢true never)
+are_apart _ (suc (suc _)) _ _ never = absurd (false≢true never)
+
+abbrev is_code : (address : ℕ) → Bool
+is_code address = is_some (code_bytes image address)
+
+no_code : (id : ThreadId) (address : ℕ) → area id address ≡ true → is_code address ≡ false
+no_code zero address is =
+    let outside : in_range (range code_at 68) address ≡ false = grind only is in rw outside refl
+no_code (suc zero) address is =
+    let outside : in_range (range code_at 68) address ≡ false = grind only is in rw outside refl
+no_code (suc (suc _)) _ never = absurd (false≢true never)
+
+is_loaded : (address : ℕ) → is_code address ≡ true → loading.is_loaded address ≡ true
+is_loaded address is =
+    by_test (in_range (range code_at 68) address) (λ inside. grind only inside)
+      λ outside. absurd (false≢true (sym (rw outside refl) ∙ is))
+
+-- ## The threads' stores
+
+-- They go to the thread's own part and are bytes.
+abbrev pub IsGood : (part : ℕ → Bool) → Store → Type 0
+IsGood part it = IsWithin it.patch part × ((address n : ℕ) → it.patch address ≡ some n → n < 256)
+
+abbrev pub AreGood : (part : ℕ → Bool) → List Store → Type 0
+AreGood _ [] = Unit
+AreGood part (first ∷ rest) = IsGood part first × AreGood part rest
+
+one_more : {part : ℕ → Bool} (all : List Store) {it : Store}
+    → AreGood part all
+    → IsGood part it
+    → AreGood part (all ++ [ it ])
+one_more [] _ good = (good, tt)
+one_more (_ ∷ rest) (first, others) good = (first, one_more rest others good)
+
+in_middle : {part : ℕ → Bool} (older : List Store) {it : Store} {newer : List Store}
+    → AreGood part (older ++ it ∷ newer)
+    → IsGood part it
+in_middle [] (good, _) = good
+in_middle (_ ∷ older) (_, rest) = in_middle older rest
+
+with_other : {part : ℕ → Bool} (older : List Store) {old new : Store} {newer : List Store}
+    → IsGood part new
+    → AreGood part (older ++ old ∷ newer)
+    → AreGood part (older ++ new ∷ newer)
+with_other [] good (_, rest) = (good, rest)
+with_other (_ ∷ older) good (first, rest) = (first, with_other older good rest)
+
+its_store : {part : ℕ → Bool} (all : List Store) {address : ℕ}
+    → AreGood part all
+    → any (λ (it : Store). is_some (it.patch address)) all ≡ true
+    → part address ≡ true
+its_store [] _ never = absurd (false≢true never)
+its_store {part} (it ∷ rest) {address} (one, others) is =
+    by_test (is_some (it.patch address)) (λ here. one.0 address here)
+      λ isnt. its_store rest others (sym (rw isnt refl) ∙ is)
+
+pub record IsFine (memory : Buffered) : Type 0 where
+  pub stores : (id : ThreadId) → AreGood (area id) (memory.buffers id)
+  pub are_bytes : (address : ℕ) → memory.ram address < 256
+  pub has_image : Holds memory.ram (code_bytes image)
+
+patched_bytes : (patch : Patch) (ram : ℕ → ℕ)
+    → ((address n : ℕ) → patch address ≡ some n → n < 256)
+    → ((address : ℕ) → ram address < 256)
+    → (address : ℕ) → patched patch ram address < 256
+patched_bytes patch ram good all address = by_found (patch address) refl
+  where
+    by_found : (found : Option ℕ)
+        → patch address ≡ found
+        → elim found [ some n ↦ n | none ↦ ram address ] < 256
+    by_found none _ = all address
+    by_found (some n) is = good address n is
+
+unpatched : (patch : Patch) (ram : ℕ → ℕ) (address : ℕ)
+    → is_some (patch address) ≡ false
+    → patched patch ram address ≡ ram address
+unpatched patch ram address isnt = by_found (patch address) refl
+  where
+    by_found : (found : Option ℕ)
+        → patch address ≡ found
+        → elim found [ some n ↦ n | none ↦ ram address ] ≡ ram address
+    by_found none _ = refl
+    by_found (some _) is = absurd (false≢true (sym isnt ∙ ap is_some is))
+
+second_of : (first : Bool) {second : Bool} → first && second ≡ true → second ≡ true
+second_of true is = is
+second_of false never = absurd (false≢true never)
+
+isnt_in : {patch : Patch} {part : ℕ → Bool}
+    → IsWithin patch part
+    → (address : ℕ) → part address ≡ false
+    → is_some (patch address) ≡ false
+isnt_in {patch} within address outside =
+    by_test (is_some (patch address)) (λ is. absurd (false≢true (sym outside ∙ within address is)))
+      λ isnt. isnt
+
+-- A store of a thread doesn't change the image.
+still_image : (id : ThreadId) (patch : Patch) (ram : ℕ → ℕ)
+    → IsWithin patch (area id)
+    → Holds ram (code_bytes image)
+    → Holds (patched patch ram) (code_bytes image)
+still_image id patch ram within has address n found =
+    unpatched patch ram address (
+      by_test (is_some (patch address))
+        (λ is.
+          absurd (false≢true (sym (no_code id address (within address is)) ∙ ap is_some found)))
+        λ isnt. isnt)
+    ∙ has address n found
+
+fine_after : (abi : Abi (mac_chip fixed)) (memory : Buffered) (id : ThreadId) (action : Action)
+    → CanAct memory id action
+    → IsWithin (written_by action) (area id)
+    → IsFine memory
+    → IsFine (after_action memory id action)
+fine_after _ _ _ (Buffers.loads _) _ _ fine = fine
+fine_after abi memory id (Buffers.stores it) can within fine = record {
+  stores =
+      for_each abi (λ id. AreGood (area id)) memory.buffers id _ fine.stores
+        (one_more (memory.buffers id) (fine.stores id) (within, can.writes_bytes));
+  are_bytes = fine.are_bytes;
+  has_image = fine.has_image;
+}
+fine_after _ memory id (locks _ new) can within fine = record {
+  stores = fine.stores;
+  are_bytes = patched_bytes new memory.ram can.writes_bytes fine.are_bytes;
+  has_image = still_image id new memory.ram within fine.has_image;
+}
+
+-- What a thread sees where the others have no stores.
+through_at : (buffer : List Store) (one other : ℕ → ℕ) (address : ℕ)
+    → one address ≡ other address
+    → through buffer one address ≡ through buffer other address
+through_at [] _ _ _ same = same
+through_at (first ∷ rest) one other address same =
+    through_at rest (patched first.patch one) (patched first.patch other) address
+      λ i. patched first.patch (λ _. same i) address
+
+seen_bytes : (all : List Store) (part : ℕ → Bool) (ram : ℕ → ℕ)
+    → AreGood part all
+    → ((address : ℕ) → ram address < 256)
+    → (address : ℕ) → through all ram address < 256
+seen_bytes [] _ _ _ bytes = bytes
+seen_bytes (first ∷ rest) part ram (good, others) bytes =
+    seen_bytes rest part (patched first.patch ram) others
+      (patched_bytes first.patch ram good.1 bytes)
+
+seen_image : (id : ThreadId) (all : List Store) (ram : ℕ → ℕ)
+    → AreGood (area id) all
+    → Holds ram (code_bytes image)
+    → Holds (through all ram) (code_bytes image)
+seen_image _ [] _ _ has = has
+seen_image id (first ∷ rest) ram (good, others) has =
+    seen_image id rest (patched first.patch ram) others (still_image id first.patch ram good.0 has)
+
+-- ## A call
+
+pub record Call : Type 0 where
+  pub function : Function
+  pub registers : Registers
+  pub ghost : Ghost
+  pub it : Transfer
+  pub find : (ℕ → ℕ) → Option Transfer
+  -- What the thread sees in its buffers.
+  pub seen : ℕ → ℕ
+  pub asks : service_at fixed region_at registers.state ghost ≡ some (finds_transfer find)
+  pub resumes : (result : ℤ)
+      → resumed fixed region_at registers.state ghost result
+        ≡ record ghost { doing = returns result }
+  pub is_quiet : (result : ℤ)
+      → quiet_at fixed registers.state (record ghost { doing = returns result })
+        ≡ some (comes_back function result)
+  pub asks_none : (result : ℤ)
+      → service_at fixed region_at registers.state (record ghost { doing = returns result }) ≡ none
+  pub isnt_code : is_at_code image registers ≡ false
+  pub changes : (result : ℤ) (address : ℕ)
+      → may_change (comes_back function result) registers.state address
+        ≡ in_range (room_of registers.state) address
+  pub in_room :
+      (address : ℕ) → in_range (room_of registers.state) address ≡ true → area 0 address ≡ true
+  pub returns_to : registers.state.x 30 ≡ code_at + 48
+  pub sends : (address : ℕ) → in_ranges it.sent address ≡ true → area 0 address ≡ true
+  pub fills : (address : ℕ) → in_ranges it.filled address ≡ true → area 0 address ≡ true
+  pub lends_none : it.lent ≡ none
+
+mod _ (abi : Abi (mac_chip fixed)) (call : Call) where
+  abbrev start : (P abi).Registers
+  start = (call.registers, call.ghost)
+
+  abbrev coming_back : ℤ → (P abi).Registers
+  coming_back result = (call.registers, record call.ghost { doing = returns result })
+
+  abbrev the_host : Middle.Host (P abi)
+  the_host = host abi
+
+  -- ## Where the threads are
+
+  abbrev may_write : (address : ℕ) → Bool
+  may_write = in_range (room_of call.registers.state)
+
+  abbrev may_read : (address : ℕ) → Bool
+  may_read address = may_write address || is_code address
+
+  pub record Fits (memory : Buffered) (stable : ℕ → Bool) (log : Log) : Type 0 where
+    is_stable : stable ≡ in_regions
+    bytes : ℕ → ℕ
+    are_bytes : (address : ℕ) → bytes address < 256
+    has_image : Holds bytes (code_bytes image)
+    replays : Replays log bytes
+    same : (address : ℕ)
+        → may_read address ≡ true
+        → replayed log bytes address ≡ seen_by memory 0 address
+
+  abbrev pub StillSees : Buffered → Type 0
+  StillSees memory =
+      (address : ℕ)
+      → in_ranges call.it.sent address ≡ true
+      → seen_by memory 0 address ≡ call.seen address
+
+  -- For `recvmsg` this isn't so: its buffers depend on memory.
+  abbrev pub AlwaysFinds : Type 0
+  AlwaysFinds = (bytes : ℕ → ℕ) → call.find bytes ≡ some call.it
+
+  abbrev pub MayBeIn : Buffered → Middle.Phase → Type 0
+  MayBeIn memory Middle.entered = AlwaysFinds × StillSees memory
+  MayBeIn memory (Middle.holding sent) = (sent ≡ sent_from call.seen call.it) × StillSees memory
+  MayBeIn _ Middle.working = ⊥
+  MayBeIn _ (Middle.asleep _) = ⊥
+  MayBeIn _ _ = Unit
+
+  pub data IsAt (memory : Buffered) (stable : ℕ → Bool) : ThreadId → Task (P abi) → Type 0 where
+    before : AlwaysFinds → StillSees memory → IsAt memory stable 0 (Middle.ready start)
+    calling : {phase : Middle.Phase}
+        → MayBeIn memory phase
+        → IsAt memory stable 0 (in_kernel start (transfers call.it) phase)
+    returning : {result : ℤ} → IsAt memory stable 0 (Middle.ready (coming_back result))
+    leaving : {result : ℤ} {log : Log}
+        → Fits memory stable log
+        → IsAt memory stable 0 (Middle.executing (coming_back result) log)
+    at_end : {id : ThreadId} {task : Task (P abi)} → Is abi id task → IsAt memory stable id task
+
+  pub record Near (now : Middle.Process (P abi)) : Type 0 where
+    pub tasks : (id : ThreadId) → IsAt now.memory (now.stable id) id (now.tasks id)
+    pub fine : IsFine now.memory
+    pub mapped : now.mapped ≡ in_regions
+    pub set_up : now.is_set_up ≡ true
+
+  -- Another thread's store changes nothing of that.
+  still_at : {memory later : Buffered} {stable : ℕ → Bool} {id : ThreadId} {task : Task (P abi)}
+      → ((address : ℕ)
+          → area 0 address || is_code address ≡ true
+          → seen_by later 0 address ≡ seen_by memory 0 address)
+      → IsAt memory stable id task
+      → IsAt later stable id task
+  still_at {memory} {later} same is_at = by_state is_at
+    where
+      in_part : (address : ℕ) → may_read address ≡ true → area 0 address || is_code address ≡ true
+      in_part address may =
+          by_test (may_write address) (λ is. or_left _ (call.in_room address is))
+            λ isnt. or_right (area 0 address) (sym (rw isnt refl) ∙ may)
+
+      still : StillSees memory → StillSees later
+      still sees address is = same address (or_left _ (call.sends address is)) ∙ sees address is
+
+      by_phase : (phase : Middle.Phase) → MayBeIn memory phase → MayBeIn later phase
+      by_phase Middle.entered (finds, sees) = (finds, still sees)
+      by_phase (Middle.holding _) (is, sees) = (is, still sees)
+      by_phase Middle.working never = never
+      by_phase (Middle.asleep _) never = never
+      by_phase (Middle.asking _) _ = tt
+      by_phase (Middle.copying _ _) _ = tt
+      by_phase Middle.abandoned _ = tt
+      by_phase Middle.withdrawn _ = tt
+      by_phase (Middle.answered _) _ = tt
+
+      by_state : {stable : ℕ → Bool} {id : ThreadId} {task : Task (P abi)}
+          → IsAt memory stable id task
+          → IsAt later stable id task
+      by_state (before finds sees) = before finds (still sees)
+      by_state (calling {phase} may) = calling (by_phase phase may)
+      by_state returning = returning
+      by_state (leaving fits) = leaving (record {
+        is_stable = fits.is_stable;
+        bytes = fits.bytes;
+        are_bytes = fits.are_bytes;
+        has_image = fits.has_image;
+        replays = fits.replays;
+        same = λ address may. fits.same address may ∙ sym (same address (in_part address may));
+      })
+      by_state (at_end is) = at_end is
+
+  -- ## What the threads don't do
+
+  abbrev is_usual : Service → Bool
+  is_usual service = elim service [
+    | transfers _ ↦ true
+    | ends_process _ ↦ true
+    | ends_thread ↦ true
+    | _ ↦ false
+  ]
+
+  asks_usual : {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {task : Task (P abi)}
+      → IsAt memory stable id task
+      → is_usual (service_of task) ≡ true
+  asks_usual (before _ _) = refl
+  asks_usual (calling _) = refl
+  asks_usual returning = refl
+  asks_usual (leaving _) = refl
+  asks_usual (at_end {task} is) = by_service (service_of task) (ends_only abi is)
+    where
+      by_service : (service : Service) → just_ends abi service ≡ true → is_usual service ≡ true
+      by_service (ends_process _) _ = refl
+      by_service ends_thread _ = refl
+      by_service (transfers _) never = absurd (false≢true never)
+      by_service (Kernel.maps _) never = absurd (false≢true never)
+      by_service (Kernel.unmaps _) never = absurd (false≢true never)
+      by_service (Kernel.remaps _ _) never = absurd (false≢true never)
+      by_service (Kernel.advises _) never = absurd (false≢true never)
+      by_service (Kernel.discards _) never = absurd (false≢true never)
+      by_service Kernel.starts_thread never = absurd (false≢true never)
+      by_service (Kernel.waits _ _ _) never = absurd (false≢true never)
+      by_service (Kernel.wakes _ _) never = absurd (false≢true never)
+      by_service Kernel.yields never = absurd (false≢true never)
+      by_service (finds_transfer _) never = absurd (false≢true never)
+      by_service (Kernel.sets_up _) never = absurd (false≢true never)
+      by_service (Kernel.reads_size _ _) never = absurd (false≢true never)
+      by_service (Kernel.claims_stack _) never = absurd (false≢true never)
+
+  changes_none : {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {task : Task (P abi)}
+      → IsAt memory stable id task
+      → changes_pages (service_of task) ≡ false
+  changes_none (before _ _) = refl
+  changes_none (calling _) = refl
+  changes_none returning = refl
+  changes_none (leaving _) = refl
+  changes_none (at_end is) = Kept.changes_none abi is
+
+  stays_there : {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {task : Task (P abi)}
+      → IsAt memory stable id task
+      → id ≡ 0
+      → is_leaving task ≡ false
+  stays_there (before _ _) _ = refl
+  stays_there (calling _) _ = refl
+  stays_there returning _ = refl
+  stays_there (leaving _) _ = refl
+  stays_there (at_end is) first = Kept.stays_there abi is first
+
+  record Uses (id : ThreadId) (task : Task (P abi)) (address : ℕ) : Type 0 where
+    pinned : is_pinned task address ≡ true → (id ≡ 0) × (area 0 address ≡ true)
+    filled : is_being_filled task address ≡ true → (id ≡ 0) × (area 0 address ≡ true)
+    waited_on : is_waiting_on task address ≡ false
+    unmapped : is_unmapping task address ≡ false
+    new : Middle.is_new task address ≡ false
+
+  uses_none : {id : ThreadId} {task : Task (P abi)} {address : ℕ}
+      → is_pinned task address ≡ false
+      → is_being_filled task address ≡ false
+      → is_waiting_on task address ≡ false
+      → is_unmapping task address ≡ false
+      → Middle.is_new task address ≡ false
+      → Uses id task address
+  uses_none pins fills waits unmaps new = record {
+    pinned = λ never. absurd (false≢true (sym pins ∙ never));
+    filled = λ never. absurd (false≢true (sym fills ∙ never));
+    waited_on = waits;
+    unmapped = unmaps;
+    new = new;
+  }
+
+  no_loan : (address : ℕ) → in_lent call.it.lent address ≡ false
+  no_loan address = ap (λ lent. in_lent lent address) call.lends_none
+
+  uses : {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {task : Task (P abi)}
+      → IsAt memory stable id task
+      → (address : ℕ) → Uses id task address
+  uses (before _ _) _ = uses_none refl refl refl refl refl
+  uses returning _ = uses_none refl refl refl refl refl
+  uses (leaving _) _ = uses_none refl refl refl refl refl
+  uses {memory} (calling {phase} may) address = record {
+    pinned = λ is. (refl, by_buffer (second_of _ is));
+    filled = λ is. (refl, by_filled (second_of _ is));
+    waited_on = refl;
+    unmapped = refl;
+    new = by_phase phase may;
+  }
+    where
+      by_filled :
+          in_lent call.it.lent address || in_ranges call.it.filled address ≡ true
+          → area 0 address ≡ true
+      by_filled is =
+          call.fills address
+            (sym (ap (λ lent. lent || in_ranges call.it.filled address) (no_loan address)) ∙ is)
+
+      by_buffer :
+          in_ranges call.it.sent address
+              || (in_lent call.it.lent address || in_ranges call.it.filled address)
+            ≡ true
+          → area 0 address ≡ true
+      by_buffer is =
+          by_test (in_ranges call.it.sent address) (call.sends address)
+            λ isnt. by_filled (sym (rw isnt refl) ∙ is)
+
+      by_phase : (phase : Middle.Phase)
+          → MayBeIn memory phase
+          → Middle.is_new {processor = P abi} (in_kernel start (transfers call.it) phase) address
+            ≡ false
+      by_phase (Middle.answered _) _ = refl
+      by_phase Middle.entered _ = refl
+      by_phase Middle.working _ = refl
+      by_phase (Middle.asleep _) _ = refl
+      by_phase (Middle.holding _) _ = refl
+      by_phase (Middle.asking _) _ = refl
+      by_phase (Middle.copying _ _) _ = refl
+      by_phase Middle.abandoned _ = refl
+      by_phase Middle.withdrawn _ = refl
+  uses (at_end is) address =
+      let it = uses_nothing abi is address in
+      uses_none it.pinned it.filled it.waited_on it.unmapped it.new
+
+  -- ## The function's return
+
+  -- It may write the room and read the code, and nothing more.
+  abbrev rights : Rights
+  rights = plain may_read may_write
+
+  runs_alone :
+      {memory : Buffered} {stable : ℕ → Bool} {result : ℤ} {log : Log}
+      (fits : Fits memory stable log)
+      → MayBeAlone the_host stable (coming_back result) log rights fits.bytes
+  runs_alone {stable} {result} fits = record {
+    may_run = inr (call.isnt_code, (comes_back call.function result, call.is_quiet result, tt,
+        λ address is. sym (call.changes result address) ∙ is));
+    can_read = λ address may.
+        by_test (may_write address) (λ is. or_right _ (is_there address (call.in_room address is)))
+          λ isnt. or_left _ (is_loaded address (sym (rw isnt refl) ∙ may));
+    can_write = λ address is. or_right _ (is_there address (call.in_room address is));
+    reads_enough = λ _ _ may. may;
+    has_bytes = fits.are_bytes;
+    has_image = fits.has_image;
+    replays = fits.replays;
+  }
+    where
+      is_there : (address : ℕ) → area 0 address ≡ true → stable address ≡ true
+      is_there address is =
+          ap (λ (it : ℕ → Bool). it address) fits.is_stable ∙ is_mapped 0 address is
+
+  -- What an action of it may read and write.
+  permitted : (action : Action)
+      → Permits rights action
+      → IsWithin (read_by action) may_read × IsWithin (written_by action) (area 0)
+  permitted _ (reads, writes) = (reads, λ address is. call.in_room address (writes address is))
+
+  replays_after : {memory : Buffered} {stable : ℕ → Bool} {log : Log} {action : Action}
+      → CanAct memory 0 action
+      → IsWithin (read_by action) may_read
+      → (fits : Fits memory stable log) → Replays (action ∷ log) fits.bytes
+  replays_after can reads fits =
+      (λ address n found.
+          fits.same address (reads address (ap is_some found)) ∙ can.finds address n found,
+        fits.replays)
+
+  -- With one more action it still runs as if it were alone.
+  fits_after : {memory : Buffered} {stable : ℕ → Bool} {log : Log} {action : Action}
+      → CanAct memory 0 action
+      → IsWithin (read_by action) may_read
+      → Fits memory stable log
+      → Fits (after_action memory 0 action) stable (action ∷ log)
+  fits_after {memory} {log} {action} can reads fits = record {
+    is_stable = fits.is_stable;
+    bytes = fits.bytes;
+    are_bytes = fits.are_bytes;
+    has_image = fits.has_image;
+    replays = replays_after can reads fits;
+    same = λ address may.
+        by_found address may (written_by action address) refl
+        ∙ sym (ap (λ (it : ℕ → ℕ). it address) (seen_after memory action can));
+  }
+    where
+      by_found : (address : ℕ)
+          → may_read address ≡ true
+          → (found : Option ℕ) → written_by action address ≡ found
+          → patched (written_by action) (replayed log fits.bytes) address
+            ≡ patched (written_by action) (seen_by memory 0) address
+      by_found address may none is = rw is (fits.same address may)
+      by_found _ _ (some n) is = rw is refl
+
+  -- As the return begins.
+  fits_first : {memory : Buffered} {stable : ℕ → Bool}
+      → IsFine memory
+      → stable ≡ in_regions
+      → Fits memory stable []
+  fits_first {memory} fine is_stable = record {
+    is_stable = is_stable;
+    bytes = seen_by memory 0;
+    are_bytes = seen_bytes (memory.buffers 0) (area 0) memory.ram (fine.stores 0) fine.are_bytes;
+    has_image = seen_image 0 (memory.buffers 0) memory.ram (fine.stores 0) fine.has_image;
+    replays = tt;
+    same = λ _ _. refl;
+  }
+
+  -- ## Every state is sound
+
+  mod _ {now : Middle.Process (P abi)} (near : Near now) where
+    abbrev its : (id : ThreadId) (address : ℕ) → Uses id (now.tasks id) address
+    its id = uses (near.tasks id)
+
+    there_is : (id : ThreadId) (address : ℕ) → area id address ≡ true → now.mapped address ≡ true
+    there_is id address is =
+        ap (λ (it : ℕ → Bool). it address) near.mapped ∙ is_mapped id address is
+
+    is_first :
+        {id : ThreadId} → id ≡ 0 → {address : ℕ} → area 0 address ≡ true → area id address ≡ true
+    is_first first {address} is = subst⁻¹ (λ id. area id address ≡ true) first is
+
+    may_read_there : (id : ThreadId) (address : ℕ)
+        → id ≡ 0
+        → area 0 address ≡ true
+        → MayRead the_host now id address
+    may_read_there id address first is = record {
+      is_mapped = or_right (loading.is_loaded address) (there_is 0 address is);
+      no_race = λ other filled. ((its other address).filled filled).0 ∙ sym first;
+    }
+
+    may_write_there :
+        (id : ThreadId) (address : ℕ) → area id address ≡ true → MayWrite the_host now id address
+    may_write_there id address is = record {
+      is_mapped = or_right (loading.is_loaded_writable address) (there_is id address is);
+      no_race = λ other pinned.
+          let (first, inside) = (its other address).pinned pinned in
+          are_apart id other address is (is_first first inside);
+    }
+
+    is_delivered : (id : ThreadId) (address : ℕ) → IsDelivered the_host now id address
+    is_delivered _ address other new = absurd (false≢true (sym (its other address).new ∙ new))
+
+    asks_other : (id : ThreadId) (service : Service)
+        → is_usual service ≡ false
+        → ¬ (service_of (now.tasks id) ≡ service)
+    asks_other id _ isnt is =
+        false≢true (sym isnt ∙ sym (ap is_usual is) ∙ asks_usual (near.tasks id))
+
+    is_there : (id : ThreadId) {task : Task (P abi)}
+        → now.tasks id ≡ task
+        → IsAt now.memory (now.stable id) id task
+    is_there id is = subst (IsAt now.memory (now.stable id) id) is (near.tasks id)
+
+  -- The thread that is returning from the function is the first one.
+  in_return :
+      {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {from : (P abi).Registers} {log : Log}
+      → IsAt memory stable id (Middle.executing from log)
+      → (id ≡ 0) × (result : ℤ) × (from ≡ coming_back result) × Fits memory stable log
+  in_return (leaving {result} fits) = (refl, result, refl, fits)
+  in_return (at_end is) = absurd (true≢false (isnt_executing abi is))
+
+  abbrev AtInstruction :
+      (now : Middle.Process (P abi)) (id : ThreadId) (from : (P abi).Registers) (log : Log) → Type 0
+  AtInstruction now id from log =
+      (rights : Rights) × (bytes : ℕ → ℕ) × MayBeAlone the_host (now.stable id) from log rights
+        bytes
+      × ((address : ℕ) → lets_read rights address ≡ true → MayRead the_host now id address)
+      × ((address : ℕ)
+          → lets_write rights address ≡ true
+          → is_update rights ≡ false
+          → MayWrite the_host now id address)
+      × ((address : ℕ)
+          → lets_read rights address ≡ true
+          → replayed log bytes address ≡ seen_by now.memory id address)
+      × ((address : ℕ)
+          → lets_read rights address || lets_write rights address ≡ true
+          → IsDelivered the_host now id address)
+
+  at_instruction :
+      {now : Middle.Process (P abi)} {id : ThreadId} {from : (P abi).Registers} {log : Log}
+      → Near now
+      → IsAt now.memory (now.stable id) id (Middle.executing from log)
+      → AtInstruction now id from log
+  at_instruction {now} near (leaving fits) = (rights, fits.bytes, runs_alone fits, reads,
+      λ address may _. may_write_there near 0 address (call.in_room address may), fits.same,
+      λ address _. is_delivered near 0 address)
+    where
+      reads : (address : ℕ) → may_read address ≡ true → MayRead the_host now 0 address
+      reads address may =
+          by_test (may_write address)
+            (λ is. may_read_there near 0 address refl (call.in_room address is))
+            λ isnt. record {
+              is_mapped = or_left _ (is_loaded address (sym (rw isnt refl) ∙ may));
+              no_race = λ other filled. ((its near other address).filled filled).0;
+            }
+  at_instruction _ (at_end is) = absurd (true≢false (isnt_executing abi is))
+
+  at_entry :
+      {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {from : (P abi).Registers}
+      {it : Transfer}
+      → IsAt memory stable id (in_kernel from (transfers it) Middle.entered)
+      → (from ≡ start) × (call.it ≡ it) × AlwaysFinds
+  at_entry (calling (finds, _)) = (refl, refl, finds)
+  at_entry (at_end is) = elim is [ ]
+
+  gathered_at :
+      {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {from : (P abi).Registers}
+      {it : Transfer} {sent : List (List ℕ)}
+      → IsAt memory stable id (in_kernel from (transfers it) (Middle.holding sent))
+      → sent_from (seen_by memory id) it ≡ sent
+  gathered_at {memory} (calling (is, sees)) =
+      same_sent (seen_by memory 0) call.seen call.it.sent sees ∙ sym is
+  gathered_at (at_end is) = elim is [ ]
+
+  finds_same : (one other : Service)
+      → one ≡ other
+      → (given : (ℕ → ℕ) → Option Transfer)
+      → elim one [ finds_transfer find ↦ find | _ ↦ given ]
+        ≡ elim other [ finds_transfer find ↦ find | _ ↦ given ]
+  finds_same _ _ same given =
+      ap (λ service. elim service [ finds_transfer find ↦ find | _ ↦ given ]) same
+
+  is_sound : {now : Middle.Process (P abi)} → Near now → (id : ThreadId) → IsSound the_host now id
+  is_sound {now} near id = record {
+    instruction = λ _ _ is. at_instruction near (is_there near id is);
+    update = λ _ _ _ _ _ is _ _ other address both. inl (
+        ((its near other address).pinned (second_of _ both)).0
+        ∙ sym (in_return (is_there near id is)).0);
+    is_set_up = λ _ _. near.set_up;
+    has_stack = λ is. absurd (false≢true (sym (changes_none (near.tasks id)) ∙ is));
+    claims_once = λ _ probe is.
+        absurd (asks_other near id (Kernel.claims_stack probe) refl (ap service_of is));
+    main_stays = stays_there (near.tasks id);
+    buffer = λ address is.
+        may_write_there near id address
+          (its_store (now.memory.buffers id) (near.fine.stores id) is);
+    pins = λ address is.
+        let (first, inside) = (its near id address).pinned is in
+        may_read_there near id address first inside;
+    fills = λ address is.
+        let (first, inside) = (its near id address).filled is in
+        may_write_there near id address (is_first near first inside);
+    is_found = λ _ it find is asks bytes _.
+        let (from, same, finds) = at_entry (is_there near id is) in
+        let which : call.find ≡ find =
+          finds_same (finds_transfer call.find) (finds_transfer find)
+            (some-injective _ _ (
+              sym call.asks
+              ∙ subst (λ from. the_host.kernel.service_at from ≡ some (finds_transfer find)) from
+                  asks))
+            call.find in
+        ap (λ (it : (ℕ → ℕ) → Option Transfer). it bytes) (sym which) ∙ finds bytes ∙ ap some same;
+    lends = λ _ it is.
+        let (_, same, _) = at_entry (is_there near id is) in
+        let none_lent : it.lent ≡ none =
+          sym (ap (λ (it : Transfer). it.lent) same) ∙ call.lends_none in
+        (subst⁻¹ (λ lent. HasReturn lent (seen_by now.memory id)) none_lent tt,
+          λ address never.
+            absurd (false≢true (sym (ap (λ lent. in_lent lent address) none_lent) ∙ never)));
+    gathered = λ _ _ _ is. gathered_at (is_there near id is);
+    futex = λ address is. absurd (false≢true (sym (its near id address).waited_on ∙ is));
+    unmapping = λ address is. absurd (false≢true (sym (its near id address).unmapped ∙ is));
+    discarding =
+        λ _ part _ is. absurd (asks_other near id (Kernel.discards part) refl (ap service_of is));
+    still_leaving =
+        λ _ part _ is. absurd (asks_other near id (Kernel.discards part) refl (ap service_of is));
+    remapping = λ _ part size is.
+        absurd (asks_other near id (Kernel.remaps part size) refl (ap service_of is));
+    uses_delivered = λ address _. is_delivered near id address;
+    claims_alone = λ probe _ is. absurd (asks_other near id (Kernel.claims_stack probe) refl is);
+  }
+
+  -- ## And calm
+
+  -- What the return may load, whatever rights it has.
+  loads_there :
+      {memory : Buffered} {stable : ℕ → Bool} {id : ThreadId} {from : (P abi).Registers} {log : Log}
+      {address : ℕ}
+      → IsAt memory stable id (Middle.executing from log)
+      → Races.Loads the_host stable from log address
+      → (id ≡ 0) × (may_read address ≡ true)
+  loads_there (leaving fits) loads = (refl, loads rights fits.bytes (runs_alone fits))
+  loads_there (at_end is) _ = elim is [ ]
+
+  loads_before :
+      {now : Middle.Process (P abi)} {id : ThreadId} {from : (P abi).Registers} {address : ℕ}
+      → Near now
+      → IsAt now.memory (now.stable id) id (Middle.ready from)
+      → the_host.kernel.service_at from ≡ none
+      → Races.Loads the_host now.mapped from [] address
+      → (id ≡ 0) × (may_read address ≡ true)
+  loads_before _ (before _ _) never _ = absurd (none-ne-some _ (sym never ∙ call.asks))
+  loads_before near (returning {result}) _ loads =
+      let fits = fits_first near.fine near.mapped in
+      (refl, loads rights fits.bytes (runs_alone {result = result} fits))
+  loads_before _ (at_end is) never _ = absurd (none-ne-some _ (sym never ∙ asks abi is))
+
+  -- No store of another thread is to such a byte.
+  no_other : (id other : ThreadId) (address : ℕ)
+      → area other address ≡ true
+      → id ≡ 0
+      → may_read address ≡ true
+      → other ≡ id
+  no_other id other address theirs first may =
+      by_test (may_write address)
+        (λ is.
+          are_apart id other address
+            (subst⁻¹ (λ id. area id address ≡ true) first (call.in_room address is)) theirs)
+        λ isnt. absurd (false≢true (sym (no_code other address theirs) ∙ sym (rw isnt refl) ∙ may))
+
+  not_there : {id : ThreadId} {task : Task (P abi)} {memory : Buffered} {stable : ℕ → Bool}
+      → ¬ (id ≡ 0)
+      → IsAt memory stable id task
+      → Is abi id task
+  not_there differs (before _ _) = absurd (differs refl)
+  not_there differs (calling _) = absurd (differs refl)
+  not_there differs returning = absurd (differs refl)
+  not_there differs (leaving _) = absurd (differs refl)
+  not_there _ (at_end is) = is
+
+  -- The kernel has nothing to do there but to end the process.
+  in_the_trap :
+      {now after : Middle.Process (P abi)} {id : ThreadId} {from : (P abi).Registers}
+      {service : Service} {phase following : Middle.Phase}
+      → Is abi id (in_kernel from service phase)
+      → Middle.KernelStep the_host now id from service phase following after
+      → (address : ℕ) → after.memory.ram address ≡ now.memory.ram address
+  in_the_trap has_trapped Middle.KernelStep.ends _ = refl
+
+  -- What another thread than the first does to a byte that isn't its own.
+  stays_in_memory : {now next : Middle.Process (P abi)} {label : Label}
+      → Near now
+      → (id : ThreadId) (address : ℕ) → ¬ (area id address ≡ true)
+      → ¬ (id ≡ 0)
+      → ProcessStep the_host now id label next
+      → next.memory.ram address ≡ now.memory.ram address
+  stays_in_memory {now} near id address isnt_its differs step = by_step step
+    where
+      ends_here : {task : Task (P abi)} → now.tasks id ≡ task → Is abi id task
+      ends_here is = not_there differs (is_there near id is)
+
+      outside : {patch : Patch} → IsWithin patch (area id) → is_some (patch address) ≡ false
+      outside {patch} within =
+          by_test (is_some (patch address)) (λ is. absurd (isnt_its (within address is)))
+            λ isnt. isnt
+
+      by_task : {task : Task (P abi)} {label : Label} {next : Middle.Process (P abi)}
+          → UserStep the_host now id task label next
+          → Is abi id task
+          → next.memory.ram address ≡ now.memory.ram address
+      by_task (UserStep.begins _) _ = refl
+      by_task (UserStep.enters _) _ = refl
+      by_task (UserStep.resumes _) _ = refl
+      by_task UserStep.leaves _ = refl
+      by_task (UserStep.acts _ _ _) is = absurd (true≢false (isnt_executing abi is))
+      by_task (UserStep.retires _ _ _ _) is = absurd (true≢false (isnt_executing abi is))
+      by_task (UserStep.fails _ _ _ _ _) is = absurd (true≢false (isnt_executing abi is))
+
+      by_step : {label : Label} {next : Middle.Process (P abi)}
+          → ProcessStep the_host now id label next
+          → next.memory.ram address ≡ now.memory.ram address
+      by_step (ProcessStep.by_user is step) = by_task step (ends_here is)
+      by_step (ProcessStep.by_kernel is step) = in_the_trap (ends_here is) step address
+      by_step (ProcessStep.flushes oldest rest is) =
+          unpatched oldest.patch now.memory.ram address
+            (outside (subst (AreGood (area id)) is (near.fine.stores id)).0.0)
+      by_step (ProcessStep.flushes_early older patch newer _ is _) =
+          unpatched patch now.memory.ram address
+            (outside (in_middle older (subst (AreGood (area id)) is (near.fine.stores id))).0)
+
+  is_calm : {now : Middle.Process (P abi)} → Near now → Calm.IsCalm the_host now
+  is_calm {now} near = record {
+    keeps_apart = record {
+      stores_alone = λ id other address loose is.
+          are_apart id other address (loose_store id address loose)
+            (its_store (now.memory.buffers other) (near.fine.stores other) is);
+      unseen = λ id other address _ _ loose is loads.
+          let (first, may) = loads_there (is_there near other is) loads in
+          sym (no_other other id address (loose_store id address loose) first may);
+      unseen_by_waits =
+          λ _ other address _ is. absurd (false≢true (sym (its near other address).waited_on ∙ is));
+      plainly_apart = λ id other address _ _ is loads theirs.
+          let (first, may) =
+            loads_there (is_there near id is) λ rights bytes alone. (loads rights bytes alone).1 in
+          no_other id other address
+            (its_store (now.memory.buffers other) (near.fine.stores other) theirs) first may;
+      locks_nothing = λ id other _ _ _ _ _ _ _ is _ _ theirs _ _ _.
+          inl
+            ((in_return (is_there near other theirs)).0 ∙ sym (in_return (is_there near id is)).0);
+      remaps_apart = λ _ other _ _ _ _ part size _ _ _ is _.
+          absurd (asks_other near other (Kernel.remaps part size) refl (ap service_of is));
+    };
+    unseen_before = λ id other address _ loose is asks_none loads.
+        let (first, may) = loads_before near (is_there near other is) asks_none loads in
+        sym (no_other other id address (loose_store id address loose) first may);
+    loads_alone = λ id other address _ _ differs loading step.
+        let (first, may) = is_loading id loading in
+        stays_in_memory near other address
+          (λ same. differs (no_other id other address same first may))
+          (λ same. differs (same ∙ sym first)) step;
+  }
+    where
+      loose_store : (id : ThreadId) (address : ℕ)
+          → Races.holds_unordered now.memory id address ≡ true
+          → area id address ≡ true
+      loose_store id address loose =
+          its_store (now.memory.buffers id) (near.fine.stores id)
+            (its_loose abi (now.memory.buffers id) loose)
+
+      is_loading : (id : ThreadId) {address : ℕ}
+          → Calm.IsLoading the_host now id address
+          → (id ≡ 0) × (may_read address ≡ true)
+      is_loading id (Calm.IsLoading.in_instruction _ _ is loads) =
+          loads_there (is_there near id is) λ rights bytes alone. (loads rights bytes alone).1
+      is_loading id (Calm.IsLoading.before_it _ is asks_none loads) =
+          loads_before near (is_there near id is) asks_none
+            λ rights bytes alone. (loads rights bytes alone).1
+
+  -- ## Every step keeps it so
+
+  with_state : {now : Middle.Process (P abi)} {id : ThreadId} {task : Task (P abi)}
+      → Near now
+      → IsAt now.memory (now.stable id) id task
+      → Near (Middle.with_task now id task)
+  with_state {now} {id} {task} near is = record {
+    tasks =
+        for_each abi (λ other task. IsAt now.memory (now.stable other) other task) now.tasks id task
+          near.tasks is;
+    fine = near.fine;
+    mapped = near.mapped;
+    set_up = near.set_up;
+  }
+
+  -- The first thread, or the kernel for it, has done something with memory.
+  after_own : {now : Middle.Process (P abi)} {action : Action} {task : Task (P abi)}
+      → Near now
+      → CanAct now.memory 0 action
+      → IsWithin (written_by action) (area 0)
+      → IsAt (after_action now.memory 0 action) (now.stable 0) 0 task
+      → Near (Middle.with_task (Middle.with_action now 0 action) 0 task)
+  after_own {now} {action} {task} near can within is = record {
+    tasks = elim [
+      | zero ↦ is
+      | suc n ↦ at_end (
+          subst⁻¹ (Is abi (suc n)) (not_main now.tasks task n)
+            (not_there (λ never. absurd (omega only never)) (near.tasks (suc n))))
+    ];
+    fine = fine_after abi now.memory 0 action can within near.fine;
+    mapped = near.mapped;
+    set_up = near.set_up;
+  }
+
+  goes_back :
+      {memory : Buffered} {stable : ℕ → Bool} {result : ℤ} {log : Log} {last : Action}
+      {registers : (P abi).Registers}
+      → Fits memory stable log
+      → CanAct memory 0 last
+      → Middle.MayRetire the_host stable (coming_back result) log last registers
+      → IsWithin (written_by last) (area 0)
+        × (the_host.kernel.service_at registers ≡ some (ends_process overflowed))
+  goes_back {result} {last} {registers} fits can may =
+      let (permits, step) = may rights fits.bytes (runs_alone fits) in
+      let (reads, writes) = permitted last permits in
+      (writes,
+        elim (step (replays_after can reads fits)) [
+          | inl (never, _, _) ↦ absurd (false≢true (sym call.isnt_code ∙ never))
+          | inr (_, (what, is, goes, _)) ↦ traps abi registers (
+              (subst (λ what. Goes what (coming_back result) registers)
+                (some-injective _ _ (sym is ∙ call.is_quiet result)) goes).0.at_caller
+              ∙ call.returns_to)
+        ])
+
+  by_task :
+      {now : Middle.Process (P abi)} {id : ThreadId} {next : Middle.Process (P abi)}
+      {task : Task (P abi)} {label : Label}
+      → UserStep the_host now id task label next
+      → Near now
+      → IsAt now.memory (now.stable id) id task
+      → Near next
+  by_task (UserStep.begins never) _ (before _ _) = absurd (none-ne-some _ (sym never ∙ call.asks))
+  by_task {now} (UserStep.begins _) near (returning {result}) = record {
+    tasks = elim [
+      | zero ↦ leaving (fits_first near.fine near.mapped)
+      | suc n ↦
+          subst⁻¹
+            (λ stable.
+              IsAt now.memory stable (suc n)
+                (assigned now.tasks 0 (Middle.executing (coming_back result) []) (suc n)))
+            (not_main now.stable now.mapped n)
+            (subst⁻¹ (IsAt now.memory (now.stable (suc n)) (suc n))
+              (not_main now.tasks (Middle.executing (coming_back result) []) n)
+              (near.tasks (suc n)))
+    ];
+    fine = near.fine;
+    mapped = near.mapped;
+    set_up = near.set_up;
+  }
+  by_task (UserStep.begins never) _ (at_end is) = absurd (none-ne-some _ (sym never ∙ asks abi is))
+  by_task (UserStep.acts action can may) near (leaving fits) =
+      let (_, permits) = may rights fits.bytes (runs_alone fits) in
+      let (reads, writes) = permitted action permits in
+      after_own near can writes (leaving (fits_after can reads fits))
+  by_task (UserStep.acts _ _ _) _ (at_end is) = absurd (true≢false (isnt_executing abi is))
+  by_task (UserStep.retires _ _ can may) near (leaving fits) =
+      let (writes, ends_it) = goes_back fits can may in
+      after_own near can writes (at_end (is_ready ends_it))
+  by_task (UserStep.retires _ _ _ _) _ (at_end is) = absurd (true≢false (isnt_executing abi is))
+  by_task (UserStep.fails _ _ _ _ may) _ (leaving fits) =
+      absurd (may rights fits.bytes (runs_alone fits)).0
+  by_task (UserStep.fails _ _ _ _ _) _ (at_end is) = absurd (true≢false (isnt_executing abi is))
+  by_task {now} (UserStep.enters {service} found) near (before finds sees) = with_state near (
+      subst
+        (λ service.
+          IsAt now.memory (now.stable 0) 0
+            (in_kernel start (found_in (seen_by now.memory 0) service) Middle.entered))
+        (some-injective _ _ (sym call.asks ∙ found))
+        (subst⁻¹
+          (λ (it : Option Transfer). IsAt now.memory (now.stable 0) 0 (
+            in_kernel start
+              (transfers (
+                Option.get_or it (record {
+                  name = "";
+                  arguments = [];
+                  sent = [];
+                  unshown = 0;
+                  filled = [];
+                  lent = none;
+                })))
+              Middle.entered))
+          (finds (seen_by now.memory 0)) (calling (finds, sees))))
+  by_task (UserStep.enters never) _ (returning {result}) =
+      absurd (none-ne-some _ (sym (call.asks_none result) ∙ never))
+  by_task {now} {id} (UserStep.enters {registers} found) near (at_end is) = with_state near (
+      at_end (
+        subst
+          (λ service.
+            Is abi id
+              (in_kernel registers (found_in (seen_by now.memory id) service) Middle.entered))
+          (some-injective _ _ (sym (asks abi is) ∙ found)) has_trapped))
+  by_task {now} (UserStep.resumes {after} {result} (same, goes)) near (calling _) =
+      with_state near (
+        subst⁻¹ (λ registers. IsAt now.memory (now.stable 0) 0 (Middle.ready registers))
+          (λ i. (same i, (goes ∙ call.resumes result) i)) returning)
+  by_task (UserStep.resumes _) _ (at_end is) = elim is [ ]
+  by_task UserStep.leaves _ (at_end is) = elim is [ ]
+
+  -- ### The kernel
+
+  abbrev is_call : Service → Bool
+  is_call service = elim service [ transfers _ ↦ true | _ ↦ false ]
+
+  isnt_call : {service : Service} → is_call service ≡ false → ¬ (service ≡ transfers call.it)
+  isnt_call isnt is = false≢true (sym isnt ∙ ap is_call is)
+
+  same_transfer : {it : Transfer} → transfers it ≡ transfers call.it → it ≡ call.it
+  same_transfer {it} same = ap (λ service. elim service [ transfers its ↦ its | _ ↦ it ]) same
+
+  -- What a piece of its answer may change.
+  writes_there : {service : Service}
+      → service ≡ transfers call.it
+      → (address : ℕ) → kernel_writes service address ≡ true
+      → area 0 address ≡ true
+  writes_there same address is = call.fills address (
+      sym (ap (λ lent. lent || in_ranges call.it.filled address) (no_loan address))
+      ∙ sym (ap (λ service. kernel_writes service address) same)
+      ∙ is)
+
+  mod _ {now : Middle.Process (P abi)} (near : Near now) {service : Service}
+      (is_its : service ≡ transfers call.it) where
+    goes_on : {phase : Middle.Phase}
+        → MayBeIn now.memory phase
+        → Near (Middle.with_task now 0 (in_kernel start service phase))
+    goes_on {phase} may = with_state near (
+        subst⁻¹ (λ service. IsAt now.memory (now.stable 0) 0 (in_kernel start service phase)) is_its
+          (calling may))
+
+    stores_piece : {phase : Middle.Phase} (piece : Store)
+        → CanAct now.memory 0 (Buffers.stores piece)
+        → IsWithin piece.patch (area 0)
+        → MayBeIn (after_action now.memory 0 (Buffers.stores piece)) phase
+        → Near (
+            Middle.with_task
+              (Middle.with_action now 0 (Buffers.stores piece))
+              0
+              (in_kernel start service phase))
+    stores_piece {phase} piece can within may = after_own near can within (
+        subst⁻¹
+          (λ service.
+            IsAt (after_action now.memory 0 (Buffers.stores piece)) (now.stable 0) 0
+              (in_kernel start service phase))
+          is_its (calling may))
+
+  by_call :
+      {now : Middle.Process (P abi)} {service : Service} {phase following : Middle.Phase}
+      {after : Middle.Process (P abi)}
+      → Middle.KernelStep the_host now 0 start service phase following after
+      → Near now
+      → service ≡ transfers call.it
+      → MayBeIn now.memory phase
+      → Near (Middle.with_task after 0 (in_kernel start service following))
+  by_call {now} (Middle.KernelStep.gathers {it}) near same (_, sees) =
+      goes_on near same
+        (ap (λ (it : Transfer). sent_from (seen_by now.memory 0) it) (same_transfer same)
+            ∙ same_sent (seen_by now.memory 0) call.seen call.it.sent sees,
+          sees)
+  by_call {now} (Middle.KernelStep.uses_stack {it} piece can within) near same (is, sees) =
+      let nothing : (address : ℕ) → is_some (piece.patch address) ≡ false = λ address.
+        by_test (is_some (piece.patch address))
+          (λ has. absurd (false≢true (
+              sym (no_loan address)
+              ∙ sym (ap (λ (it : Transfer). in_lent it.lent address) (same_transfer same))
+              ∙ within address has)))
+          λ hasnt. hasnt in
+      stores_piece near same piece can
+        (λ address has. absurd (false≢true (sym (nothing address) ∙ has))) (is,
+          λ address inside.
+            ap (λ (it : ℕ → ℕ). it address) (seen_after now.memory (Buffers.stores piece) can)
+            ∙ unpatched piece.patch (seen_by now.memory 0) address (nothing address)
+            ∙ sees address inside)
+  by_call Middle.KernelStep.sends near same _ =
+      goes_on
+        (record {
+          tasks = near.tasks;
+          fine = near.fine;
+          mapped = near.mapped;
+          set_up = near.set_up;
+        })
+        same tt
+  by_call (Middle.KernelStep.replies _ _ _ _ _ _ _ _ _) near same _ =
+      goes_on
+        (record {
+          tasks = near.tasks;
+          fine = near.fine;
+          mapped = near.mapped;
+          set_up = near.set_up;
+        })
+        same tt
+  by_call (Middle.KernelStep.copies piece can within) near same _ =
+      stores_piece near same piece can
+        (λ address has. writes_there same address (within address has)) tt
+  by_call (Middle.KernelStep.has_copied _) near same _ = goes_on near same tt
+  by_call Middle.KernelStep.abandons near same _ = goes_on near same tt
+  by_call (Middle.KernelStep.clobbers piece can within) near same _ =
+      stores_piece near same piece can
+        (λ address has. writes_there same address (within address has)) tt
+  by_call Middle.KernelStep.withdraws near same _ = goes_on near same tt
+  by_call (Middle.KernelStep.clobbers_early piece can within) near same _ =
+      stores_piece near same piece can
+        (λ address has. writes_there same address (within address has)) tt
+  by_call Middle.KernelStep.retries _ _ never = absurd never
+  by_call Middle.KernelStep.settles _ _ never = absurd never
+  by_call (Middle.KernelStep.stops_sleeping _) _ _ never = absurd never
+  by_call Middle.KernelStep.reserves_pages _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.grants_pages _ _ _ _ _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.refuses_pages _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.removes_pages _ _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.keeps_pages _ _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.moves_pages _ _ _ _ _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.refuses_move _) _ same _ = absurd (isnt_call refl same)
+  by_call Middle.KernelStep.takes_advice _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.has_advised _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.starts_discard _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.has_discarded _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.grants_thread _ _ _ _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.refuses_thread _) _ same _ = absurd (isnt_call refl same)
+  by_call Middle.KernelStep.set_up _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.has_set_up _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.tells_size _ _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.has_told _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.grants_stack _ _) _ same _ = absurd (isnt_call refl same)
+  by_call Middle.KernelStep.refuses_stack _ same _ = absurd (isnt_call refl same)
+  by_call Middle.KernelStep.ends _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.sleeps _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.skips_sleep _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.has_yielded _) _ same _ = absurd (isnt_call refl same)
+  by_call (Middle.KernelStep.wakes_some _ _ _ _ _) _ same _ = absurd (isnt_call refl same)
+
+  by_kernel :
+      {now : Middle.Process (P abi)} {id : ThreadId} {from : (P abi).Registers} {service : Service}
+      {phase following : Middle.Phase} {after : Middle.Process (P abi)}
+      → IsAt now.memory (now.stable id) id (in_kernel from service phase)
+      → Middle.KernelStep the_host now id from service phase following after
+      → Near now
+      → after.ended ≡ none
+      → Near (Middle.with_task after id (in_kernel from service following))
+  by_kernel (calling may) step near _ = by_call step near refl may
+  by_kernel (at_end is) step _ runs = absurd (false≢true (sym (ap is_some runs) ∙ ends_it is step))
+    where
+      ends_it :
+          {now after : Middle.Process (P abi)} {id : ThreadId} {from : (P abi).Registers}
+          {service : Service} {phase following : Middle.Phase}
+          → Is abi id (in_kernel from service phase)
+          → Middle.KernelStep the_host now id from service phase following after
+          → is_some after.ended ≡ true
+      ends_it has_trapped Middle.KernelStep.ends = refl
+
+  -- ### Memory
+
+  after_landing : {now : Middle.Process (P abi)} {later : Buffered}
+      → Near now
+      → IsFine later
+      → ((address : ℕ)
+          → area 0 address || is_code address ≡ true
+          → seen_by later 0 address ≡ seen_by now.memory 0 address)
+      → Near (record now { memory = later })
+  after_landing near fine same = record {
+    tasks = λ id. still_at same (near.tasks id);
+    fine = fine;
+    mapped = near.mapped;
+    set_up = near.set_up;
+  }
+
+  -- Nobody but the first thread has stores to these bytes.
+  no_store : (n : ℕ) {patch : Patch}
+      → IsWithin patch (area (suc n))
+      → (address : ℕ) → area 0 address || is_code address ≡ true
+      → is_some (patch address) ≡ false
+  no_store n {patch} within address is =
+      by_test (is_some (patch address))
+        (λ has.
+          let theirs = within address has in
+          absurd (
+            by_test (area 0 address) (λ mine. omega only (are_apart 0 (suc n) address mine theirs))
+              λ isnt. false≢true (sym (no_code (suc n) address theirs) ∙ sym (rw isnt refl) ∙ is)))
+        λ hasnt. hasnt
+
+  isnt_first : (table : ThreadId → List Store) (new : List Store) (n : ℕ)
+      → assigned table (suc n) new 0 ≡ table 0
+  isnt_first table new n =
+      let test : eqb 0 (suc n) ≡ false = grind_qf in ap (λ it. cond it new (table 0)) test
+
+  landed : {memory : Buffered} (id : ThreadId) (patch : Patch) (left : List Store)
+      → IsFine memory
+      → IsGood (area id) (record { patch = patch; is_unordered = false })
+      → AreGood (area id) left
+      → IsFine
+          (record { ram = patched patch memory.ram; buffers = assigned memory.buffers id left })
+  landed {memory} id patch left fine good others = record {
+    stores = for_each abi (λ id. AreGood (area id)) memory.buffers id left fine.stores others;
+    are_bytes = patched_bytes patch memory.ram good.1 fine.are_bytes;
+    has_image = still_image id patch memory.ram good.0 fine.has_image;
+  }
+
+  lands : {now : Middle.Process (P abi)} (id : ThreadId) (oldest : Store) (rest : List Store)
+      → Near now
+      → now.memory.buffers id ≡ oldest ∷ rest
+      → Near (record now {
+        memory = record {
+          ram = patched oldest.patch now.memory.ram;
+          buffers = assigned now.memory.buffers id rest;
+        };
+      })
+  lands {now} id oldest rest near is =
+      let (good, others) = subst (AreGood (area id)) is (near.fine.stores id) in
+      after_landing near (landed id oldest.patch rest near.fine good others) (by_thread id is good)
+    where
+      by_thread : (id : ThreadId)
+          → now.memory.buffers id ≡ oldest ∷ rest
+          → IsGood (area id) oldest
+          → (address : ℕ) → area 0 address || is_code address ≡ true
+          → through
+              (assigned now.memory.buffers id rest 0)
+              (patched oldest.patch now.memory.ram)
+              address
+            ≡ seen_by now.memory 0 address
+      by_thread zero is _ address _ = sym (ap (λ stores. through stores now.memory.ram address) is)
+      by_thread (suc n) _ (within, _) address inside =
+          ap (λ stores. through stores (patched oldest.patch now.memory.ram) address)
+            (isnt_first now.memory.buffers rest n)
+          ∙ through_at (now.memory.buffers 0) (patched oldest.patch now.memory.ram) now.memory.ram
+              address
+              (unpatched oldest.patch now.memory.ram address (no_store n within address inside))
+
+  lands_early :
+      {now : Middle.Process (P abi)} (id : ThreadId) (older : List Store) (patch : Patch)
+      (newer : List Store) (left : Bool)
+      → Near now
+      → now.memory.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+      → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+      → Near (record now {
+        memory = record {
+          ram = patched patch now.memory.ram;
+          buffers =
+              assigned now.memory.buffers id
+                (older ++ record { patch = cond left patch no_patch; is_unordered = true } ∷ newer);
+        };
+      })
+  lands_early {now} id older patch newer left near is apart =
+      let all = subst (AreGood (area id)) is (near.fine.stores id) in
+      let good = in_middle older all in
+      after_landing near
+        (landed id patch _ near.fine good (with_other older (either left good) all))
+        (by_thread id is good)
+    where
+      either : (left : Bool)
+          → IsGood (area id) (record { patch = patch; is_unordered = true })
+          → IsGood (area id) (record { patch = cond left patch no_patch; is_unordered = true })
+      either true good = good
+      either false _ =
+          (λ _ never. absurd (false≢true never), λ _ _ never. absurd (none-ne-some _ never))
+
+      by_thread : (id : ThreadId)
+          → now.memory.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+          → IsGood (area id) (record { patch = patch; is_unordered = true })
+          → (address : ℕ) → area 0 address || is_code address ≡ true
+          → through
+              (assigned now.memory.buffers id
+                (older ++ record { patch = cond left patch no_patch; is_unordered = true } ∷ newer)
+                0)
+              (patched patch now.memory.ram)
+              address
+            ≡ seen_by now.memory 0 address
+      by_thread zero is _ address _ =
+          through_leak older patch newer left now.memory.ram (patched patch now.memory.ram) address
+            refl (apart address)
+          ∙ sym (ap (λ stores. through stores now.memory.ram address) is)
+      by_thread (suc n) _ (within, _) address inside =
+          ap (λ stores. through stores (patched patch now.memory.ram) address)
+            (isnt_first now.memory.buffers
+              (older ++ record { patch = cond left patch no_patch; is_unordered = true } ∷ newer) n)
+          ∙ through_at (now.memory.buffers 0) (patched patch now.memory.ram) now.memory.ram address
+              (unpatched patch now.memory.ram address (no_store n within address inside))
+
+  next_near :
+      {now : Middle.Process (P abi)} {id : ThreadId} {next : Middle.Process (P abi)} {label : Label}
+      → Near now
+      → ProcessStep the_host now id label next
+      → next.ended ≡ none
+      → Near next
+  next_near {id} near (ProcessStep.by_user is step) _ = by_task step near (is_there near id is)
+  next_near {id} near (ProcessStep.by_kernel is step) runs =
+      by_kernel (is_there near id is) step near runs
+  next_near {id} near (ProcessStep.flushes oldest rest is) _ = lands id oldest rest near is
+  next_near {id} near (ProcessStep.flushes_early older patch newer left is apart) _ =
+      lands_early id older patch newer left near is apart
+
+  stays_near : {now last : Middle.Process (P abi)} {labels : List Label}
+      → Near now
+      → ProcessSteps the_host now labels last
+      → last.ended ≡ none
+      → Near last
+  stays_near near stays _ = near
+  stays_near near (then_steps _ _ step more) runs =
+      stays_near (next_near near step (still more runs)) more runs
+    where
+      still : {next last : Middle.Process (P abi)} {labels : List Label}
+          → ProcessSteps the_host next labels last
+          → last.ended ≡ none
+          → next.ended ≡ none
+      still stays is = is
+      still (then_steps _ is _ _) _ = is
+
+  pub keeps_near : {now : Middle.Process (P abi)} → Near now → Keeps the_host now
+  keeps_near near = record {
+    stays_sound = λ _ _ steps runs. is_sound (stays_near near steps runs);
+    stays_calm = λ _ _ steps runs. is_calm (stays_near near steps runs);
+  }
