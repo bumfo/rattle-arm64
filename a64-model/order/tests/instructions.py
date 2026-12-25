@@ -925,7 +925,8 @@ class Tests:
                 out.write("\n".join(re.sub(r"\bL(\d)", rf"T{k}_\1", it) for it in thread.lines) + "\n")
         subprocess.run(["clang", "-target", "aarch64-linux-gnu", "-c", source, "-o", target], check=True)
         section = run(["objdump", "-s", "-j", ".text", target], check=True).stdout
-        data = b"".join(bytes.fromhex("".join(re.findall(r"[0-9a-f]+", line[:41])[1:]))
+        # Each line has an address, up to four words, and after two spaces the same as text.
+        data = b"".join(bytes.fromhex("".join(line.strip().split("  ")[0].split()[1:]))
                         for line in section.splitlines() if re.match(r"^ [0-9a-f]+ ", line))
         words = [int.from_bytes(data[k:k + 4], "little") for k in range(0, len(data), 4)]
         distinct = sorted(set(words))
