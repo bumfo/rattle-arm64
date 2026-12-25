@@ -99,8 +99,8 @@ static int new_stack(uint64_t bytes, uint64_t *top, uint64_t *limit) {
 // ---- What the image's routines call. Each slot of `Settings` holds one, in this order.
 
 // The routines of the Linux runtime do the same with mmap, munmap and mremap; their results are the same.
-// The heap needs segments of 2 MiB aligned to that, and counts on Linux to give the next one beside the
-// last. macOS wouldn't, so a mapping that large is aligned here.
+// The heap wants segments of 2 MiB aligned to that, and Linux gives the next one beside the last. macOS
+// wouldn't, so a mapping that large is aligned here, which saves the heap from asking again.
 static void *map_pages(uint64_t size) {
     const uint64_t segment = 2 << 20, page = (uint64_t)getpagesize();
     if (size > segment - page) {
@@ -201,6 +201,9 @@ static void *run_thread(void *it) {
     return NULL;
 }
 
+// What all threads are made with, set once before the program's code runs.
+static pthread_attr_t detached;
+
 // A thread with a stack of its own and zeroed thread locals. Its thread pointer is the distance from
 // the image's thread locals to its own copy of them.
 static long spawn(void *entry, void *argument, uint64_t stack_bytes, void *trampoline) {
@@ -224,13 +227,8 @@ static long spawn(void *entry, void *argument, uint64_t stack_bytes, void *tramp
     thread->entry = entry;
     thread->argument = argument;
     thread->pointer = (uint64_t)locals - (uint64_t)(image + about->locals);
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_t id;
-    int refused = pthread_create(&id, &attributes, run_thread, thread);
-    pthread_attr_destroy(&attributes);
-    if (refused) {
+    if (pthread_create(&id, &detached, run_thread, thread)) {
         unmap_stack(thread->top, thread->limit);
         unmap_locals(thread->locals);
         free(thread);
@@ -380,6 +378,10 @@ int main(int count, char **arguments) {
     settings[5] = (uint64_t)wait_on;
     settings[6] = (uint64_t)wake;
     settings[7] = (uint64_t)report;
+
+    if (pthread_attr_init(&detached) || pthread_attr_setdetachstate(&detached, PTHREAD_CREATE_DETACHED)) {
+        fail("no attributes for threads");
+    }
 
     // Constructors in C may have changed the environment.
     static char *none[] = { NULL };

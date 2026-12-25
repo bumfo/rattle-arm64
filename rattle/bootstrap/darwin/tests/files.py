@@ -3,13 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # files.py [CASE ..]: checks the executables that the linker writes for macOS (compiler/backend/link/macho) and their
-# runtime (compiler/backend/runtime/src/macos.rt): the form of a file and its signature, that the same program gives the
-# same file, that Apple's headers have the same constants, that macOS refuses a changed file and runs a copied one, what
-# a full stack does, and what a program does when a function of libSystem fails. For the last, the test puts a library of
-# its own between the program and libSystem, which makes chosen calls fail, so it uses up nothing of the system. Run it on a Mac with the GNU tools first on PATH. RATTLE is the compiler, and LIBRARY the folder
-# with the library's files, as for ../build-program.sh. It needs clang and codesign, and the programs don't.
+# runtime (compiler/backend/runtime/src/macos.rt): the form of a file and its signature, also by the definition of the
+# model of macOS, that the same program gives the same file, that Apple's headers have the same constants, that macOS
+# refuses a changed file and runs a copied one, what a full stack does, and what a program does when a function of
+# libSystem fails. For the last, the test puts a library of its own between the program and libSystem, which makes chosen
+# calls fail, so it uses up nothing of the system. Run it on a Mac with the GNU tools first on PATH. RATTLE is the
+# compiler, LIBRARY the folder with the library's files, as for ../build-program.sh, and ANTT names another antt than
+# ../../../../antt/target/release/antt. It needs clang and codesign, and the programs don't.
 
-import collections, hashlib, os, re, signal, struct, subprocess, sys, tempfile
+import collections, hashlib, json, os, re, signal, struct, subprocess, sys, tempfile
 
 here = os.path.dirname(os.path.realpath(__file__))
 PAGE = 16384
@@ -171,7 +173,7 @@ def is_valid(it, length):
             and 0 < len(it.imports) <= PAGE // 8 and it.segments[it.slots_in].rights & W and it.entry % 4 == 0
             and any(own.rights & X and start <= it.entry < start + len(own.content) for start, own in zip(starts, parts))
             and it.stack % PAGE == 0 and (it.stack == 0 or 1 << 21 <= it.stack <= 1 << 28)
-            and len(it.uuid) == 16 and it.identifier and it.hash_bits in (12, 14) and length + it.zero_pages * PAGE < 1 << 31)
+            and len(it.uuid) == 16 and it.identifier and it.hash_bits in (12, 14) and length + it.zero_pages * PAGE < 1 << 32)
 
 def check_form(path):
     data, name = open(path, 'rb').read(), os.path.basename(path)
@@ -212,6 +214,86 @@ def form():
     # Two programs that differ in a few constants have different UUIDs.
     one, other = (read(open(build(name, HELLO.replace('three', name)), 'rb').read()) for name in ('seven', 'eight'))
     check(one.entry == other.entry and one.uuid != other.uuid and one.uuid[6] >> 4 == 5 and one.uuid[8] >> 6 == 2, 'the UUIDs of two programs')
+
+# ---- By the model of macOS
+
+MODEL = here + '/../../../../a64-model/macos/antt'
+
+QUESTION = '''from MacOS.Bytes use are_same, bytes_of, repeat, text
+from MacOS.File.Plain use Plain, encode, hashes, is_valid
+use MacOS.File.Sha256
+from MacOS.Function use %s
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Sum use ◌×◌
+
+abbrev plain : Plain
+unfolding text
+plain = record {
+  constants_at = %d; constants = []; segments = [ %s ]; zero_pages = %d; imports = [ %s ]; slots_in = %d;
+  entry = %d; stack_bytes = %d; uuid = %s; identifier = text "%s"; hash_bits = %d;
+}
+
+abbrev file : List ℕ
+file = %s
+
+abbrev answer : Bool × Bool
+unfolding text hashes Sha256.hash_from Sha256.rounds Sha256.add_words
+answer = (is_valid plain, are_same (encode plain) file)
+'''
+
+# Starts antt, which computes `is_valid` of the file's fields, and whether `encode` of them is the file, all with the
+# definitions that the proofs are about.
+def ask_model(name, data):
+    it, names = read(data), {}
+    with open(MODEL + '/MacOS/Function.antt') as f:
+        for own, symbol in re.findall(r'^symbol (\w+) = "(\w+)"', f.read(), re.M):
+            names[symbol.encode()] = own
+    imports = [names[symbol] for symbol in it.imports]
+    # A page is one number.
+    def content(data):
+        pages = [data[at:at + PAGE] for at in range(0, len(data), PAGE)]
+        return ' ++ '.join('repeat %d 0' % len(own) if not any(own) else 'bytes_of %d 0x%x' % (len(own), int.from_bytes(own, 'little')) for own in pages)
+    def rights(which):
+        return 'record { readable = %s; writable = %s; executable = %s }' % tuple('true' if which & one else 'false' for one in (R, W, X))
+    segments = ['record { name = text "%s"; rights = %s; content = %s }' % (own.name.decode(), rights(own.rights), content(own.content))
+                for own in it.segments]
+    project = os.path.join(folder, 'model-' + name)
+    os.makedirs(project + '/src')
+    with open(project + '/src/File.antt', 'w') as f:
+        f.write(QUESTION % (', '.join(sorted(set(imports))), len(it.head.content), ', '.join(segments), it.zero_pages, ', '.join(imports),
+                            it.slots_in, it.entry, it.stack, content(it.uuid), it.identifier.decode(), it.hash_bits, content(data)))
+    with open(project + '/src/Lib.antt', 'w') as f:
+        f.write('mod File\n')
+    library = here + '/../../../../antt/lib'
+    mounts = {'MacOS': MODEL, 'A64': here + '/../../../../a64-model/a64/antt', 'std': library, 'native': library + '/native'}
+    with open(project + '/antt-project.json', 'w') as f:
+        json.dump({'name': 'Written', 'src': 'src', 'mounts': {name: os.path.realpath(path) for name, path in mounts.items()},
+                   'native-extensions': ['nat', 'char', 'string']}, f)
+    antt = os.path.realpath(os.environ.get('ANTT') or here + '/../../../../antt/target/release/antt')
+    return subprocess.Popen([antt, 'nf', '--step-limit', '100000000000', 'src/File.antt', 'answer'], cwd=project, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, env=dict(os.environ, ANTT_CACHE_DIR=project + '/cache'))
+
+# The smallest programs, since antt takes about 7 s and 3 GB for one of 9 pages. `form` compares larger ones with `encode`
+# here. The last is a control, with another byte in the code.
+def model():
+    asked = {}
+    for level in ('baseline', 'dev', 'o3'):
+        with open(build('empty', EMPTY, level), 'rb') as f:
+            asked[level] = f.read()
+    changed = bytearray(asked['dev'])
+    changed[read(changed).entry + 5] ^= 1
+    wanted = {**{level: '(true, true)' for level in asked}, 'changed': '(true, false)'}
+    asked['changed'] = bytes(changed)
+    names = list(asked)
+    for some in (names[:2], names[2:]):
+        running = {name: ask_model(name, asked[name]) for name in some}
+        for name, it in running.items():
+            said = it.communicate()[0]
+            # A note on what the answer rests on comes first.
+            check(it.returncode == 0 and said.split('\n')[-2] == wanted[name], 'the model of macOS, %s: %s' % (name, said[:2000]))
+    print('model: %d files' % len(names))
 
 # Files with random contents, places and names, which macho/tests writes, and requests that the writer has to refuse.
 def shapes():
@@ -991,7 +1073,7 @@ fn main() { println!("{}", deep(50)); }
     check(ran.stderr == 'true\n', 'a closed pipe: %r' % ran.stderr)
     print('runs: done')
 
-cases = {it.__name__: it for it in [form, shapes, headers, hashes, changed, moved, failures, stacks, runs]}
+cases = {it.__name__: it for it in [form, model, shapes, headers, hashes, changed, moved, failures, stacks, runs]}
 for name in sys.argv[1:] or cases:
     cases[name]()
 subprocess.run(['rm', '-r', folder])
