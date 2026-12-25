@@ -11,8 +11,6 @@ rattle/build/whole and gives each name one folder there, with pages of 16 KiB. b
 refinement/darwin/check.py (JOBS=4) and bootstrap/proof-a64/check.sh have to have made
 rattle/build before.
 
-The patches in `next` are changes that other agents have yet to make to shared files. They are applied to the copy.
-
 --trial checks ../trial too. --same keeps the copy and only brings in the files of this folder and of ../trial.
 ANTT names another antt than ../antt/target/release/antt.
 """
@@ -113,8 +111,6 @@ def make(tree):
     if os.path.isdir(order):
         shutil.rmtree(order)
     shutil.copytree(os.path.join(tree, "a64-model/order/instructions/A64Order"), order)
-    for name in sorted(os.listdir(os.path.join(HERE, "next"))):
-        subprocess.run(["patch", "-p1", "-s", "-i", os.path.join(HERE, "next", name)], cwd=tree, check=True)
     # The Mac's target, and the examples that the trial uses.
     shutil.copyfile(
         os.path.join(ROOT, REFINEMENT, "darwin/behavior/TheTarget.antt"),
