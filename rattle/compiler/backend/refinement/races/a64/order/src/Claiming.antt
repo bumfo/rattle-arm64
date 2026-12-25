@@ -1,0 +1,334 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each linked program's first thread does before anything else, as code whose calls meet `OnlyThreads`. At
+-- address 4096 it claims its stack, which the system may refuse. At address 4100 it is set up.
+
+from A64.Machine.Program use ret
+from A64.Machine.State use State
+from A64.Meaning.Uses use general
+from A64Order.Buffers use Buffered, after_call, asked_for, start
+use A64Order.Code as Code
+from A64Order.Code use Call, Code, item_at, returned
+from ByteOrder.Language use Event
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Running use Abi
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Serving use Changes, Known, Left, gets_no_stack, gets_stack, is_set
+from RattleRacesA64.Threads use Calls, IsAsked, Started, begun, first_status, found_by, serves
+from RattleRacesA64.Together use Whole
+from RattleRacesOrder.Bytes use store_of
+from RattleRacesOrder.Pair use is_none_yet, is_one, no_calls, one_call, same_so
+from RattleRacesOrder.Premise use IsCall
+from RattleRacesOrder.Reading use code_of
+from RattleRacesOrder.Same use phase_of, through_table
+from RattleRacesOrder.Threads use OnlyThreads, threads_there
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service, claims_stack, sets_up
+from RattleThreads.Machine use Host, stack_above
+from RattleThreads.Proofs.Landing.Facts use assigned_again
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The answer is the error's number less one, in x0. It is 21 if the thread has got its stack.
+abbrev claims_it : Call
+claims_it = record {
+  asks = [];
+  asked = λ _. 0;
+  is_drained = false;
+  allows = λ before _ answer. is_none_yet before && (eqb answer 21 || eqb answer 13);
+  gives = [ (general 0, λ answer. answer) ];
+  returns = 30;
+}
+
+abbrev sets_it : Call
+sets_it = record {
+  asks = [];
+  asked = λ _. 0;
+  is_drained = true;
+  allows = λ before _ answer. is_one before && eqb answer 0;
+  gives = [ (general 0, λ answer. answer) ];
+  returns = 30;
+}
+
+abbrev calls : ThreadId → (pc : ℕ) → Option Call
+calls id pc =
+    cond (eqb id 0 && eqb pc 4096) (some claims_it)
+      (cond (eqb id 0 && eqb pc 4100) (some sets_it) none)
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) (probe : ℕ) (settings : Range) (old : Known)
+    (ram : (address : ℕ) → ℕ) (first waiting : State) where
+  -- What is known after the claim got this answer.
+  abbrev known_after : (answer : ℕ) → Known
+  known_after answer = record old {
+    mapped = cond (eqb answer 21) (in_range (stack_above host probe)) old.mapped;
+  }
+
+  abbrev told : List Event → Started
+  told [] = record { known = old; status = first_status }
+  told (it ∷ _) = record { known = known_after it.answer; status = first_status }
+
+  abbrev code : Code
+  code = code_of host 1 calls (λ _. waiting) ram first
+
+  abbrev Claims : Type 0
+  Claims =
+      (s : State) (answer : ℕ)
+      → s.pc ≡ 4096
+      → IsAsked host code.states s (claims_stack probe) (negsuc answer)
+          (returned claims_it s answer)
+
+  abbrev SetsUp : Type 0
+  SetsUp =
+      (s : State)
+      → s.pc ≡ 4100
+      → IsAsked host code.states s (sets_up settings) (pos 0) (returned sets_it s 0)
+
+  -- The executable isn't where the stack is.
+  abbrev IsApart : Type 0
+  IsApart =
+      (address : ℕ)
+      → in_range (stack_above host probe) address ≡ true
+      → host.is_loaded address ≡ false
+
+  which : (id pc : ℕ) (call : Call)
+      → item_at code id pc ≡ some (Code.calls call)
+      → (id ≡ 0) × (((pc ≡ 4096) × (call ≡ claims_it)) ⊎ ((pc ≡ 4100) × (call ≡ sets_it)))
+  which id pc call same = grind
+
+  has_only_threads : Claims → SetsUp → IsApart → OnlyThreads told host code
+  has_only_threads claims sets is_apart id now next small _ it =
+      let (is_first, cases) = which id it.state.pc it.call it.is_there in
+      elim cases [
+        | inl (at_start, is_call) ↦ first_calls is_first at_start is_call
+        | inr (is_second, is_call) ↦ second_calls is_first is_second is_call
+      ]
+    where
+      before : Whole Started
+      before = threads_there told now
+
+      after : State
+      after = returned it.call it.state it.answer
+
+      made : Event
+      made = record { by = id; asked = asked_for it.call it.state; answer = it.answer }
+
+      -- The call leaves memory and the buffer as they are, and this trace.
+      goes : {service : Service} {result : _} {is_drained : Bool} {left : Left}
+          → before.trace.status id ≡ begun
+          → IsAsked host code.states it.state service result after
+          → (is_drained ≡ true → before.buffers id ≡ [])
+          → Changes host id (found_by host code.states before id) service result is_drained left
+          → left.ram ≡ now.ram
+          → left.buffer ≡ before.buffers id
+          → told next.trace ≡ record before.trace { known = left.known }
+          → Calls host code.states id before (threads_there told next)
+      goes {left} has_begun asked is_empty change same_ram same_buffer same_trace =
+          subst (Calls host code.states id before)
+            (sym (
+              same_so
+                (ap (λ (it : Buffered). (threads_there told it).phases) it.is_next
+                  ∙ through_table phase_of now.threads id (Code.inside it.state 1 0 (ret after)))
+                (ap (λ (it : Buffered). it.ram) it.is_next ∙ sym same_ram)
+                (ap (λ (it : Buffered). (threads_there told it).buffers) it.is_next
+                  ∙ fun_ext (assigned_again before.buffers id)
+                  ∙ ap (assigned before.buffers id) (sym same_buffer))
+                same_trace))
+            (serves has_begun (ap phase_of it.is_ready) asked is_empty change)
+
+      is_allowed : (call : Call)
+          → it.call ≡ call
+          → call.allows now.trace (asked_for call it.state) it.answer ≡ true
+      is_allowed call is_call =
+          ap (λ (call : Call). call.allows now.trace (asked_for call it.state) it.answer)
+            (sym is_call)
+          ∙ it.is_allowed
+
+      has_begun : id ≡ 0 → before.trace.status id ≡ begun
+      has_begun is_first = begins now.trace
+        where
+          begins : (trace : List Event) → (told trace).status id ≡ begun
+          begins [] = ap first_status is_first
+          begins (_ ∷ _) = ap first_status is_first
+
+      first_calls :
+          id ≡ 0
+          → it.state.pc ≡ 4096
+          → it.call ≡ claims_it
+          → Calls host code.states id before (threads_there told next)
+      first_calls is_first at_start is_call =
+          let allowed = is_allowed claims_it is_call in
+          let no_trace : now.trace ≡ [] = no_calls now.trace (grind_qf only allowed) in
+          let asked : IsAsked host code.states it.state (claims_stack probe) (negsuc it.answer)
+              after =
+            subst (IsAsked host code.states it.state (claims_stack probe) (negsuc it.answer))
+              (ap (λ call. returned call it.state it.answer) (sym is_call))
+              (claims it.state it.answer at_start) in
+          let same_trace : told next.trace ≡ record before.trace { known = known_after it.answer } =
+            ap (λ (it : Buffered). told it.trace) it.is_next
+            ∙ ap (λ before. told (before ++ [ made ])) no_trace
+            ∙ ap (λ (it : Started). record it { known = known_after made.answer })
+                (sym (ap told no_trace)) in
+          let knows = λ (answer : ℕ) (same : it.answer ≡ answer).
+            same_trace ∙ ap (λ n. record before.trace { known = known_after n }) same in
+          let answers : (it.answer ≡ 21) ⊎ (it.answer ≡ 13) = grind_qf only allowed in
+          elim answers [
+            | inl is_granted ↦
+                goes (has_begun is_first)
+                  (subst
+                    (λ answer.
+                      IsAsked host code.states it.state (claims_stack probe) (negsuc answer) after)
+                    is_granted asked)
+                  (λ never. cc only never)
+                  (gets_stack now.ram λ address inside. (is_apart address inside, small address))
+                  (fun_ext λ address. grind_qf) refl
+                  (knows 21 is_granted
+                    ∙ ap
+                        (λ (it : Started). record before.trace {
+                          known = record it.known { mapped = in_range (stack_above host probe) };
+                        })
+                        (sym (ap told no_trace)))
+            | inr is_refused ↦
+                goes (has_begun is_first)
+                  (subst
+                    (λ answer.
+                      IsAsked host code.states it.state (claims_stack probe) (negsuc answer) after)
+                    is_refused asked)
+                  (λ never. cc only never) gets_no_stack refl refl
+                  (knows 13 is_refused
+                    ∙ ap (λ (it : Started). record before.trace { known = it.known })
+                        (sym (ap told no_trace)))
+          ]
+
+      second_calls :
+          id ≡ 0
+          → it.state.pc ≡ 4100
+          → it.call ≡ sets_it
+          → Calls host code.states id before (threads_there told next)
+      second_calls is_first is_second is_call =
+          let allowed = is_allowed sets_it is_call in
+          let (event, one_before) = one_call now.trace (grind_qf only allowed) in
+          let is_zero : it.answer ≡ 0 = grind_qf only allowed in
+          goes (has_begun is_first)
+            (subst (IsAsked host code.states it.state (sets_up settings) (pos 0))
+              (ap (returned sets_it it.state) (sym is_zero)
+                ∙ ap (λ call. returned call it.state it.answer) (sym is_call))
+              (sets it.state is_second))
+            (λ _. ap (map store_of) (it.is_empty (ap (λ (call : Call). call.is_drained) is_call)))
+            is_set refl refl
+            (ap (λ (it : Buffered). told it.trace) it.is_next
+              ∙ ap (λ before. told (before ++ [ made ])) one_before
+              ∙ sym (ap told one_before))
+
+-- ## A system that does both
+
+abbrev number : ℤ → ℕ
+number (pos n) = n
+number (negsuc n) = n
+
+abbrev room : Range
+room = range (2 ^ 40) (2 ^ 23)
+
+keeps_control : (call : Call) (s : State) (answer : ℕ)
+    → (call ≡ claims_it) ⊎ (call ≡ sets_it)
+    → (returned call s answer).fpcr ≡ s.fpcr
+unfolding Code.given
+keeps_control _ s answer cases = elim cases [
+  | inl same ↦ ap (λ call. (returned call s answer).fpcr) same
+  | inr same ↦ ap (λ call. (returned call s answer).fpcr) same
+]
+
+mod _ (abi : Abi a64_chip) (image : Image) (old : Known) (ram : (address : ℕ) → ℕ)
+    (first waiting : State) where
+  abbrev settings : Range
+  settings = range 8192 32
+
+  abbrev probe : ℕ
+  probe = 2 ^ 40 + 2 ^ 22
+
+  abbrev system : Host (a64 abi)
+  system = record {
+    kernel = record {
+      service_at = λ registers.
+          cond (eqb registers.state.pc 4096) (some (claims_stack probe))
+            (cond (eqb registers.state.pc 4100) (some (sets_up settings)) none);
+      Resumes = λ before result after.
+          (call : Call)
+          → calls 0 before.state.pc ≡ some call
+          → after.state ≡ returned call before.state (number result);
+      Forks = λ _ _. ⊥;
+    };
+    image = image;
+    system_calls = λ _. none;
+    is_loaded = λ _. false;
+    is_loaded_writable = λ _. false;
+    stack_limit = 2 ^ 23;
+    stack_room = room;
+  }
+
+  goes_on : (call : Call) (before : Registers) (answer : ℕ)
+      → (call ≡ claims_it) ⊎ (call ≡ sets_it)
+      → calls 0 before.state.pc ≡ some call
+      → (after : Registers) × (after.state ≡ returned call before.state answer)
+        × ((other : Call)
+            → calls 0 before.state.pc ≡ some other
+            → after.state ≡ returned other before.state answer)
+  goes_on call before answer cases is_there =
+      (record {
+        state = returned call before.state answer;
+        is_usual = keeps_control call before.state answer cases ∙ before.is_usual;
+      },
+        refl,
+        λ other same.
+          ap (λ call. returned call before.state answer) (some-injective _ _ (sym is_there ∙ same)))
+
+  claims : Claims system probe settings old ram first waiting
+  claims s answer at_start before same =
+      let is_there : before.state.pc ≡ 4096 = ap State.pc same ∙ at_start in
+      let (after, same_after, resumes) =
+        goes_on claims_it before answer (inl refl) (grind_qf only is_there) in
+      (grind_qf only is_there, after, same_after ∙ ap (λ s. returned claims_it s answer) same,
+        resumes)
+
+  sets : SetsUp system probe settings old ram first waiting
+  sets s at_second before same =
+      let is_there : before.state.pc ≡ 4100 = ap State.pc same ∙ at_second in
+      let (after, same_after, resumes) =
+        goes_on sets_it before 0 (inr refl) (grind_qf only is_there) in
+      (grind_qf only is_there, after, same_after ∙ ap (λ s. returned sets_it s 0) same, resumes)
+
+  -- The machine does make the claim, and it can be granted.
+  is_claimed :
+      first.pc ≡ 4096
+      → let code = code system probe settings old ram first waiting in
+        IsCall code 0 (start code) (after_call (start code) 0 claims_it first 21)
+  is_claimed at_start = record {
+    state = first;
+    call = claims_it;
+    answer = 21;
+    is_ready = refl;
+    is_there = grind_qf only at_start;
+    is_empty = λ _. refl;
+    is_allowed = refl;
+    is_next = refl;
+  }
+
+  -- That gives it pages.
+  has_pages : in_range (stack_above system probe) (2 ^ 40 + 2 ^ 23 - 1) ≡ true
+  has_pages = refl
+
+  meets :
+      OnlyThreads
+        (told system probe settings old ram first waiting)
+        system
+        (code system probe settings old ram first waiting)
+  meets = has_only_threads system probe settings old ram first waiting claims sets λ _ _. refl
