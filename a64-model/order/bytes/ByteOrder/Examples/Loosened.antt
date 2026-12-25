@@ -1,0 +1,361 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two threads each make a store, call the outside, and load what the other one stores. If the call orders
+-- nothing, both can find what was there before, as `../../../../macos/tests/barriers.c` finds for `getpid`.
+-- If it stands at the end of memory, as `arm` has it, then one of them sees the other's store. With a
+-- `dmb ish` before and after it, one of them does so too, whatever the call orders.
+
+from ByteOrder.Buffers use holds, holds_unordered, through
+from ByteOrder.Examples.Asking use answers_write
+from ByteOrder.Examples.Comparing use Answer, arm_there, there
+from ByteOrder.Examples.Exploring use
+    Answers, below, everywhere, everywhere_reached, in_none, is_race_free, loads_calm, stores_apart,
+    stores_unseen
+from ByteOrder.Examples.Running use
+    choice_of, first_of, just, length, lists_wait, nth, program_of, reg
+from ByteOrder.Language use
+    Event, Instruction, Operand, Program, ThreadId, Write, acquires_pc, all_of, byte, call, called,
+    covers, each_byte, fence, full, in_part, instruction_at, load, number, plain, releases, set,
+    store
+from ByteOrder.Loose use
+    EndReaches, IsKept, Loose, LooseReaches, LooseStep, Thread, execute_loosely, loose_start
+from ByteOrder.Promising use
+    Arm, IsSettled, all_in, events, latest, make_all, most_in, seen, view_of, with_message
+from ByteOrder.Proofs.Barring use Allows, IsBarred, Phase, answered, asks, barred_fenced, outside
+from ByteOrder.Proofs.Hiding use hides_weak_order
+from ByteOrder.Proofs.Placing use hides_loose, is_arms
+from ByteOrder.Proofs.Together use reaches
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## The programs
+
+-- The call waits for the store. Still the load needn't wait for the call.
+abbrev bare_code : List (List Instruction)
+bare_code = [
+  [ store releases 4 (just 0) (just 1), call 2 (just 5) true answers_write,
+      load acquires_pc 1 4 (just 8) ],
+  [ store releases 4 (just 8) (just 1), call 2 (just 6) true answers_write,
+      load acquires_pc 1 4 (just 0) ],
+]
+
+abbrev fenced_code : List (List Instruction)
+fenced_code = [
+  [ store releases 4 (just 0) (just 1), fence full, call 2 (just 5) false answers_write, fence full,
+      load acquires_pc 1 4 (just 8) ],
+  [ store releases 4 (just 8) (just 1), fence full, call 2 (just 6) false answers_write, fence full,
+      load acquires_pc 1 4 (just 0) ],
+]
+
+-- ## A run in which calls order nothing
+
+data Move : Type 0 where
+  promise : (by : ThreadId) → Write → Move
+  step : (id : ThreadId) (times : List ℕ) → Move
+
+abbrev moved : Program → Loose → Move → Option Loose
+moved _ now (promise by write) =
+    some (record now { memory = with_message now.memory (record { by = by; write = write }) })
+moved program now (step id times) = elim (instruction_at program id (now.threads id).views.own.pc) [
+  | none ↦ none
+  | some instruction ↦
+      elim (execute_loosely now.memory id (now.threads id) instruction (choice_of times)) [
+        | none ↦ none
+        | some after ↦ some (record now { threads = set now.threads id after })
+      ]
+]
+
+unfoldable run_from : Program → Loose → List Move → Option Loose
+run_from _ now [] = some now
+run_from program now (move ∷ rest) = elim (moved program now move) [
+  | none ↦ none
+  | some next ↦ run_from program next rest
+]
+
+is_step : (program : Program) (now : Loose) (move : Move) {next : Loose}
+    → moved program now move ≡ some next
+    → LooseStep program now next
+is_step program now (promise by write) same =
+    subst (LooseStep program now) grind_qf (LooseStep.promises (record { by = by; write = write }))
+is_step program now (step id times) {next} same =
+    go (instruction_at program id (now.threads id).views.own.pc) refl same
+  where
+    Then : Option Thread → Option Loose
+    Then none = none
+    Then (some after) = some (record now { threads = set now.threads id after })
+
+    After : Option Instruction → Option Loose
+    After none = none
+    After (some instruction) =
+        Then (execute_loosely now.memory id (now.threads id) instruction (choice_of times))
+
+    go : (it : Option Instruction)
+        → instruction_at program id (now.threads id).views.own.pc ≡ it
+        → After it ≡ some next
+        → LooseStep program now next
+    go none _ never = absurd grind_qf
+    go (some instruction) here same =
+        done (execute_loosely now.memory id (now.threads id) instruction (choice_of times)) refl
+          same
+      where
+        done : (it : Option Thread)
+            → execute_loosely now.memory id (now.threads id) instruction (choice_of times) ≡ it
+            → Then it ≡ some next
+            → LooseStep program now next
+        done none _ never = absurd grind_qf
+        done (some after) does same =
+            subst (LooseStep program now) grind_qf
+              (LooseStep.executes id (choice_of times) here does)
+
+runs_from : (program : Program) (now : Loose) (moves : List Move) {last : Loose}
+    → LooseReaches program now
+    → run_from program now moves ≡ some last
+    → LooseReaches program last
+unfolding run_from
+runs_from program now [] reached ends = subst (LooseReaches program) grind_qf reached
+runs_from program now (move ∷ rest) {last} reached ends =
+    go (moved program now move) refl λ next. runs_from program next rest
+  where
+    go : (it : Option Loose)
+        → moved program now move ≡ it
+        → ((next : Loose)
+            → LooseReaches program next
+            → run_from program next rest ≡ some last
+            → LooseReaches program last)
+        → LooseReaches program last
+    go none never _ = absurd grind_qf
+    go (some next) same later =
+        later next (LooseReaches.then_step reached (is_step program now move same)) grind_qf
+
+abbrev both_find : Loose → (first second : Answer) → Bool
+both_find now = arm_there (record { memory = now.memory; threads = λ id. (now.threads id).views })
+
+store_at : (address : ℕ) → Write
+store_at address = record { at = address; bytes = 4; value = 1; is_call = false }
+
+old_moves : List Move
+old_moves = [ promise 0 (store_at 0), promise 0 (called 5 0), promise 1 (store_at 8),
+    promise 1 (called 6 0), step 0 [ 1 ], step 0 [ 2 ], step 0 [ 0 ], step 1 [ 3 ], step 1 [ 4 ],
+    step 1 [ 0 ] ]
+
+unfoldable kept_until : Loose → (time : ℕ) → Bool
+kept_until _ zero = true
+kept_until now (suc time) =
+    (now.threads (now.memory.message (suc time)).by).views.made (suc time) && kept_until now time
+
+is_kept : (now : Loose) → kept_until now now.memory.length ≡ true → IsKept now
+unfolding kept_until
+is_kept now all time real past = go now.memory.length all past
+  where
+    go : (last : ℕ)
+        → kept_until now last ≡ true
+        → time ≤ last
+        → (now.threads (now.memory.message time).by).views.made time ≡ true
+    go zero _ past = absurd (omega (real, past))
+    go (suc last) kept past = by (eqb time (suc last)) refl (go last grind_qf)
+      where
+        by : (same : Bool)
+            → eqb time (suc last) ≡ same
+            → (time ≤ last → (now.threads (now.memory.message time).by).views.made time ≡ true)
+            → (now.threads (now.memory.message time).by).views.made time ≡ true
+        by true same _ =
+            ap (λ it. (now.threads (now.memory.message it).by).views.made it) {x = time}
+              {y = suc last} grind_qf
+            ∙ grind_qf
+        by false other earlier = earlier grind
+
+comes_to : (program : Program) (moves : List Move) (first second : Answer) {last : Loose}
+    → run_from program (loose_start program) moves ≡ some last
+    → kept_until last last.memory.length ≡ true
+    → both_find last first second ≡ true
+    → (now : Loose) × LooseReaches program now × IsKept now × (both_find now first second ≡ true)
+comes_to program moves _ _ {last} ends kept answer = (last,
+    runs_from program (loose_start program) moves LooseReaches.starts ends, is_kept last kept,
+    answer)
+
+pub both_find_old :
+    (now : Loose) × LooseReaches (program_of bare_code) now
+    × IsKept now
+    × (both_find now (3, 1, 0) (3, 1, 0) ≡ true)
+unfolding run_from kept_until length nth all_of number all_in each_byte covers in_part byte latest
+    seen make_all most_in view_of events old_moves store_at
+both_find_old = comes_to (program_of bare_code) old_moves (3, 1, 0) (3, 1, 0) refl refl refl
+
+-- ## Calls at the end of memory
+
+answers_of : (code : List (List Instruction))
+    → ((id pc into : ℕ) (asked : Operand) (is_drained : Bool) (allows : List Event → ℕ → ℕ → Bool)
+        → instruction_at (program_of code) id pc ≡ some (call into asked is_drained allows)
+        → (before : List Event) (number answer : ℕ) → allows before number answer ≡ true
+        → answer < 1)
+    → Answers (program_of code)
+unfolding length
+answers_of code small = record {
+  threads = length code;
+  none_more = λ id pc. in_none {threads = code} (λ code. nth code pc) id;
+  less_than = some 1;
+  bounded = λ most same id pc into asked is_drained allows here before number answer allowed.
+      let one : most ≡ 1 = grind_qf same in
+      omega (one, small id pc into asked is_drained allows here before number answer allowed);
+}
+
+IsZero : Option Instruction → Type 0
+IsZero (some (call _ _ _ allows)) =
+    (before : List Event) (asked answer : ℕ) → allows before asked answer ≡ true → answer < 1
+IsZero _ = Unit
+
+bare_answers : Answers (program_of bare_code)
+unfolding IsZero nth
+bare_answers =
+    answers_of bare_code λ id pc into asked is_drained allows here. subst IsZero here (each id pc)
+  where
+    each : (id pc : ℕ) → IsZero (instruction_at (program_of bare_code) id pc)
+    each zero zero = tt
+    each zero (suc zero) = λ _ _ _ same. grind same
+    each zero (suc (suc zero)) = tt
+    each zero (suc (suc (suc _))) = tt
+    each (suc zero) zero = tt
+    each (suc zero) (suc zero) = λ _ _ _ same. grind same
+    each (suc zero) (suc (suc zero)) = tt
+    each (suc zero) (suc (suc (suc _))) = tt
+    each (suc (suc _)) _ = tt
+
+pub not_at_the_end : (arm : Arm)
+    → EndReaches (program_of bare_code) arm
+    → IsSettled arm
+    → arm_there arm (3, 1, 0) (3, 1, 0) ≡ false
+unfolding everywhere stores_apart stores_unseen loads_calm below length nth all_of number through
+    all_in holds holds_unordered each_byte covers in_part byte bare_answers answers_of
+not_at_the_end arm reached settled =
+    let program = program_of bare_code in
+    let (now, shown, same) =
+      (hides_weak_order program (is_race_free program bare_answers 30 refl refl refl)
+          (lists_wait bare_code (tt, (tt, tt)))).0
+        arm (is_arms reached) settled in
+    let found =
+      everywhere_reached program bare_answers (λ now. not (there now (3, 1, 0) (3, 1, 0))) 30 refl
+        (reaches shown) in
+    grind_qf
+      (found.0, same.same_pc 0, same.same_pc 1, same.same_registers 0 1, same.same_registers 1 1)
+
+-- ## Two barriers are enough
+
+abbrev phases : ℕ → Phase
+phases (suc (suc zero)) = asks []
+phases (suc (suc (suc zero))) = answered 2 false
+phases _ = outside
+
+fenced_is_barred : IsBarred (program_of fenced_code)
+unfolding length nth view_of
+fenced_is_barred = record { phase = λ _. phases; starts = λ _. refl; each = each }
+  where
+    Fits : (pc : ℕ) → Option Instruction → Type 0
+    Fits pc none = Unit
+    Fits pc (some it) = Allows phases pc (phases pc) it
+
+    fits : (id pc : ℕ) → Fits pc (instruction_at (program_of fenced_code) id pc)
+    fits zero zero = refl
+    fits zero (suc zero) = tt
+    fits zero (suc (suc zero)) = (refl, λ _. omega)
+    fits zero (suc (suc (suc zero))) = tt
+    fits zero (suc (suc (suc (suc zero)))) = refl
+    fits zero (suc (suc (suc (suc (suc _))))) = tt
+    fits (suc zero) zero = refl
+    fits (suc zero) (suc zero) = tt
+    fits (suc zero) (suc (suc zero)) = (refl, λ _. omega)
+    fits (suc zero) (suc (suc (suc zero))) = tt
+    fits (suc zero) (suc (suc (suc (suc zero)))) = refl
+    fits (suc zero) (suc (suc (suc (suc (suc _))))) = tt
+    fits (suc (suc _)) _ = tt
+
+    each : (id : ThreadId) (pc : ℕ) (instruction : Instruction)
+        → instruction_at (program_of fenced_code) id pc ≡ some instruction
+        → Allows phases pc (phases pc) instruction
+    each id pc instruction here = subst (Fits pc) here (fits id pc)
+
+fenced_answers : Answers (program_of fenced_code)
+unfolding IsZero nth
+fenced_answers =
+    answers_of fenced_code λ id pc into asked is_drained allows here. subst IsZero here (each id pc)
+  where
+    each : (id pc : ℕ) → IsZero (instruction_at (program_of fenced_code) id pc)
+    each zero zero = tt
+    each zero (suc zero) = tt
+    each zero (suc (suc zero)) = λ _ _ _ same. grind same
+    each zero (suc (suc (suc zero))) = tt
+    each zero (suc (suc (suc (suc zero)))) = tt
+    each zero (suc (suc (suc (suc (suc _))))) = tt
+    each (suc zero) zero = tt
+    each (suc zero) (suc zero) = tt
+    each (suc zero) (suc (suc zero)) = λ _ _ _ same. grind same
+    each (suc zero) (suc (suc (suc zero))) = tt
+    each (suc zero) (suc (suc (suc (suc zero)))) = tt
+    each (suc zero) (suc (suc (suc (suc (suc _))))) = tt
+    each (suc (suc _)) _ = tt
+
+pub one_sees_the_other : (now : Loose)
+    → LooseReaches (program_of fenced_code) now
+    → IsKept now
+    → both_find now (5, 1, 0) (5, 1, 0) ≡ false
+unfolding everywhere stores_apart stores_unseen loads_calm below length nth all_of number through
+    all_in holds holds_unordered each_byte covers in_part byte fenced_answers answers_of
+one_sees_the_other now run kept =
+    let program = program_of fenced_code in
+    let (there_now, shown, same) =
+      hides_loose (is_race_free program fenced_answers 30 refl refl refl)
+        (lists_wait fenced_code (tt, (tt, tt))) run (barred_fenced fenced_is_barred run) kept in
+    let found =
+      everywhere_reached program fenced_answers (λ now. not (there now (5, 1, 0) (5, 1, 0))) 30 refl
+        (reaches shown) in
+    grind_qf
+      (found.0, same.same_pc 0, same.same_pc 1, same.same_registers 0 1, same.same_registers 1 1)
+
+-- ## A whole function
+
+-- One that reads two bytes, asks with them, gets an answer, stores it, and says that it has: the most that a
+-- function of the model does.
+abbrev function_code : List Instruction
+function_code = [ fence full, load plain 3 1 (just 16), load plain 4 1 (just 17),
+    call 5 (record { uses = [ 3, 4 ]; gives = λ values. first_of values }) false answers_write,
+    call 6 (just 1) false answers_write, store plain 1 (just 20) (reg 6),
+    call 7 (just 2) true answers_write, fence full ]
+
+abbrev function_phases : ℕ → Phase
+function_phases (suc zero) = asks []
+function_phases (suc (suc zero)) = asks [ 3 ]
+function_phases (suc (suc (suc zero))) = asks [ 4, 3 ]
+function_phases (suc (suc (suc (suc zero)))) = answered 5 false
+function_phases (suc (suc (suc (suc (suc zero))))) = answered 6 false
+function_phases (suc (suc (suc (suc (suc (suc zero)))))) = answered 6 true
+function_phases (suc (suc (suc (suc (suc (suc (suc zero))))))) = answered 7 false
+function_phases _ = outside
+
+pub function_is_barred : IsBarred (program_of [ function_code ])
+unfolding length nth view_of
+function_is_barred = record { phase = λ _. function_phases; starts = λ _. refl; each = each }
+  where
+    Fits : (pc : ℕ) → Option Instruction → Type 0
+    Fits pc none = Unit
+    Fits pc (some it) = Allows function_phases pc (function_phases pc) it
+
+    fits : (id pc : ℕ) → Fits pc (instruction_at (program_of [ function_code ]) id pc)
+    fits zero zero = tt
+    fits zero (suc zero) = (refl, λ _ _. omega)
+    fits zero (suc (suc zero)) = (refl, λ _ _. omega)
+    fits zero (suc (suc (suc zero))) = (refl, λ _. omega)
+    fits zero (suc (suc (suc (suc zero)))) = (refl, refl)
+    fits zero (suc (suc (suc (suc (suc zero))))) = (refl, λ _. omega)
+    fits zero (suc (suc (suc (suc (suc (suc zero)))))) = (refl, refl)
+    fits zero (suc (suc (suc (suc (suc (suc (suc zero))))))) = tt
+    fits zero (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) = tt
+    fits (suc _) _ = tt
+
+    each : (id : ThreadId) (pc : ℕ) (instruction : Instruction)
+        → instruction_at (program_of [ function_code ]) id pc ≡ some instruction
+        → Allows function_phases pc (function_phases pc) instruction
+    each id pc instruction here = subst (Fits pc) here (fits id pc)
