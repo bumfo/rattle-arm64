@@ -31,15 +31,23 @@ def run(herd7, folder, tests, *options, seconds=10, part=50, jobs=4):
         for name, path in zip(names, paths):
             with open(path, "w") as f:
                 f.write(tests[name])
-        out = subprocess.run([herd7, "-variant", "neon", "-timeout", str(seconds), *options, *paths], capture_output=True, text=True).stdout
+        command = [herd7, "-variant", "neon", "-timeout", str(seconds), *options]
+        out = subprocess.run([*command, *paths], capture_output=True, text=True)
+        found = re.findall(r"^Test (\S+) (.*?)^Hash=", out.stdout, re.M | re.S)
         for path in paths:
             os.remove(path)
-        return re.findall(r"^Test (\S+) (.*?)^Hash=", out, re.M | re.S)
+        if "Fatal error" not in out.stderr or len(names) == 1:
+            return found
+        # A fault in herd7 ended it at one of the tests.
+        return found + [x for name in names if name not in dict(found) for x in some([name])]
 
     names = list(tests)
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         parts = pool.map(some, (names[i:i + part] for i in range(0, len(names), part)))
-        return dict(found for part in parts for found in part)
+        found = dict(found for part in parts for found in part)
+    if tests and not found:
+        raise SystemExit("herd7 has read no test. Is HERDLIB the folder with aarch64.cat?")
+    return found
 
 
 def observation(printed):
