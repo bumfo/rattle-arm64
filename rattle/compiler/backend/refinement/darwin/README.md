@@ -66,8 +66,9 @@ They rest on a lemma for each row. The plain ones share one (`Rows`), and lists 
 
 - that the two memories agree, and that a new block of MIR lies where the pages do. The model shows a mapping only after it has mapped, so MIR reserves and maps in one go at that moment. Until then `Page.opened_by` keeps the pages apart from all others;
 - that the store buffer is empty at a wait, a wake, a new thread and a `munmap`;
-- that a thread is at most once among the sleepers. Without that a wake could leave MIR's sleepers different;
 - `wake_any` wakes one thread. MIR's `wake (some n)` with a larger `n` needs a loop, or `wake_all`.
+
+The same threads sleep at each address on both sides (`Agree` in `Kernel`), and a wake, a wait's start and its end keep that. It rests on `sleeps_once` in [`Sleepers`](lemmas/src/Sleepers.antt): in no state that a process can reach is a thread twice among the sleepers.
 
 A refused `munmap` isn't in the ledger, nor is `mprotect` or the stack that libpthread maps.
 
