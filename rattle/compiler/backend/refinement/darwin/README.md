@@ -7,7 +7,7 @@
 | [`specs`](specs) | The claim. A user has to read these files |
 | [`lemmas`](lemmas/src) | What a proof about generated code can start from. It holds for every program and every model of memory |
 | [`tests`](tests/src) | Examples, and wrong statements that are refused |
-| [`order`](order/src) | That the claim holds with Arm's memory if it holds with store buffers and the code keeps two rules |
+| [`order`](order/src) | That the claim holds with Arm's memory if it holds with store buffers and the code keeps two rules. [`order/tests`](order/tests/src) applies it to a file |
 | [`file`](file/src) | That a file which the linker's crate `macho` writes is one of the model's plain files |
 
 It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The process is the one of [`a64-model/macos`](../../../../../a64-model/macos/README.md). `Behavior.antt` names its target in one line, so `check.py` builds the same library with `lp64 16384` in place of `x86_64` and leaves everything else as it is.
@@ -102,6 +102,12 @@ A proof about a generator's code needs to know nothing of Arm's order. It proves
 Nothing computes either for the generator's code here. `runs_as` in [`Runs.antt`](order/src/Runs.antt) says the same of one start.
 
 The fields that are asked of a state with all promised stores made come from a state with store buffers that is the same in all but the buffers (`Defined`, `Transfers`). `is_explained` is asked of any state, and there a snapshot is the same (`Looks`, `Explained`). For `is_allowed` a fair run on Arm has a fair run with store buffers beside it that shows the same at each time (`Endless`).
+
+[`OnArm`](order/tests/src/OnArm.antt) takes the file of `Meets` in the tests:
+
+- With store buffers it is compiled from `fn main() -> u8 { 42 }` (`tiny_is_compiled_with_buffers`), and no start of it leads to a race (`tiny_has_no_races`).
+- So with Arm's memory it is compiled from that program if each start meets `waits` (`tiny_is_compiled_on_arm`). **This last premise isn't proved of any file yet.** The simple test for it (`Runs/Simple.antt`) refuses one word of this file, the `blr x16` that calls `exit` through the slot which the instruction before has loaded.
+- With Arm's memory it isn't compiled from the program that returns 41 (`tiny_is_not_compiled_from_41_on_arm`). For that a run on Arm up to the exit is written down (`Examples/Tiny.antt` of the order model).
 
 ## One file at a time
 

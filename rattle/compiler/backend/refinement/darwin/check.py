@@ -208,7 +208,7 @@ antt = os.environ.get("ANTT", os.path.join(RATTLE, "../antt/target/release/antt"
 if sys.argv[1:2] == ["--calls"]:
     sys.exit(compare_calls(antt, sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0))
 # Beside `file/src` are the crates' definitions, and some of those need types that only the compiler makes.
-for folder in (".", "file/src", "lemmas", "order", "tests"):
+for folder in (".", "file/src", "lemmas", "order", "tests", "order/tests"):
     result = subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=os.path.join(HERE, folder))
     if result.returncode:
         sys.exit(result.returncode)

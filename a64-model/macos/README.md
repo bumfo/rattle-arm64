@@ -68,7 +68,8 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Hello`, `Maps`, `Threaded` | Three more descriptions with their bytes: a file that writes a line, one that maps a page and uses it, and one that starts a thread and waits for it. macOS runs all three |
 | `Placed` | Where the parts of such a small file lie, whatever launch it has: which pages are mapped, what they hold, that the 64 KiB below the first `sp` are apart from them, and the same of a page that `mmap` gave |
 | `Running` | In the model the file of `Tiny` can end with status 42 |
-| `Always` | It always does: on every run, from every `Loaded` state, unless it is killed |
+| `Always` | It always does: on every run, from every `Loaded` state, unless it is killed. That is with each model of memory that meets `LoadsFirst` |
+| `Unchanged` | `LoadsFirst`: as long as no thread stores, each load gives the first bytes. `Simple` meets it |
 | `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
 | `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it |
 | `Refused` | 26 wrong descriptions aren't valid. No page of a valid file is both writable and executable |

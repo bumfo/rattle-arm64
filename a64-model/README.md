@@ -178,6 +178,7 @@ The proof writes the run on Arm down as code of `A64Order` without an environmen
 | `Two` to `Through` | A program of two threads: one stores a byte again and again, the other writes a line with `write` and returns. It meets both premises (`Calm`, `Waiting`), and `Through` applies the first two theorems |
 | `Once`, `Forever` | A fair run on Arm of that program, which never ends. So all premises of `runs_beside` hold together |
 | `Racing` | The same program with another line has a race |
+| `Tiny` | A run on Arm of the file of `a64-model/macos/antt/MacOS/Proofs/Tiny.antt`, up to its end with status 42 |
 | `Overtaking` | Why fairness of the store buffers speaks of the oldest store of each: with "some store" one store could wait for ever |
 
 ## What is trusted
