@@ -1,0 +1,253 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A small program of two threads. The first calls `pthread_create` and then stores a byte again and again. The
+-- second writes a line with `write` and returns. Nobody stores to the line, so there is no race. `Apart.antt`
+-- proves this, and `Quiet.antt` that no instruction here has to wait for a load. So all premises of the theorems
+-- in `Runs` hold together.
+from A64.Encoding.Instruction use decode
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction, integer, memory
+from A64.Syntax.Integer use add_number, branch, move_piece, zeroed
+from A64.Syntax.Memory use scaled, strb
+from A64.Syntax.Operand use add, reg, reg_sp, x64
+from MacOS.Bytes use bytes_at, number_of, repeat
+use MacOS.Function as Function
+from MacOS.Machine.Environment use Environment, Page, file, is_in, of_thread, read_write
+from MacOS.Machine.Process use Process, absent, ready
+from MacOS.Numbers use page_bytes
+from MacOSOrder.Model use arm, first_memory, first_view
+from MacOSOrder.Runs.Constant use IsExecutable, OnlyFile
+from MacOSOrder.Runs.Covered use Starts
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective, some-ne-none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Addresses
+
+abbrev pub code_at : ℕ
+code_at = 2 ^ 32
+
+-- The page with the attribute, the line and the zero at its end. Nobody stores to it.
+abbrev pub fixed_at : ℕ
+fixed_at = code_at + page_bytes
+
+abbrev pub line_at : ℕ
+line_at = fixed_at + 64
+
+-- The first thread's own pages: one of the file, fourteen of its stack, and one with its `errno`.
+abbrev pub own_at : ℕ
+own_at = fixed_at + page_bytes
+
+abbrev pub own_end : ℕ
+own_end = own_at + 16 * page_bytes
+
+-- The byte that the first thread stores.
+abbrev pub byte_there : ℕ
+byte_there = own_at + 8
+
+abbrev pub top : ℕ
+top = own_at + 15 * page_bytes
+
+-- Where dyld has put the two functions.
+abbrev pub create_at : ℕ
+create_at = code_at + 2 ^ 20
+
+abbrev pub write_at : ℕ
+write_at = create_at + 4
+
+-- ## Code
+
+-- The second thread, with the line's address in x0:
+--   add x1, x0, #0
+--   mov x0, #1
+--   mov x2, #1
+--   b write
+-- The first, once `pthread_create` has returned:
+--   strb w19, [x19]
+--   b .-4
+abbrev words : List ℕ
+words = [ 0x91000001, 0xd2800020, 0xd2800022, 0x1403fffe, 0x39000273, 0x17ffffff ]
+
+abbrev pub give_line : Instruction
+give_line = integer (add_number x64 add (reg_sp 1) (reg_sp 0) 0 false)
+
+abbrev pub give_number : Instruction
+give_number = integer (move_piece x64 zeroed (reg 0) 1 0)
+
+abbrev pub give_size : Instruction
+give_size = integer (move_piece x64 zeroed (reg 2) 1 0)
+
+abbrev pub jump_to_write : Instruction
+jump_to_write = integer (branch false (write_at - (code_at + 12)))
+
+abbrev pub store_byte : Instruction
+store_byte = memory (scaled strb (reg 19) (reg_sp 19) 0)
+
+abbrev pub jump_back : Instruction
+jump_back = integer (branch false (2 ^ 64 - 4))
+
+abbrev joined : List ℕ → ℕ
+joined [] = 0
+joined (word ∷ rest) = word + 2 ^ 32 * joined rest
+
+abbrev pub code_byte : (address : ℕ) → ℕ
+code_byte address = cond (ltb address code_at) 0 (joined words / 256 ^ (address - code_at) % 256)
+
+abbrev pub after_create : ℕ
+after_create = code_at + 16
+
+-- ## The start
+
+abbrev pub registers : State
+registers = record {
+  x = λ n. cond (eqb n 0) own_at (
+      cond (eqb n 1) fixed_at (
+        cond (eqb n 2) code_at
+          (cond (eqb n 3) line_at (cond (eqb n 19) byte_there (cond (eqb n 30) after_create 0)))));
+  sp = top;
+  pc = create_at;
+  flags = record { n = false; z = false; c = false; v = false };
+  v = λ _. 0;
+  fpcr = 0;
+  fpsr = 0;
+}
+
+abbrev pub code_page : Page
+code_page = record {
+  owner = file;
+  rights = record { readable = true; writable = false; executable = true };
+  opened_by = none;
+}
+
+abbrev pub fixed_page : Page
+fixed_page = record {
+  owner = file;
+  rights = record { readable = true; writable = false; executable = false };
+  opened_by = none;
+}
+
+abbrev pub byte_page : Page
+byte_page = record { owner = file; rights = read_write; opened_by = none }
+
+abbrev pub stack_page : Page
+stack_page = record { owner = of_thread 0; rights = read_write; opened_by = none }
+
+abbrev pub page_there : (page : ℕ) → Option Page
+page_there page = cond (eqb page (code_at / page_bytes)) (some code_page) (
+    cond (eqb page (fixed_at / page_bytes)) (some fixed_page) (
+      cond (eqb page (own_at / page_bytes)) (some byte_page)
+        (cond (is_in (own_at / page_bytes) 16 page) (some stack_page) none)))
+
+abbrev pub first_environment : Environment
+first_environment = record {
+  pages = page_there;
+  code = code_byte;
+  entries = λ address.
+      cond (eqb address create_at) (some Function.create_thread)
+        (cond (eqb address write_at) (some Function.write) none);
+  -- Its first function would return into dyld.
+  first_registers = λ _. record registers { x = λ _. 2 ^ 40 };
+  stack_from = λ _. own_at + page_bytes;
+  errno_at = λ _. top;
+  is_input = λ _. false;
+  sleepers = [];
+  attributes = λ address. cond (eqb address fixed_at) (some (repeat 64 0, true)) none;
+  is_open = λ descriptor. ltb descriptor 3;
+  is_deadly = λ _. true;
+}
+
+-- A line of one byte.
+abbrev pub first_byte : (address : ℕ) → ℕ
+first_byte address = cond (eqb address line_at) 10 0
+
+abbrev pub start : Process arm
+start = record {
+  threads = λ id. cond (eqb id 0) (ready registers) absent;
+  thread_count = 1;
+  environment = first_environment;
+  memory = first_memory first_byte;
+  views = λ _. first_view;
+  status = none;
+  trace = [];
+}
+
+is_code : (page : ℕ) (it : Page) → IsExecutable first_environment page it → it ≡ code_page
+is_code page it (there, may_run) =
+    go (eqb page (code_at / page_bytes)) (eqb page (fixed_at / page_bytes))
+      (eqb page (own_at / page_bytes)) (is_in (own_at / page_bytes) 16 page) there
+  where
+    not_run :
+        (other : Page) → other.rights.executable ≡ false → some other ≡ some it → it ≡ code_page
+    not_run other never same = absurd (true≢false (
+          sym may_run
+          ∙ ap (λ (it : Page). it.rights.executable) (sym (some-injective _ _ same))
+          ∙ never))
+
+    go : (a b c d : Bool)
+        → cond a
+            (some code_page)
+            (cond b (some fixed_page) (cond c (some byte_page) (cond d (some stack_page) none)))
+          ≡ some it
+        → it ≡ code_page
+    go true _ _ _ same = sym (some-injective _ _ same)
+    go false true _ _ same = not_run fixed_page refl same
+    go false false true _ same = not_run byte_page refl same
+    go false false false true same = not_run stack_page refl same
+    go false false false false nope = absurd (some-ne-none _ (sym nope))
+
+only_file : OnlyFile first_environment
+only_file = record {
+  owner = λ page it there. ap (λ (it : Page). it.owner) (is_code page it there);
+  is_open = λ page it there. ap (λ (it : Page). it.opened_by) (is_code page it there);
+}
+
+pub starts : Starts start
+starts = record {
+  is_on = refl;
+  registers = registers;
+  thread = refl;
+  others = λ id other. rw other refl;
+  count = refl;
+  bytes = first_byte;
+  memory = refl;
+  views = λ _. refl;
+  only_file = only_file;
+}
+
+-- The words in `code_byte` are these instructions.
+abbrev pub there : (at : ℕ) → Option Instruction
+there at = decode (number_of (bytes_at code_byte at 4))
+
+pub is_give_line : there code_at ≡ some give_line
+unfolding decode A64.Encoding.Part.decode_among A64.Encoding.Layout.read
+    A64.Encoding.Field.read_item
+is_give_line = refl
+
+pub is_give_number : there (code_at + 4) ≡ some give_number
+unfolding decode A64.Encoding.Part.decode_among A64.Encoding.Layout.read
+    A64.Encoding.Field.read_item
+is_give_number = refl
+
+pub is_give_size : there (code_at + 8) ≡ some give_size
+unfolding decode A64.Encoding.Part.decode_among A64.Encoding.Layout.read
+    A64.Encoding.Field.read_item
+is_give_size = refl
+
+pub is_jump_to_write : there (code_at + 12) ≡ some jump_to_write
+unfolding decode A64.Encoding.Part.decode_among A64.Encoding.Layout.read
+    A64.Encoding.Field.read_item
+is_jump_to_write = refl
+
+pub is_store_byte : there after_create ≡ some store_byte
+unfolding decode A64.Encoding.Part.decode_among A64.Encoding.Layout.read
+    A64.Encoding.Field.read_item
+is_store_byte = refl
+
+pub is_jump_back : there (after_create + 4) ≡ some jump_back
+unfolding decode A64.Encoding.Part.decode_among A64.Encoding.Layout.read
+    A64.Encoding.Field.read_item
+is_jump_back = refl
