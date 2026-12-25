@@ -83,12 +83,19 @@ for name, to in modules.items():
 
 for name in ['lemmas/Loadable.antt', 'lemmas/Mapping.antt', 'lemmas/Parsing.antt']: os.remove(os.path.join(link, name))
 edit(L + 'specs/Lemmas.antt', (1, 'pub mod Loadable\n', ''), (1, 'pub mod Mapping\n', 'pub mod Mac\n'), (1, 'pub mod Parsing\n', ''))
-edit(L + 'specs/Lib.antt', (1, 'pub mod Loading\n', 'pub mod Image\npub mod Loading\n'))
+edit(L + 'specs/Lib.antt', (1, 'pub mod Loading\n', 'pub mod Image\npub mod Loading\n'),
+    (1, '''-- `link` adds what `Stubs` says. Then it succeeds exactly when `Link` says, and the file loads as
+-- `Memory` says.
+''', '''-- If `link` gives a file, the objects meet `Link`, and the file loads as `Memory` says. No stub is ever added.
+'''),
+    (1, 'the parts of the file that Linux ignores,\n-- such as the symbol table.', "when a file is refused for its size,\n-- an alignment or the runtime's list of names."))
 edit(L + 'specs/Internal.antt', (1, 'pub mod Layout\n', 'pub mod Layout\npub mod Maps\n'))
 
 # ---- Pages of 16 KiB, of which the second has the slots
 
 edit(L + 'specs/Link.antt',
+    (1, "-- These two lie on Linux's stack. No", "-- On Linux these two lie on the stack. No"),
+    (1, "  -- Linux also needs room to load the file at an aligned address. The limit allows for a page.\n", "  -- Upstream leaves room to load the file at an aligned address. `macho` refuses more than a page.\n"),
     (1, '-- The items, a page of headers, and a page of padding for each section.', '-- The items, a page of headers, one of slots, and a page of padding for each section.'),
     (1, 'definitions_of objects) + 8 * 4096', 'definitions_of objects) + 9 * 16384'),
     (1, 'MAX_IMAGE_BYTES - 8 * 4096', 'MAX_IMAGE_BYTES - 9 * 16384'))
@@ -106,6 +113,7 @@ between(L + 'src/section.rt', '    /// The same for AArch64 code for macOS, whos
 between(L + 'src/section.rt', '\n    fn padded_image(&self)', '}\n\n/// A section\'s size')
 between(L + 'src/section.rt', 'fn in_image_pages(size', 'impl std::marker::Model for Widest')
 edit(L + 'specs/Placement.antt',
+    (1, "The runtime's proof puts the two exceptions on Linux's stack.", "The two exceptions aren't in the file."),
     (1, '--   LoadAddress      a page of headers', '--   LoadAddress      a page of headers, and a page of slots'),
     (1, '(base % 4096 ≡ 0)', '(base % 16384 ≡ 0)'),
     (1, '(offset (Marker LocalsStart) % 4096 ≡ 0)', '(offset (Marker LocalsStart) % 16384 ≡ 0)'),
