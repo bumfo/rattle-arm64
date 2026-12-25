@@ -1,0 +1,204 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No thread's first function returns to an instruction of the file: where it returns to was no page of the program when
+-- the thread began, and the file's pages stay as they are.
+
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from MacOS.File.Plain use Layout
+from MacOS.Machine.Environment use Environment, Page, allows_byte, allows_first, has_byte, is_some, page_of
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use Process
+from MacOS.Machine.Run use Reachable, at_start, later
+from MacOS.Machine.Service use Ask, Gives
+from MacOS.Machine.Step use Label, RawStep, Serves, Step, add_event, takes
+from MacOS.Start use Launch, Loaded
+from MacOSOrder.Buffers use buffers
+from MacOSOrder.Runs.Constant use
+    IsExecutable, Keeps, OnlyFile, Stands, free_keeps, keeps_itself, map_keeps, share_keeps, sleep_keeps,
+    spawn_keeps
+use MacOSOrder.Runs.Parting as Parting
+from MacOSOrder.Runs.Script use Shape
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleDarwinOrder.Starting use has_only_file
+from RattleWhole.File.Led use StandsNone
+from native.Bool use eqb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An instruction stands on an executable page.
+on_a_page : (now : Environment) {at : ℕ} {i : Instruction}
+    → Stands now at i
+    → (it : Page) × IsExecutable now (page_of at) it
+on_a_page now {at} stands =
+    let same : at + 0 ≡ at = omega in
+    let runs = allows_byte now (λ it. it.executable) in
+    by_page (now.pages (page_of at)) refl
+      (subst (λ at. runs at ≡ true) same
+        (lowest (runs (at + 3)) (runs (at + 2)) (runs (at + 1)) (runs (at + 0)) (eqb (at % 4) 0)
+          stands.may))
+  where
+    lowest : (four three two one aligned : Bool)
+        → (four && (three && (two && (one && true)))) && aligned ≡ true
+        → one ≡ true
+    lowest true true true true _ _ = refl
+    lowest true true true false _ never = never
+    lowest true true false _ _ never = absurd (cc only never)
+    lowest true false _ _ _ never = absurd (cc only never)
+    lowest false _ _ _ _ never = absurd (cc only never)
+
+    first_of : (one two three : Bool) → one && two && three ≡ true → one ≡ true
+    first_of true _ _ _ = refl
+    first_of false _ _ never = never
+
+    by_page : (found : Option Page)
+        → now.pages (page_of at) ≡ found
+        → elim found [
+          | some it ↦ it.rights.executable && has_byte now it.owner at && not (is_some it.opened_by)
+          | none ↦ false
+        ]
+          ≡ true
+        → (it : Page) × IsExecutable now (page_of at) it
+    by_page (some it) there may = (it, (there, first_of it.rights.executable _ _ may))
+    by_page none _ never = absurd (cc only never)
+
+mod _ (first : Environment) where
+  -- `now` is a later environment of the same process, with so many threads.
+  pub record Outside (now : Environment) (count : ℕ) : Type 0 where
+    pub only_file : OnlyFile now
+    pub same_pages : (page : ℕ) (it : Page) → IsExecutable first page it → IsExecutable now page it
+    pub returns : (u : ThreadId) → u < count → StandsNone first ((now.first_registers u).x 30)
+
+  still_outside :
+      {now after : Environment} {count : ℕ} {trace trace' : List Event}
+      → Outside now count
+      → Keeps (record { environment = now; thread_count = count; trace = trace })
+          (record { environment = after; thread_count = count; trace = trace' })
+      → Outside after count
+  still_outside it keeps = record {
+    only_file = keeps.only_file;
+    same_pages = λ page its runs. keeps.same_code.there page its (it.same_pages page its runs);
+    returns = λ u early.
+        subst (λ (registers : State). StandsNone first (registers.x 30))
+          (keeps.same_start u ((ltb-eq-true_iff _ _).1 early)).registers (it.returns u early);
+  }
+
+  shared : {now after : Environment} {count : ℕ} {id : ThreadId} {asked : Ask} {given : Gives asked}
+      {is_drained : Bool} {event : Option Event}
+      → Outside now count
+      → Parting.Shares now id asked given is_drained event after
+      → Outside after count
+  shared it step = still_outside it (share_keeps {trace = []} {trace' = []} it.only_file step)
+
+  served : {now : Process buffers} {id : ThreadId} {asked : Ask} {given : Gives asked}
+      {event : Option Event} {after : Process buffers}
+      → Outside now.environment now.thread_count
+      → Serves now id asked given event after
+      → Outside after.environment after.thread_count
+  served it (Serves.read _ _) = it
+  served it (Serves.read_string _ _) = it
+  served it Serves.lend = it
+  served it (Serves.fill _) = it
+  served it (Serves.request _) = it
+  served {id = id} it (Serves.answer may _) = shared {id = id} it (Parting.answer may)
+  served it (Serves.show _) = it
+  served it (Serves.choose _) = it
+  served it (Serves.look _) = it
+  served {id = id} it (Serves.change {f} _) = shared {id = id} it (Parting.change {f = f})
+  served it (Serves.notify _) = it
+  served {id = id} it (Serves.unmap {first} {count} _) =
+      shared {id = id} it (Parting.unmap {first = first} {count = count})
+  served {id = id} it (Serves.forbid {first} {count} _) =
+      shared {id = id} it (Parting.forbid {first = first} {count = count})
+  served {id = id} it (Serves.map is_free _ _) =
+      still_outside it (map_keeps {id = id} {trace = []} {trace' = []} it.only_file is_free)
+  served {id = id} it (Serves.open_up _) = shared {id = id} it Parting.open_up
+  served it Serves.refuse_map = it
+  served {now} it (Serves.spawn birth _ _ _ _) =
+      let keeps =
+        spawn_keeps {threads = now.thread_count} {trace = []} {trace' = []} it.only_file birth in
+      record {
+        only_file = keeps.only_file;
+        same_pages = λ page its runs. keeps.same_code.there page its (it.same_pages page its runs);
+        returns = λ u early. by_test u (eqb u now.thread_count) refl early;
+      }
+    where
+      by_test : (u : ThreadId) (is_new : Bool)
+          → eqb u now.thread_count ≡ is_new
+          → u < suc now.thread_count
+          → StandsNone first
+              ((cond is_new birth.registers (now.environment.first_registers u)).x 30)
+      by_test _ true _ _ = λ i stands.
+          let (page, there) = on_a_page first stands in
+          none-ne-some _ (sym birth.returns_outside.0 ∙ (it.same_pages _ page there).0)
+      by_test u false isnt early = it.returns u (grind only (isnt, early))
+  served it Serves.refuse_spawn = it
+  served {id = id} it (Serves.sleep {address} {value} {number} _ _ _) =
+      still_outside it
+        (sleep_keeps {id = id} {address = address} (eqb number value) {trace = []} {trace' = []}
+          it.only_file)
+  served {id = id} it (Serves.wait {has_limit} was _) =
+      shared {id = id} it (Parting.wait {has_limit = has_limit} was)
+  served {id = id} it (Serves.wake_all {address} _) =
+      shared {id = id} it (Parting.wake_all {address = address})
+  served {id = id} it (Serves.wake_one other _ sleeps) =
+      shared {id = id} it (Parting.wake_one other sleeps)
+  served it (Serves.wake_nobody _ _) = it
+
+  raw_step : {now : Process buffers} {label : Label} {after : Process buffers}
+      → Outside now.environment now.thread_count
+      → RawStep now label after
+      → Outside after.environment after.thread_count
+  raw_step it (RawStep.serve _ step) = served it step
+  raw_step it (RawStep.start _ _) = it
+  raw_step it (RawStep.access _ _ _) = it
+  raw_step it (RawStep.commit _) = it
+  raw_step it (RawStep.fault _ _ _) = it
+  raw_step it (RawStep.fault_at_code _ _ _) = it
+  raw_step it (RawStep.trap _) = it
+  raw_step it (RawStep.illegal _) = it
+  raw_step it (RawStep.enter _ _) = it
+  raw_step it (RawStep.leave _ _ _ _ _) = it
+  raw_step it (RawStep.finish {id} _ _ _) =
+      still_outside it (free_keeps {id = id} {trace = []} {trace' = []} it.only_file)
+  raw_step it (RawStep.exit _) = it
+  raw_step it (RawStep.lose_x18 _ _) = it
+  raw_step it (RawStep.memory _) = it
+  raw_step it (RawStep.kill _) = it
+
+  one_step : {now : Process buffers} {label : Label} {after : Process buffers}
+      → Outside now.environment now.thread_count
+      → Step now label after
+      → Outside after.environment after.thread_count
+  one_step {label = label} it (takes {after} _ step _) =
+      with_event label.event (raw_step it step)
+    where
+      with_event : (event : Option Event)
+          → Outside after.environment after.thread_count
+          → Outside (add_event event after).environment (add_event event after).thread_count
+      with_event none it = it
+      with_event (some _) it = it
+
+pub stays_outside :
+    {layout : Layout} {file : List ℕ} {launch : Launch} {start now : Process buffers}
+    → Loaded layout file launch start
+    → Reachable start now
+    → Outside start.environment now.environment now.thread_count
+stays_outside {start = start} loaded at_start = record {
+  only_file = has_only_file loaded.has_file;
+  same_pages = λ _ _ runs. runs;
+  returns = λ u early i stands.
+      let first = loaded.has_first_thread in
+      let is_first : u ≡ 0 = omega (early, first.is_only) in
+      let (page, there) =
+        on_a_page start.environment
+          (subst
+            (λ (registers : State). Stands start.environment (registers.x 30) i)
+            (ap start.environment.first_registers is_first ∙ first.are_kept) stands) in
+      none-ne-some _ (sym first.returns_outside.0 ∙ there.0);
+}
+stays_outside loaded (later before step) =
+    one_step _ (stays_outside loaded before) step
