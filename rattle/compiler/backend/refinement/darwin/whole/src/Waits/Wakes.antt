@@ -1,0 +1,304 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A wake through the relation. Whom the Mac wakes, the kernel beside gives its answer. The thread that wakes has an
+-- empty buffer on both sides, since the Mac waits for that.
+
+from MacOS.Function use Function, wake_all, wake_any
+from MacOS.Machine.Environment use Sleeper, any_sleeper, change_sleepers, is_asleep_at, is_sleeper, woken
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use Pin, Process, calling
+from MacOS.Machine.Service use Service as MacService, wake
+from MacOS.Machine.Step use Serves, add_event, progress, set_all, set_thread
+use MacOS.Machine.Step.{Serves}
+from MacOSOrder.Buffers use Calls, buffers
+use MacOSOrder.Buffers.{Calls}
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from A64.Machine.State use State
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage
+from RattleDarwinLemmas.Kernel use woken_tasks
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos, ℤ
+from RattleThreads.Kernel use Service, wakes
+use RattleThreads.Machine as Middle
+use RattleThreads.Machine.{Task}
+from RattleThreads.Machine use KernelStep, Phase, Task, answered, count_below, entered, in_kernel, sleeps_at, woken_up
+from RattleThreads.Runs use stays, then_steps
+from RattleWhole.Asking use left_of, right_of
+from RattleWhole.Calls use IsServed, enough, is_claimed
+use RattleWhole.Calls.{IsServed}
+from RattleWhole.Host use Loading, PlaceOf, call_service, mac_host
+from RattleWhole.Libsystem use Ghost, mac_chip
+from RattleWhole.Memory use is_drained
+from RattleWhole.Positions use InCall, Position
+from RattleWhole.Services use fails_with_any, gives_int, to_wake
+from RattleWhole.Sides use Next
+from RattleWhole.Stage use Stage, ghost_of, mac_relation, owes
+from RattleWhole.Waits.Answers use Goes, fails_somehow, gives_it
+from RattleWhole.Waits.Asleep use agree, are_low, same_x0
+from RattleWhole.Waits.Kinds use is_waiting, wakes_all_so, wakes_one_so
+from RattleWhole.Waits.Several use world_asleep
+from RattleWhole.Waits.Sleepers use
+    among_own, any_own, either_way, nobody_changes, nobody_is_so, none_of_another, none_own, wakes_own
+from RattleWhole.Waits.Steps use goes_with
+from RattleWhole.Waits.Woken use TakesAsleep, after_wake
+from RattleWhole.World use World, sleepers_of, world_of
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+counted : (limit other : ℕ) → other < limit → 1 ≤ count_below limit λ who. eqb who other
+counted zero _ never = absurd (omega never)
+counted (suc limit) other low =
+    either_way (eqb limit other) (λ is. rw is omega) λ isnt.
+      let lower : other < limit = grind only (low, isnt) in
+      rw isnt (omega (counted limit other lower))
+
+-- Whom a wake at `address` takes, on both sides.
+pub record Takes {P : Processor} (tasks : ThreadId → Task P) (count : ℕ) (sleepers : List Sleeper) (address : ℕ) (all : Bool)
+    (test : Sleeper → Bool) : Type 0 where
+  pub is_woken : ThreadId → Bool
+  pub only_asleep : TakesAsleep address test
+  pub same : (other : ThreadId) → is_woken other ≡ any_sleeper test (sleepers_of other sleepers)
+  pub are_asleep : (other : ThreadId) → is_woken other ≡ true → sleeps_at {processor = P} address (tasks other) ≡ true
+  pub are_enough :
+      RattleThreads.Kernel.IsEnough (cond all none (some 1)) (some (count_below count is_woken))
+      ⊎ ((other : ThreadId) → is_woken other ≡ sleeps_at {processor = P} address (tasks other))
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev w : ThreadId → World
+  w = world_of loading.fixed.attribute_at is_chosen now
+
+  -- ## Whom the Mac wakes
+
+  abbrev TakesHere : (address : ℕ) (all : Bool) (test : Sleeper → Bool) → Type 0
+  TakesHere = Takes {P = P} beside.tasks beside.task_count now.environment.sleepers
+
+  takes_all : (address : ℕ) → TakesHere address true (is_asleep_at address)
+  takes_all address = record {
+    is_woken = λ other. sleeps_at address (beside.tasks other);
+    only_asleep = λ _ is. is;
+    same = λ other. agree loading abi old address other ∙ any_own (is_asleep_at address) other now.environment.sleepers;
+    are_asleep = λ _ is. is;
+    are_enough = inr λ _. refl;
+  }
+
+  takes_one : (address : ℕ) (other : ThreadId)
+      → any_sleeper (λ it. is_asleep_at address it && is_sleeper other it) now.environment.sleepers ≡ true
+      → TakesHere address false (λ it. is_asleep_at address it && is_sleeper other it)
+  takes_one address other is = record {
+    is_woken = λ who. eqb who other;
+    only_asleep = λ _. left_of _;
+    same = λ who.
+        elim (ℕ_discrete who other) [
+          | yes same ↦
+              (let its : eqb who other ≡ true = grind only same in its)
+              ∙ sym (
+                ap (λ who. any_sleeper (λ it. is_asleep_at address it && is_sleeper other it)
+                  (sleepers_of who now.environment.sleepers)) same
+                ∙ among_own (is_asleep_at address) other now.environment.sleepers
+                ∙ is)
+          | no differs ↦
+              (let isnt : eqb who other ≡ false = grind only differs in isnt)
+              ∙ sym (none_of_another (is_asleep_at address) other who now.environment.sleepers differs)
+        ];
+    are_asleep = λ who its. asleep who (grind only its);
+    are_enough = inl (counted beside.task_count other (are_low loading abi old address other (asleep other refl)));
+  }
+    where
+      asleep : (who : ThreadId) → who ≡ other → sleeps_at address (beside.tasks who) ≡ true
+      asleep who same =
+          subst⁻¹ (λ who. sleeps_at address (beside.tasks who) ≡ true) same
+            (agree loading abi old address other ∙ is)
+
+  takes_nobody : (address : ℕ)
+      → any_sleeper (is_asleep_at address) now.environment.sleepers ≡ false
+      → TakesHere address false (λ _. false)
+  takes_nobody address none_ = record {
+    is_woken = λ _. false;
+    only_asleep = λ _ never. absurd (false≢true never);
+    same = λ other. sym (nobody_is_so (sleepers_of other now.environment.sleepers));
+    are_asleep = λ _ never. absurd (false≢true never);
+    are_enough = inr λ other. sym (
+        agree loading abi old address other
+        ∙ any_own (is_asleep_at address) other now.environment.sleepers
+        ∙ none_own (is_asleep_at address) other now.environment.sleepers none_);
+  }
+
+  -- ## The step
+
+  mod _ {s : State} {pins : List Pin} {rest : MacService} {registers : Registers} {ghost : Ghost}
+      {service : Service} (all : Bool)
+      (is_there : now.threads id ≡ calling (cond all wake_all wake_any) s pins rest)
+      (is_beside : beside.tasks id ≡ in_kernel (registers, ghost) service entered)
+      (at : InCall loading.fixed place.start id (w id) (old.left id) (cond all wake_all wake_any) s pins rest
+        registers ghost service entered)
+      (no_place : at.has_place ≡ false) (none_asleep : at.asleep ≡ []) (has_left : enough + 6 ≤ old.left id)
+      (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P) (may_hang : HangingCalls) where
+    function : Function
+    function = cond all wake_all wake_any
+
+    kind : is_waiting (cond all wake_all wake_any) ≡ true
+    kind = by_test all
+      where
+        by_test : (all : Bool) → is_waiting (cond all wake_all wake_any) ≡ true
+        by_test true = refl
+        by_test false = refl
+
+    is_service : service ≡ wakes (s.x 0) (cond all none (some 1))
+    is_service =
+        by_test all at.asks ∙ ap (λ (x0 : ℕ). wakes x0 (cond all none (some 1))) (sym (same_x0 at.in_function.alike))
+      where
+        by_test : (all : Bool)
+            → call_service loading.fixed place.start registers.state ghost (cond all wake_all wake_any) ≡ some at.asked
+            → service ≡ wakes (registers.state.x 0) (cond all none (some 1))
+        by_test true asks = wakes_all_so loading.fixed place.start registers.state ghost asks at.is_asked
+        by_test false asks = wakes_one_so loading.fixed place.start registers.state ghost asks at.is_asked
+
+    wakes_these : (test : Sleeper → Bool) (steps : ℕ) (next : MacService)
+        → TakesHere (s.x 0) all test
+        → now.views id ≡ []
+        → Goes loading.fixed place.start s registers.state ghost (cond all wake_all wake_any)
+            at.in_function.is_there kind (pos 0) steps next
+        → steps ≤ 1
+        → owes (calling (cond all wake_all wake_any) s pins next) ≡ owes (calling (cond all wake_all wake_any) s pins rest)
+        → Next (mac_relation loading abi start_takes some_place first) may_hang old
+            (record { activity = progress id; event = none })
+            (record (set_all now id (calling (cond all wake_all wake_any) s pins next) now.memory (now.views id)) {
+              environment = record now.environment {
+                sleepers = change_sleepers test woken now.environment.sleepers;
+              };
+            })
+            none
+    wakes_these test steps next takes is_empty goes few same_debt =
+        goes_with loading abi old id is_there is_beside at kind
+          (change_sleepers test woken now.environment.sleepers) (woken_tasks takes.is_woken beside.tasks)
+          next (answered (pos 0)) some_place first may_hang same_debt own_stay
+          (subst⁻¹
+            (λ has_place.
+              IsServed loading.fixed place.start id _ ghost s registers.state _ (enough + suc steps) has_place [] next
+                service (answered (pos 0)))
+            (no_place ∙ sym (ap (λ service. is_claimed service (pos 0)) is_service))
+            (IsServed.is_going goes omega))
+          notes others
+          (then_steps id old.runs (Middle.by_kernel is_beside wakes_beside) stays)
+          (inr (omega (has_left, few)))
+      where
+        own_stay : sleepers_of id (change_sleepers test woken now.environment.sleepers) ≡ []
+        own_stay =
+            wakes_own test id now.environment.sleepers
+            ∙ ap (change_sleepers test woken) (at.owns.sleeps ∙ none_asleep)
+
+        notes : (other : ThreadId)
+            → ghost_of loading abi (woken_tasks takes.is_woken beside.tasks other)
+              ≡ ghost_of loading abi (beside.tasks other)
+        notes other = by_test (takes.is_woken other) (beside.tasks other)
+          where
+            by_test : (test : Bool) (task : Task P)
+                → ghost_of loading abi (cond test (woken_up task) task) ≡ ghost_of loading abi task
+            by_test false _ = refl
+            by_test true (Task.ready _) = refl
+            by_test true (Task.executing _ _) = refl
+            by_test true (Task.in_kernel _ _ _) = refl
+            by_test true Task.absent = refl
+
+        others : (other : ThreadId)
+            → ¬ (other ≡ id)
+            → Position loading.fixed abi place.start other
+                (world_asleep loading abi old id other
+                  (sleepers_of other (change_sleepers test woken now.environment.sleepers)))
+                (old.left other) (now.threads other) (woken_tasks takes.is_woken beside.tasks other)
+        others other _ =
+            subst⁻¹
+              (λ own.
+                Position loading.fixed abi place.start other (world_asleep loading abi old id other own)
+                  (old.left other) (now.threads other) (woken_tasks takes.is_woken beside.tasks other))
+              (wakes_own test other now.environment.sleepers)
+              (after_wake loading.fixed abi place.start other (w other) test (takes.is_woken other) takes.only_asleep
+                (takes.same other) (old.positions other))
+
+        wakes_beside :
+            KernelStep (mac_host loading abi place) beside id (registers, ghost) service entered (answered (pos 0))
+              (record beside { tasks = woken_tasks takes.is_woken beside.tasks })
+        wakes_beside =
+            subst⁻¹
+              (λ service.
+                KernelStep (mac_host loading abi place) beside id (registers, ghost) service entered
+                  (answered (pos 0)) (record beside { tasks = woken_tasks takes.is_woken beside.tasks }))
+              is_service
+              (Middle.wakes_some takes.is_woken (pos 0) (λ _ _. is_drained loading.fixed.attribute_at (mac_host loading abi place) old.memory id is_empty)
+                takes.are_asleep takes.are_enough)
+
+    -- What the function does with the Mac's answer.
+    abbrev pub after_answer : Bool → MacService
+    after_answer was_any = cond was_any (gives_int 0) (fails_with_any s)
+
+    goes_after : (was_any : Bool)
+        → Goes loading.fixed place.start s registers.state ghost (cond all wake_all wake_any)
+            at.in_function.is_there kind (pos 0) 1 (after_answer was_any)
+    goes_after true = gives_it loading.fixed place.start s registers.state ghost _ at.in_function.is_there kind (pos 0) 0
+    goes_after false = fails_somehow loading.fixed place.start s registers.state ghost _ at.in_function.is_there kind (pos 0)
+
+    debt : (was_any : Bool)
+        → rest ≡ to_wake s all
+        → owes (calling (cond all wake_all wake_any) s pins (after_answer was_any))
+          ≡ owes (calling (cond all wake_all wake_any) s pins rest)
+    debt was_any is_left =
+        by_test was_any ∙ sym (ap (λ rest. owes (calling (cond all wake_all wake_any) s pins rest)) is_left)
+      where
+        by_test : (was_any : Bool)
+            → owes (calling (cond all wake_all wake_any) s pins (after_answer was_any)) ≡ false
+        by_test true = refl
+        by_test false = refl
+
+    -- Every step that the Mac may take there.
+    pub wakes_through : (is_left : rest ≡ to_wake s all) {was_any : Bool} {event : Option Event} {after : Process buffers}
+        → Serves now id (wake (s.x 0) all) was_any event after
+        → Next (mac_relation loading abi start_takes some_place first) may_hang old
+            (record { activity = progress id; event = event })
+            (add_event event (set_thread after id (calling (cond all wake_all wake_any) s pins (after_answer was_any))))
+            none
+    wakes_through is_left serves = by_kind refl serves
+      where
+        by_kind : {which was_any : Bool} {event : Option Event} {after : Process buffers}
+            → which ≡ all
+            → Serves now id (wake (s.x 0) which) was_any event after
+            → Next (mac_relation loading abi start_takes some_place first) may_hang old
+                (record { activity = progress id; event = event })
+                (add_event event (set_thread after id (calling (cond all wake_all wake_any) s pins (after_answer was_any))))
+                none
+        by_kind same (Serves.wake_all (Calls.calls is_empty)) =
+            wakes_these (is_asleep_at (s.x 0)) 1 _
+              (subst (λ all. TakesHere (s.x 0) all (is_asleep_at (s.x 0))) same (takes_all (s.x 0)))
+              (is_empty refl) (goes_after _) omega (debt _ is_left)
+        by_kind same (Serves.wake_one other (Calls.calls is_empty) is) =
+            wakes_these _ 1 _
+              (subst (λ all. TakesHere (s.x 0) all _) same (takes_one (s.x 0) other is))
+              (is_empty refl) (goes_after true) omega (debt true is_left)
+        by_kind same (Serves.wake_nobody (Calls.calls is_empty) none_) =
+            subst
+              (λ sleepers.
+                Next (mac_relation loading abi start_takes some_place first) may_hang old
+                  (record { activity = progress id; event = none })
+                  (record (set_all now id
+                    (calling (cond all wake_all wake_any) s pins (after_answer false)) now.memory (now.views id)) {
+                    environment = record now.environment { sleepers = sleepers };
+                  })
+                  none)
+              (nobody_changes now.environment.sleepers)
+              (wakes_these (λ _. false) 1 _
+                (subst (λ all. TakesHere (s.x 0) all (λ _. false)) same (takes_nobody (s.x 0) none_))
+                (is_empty refl) (goes_after false) omega (debt false is_left))
