@@ -1,0 +1,118 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Registers and instructions of a thread on both machines. macOS may change x18 between any two instructions, and
+-- beside the Mac that shows only at the next step. So the registers are equal but for x18.
+
+from A64.Machine.Program use
+    Answer, Exit, Program, Request, ask, barrier, exit, load as load_request, plain, ret,
+    store as store_request, update
+from A64.Machine.State use State, change
+from A64.Meaning.Instruction use step
+from A64.Syntax.Integer use all
+from MacOS.Machine.Process use Thread, ready, running
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, answer, but_x18, changed
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use bind
+from RattleRacesA64.Steps use code_at
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, ◌≡◌
+
+-- ## Registers
+
+abbrev pub Alike : (mac beside : State) → Type 0
+Alike mac beside = (x18 : ℕ) × (mac ≡ but_x18 x18 beside)
+
+pub alike_itself : (s : State) → Alike s s
+alike_itself s = (s.x 18, λ i. record s { x = same i })
+  where
+    either : (n : ℕ) (test : Bool) → eqb n 18 ≡ test → s.x n ≡ cond test (s.x 18) (s.x n)
+    either n true is = ap s.x let same : n ≡ 18 = grind only is in same
+    either _ false _ = refl
+
+    same : s.x ≡ change s.x 18 (s.x 18)
+    same = fun_ext λ n. either n (eqb n 18) refl
+
+-- ## An instruction that is under way
+
+-- Both ask for the same, and leave the same but for x18.
+pub data Twins : (mac beside : Program State) → Type 0 where
+  both_return : {mac beside : State} → Alike mac beside → Twins (ret mac) (ret beside)
+  both_exit : {why : Exit} → Twins (exit why) (exit why)
+  both_ask : {q : Request} {mac beside : Answer q → Program State}
+      → ((given : Answer q) → Twins (mac given) (beside given))
+      → Twins (ask q mac) (ask q beside)
+
+-- The verdict on an access with no byte would depend on its address all the same, and a store of none would stay in
+-- the buffer without a trace beside.
+abbrev pub HasBytes : Request → Type 0
+HasBytes (load_request _ _ bytes) = 1 ≤ bytes
+HasBytes (store_request _ _ bytes _) = 1 ≤ bytes
+HasBytes (update _ bytes _) = 1 ≤ bytes
+HasBytes (barrier _) = Unit
+
+-- It is done after at most so many requests, each for some byte.
+pub data Takes : (requests : ℕ) → Program State → Type 0 where
+  returns : {left : ℕ} {last : State} → Takes left (ret last)
+  exits : {left : ℕ} {why : Exit} → Takes left (exit why)
+  asks : {left : ℕ} {q : Request} {rest : Answer q → Program State}
+      → HasBytes q
+      → ((given : Answer q) → Takes left (rest given))
+      → Takes (suc left) (ask q rest)
+
+-- It is a `dmb ish` that has yet to be done.
+abbrev pub IsToWait : Program State → Type 0
+IsToWait (ask (barrier kind) _) = kind ≡ all
+IsToWait _ = ⊥
+
+-- ## Code that a thread runs by itself
+
+-- A new thread's first instructions, and its last ones, are steps of the kernel's beside the Mac. No other thread
+-- has the bytes that they use. So it is known from the start what they come to, with the bytes that the thread sees.
+-- `part` has all bytes that they use. A barrier or an atomic instruction isn't among them.
+abbrev pub asks_within : (part : Range) → Request → Bool
+asks_within part (load_request plain address bytes) =
+    leb part.start address && leb (address + bytes) (part.start + part.size)
+asks_within part (store_request plain address bytes _) =
+    leb part.start address && leb (address + bytes) (part.start + part.size)
+asks_within _ _ = false
+
+unfoldable pub ends_as : (part : Range) → Program State → (sees : ℕ → ℕ) → Option Outcome
+ends_as _ (ret s) sees = some (record { state = s; memory = sees })
+ends_as _ (exit _) _ = none
+ends_as part (ask q rest) sees =
+    cond (asks_within part q) (ends_as part (rest (answer q sees)) (changed q sees)) none
+
+unfoldable pub runs_alone :
+    (part : Range) → Image → (count : ℕ) → State → (sees : ℕ → ℕ) → Option Outcome
+runs_alone _ _ zero s sees = some (record { state = s; memory = sees })
+runs_alone part image (suc count) s sees = bind (code_at image s.pc) λ next.
+    bind (ends_as part (step next s) sees) λ it. runs_alone part image count it.state it.memory
+
+-- What it comes to by so many instructions after the one that it is in, if it is in one.
+abbrev pub comes_to :
+    (part : Range) → Image → (count : ℕ) → Thread → (sees : ℕ → ℕ) → Option Outcome
+comes_to part image count (ready s) sees = runs_alone part image count s sees
+comes_to part image count (running _ rest) sees =
+    bind (ends_as part rest sees) λ it. runs_alone part image count it.state it.memory
+comes_to _ _ _ _ _ = none
+
+-- Then it has left that code already.
+abbrev pub is_done : (count : ℕ) → Thread → Bool
+is_done zero (ready _) = true
+is_done _ _ = false
+
+-- No instruction takes more steps than this. So a thread that has so many instructions left needs this much for each.
+abbrev pub most : ℕ
+most = 100
+
+pub data HasLeft : (count left : ℕ) → Thread → Type 0 where
+  between : {count left : ℕ} {s : State} → (suc count) * most ≤ left → HasLeft count left (ready s)
+  inside : {count left requests : ℕ} {s : State} {rest : Program State}
+      → Takes requests rest
+      → (suc count) * most + suc requests ≤ left
+      → HasLeft count left (running s rest)

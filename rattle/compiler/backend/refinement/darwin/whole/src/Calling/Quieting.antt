@@ -1,0 +1,287 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A step of the chip at a function's address, on the machine beside the Mac: it begins, stores what the function
+-- leaves below `sp`, one byte after the other, and retires with the thread at its caller.
+
+use ByteOrder.Buffers as Small
+from ByteOrder.Language use Write, covers
+from MacOS.Machine.Interface use ThreadId
+from MacOSOrder.Buffers use Buffer
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleFunction.Processor use Processor, Rights, atomic, plain
+from RattleLanguage.Options use is_some
+use RattleThreads.Buffers as B
+from RattleThreads.Buffers use
+    Action, IsPlain, IsWithin, Log, Store, assigned, lets_write, loads, no_patch, patched, replayed, stores
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use MayBeAlone, Process, executing, ready
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Host use Loading, PlaceOf, mac_host, service_at
+from RattleWhole.Lands use patch_of, store_of
+from RattleWhole.Libsystem use Ghost, Goes, Quiet, is_at_code, mac_chip, may_change, quiet_at
+from RattleWhole.Memory use AreWithin, no_store, one_store
+from RattleWhole.Positions use StoresWithin
+from RattleWhole.Sides use steps_append
+from RattleWhole.Tables use at_own, elsewhere, unchanged
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Two changes of one entry are the last one.
+pub same_twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (one other : A)
+    → assigned (assigned table id one) id other ≡ assigned table id other
+same_twice table id one other = fun_ext λ who. elim (ℕ_discrete who id) [
+  | yes is ↦ ap (assigned (assigned table id one) id other) is ∙ at_own (assigned table id one) id other
+      ∙ sym (at_own table id other) ∙ sym (ap (assigned table id other) is)
+  | no differs ↦ elsewhere (assigned table id one) id other differs ∙ elsewhere table id one differs
+      ∙ sym (elsewhere table id other differs)
+]
+
+-- Each byte of a store is one.
+pub is_byte : (it : Write) (address n : ℕ) → patch_of it address ≡ some n → n < 256
+unfolding ByteOrder.Language.byte
+is_byte it address n is = by_test (covers it address) is
+  where
+    by_test : (test : Bool) {value : ℕ} → cond test (some (value % 256)) none ≡ some n → n < 256
+    by_test true same = let e = some-injective _ _ same in omega only e
+    by_test false never = absurd (none-ne-some _ never)
+
+same_table : {A : Type 0} (table : ThreadId → A) {id : ThreadId} {entry : A}
+    → table id ≡ entry
+    → assigned table id entry ≡ table
+same_table table {id} is =
+    fun_ext λ other. ap (λ entry. assigned table id entry other) (sym is) ∙ unchanged table id other
+
+-- The machine with these stores behind the thread's others, and the thread at this.
+abbrev pub with_more : {P : Processor} → Process P → ThreadId → Middle.Task P → Buffer → Process P
+with_more now id task more = record now {
+  tasks = assigned now.tasks id task;
+  memory = record now.memory {
+    buffers = assigned now.memory.buffers id (now.memory.buffers id ++ map store_of more);
+  };
+}
+
+-- One store and then the rest is all of them.
+pub joined : {P : Processor} (now : Process P) (id : ThreadId) (before after : Middle.Task P) (first : Small.Store)
+    (rest : Buffer)
+    → with_more (Middle.with_task (Middle.with_action now id (stores (store_of first))) id before) id after rest
+      ≡ with_more now id after (first ∷ rest)
+joined now id before after first rest = λ i. record now {
+  tasks = same_twice now.tasks id before after i;
+  memory = record now.memory { buffers = buffers_same i };
+}
+  where
+    own : List Store
+    own = now.memory.buffers id
+
+    buffers_same :
+        assigned (assigned now.memory.buffers id (own ++ [ store_of first ])) id
+          (assigned now.memory.buffers id (own ++ [ store_of first ]) id ++ map store_of rest)
+        ≡ assigned now.memory.buffers id (own ++ map store_of (first ∷ rest))
+    buffers_same =
+        ap
+          (λ (buffer : List Store).
+            assigned (assigned now.memory.buffers id (own ++ [ store_of first ])) id
+              (buffer ++ map store_of rest))
+          (at_own now.memory.buffers id (own ++ [ store_of first ]))
+        ∙ ap (assigned (assigned now.memory.buffers id (own ++ [ store_of first ])) id)
+            (append_assoc own [ store_of first ] (map store_of rest))
+        ∙ same_twice now.memory.buffers id (own ++ [ store_of first ])
+            (own ++ map store_of (first ∷ rest))
+
+-- No more stores, and the thread where it is.
+pub none_more : {P : Processor} (now : Process P) (id : ThreadId) {task : Middle.Task P}
+    → now.tasks id ≡ task
+    → with_more now id task [] ≡ now
+none_more now id is = λ i. record now {
+  tasks = same_table now.tasks is i;
+  memory = record now.memory {
+    buffers = same_table now.memory.buffers (sym (append-nil (now.memory.buffers id))) i;
+  };
+}
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading) (id : ThreadId)
+    (registers : Registers) (ghost : Ghost) {what : Quiet}
+    (is_quiet : quiet_at loading.fixed registers.state ghost ≡ some what)
+    (no_code : is_at_code loading.fixed.image registers ≡ false) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev start : P.Registers
+  start = (registers, ghost)
+
+  abbrev part : (address : ℕ) → Bool
+  part = may_change what registers.state
+
+  -- What the step may do, whatever it has done.
+  pub allows_all : {stable : ℕ → Bool} {log : Log} {rights : Rights} {bytes : ℕ → ℕ}
+      → MayBeAlone (mac_host loading abi place) stable start log rights bytes
+      → IsPlain rights
+        × ((address : ℕ) → part address ≡ true → lets_write rights address ≡ true)
+  allows_all alone = elim alone.may_run [
+    | inl (never, _) ↦ absurd (false≢true (sym no_code ∙ never))
+    | inr (_, (it, is, is_plain, writes)) ↦
+        (is_plain, λ address inside. writes address (
+            subst (λ what. may_change what registers.state address ≡ true)
+              (some-injective _ _ (sym is_quiet ∙ is)) inside))
+  ]
+
+  permits_store : {rights : Rights} (it : Store)
+      → IsPlain rights
+      → IsWithin it.patch (lets_write rights)
+      → B.Permits rights (stores it)
+  permits_store {rights = plain _ _} _ _ within = (λ _ never. absurd (false≢true never), within)
+  permits_store {rights = atomic _} _ never _ = absurd never
+
+  permits_nothing : {rights : Rights} → IsPlain rights → B.Permits rights (loads no_patch)
+  permits_nothing {rights = plain _ _} _ =
+      (λ _ never. absurd (false≢true never), λ _ never. absurd (false≢true never))
+  permits_nothing {rights = atomic _} never = absurd never
+
+  -- The machine with these stores behind the thread's others.
+  abbrev pub with_stores : Process P → Buffer → Log → Process P
+  with_stores now more log = with_more now id (executing start log) more
+
+  pub record HasStored (now : Process P) (log : Log) (more : Buffer) : Type 0 where
+    pub later : Log
+    pub labels : List Middle.Label
+    pub steps : ProcessSteps (mac_host loading abi place) now labels (with_stores now more later)
+    pub within : StoresWithin part log → StoresWithin part later
+
+  pub stores_more : (more : Buffer) → AreWithin {own = part} more
+      → (now : Process P) (log : Log)
+      → now.ended ≡ none
+      → now.tasks id ≡ executing start log
+      → HasStored now log more
+  stores_more [] _ now log runs is = record {
+    later = log;
+    labels = [];
+    steps =
+        subst⁻¹ (ProcessSteps (mac_host loading abi place) now []) (none_more now id is) stays;
+    within = λ it. it;
+  }
+  stores_more (first ∷ rest) (one_store inside more) now log runs is =
+      let it = store_of first in
+      let next = Middle.with_task (Middle.with_action now id (stores it)) id (executing start (stores it ∷ log)) in
+      let others = stores_more rest more next (stores it ∷ log) runs (at_own now.tasks id _) in
+      record {
+        later = others.later;
+        labels = Middle.other_step ∷ others.labels;
+        steps =
+            then_steps id runs
+              (Middle.by_user is (Middle.acts (stores it)
+                (record {
+                  finds = λ _ _ never. absurd (none-ne-some _ never);
+                  writes_bytes = is_byte first.write;
+                  is_drained = λ never. absurd never;
+                })
+                λ _ _ alone.
+                  let (is_plain, may) = allows_all alone in
+                  (is_plain, permits_store it is_plain λ address is. may address (inside address is))))
+              (subst (λ last. ProcessSteps (mac_host loading abi place) next others.labels last)
+                (joined now id (executing start (stores it ∷ log)) (executing start others.later) first rest) others.steps);
+        within = λ so_far. others.within (inside, so_far);
+      }
+
+  -- ## The whole step
+
+  -- Bytes outside of its part stay as they were.
+  keeps_others : (log : Log) → StoresWithin part log
+      → (bytes : ℕ → ℕ) (address : ℕ)
+      → part address ≡ false
+      → replayed log bytes address ≡ bytes address
+  keeps_others [] _ _ _ _ = refl
+  keeps_others (stores it ∷ log) (inside, rest) bytes address outside =
+      by_found (it.patch address) refl ∙ keeps_others log rest bytes address outside
+    where
+      by_found : (found : Option ℕ)
+          → it.patch address ≡ found
+          → elim (it.patch address) [ some n ↦ n | none ↦ replayed log bytes address ]
+            ≡ replayed log bytes address
+      by_found none is = ap (λ found. elim found [ some n ↦ n | none ↦ replayed log bytes address ]) is
+      by_found (some _) is =
+          absurd (false≢true (sym outside ∙ inside address (ap is_some is)))
+  keeps_others (loads _ ∷ _) never _ _ _ = absurd never
+  keeps_others (B.locks _ _ ∷ _) never _ _ _ = absurd never
+
+  -- What there is after it.
+  abbrev pub went : Process P → Buffer → (ends : Registers) (later : Ghost) → Process P
+  went now more ends later = record now {
+    tasks = assigned now.tasks id (ready (ends, later));
+    memory = record now.memory {
+      buffers = assigned now.memory.buffers id (now.memory.buffers id ++ map store_of more);
+    };
+  }
+
+  pub record HasGone (now : Process P) (more : Buffer) (ends : Registers) (later : Ghost) : Type 0 where
+    pub labels : List Middle.Label
+    pub steps : ProcessSteps (mac_host loading abi place) now (labels ++ [ Middle.advancing id ])
+        (went now more ends later)
+
+  -- From the middle of the step.
+  pub goes_from : (more : Buffer) → AreWithin {own = part} more
+      → (now : Process P) (log : Log) → StoresWithin part log
+      → now.ended ≡ none
+      → now.tasks id ≡ executing start log
+      → {ends : Registers} {later : Ghost}
+      → Goes what (registers, ghost) (ends, later)
+      → HasGone now more ends later
+  goes_from more inside now log so_far runs is {ends} {later} goes =
+      let stored = stores_more more inside now log runs is in
+      record {
+        labels = stored.labels;
+        steps =
+            steps_append (mac_host loading abi place) stored.steps
+              (subst (λ last.
+                  ProcessSteps (mac_host loading abi place) (with_stores now more stored.later)
+                    [ Middle.advancing id ] last)
+                (λ i. record (with_stores now more stored.later) {
+                  tasks = same_twice now.tasks id (executing start stored.later) (ready (ends, later)) i;
+                })
+                (then_steps id runs
+                  (Middle.by_user (at_own now.tasks id _) (Middle.retires (loads no_patch) (ends, later)
+                    (record {
+                      finds = λ _ _ never. absurd (none-ne-some _ never);
+                      writes_bytes = λ _ _ never. absurd (none-ne-some _ never);
+                      is_drained = λ never. absurd never;
+                    })
+                    λ _ bytes alone.
+                      let (is_plain, _) = allows_all alone in
+                      (permits_nothing is_plain,
+                        λ _. inr (no_code, (what, is_quiet, goes,
+                          λ address outside.
+                            keeps_others stored.later (stored.within so_far) bytes address outside)))))
+                  stays));
+      }
+
+  -- The whole of it.
+  pub goes_all : (more : Buffer) → AreWithin {own = part} more
+      → (now : Process P)
+      → now.ended ≡ none
+      → now.tasks id ≡ ready start
+      → service_at loading.fixed place.start registers.state ghost ≡ none
+      → {ends : Registers} {later : Ghost}
+      → Goes what (registers, ghost) (ends, later)
+      → (labels : List Middle.Label)
+        × ProcessSteps (mac_host loading abi place) now (labels ++ [ Middle.advancing id ])
+            (record (went now more ends later) { stable = assigned now.stable id now.mapped })
+  goes_all more inside now runs is no_service {ends} {later} goes =
+      let begun = record (Middle.with_task now id (executing start [])) {
+        stable = assigned now.stable id now.mapped;
+      } in
+      let rest = goes_from more inside begun [] tt runs (at_own now.tasks id _) goes in
+      (Middle.other_step ∷ rest.labels,
+        then_steps id runs (Middle.by_user is (Middle.begins no_service))
+          (subst (λ last.
+              ProcessSteps (mac_host loading abi place) begun (rest.labels ++ [ Middle.advancing id ]) last)
+            (λ i. record (went begun more ends later) {
+              tasks = same_twice now.tasks id (executing start []) (ready (ends, later)) i;
+            })
+            rest.steps))

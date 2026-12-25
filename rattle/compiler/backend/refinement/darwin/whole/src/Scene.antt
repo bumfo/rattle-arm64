@@ -1,0 +1,527 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A small process for the examples of the relation: a page of code, one of data, the first thread's stack with
+-- `errno`, the first thread's region, and the stacks of a second thread. `Examples.antt` has the threads.
+
+from A64.Machine.State use Flags, State
+from A64.Word use field
+from MacOS.Function use Function, create_thread, mmap, wait_on, write
+from MacOS.Machine.Environment use
+    Environment, Page, Rights, Sleeper, allows_byte, file, has_byte, is_in, is_some, no_rights,
+    of_thread, ours, page_of, read_write
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use Process, Thread
+from MacOS.Numbers use address_end, attribute_bytes, page_bytes, thread_stack
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use code_only
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use in_range, range
+from RattleWhole.Host use Loading, PlaceOf, child_begins, has_words
+from RattleWhole.Libsystem use Fixed
+from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page
+from RattleWhole.Stage use HasStack, PagesFit, place_from
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Addresses
+
+abbrev pub code_at : ℕ
+code_at = 2 ^ 32
+
+abbrev pub data_at : ℕ
+data_at = 2 ^ 32 + 2 ^ 14
+
+-- The first thread's stack from macOS: a megabyte and a half page. `errno` is above it.
+abbrev pub first_stack : ℕ
+first_stack = 2 ^ 33 - 2 ^ 20
+
+abbrev pub first_top : ℕ
+first_top = 2 ^ 33 + 8192
+
+abbrev pub region_at : ℕ
+region_at = 3 * 2 ^ 32
+
+-- What the second thread has mapped for its own stack.
+abbrev pub other_region : ℕ
+other_region = 2 ^ 34
+
+-- The stack that libpthread made for it.
+abbrev pub other_stack : ℕ
+other_stack = 2 ^ 35
+
+abbrev pub region_bytes : ℕ
+region_bytes = 2 ^ 17
+
+-- ## The file
+
+-- What a new thread runs first, and `brk #1`, by which the runtime ends the process if a stack is full.
+abbrev pub code_words : List ℕ
+code_words = child_begins ++ [ 0xd4200020 ]
+
+abbrev pub code_byte : (address : ℕ) → ℕ
+code_byte address =
+    get_or code_words ((address - code_at) / 4) 0 / 256 ^ ((address - code_at) % 4) % 256
+
+abbrev pub image : Image
+image = record {
+  bytes = λ address. cond (in_range (range code_at 52) address) (some (code_byte address)) none;
+  code = range code_at 52;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+pub has_code : has_words image code_at child_begins ≡ true
+unfolding Rattle.assembler.specs.Aarch64.Chip.word_at
+has_code = refl
+
+-- libSystem is where no page of the program is.
+abbrev pub entries : (address : ℕ) → Option Function
+entries address =
+    cond (eqb address 4096) (some write)
+      (cond (eqb address 8192) (some wait_on) (cond (eqb address 12288) (some mmap) none))
+
+abbrev pub fixed : Fixed
+fixed = record {
+  image = image;
+  entries = entries;
+  attribute_at = data_at;
+  region_size = region_bytes;
+}
+
+abbrev pub is_data : (address : ℕ) → Bool
+is_data = in_range (range (data_at + 1024) (2 ^ 14 - 1024))
+
+abbrev pub is_first_stack : (address : ℕ) → Bool
+is_first_stack = in_range (range first_stack (2 ^ 20 + 8192))
+
+abbrev pub loading : Loading
+loading = record {
+  fixed = fixed;
+  is_loaded = λ address.
+      in_range (range code_at (2 ^ 14)) address || is_data address || is_first_stack address;
+  is_loaded_writable = λ address. is_data address || is_first_stack address;
+}
+
+abbrev pub place : PlaceOf loading
+place = record { start = region_at; is_aligned = omega; is_high = omega; is_low = omega }
+
+-- ## Pages
+
+abbrev pub page_with : Rights → Option ThreadId → Page
+page_with rights opened_by = record { owner = ours; rights = rights; opened_by = opened_by }
+
+abbrev pub open_page : Page
+open_page = page_with read_write none
+
+abbrev pub code_page : Page
+code_page = record {
+  owner = file;
+  rights = record { readable = true; writable = false; executable = true };
+  opened_by = none;
+}
+
+abbrev pub data_page : Page
+data_page = record { owner = file; rights = read_write; opened_by = none }
+
+abbrev pub stack_of : ThreadId → Page
+stack_of id = record { owner = of_thread id; rights = read_write; opened_by = none }
+
+-- The two threads' stacks from libpthread, with `errno` above them.
+abbrev pub registers_at_start : ThreadId → State
+registers_at_start id = record {
+  x = λ n. cond (eqb n 30) 0 (n % 32 + 1000);
+  sp = cond (eqb id 0) first_top (other_stack + thread_stack);
+  pc = code_at;
+  flags = record { n = false; z = false; c = false; v = false };
+  v = λ n. n % 32 + 2 ^ 100;
+  fpcr = 0;
+  fpsr = 0;
+}
+
+abbrev pub errno_of : ThreadId → ℕ
+errno_of id = cond (eqb id 0) first_top (other_stack + thread_stack)
+
+mod _ (rest : (page : ℕ) → Option Page) where
+  abbrev pub pages : (page : ℕ) → Option Page
+  pages page = cond (eqb page 262144) (some code_page) (
+      cond (eqb page 262145) (some data_page) (
+        cond (is_in 524224 65 page) (some (stack_of 0))
+          (cond (is_in 2097152 17 page) (some (stack_of 1)) (rest page))))
+
+  pub is_stack : (page : ℕ) → is_in 2097152 17 page ≡ true → pages page ≡ some (stack_of 1)
+  is_stack page inside =
+      let isnt_code : eqb page 262144 ≡ false = grind only inside in
+      let isnt_data : eqb page 262145 ≡ false = grind only inside in
+      let isnt_first : is_in 524224 65 page ≡ false = grind only inside in
+      rw (isnt_code, isnt_data, isnt_first, inside) refl
+
+  pub is_first_page : (page : ℕ) → is_in 524224 65 page ≡ true → pages page ≡ some (stack_of 0)
+  is_first_page page inside =
+      let isnt_code : eqb page 262144 ≡ false = grind only inside in
+      let isnt_data : eqb page 262145 ≡ false = grind only inside in
+      rw (isnt_code, isnt_data, inside) refl
+
+  mod _ (attributes : (address : ℕ) → Option (List ℕ × Bool)) (sleepers : List Sleeper) where
+    abbrev pub environment : Environment
+    environment = record {
+      pages = pages;
+      code = λ address. cond (in_range (range code_at 52) address) (code_byte address) 0;
+      entries = entries;
+      first_registers = registers_at_start;
+      stack_from = λ id. cond (eqb id 0) first_stack other_stack;
+      errno_at = errno_of;
+      is_input = λ _. false;
+      sleepers = sleepers;
+      attributes = attributes;
+      is_open = λ descriptor. eqb descriptor 1;
+      is_deadly = λ _. false;
+    }
+
+    abbrev allowed : (wanted : Rights → Bool) (address : ℕ) → Option Page → Bool
+    allowed wanted address found = elim found [
+      | some it ↦
+          wanted it.rights && has_byte environment it.owner address && not (is_some it.opened_by)
+      | none ↦ false
+    ]
+
+    mod _ (threads : ThreadId → Thread) (mapped : ℕ → Bool) (has_stack : Bool)
+        (two : (id : ThreadId) → is_live (threads id) ≡ true → id < 2)
+        (maps_open : (address : ℕ)
+          → mapped address ≡ true
+          → pages (page_of address) ≡ some open_page)
+        (guards : has_stack ≡ true
+          → (rights : Rights) × (rest 786432 ≡ some (page_with rights none)))
+        (above : (address : ℕ) → mapped address ≡ true → ¬ (page_of address ≡ 786432))
+        (ours_rest : (page : ℕ) (it : Page)
+          → rest page ≡ some it
+          → is_some it.opened_by ≡ true
+          → it.owner ≡ ours)
+        (low_rest : (page : ℕ) (it : Page)
+          → rest page ≡ some it
+          → page * page_bytes < address_end) where
+      pub pages_fit : PagesFit loading region_at environment threads mapped (λ _. false) has_stack
+      pages_fit = record {
+        entries = refl;
+        code = λ address byte found.
+            let inside = is_there (in_range (range code_at 52) address) found in
+            (is_byte (in_range (range code_at 52) address) found, code_page,
+              ap pages let is : page_of address ≡ 262144 = grind only inside in is, refl, refl,
+              refl);
+        functions = λ address function is.
+            let outside : in_range (range code_at 52) address ≡ false =
+              isnt_code address function is in
+            rw outside refl;
+        loaded = λ address is. ap (◌|| false) (may_load address is);
+        writable = λ address is. may_store address is;
+        inputs = λ _ never. absurd (false≢true never);
+        mapped_too = maps_open;
+        none_leaves = λ _. refl;
+        are_low = low;
+        writable_too = λ address is. grind only is;
+        opening = λ page it is. are_ours page it is;
+        attribute = λ address is.
+            (grind only is, ap pages let is : page_of address ≡ 262145 = grind only is in is);
+        guard = λ has.
+            let (rights, is) = guards has in
+            (page_with rights none, is, refl, refl,
+              λ address same. isnt_mapped address (mapped address) refl same);
+        first_errno = λ address same. ap pages same;
+        first_errno_is_aligned = omega;
+        stacks = λ id live isnt_first. other_has id (two id live) isnt_first;
+        returns_outside = λ _ _. (refl, refl);
+      }
+        where
+          isnt_code : (address : ℕ) (function : Function)
+              → entries address ≡ some function
+              → in_range (range code_at 52) address ≡ false
+          isnt_code address function is =
+              by_test (eqb address 4096) (eqb address 8192) (eqb address 12288) refl refl refl is
+            where
+              by_test : (one two three : Bool)
+                  → eqb address 4096 ≡ one
+                  → eqb address 8192 ≡ two
+                  → eqb address 12288 ≡ three
+                  → cond one (some write) (cond two (some wait_on) (cond three (some mmap) none))
+                    ≡ some function
+                  → in_range (range code_at 52) address ≡ false
+              by_test true _ _ same _ _ _ = grind only same
+              by_test false true _ _ same _ _ = grind only same
+              by_test false false true _ _ same _ = grind only same
+              by_test false false false _ _ _ never = absurd (none-ne-some _ never)
+
+          low : (page : ℕ) (it : Page) → pages page ≡ some it → page * page_bytes < address_end
+          low page it =
+              by_test (eqb page 262144) (eqb page 262145) (is_in 524224 65 page)
+                (is_in 2097152 17 page) refl refl refl refl
+            where
+              by_test : (one two three four : Bool)
+                  → eqb page 262144 ≡ one
+                  → eqb page 262145 ≡ two
+                  → is_in 524224 65 page ≡ three
+                  → is_in 2097152 17 page ≡ four
+                  → cond one (some code_page) (
+                      cond two (some data_page) (
+                        cond three (some (stack_of 0)) (cond four (some (stack_of 1)) (rest page))))
+                    ≡ some it
+                  → page * page_bytes < address_end
+              by_test true _ _ _ same _ _ _ _ = grind only same
+              by_test false true _ _ _ same _ _ _ = grind only same
+              by_test false false true _ _ _ same _ _ = grind only same
+              by_test false false false true _ _ _ same _ = grind only same
+              by_test false false false false _ _ _ _ is = low_rest page it is
+
+          are_ours : (page : ℕ) (it : Page)
+              → pages page ≡ some it
+              → is_some it.opened_by ≡ true
+              → it.owner ≡ ours
+          are_ours page it =
+              by_test (eqb page 262144) (eqb page 262145) (is_in 524224 65 page)
+                (is_in 2097152 17 page)
+            where
+              closed : {one : Page}
+                  → some one ≡ some it
+                  → is_some one.opened_by ≡ false
+                  → is_some it.opened_by ≡ true
+                  → it.owner ≡ ours
+              closed same isnt is = absurd (false≢true (
+                    sym isnt
+                    ∙ ap (λ (page : Page). is_some page.opened_by) (some-injective _ _ same)
+                    ∙ is))
+
+              by_test : (one two three four : Bool)
+                  → cond one (some code_page) (
+                      cond two (some data_page) (
+                        cond three (some (stack_of 0)) (cond four (some (stack_of 1)) (rest page))))
+                    ≡ some it
+                  → is_some it.opened_by ≡ true
+                  → it.owner ≡ ours
+              by_test true _ _ _ same = closed same refl
+              by_test false true _ _ same = closed same refl
+              by_test false false true _ same = closed same refl
+              by_test false false false true same = closed same refl
+              by_test false false false false is = ours_rest page it is
+
+          isnt_mapped : (address : ℕ) (test : Bool)
+              → mapped address ≡ test
+              → page_of address ≡ page_of region_at
+              → mapped address ≡ false
+          isnt_mapped address true is same = absurd (above address is same)
+          isnt_mapped _ false isnt _ = isnt
+
+          other_has :
+              (id : ThreadId) → id < 2 → ¬ (id ≡ 0) → HasStack loading region_at environment id
+          other_has zero _ isnt_first = absurd (isnt_first refl)
+          other_has (suc zero) _ _ = record {
+            pages = λ address low high.
+                is_stack (page_of address)
+                  let is : is_in 2097152 17 (page_of address) ≡ true = grind only (low, high) in is;
+            is_enough = omega;
+            errno_is_above = omega;
+          }
+          other_has (suc (suc _)) never _ = absurd (omega only never)
+
+          is_none : {byte : ℕ} → ◌≡◌ {A = Option ℕ} none (some byte) → ⊥
+          is_none same = none-ne-some _ same
+
+          is_there : (test : Bool) {byte some_byte : ℕ}
+              → cond test (cond test (some some_byte) none) none ≡ some byte
+              → test ≡ true
+          is_there true _ = refl
+          is_there false never = absurd (is_none never)
+
+          is_byte : (test : Bool) {byte some_byte : ℕ}
+              → cond test (cond test (some some_byte) none) none ≡ some byte
+              → cond test some_byte 0 ≡ byte
+          is_byte true is = some-injective _ _ is
+          is_byte false never = absurd (is_none never)
+
+          in_stack : (address : ℕ)
+              → is_first_stack address ≡ true
+              → (pages (page_of address) ≡ some (stack_of 0))
+                × (leb first_stack address && ltb address first_top ≡ true)
+          in_stack address inside =
+              (is_first_page (page_of address)
+                  let is : is_in 524224 65 (page_of address) ≡ true = grind only inside in is,
+                grind only inside)
+
+          stack_allows : (wanted : Rights → Bool) (address : ℕ)
+              → wanted read_write ≡ true
+              → is_first_stack address ≡ true
+              → allows_byte environment wanted address ≡ true
+          stack_allows wanted address has inside =
+              let (is_page, is_between) = in_stack address inside in
+              ap (allowed wanted address) is_page ∙ rw (has, is_between) refl
+
+          may_store : (address : ℕ)
+              → loading.is_loaded_writable address ≡ true
+              → allows_byte environment (λ it. it.writable) address ≡ true
+          may_store address is = by_test (is_data address) refl is
+            where
+              by_test : (test : Bool)
+                  → is_data address ≡ test
+                  → test || is_first_stack address ≡ true
+                  → allows_byte environment (λ it. it.writable) address ≡ true
+              by_test true inside _ =
+                  ap (allowed (λ it. it.writable) address)
+                    (ap pages let is : page_of address ≡ 262145 = grind only inside in is)
+              by_test false _ inside = stack_allows (λ it. it.writable) address refl inside
+
+          may_load : (address : ℕ)
+              → loading.is_loaded address ≡ true
+              → allows_byte environment (λ it. it.readable) address ≡ true
+          may_load address is =
+              by_test (in_range (range code_at (2 ^ 14)) address) (is_data address) refl refl is
+            where
+              by_test : (test other : Bool)
+                  → in_range (range code_at (2 ^ 14)) address ≡ test
+                  → is_data address ≡ other
+                  → test || other || is_first_stack address ≡ true
+                  → allows_byte environment (λ it. it.readable) address ≡ true
+              by_test true _ inside _ _ =
+                  ap (allowed (λ it. it.readable) address)
+                    (ap pages let is : page_of address ≡ 262144 = grind only inside in is)
+              by_test false false _ _ inside = stack_allows (λ it. it.readable) address refl inside
+              by_test false true _ inside _ =
+                  ap (allowed (λ it. it.readable) address)
+                    (ap pages let is : page_of address ≡ 262145 = grind only inside in is)
+
+-- ## Bytes
+
+abbrev pub first_bytes : (address : ℕ) → ℕ
+first_bytes address = cond (in_range (range code_at 52) address) (code_byte address) 0
+
+pub constants : (address byte : ℕ)
+    → (code_only image).bytes address ≡ some byte
+    → (loading.is_loaded address ≡ true)
+      × (loading.is_loaded_writable address ≡ false)
+      × (first_bytes address ≡ byte)
+constants address byte found =
+    let inside = is_there (in_range (range code_at 52) address) found in
+    (grind only inside, grind only inside, is_byte (in_range (range code_at 52) address) found)
+  where
+    is_none : {byte : ℕ} → ◌≡◌ {A = Option ℕ} none (some byte) → ⊥
+    is_none same = none-ne-some _ same
+
+    is_there : (test : Bool) {byte some_byte : ℕ}
+        → cond test (cond test (some some_byte) none) none ≡ some byte
+        → test ≡ true
+    is_there true _ = refl
+    is_there false never = absurd (is_none never)
+
+    is_byte : (test : Bool) {byte some_byte : ℕ}
+        → cond test (cond test (some some_byte) none) none ≡ some byte
+        → cond test some_byte 0 ≡ byte
+    is_byte true is = some-injective _ _ is
+    is_byte false never = absurd (is_none never)
+
+mod _ (rest : (page : ℕ) → Option Page) (attributes : (address : ℕ) → Option (List ℕ × Bool))
+    (sleepers : List Sleeper) (threads : ThreadId → Thread) (count : ℕ) (views : ThreadId → Buffer)
+    (trace : List Event) where
+  abbrev pub on_mac : Process buffers
+  on_mac = record {
+    threads = threads;
+    thread_count = count;
+    environment = environment rest attributes sleepers;
+    memory = first_bytes;
+    views = views;
+    status = none;
+    trace = trace;
+  }
+
+  -- What the thread library's machine has belongs to no thread alone.
+  pub isnt_own :
+      ((id : ThreadId) → is_live (threads id) ≡ true → id < 2)
+      → (mapped : ℕ → Bool)
+      → ((address : ℕ) → mapped address ≡ true → pages rest (page_of address) ≡ some open_page)
+      → ((address : ℕ) → mapped address ≡ true → (region_at ≤ address) × (address < other_stack))
+      → (id : ThreadId) (address : ℕ) → loading.is_loaded address || mapped address ≡ true
+      → is_own data_at on_mac id address ≡ false
+  isnt_own two mapped maps_open between id address shown = by_test (is_live (threads id)) refl
+    where
+      never : (test : Bool) → test && false ≡ false
+      never true = refl
+      never false = refl
+
+      is_shared : Option Page → Type 0
+      is_shared found = (id : ThreadId) → id < 2 → is_own_page id found ≡ false
+
+      shared_page : is_shared (pages rest (page_of address))
+      shared_page =
+          by_kind (in_range (range code_at (2 ^ 14)) address) (is_data address)
+            (is_first_stack address) refl refl refl shown
+        where
+          by_kind : (in_code is_data_ in_stack : Bool)
+              → in_range (range code_at (2 ^ 14)) address ≡ in_code
+              → is_data address ≡ is_data_
+              → is_first_stack address ≡ in_stack
+              → (in_code || is_data_ || in_stack) || mapped address ≡ true
+              → is_shared (pages rest (page_of address))
+          by_kind true _ _ inside _ _ _ =
+              subst⁻¹ (λ page. is_shared (pages rest page))
+                (let is : page_of address ≡ 262144 = grind only inside in is) λ _ _. refl
+          by_kind false true _ _ inside _ _ =
+              subst⁻¹ (λ page. is_shared (pages rest page))
+                (let is : page_of address ≡ 262145 = grind only inside in is) λ _ _. refl
+          by_kind false false true _ _ inside _ =
+              let is : is_in 524224 65 (page_of address) ≡ true = grind only inside in
+              subst⁻¹ is_shared (is_first_page rest (page_of address) is)
+                λ id low. first_isnt id low
+            where
+              first_isnt : (id : ThreadId) → id < 2 → is_own_page id (some (stack_of 0)) ≡ false
+              first_isnt _ _ = refl
+          by_kind false false false _ _ _ is = subst⁻¹ is_shared (maps_open address is) λ _ _. refl
+
+      parts : (id : ThreadId)
+          → id < 2
+          → (is_errno (environment rest attributes sleepers) id address ≡ false)
+            × (is_own_page id (pages rest (page_of address)) ≡ false)
+            × (in_range (range data_at attribute_bytes) address ≡ false)
+      parts id low = (isnt_errno id low (bounds (mapped address) refl shown), shared_page id low,
+          isnt_attribute (bounds (mapped address) refl shown))
+        where
+          Bounds : Type 0
+          Bounds =
+              ((address < first_top) × (in_range (range data_at attribute_bytes) address ≡ false))
+              ⊎ ((region_at ≤ address) × (address < other_stack))
+
+          bounds : (test : Bool)
+              → mapped address ≡ test
+              → loading.is_loaded address || test ≡ true
+              → Bounds
+          bounds true is _ = inr (between address is)
+          bounds false _ is = inl (omega only (loaded_low is), grind only is)
+            where
+              loaded_low : loading.is_loaded address || false ≡ true → address < first_top
+              loaded_low is = grind only is
+
+          isnt_attribute : Bounds → in_range (range data_at attribute_bytes) address ≡ false
+          isnt_attribute (inl is) = is.1
+          isnt_attribute (inr is) = grind only is
+
+          isnt_errno : (id : ThreadId)
+              → id < 2
+              → Bounds
+              → is_errno (environment rest attributes sleepers) id address ≡ false
+          isnt_errno zero _ (inl is) = grind only is.0
+          isnt_errno zero _ (inr is) = grind only is
+          isnt_errno (suc zero) _ (inl is) = grind only is.0
+          isnt_errno (suc zero) _ (inr is) = grind only is
+          isnt_errno (suc (suc _)) never _ = absurd (omega only never)
+
+      by_test :
+          (test : Bool) → is_live (threads id) ≡ test → is_own data_at on_mac id address ≡ false
+      by_test false isnt = rw isnt refl
+      by_test true live =
+          let (isnt_errno, isnt_page, isnt_attribute) = parts id (two id live) in
+          rw (live, isnt_errno, isnt_page, isnt_attribute) (never (eqb id 0 && eqb count 1))

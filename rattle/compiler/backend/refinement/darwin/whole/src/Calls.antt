@@ -1,0 +1,463 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How far a thread has got in a function of libSystem, on both machines. On the Mac the function is a list of steps.
+-- Beside it there is one service of the kernel, with a phase, or a step of the chip. `left` is more than the steps that
+-- the thread can take on the Mac before its next one that counts beside.
+
+from A64.Machine.State use State
+from MacOS.Bytes use are_bytes, bytes_at, bytes_of, number_of
+from MacOS.Contracts.Allowed use allows
+from MacOS.Contracts.Contract use int_in
+from MacOS.Contracts.Table use Row, row_of
+use MacOS.Function.{Function}
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, create_thread, errno_address, mmap, mprotect,
+    munmap, sigaction, sysconf, wait_on, wait_on_with_timeout, wake_all, wake_any
+from MacOS.Machine.Interface use Reply, ThreadId
+from MacOS.Machine.Process use IsString, Pin
+use MacOS.Machine.Service as Mac
+use MacOS.Machine.Service.{Errno}
+from MacOS.Machine.Service use Ask, Errno
+from MacOS.Machine.Step use has_result
+from MacOS.Machine.Environment use Sleeper, page_of
+from MacOS.Numbers use attribute_bytes, is_error, page_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDarwin.Observe use request_of, result_of, sizes_pages
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use end_of, in_range, range
+use RattleThreads.Kernel.{Service}
+from RattleThreads.Kernel use
+    Service, claims_stack, finds_transfer, in_ranges, kernel_reads, kernel_writes, maps,
+    request_for, transfers, whole_pages
+from RattleThreads.Machine use Phase, answered, asking, asleep, copying, entered, working
+from RattleWhole.Finding use Found, contents, found_at, is_possible, transfer_from
+from RattleWhole.Host use resumed
+from RattleWhole.Libsystem use
+    Doing, Fixed, FindsAfter, Ghost, detached, is_outside, is_over, low, made, of_other_thread,
+    returns, room_of
+from RattleWhole.Services use
+    answers_by, detaches, gives_any_error, gives_errno_at, gives_int, to_answer, to_choose,
+    to_compare, to_fill, to_find_errno, to_forbid, to_ignore, to_lend_attribute, to_lend_name,
+    to_make_or_not, to_map, to_name, to_note, to_open, to_protect, to_read_action,
+    to_read_attribute, to_request, to_show, to_sleep, to_sleep_or_not, to_spawn, to_store, to_unmap,
+    to_unmap_or_not, to_wait, to_wake, to_write_name, tells_ignored, tells_mapped, tells_no_thread,
+    tells_protected, tells_refused, tells_unmapped, tells_unprotected
+from RattleWhole.World use AttributeFits, World
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The buffers that a call holds
+
+mod _ (fixed : Fixed) (registers : State) where
+  -- Beside, the thread has all of them too, as bytes that the kernel uses or that the step back to the caller writes.
+  abbrev pub PinFits : (reads writes : ℕ → Bool) → Pin → Type 0
+  PinFits reads writes pin =
+      (address : ℕ)
+      → in_range (range pin.address pin.size) address ≡ true
+      → in_range (room_of registers) address
+          || in_range (range fixed.attribute_at attribute_bytes) address
+          || writes address
+          || not pin.is_lent && reads address
+        ≡ true
+
+  abbrev pub PinsFit : (reads writes : ℕ → Bool) → List Pin → Type 0
+  PinsFit _ _ [] = Unit
+  PinsFit reads writes (first ∷ rest) = PinFits reads writes first × PinsFit reads writes rest
+
+  -- The name of a new thread isn't the kernel's: the step back to the caller writes it.
+  abbrev pub writes_in : Function → Service → (address : ℕ) → Bool
+  writes_in create_thread service address =
+      in_range (range (registers.x 0) 8) address || kernel_writes service address
+  writes_in _ service address = kernel_writes service address
+
+-- ## What a function reads first
+
+mod _ (sees : ℕ → ℕ) (MayHold : Pin → Type 0) (goal : Mac.Service) where
+  -- With the bytes that the thread sees, the function comes to `goal` after so many steps, each of which takes a buffer.
+  pub data Walks : (steps : ℕ) → Mac.Service → Type 0 where
+    is_there : Walks zero goal
+    reads : {steps address size : ℕ} {rest : List ℕ → Mac.Service}
+        → MayHold (record { address = address; size = size; is_lent = false })
+        → Walks steps (rest (bytes_at sees address size))
+        → Walks (suc steps) (Mac.Service.ask (Mac.read address size) rest)
+    reads_string :
+        {steps address : ℕ} {rest : List ℕ → Mac.Service} (bytes : List ℕ)
+        → IsString bytes [ 0 ]
+        → bytes_at sees address (suc (length bytes)) ≡ bytes ++ [ 0 ]
+        → MayHold (record { address = address; size = suc (length bytes); is_lent = false })
+        → Walks steps (rest bytes)
+        → Walks (suc steps) (Mac.Service.ask (Mac.read_string address) rest)
+    lends : {steps address size : ℕ} {rest : Unit {0} → Mac.Service}
+        → MayHold (record { address = address; size = size; is_lent = true })
+        → Walks steps (rest tt)
+        → Walks (suc steps) (Mac.Service.ask (Mac.lend address size) rest)
+
+-- ## What it stores last
+
+-- The bytes after the rest of its stores.
+abbrev pub filled_by : (places : List ℕ) (contents : List (List ℕ)) → (ℕ → ℕ) → ℕ → ℕ
+filled_by (place ∷ places) (bytes ∷ more) memory = filled_by places more λ address.
+    cond (in_range (range place (length bytes)) address) (get_or bytes (address - place) 0)
+      (memory address)
+filled_by _ _ memory = memory
+
+abbrev pub FillsWithin : (part : ℕ → Bool) (places : List ℕ) (contents : List (List ℕ)) → Type 0
+FillsWithin part (place ∷ places) (bytes ∷ more) =
+    ((address : ℕ) → in_range (range place (length bytes)) address ≡ true → part address ≡ true)
+    -- Every one is a byte, so that a store of it is all of it.
+    × (are_bytes bytes ≡ true)
+    × FillsWithin part places more
+FillsWithin _ _ _ = Unit
+
+-- ## The way out
+
+-- What is in `errno` after the function, if `now` is there before its return.
+abbrev pub Leaves : Errno → (now later : ℕ) → Type 0
+Leaves (Errno.holds error) _ later = later ≡ error % 2 ^ 32
+Leaves Errno.anything _ _ = Unit
+Leaves Errno.as_before now later = later ≡ now
+
+-- It only chooses numbers and returns. Whatever it returns is right.
+pub data IsGoing (errno : ℕ) (IsRight : (x0 errno : ℕ) → Type 0)
+    : (steps : ℕ) → Mac.Service → Type 0 where
+  gives : {steps result : ℕ} {is_int : Bool} {kind : Errno}
+      → ((x0 later : ℕ)
+          → has_result is_int result x0 ≡ true
+          → x0 < 2 ^ 64
+          → Leaves kind errno later
+          → IsRight x0 later)
+      → IsGoing errno IsRight steps (Mac.Service.give is_int result kind)
+  chooses : {steps : ℕ} {test : ℕ → Bool} {rest : ℕ → Mac.Service}
+      → ((number : ℕ) → test number ≡ true → IsGoing errno IsRight steps (rest number))
+      → IsGoing errno IsRight (suc steps) (Mac.Service.ask (Mac.choose test) rest)
+
+-- What the caller may find, by what the chip notes when the kernel has answered.
+abbrev pub IsRightAfter : Function → State → Doing → (x0 errno : ℕ) → Type 0
+IsRightAfter function registers (returns result) x0 errno =
+    FindsAfter function registers result x0 errno
+IsRightAfter _ _ is_over _ _ = Unit
+IsRightAfter _ _ _ _ _ = ⊥
+
+-- A thread at its end still has to load C's registers. So a call needs more than this.
+abbrev pub enough : ℕ
+enough = 2000
+
+-- What the chip found at the call. Its bytes may be others by now. So the call's function and the kinds of its arguments
+-- are known all along, and with them what the outside may answer.
+pub record IsFound (function : Function) (row : Row) (registers : State) (it : Found) : Type 0 where
+  pub bytes : (address : ℕ) → ℕ
+  pub is_it : it ≡ found_at bytes function registers row
+  pub possible : is_possible registers it ≡ true
+
+-- ## In a call that the kernel serves
+
+abbrev pub claims : Service → Bool
+claims (claims_stack _) = true
+claims _ = false
+
+-- The pages that `mmap` has just got.
+pub record HasPages (region_start : ℕ) (w : World) (service : Service) (start size : ℕ) : Type 0 where
+  pub is_aligned : start % page_bytes ≡ 0
+  pub is_high : page_bytes ≤ start
+  pub is_low : end_of (whole_pages (range start size)) + page_bytes ≤ 2 ^ 47
+  pub are_own : (address : ℕ)
+      → in_range (whole_pages (range start size)) address ≡ true
+      → (w.opens (page_of address) ≡ true) × (w.sees address ≡ 0)
+  pub is_place : claims service ≡ true → start ≡ region_start
+
+-- By `negsuc 21` the thread library's kernel says that the first thread has its stack.
+abbrev pub is_claimed : Service → ℤ → Bool
+is_claimed (claims_stack _) (negsuc error) = eqb error 21
+is_claimed _ _ = false
+
+abbrev pub has_limit : Function → Bool
+has_limit wait_on_with_timeout = true
+has_limit _ = false
+
+mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) (ghost : Ghost)
+    -- The call's registers on the Mac, and beside.
+    (s registers : State) where
+  -- The indices after `left`: whether the first thread's region has its place, the thread's entry in the list of
+  -- sleepers, what is left of the function, and the service with its phase.
+  pub data IsServed
+      : Function → (left : ℕ) (has_place : Bool) (asleep : List Sleeper) → Mac.Service
+      → Service
+      → Phase
+      → Type 0 where
+    -- ### Data
+    -- It takes its arguments. All that it will read is in the service's buffers.
+    takes :
+        {function : Function} {left steps : ℕ} {rest : Mac.Service} {row : Row} (it : Found)
+        → answers_by function ≡ some row
+        → IsFound function row registers it
+        → map (contents w.sees) it.shown ≡ (request_of it.request).sent
+        → Walks w.sees
+            (λ pin.
+              PinFits fixed registers
+                (kernel_reads (transfers (transfer_from it)))
+                (kernel_writes (transfers (transfer_from it)))
+                pin
+              × (is_outside registers (range pin.address pin.size) ≡ true))
+            (to_request function row s it) steps rest
+        → steps + length it.places + 10 ≤ left
+        → IsServed function left false [] rest (transfers (transfer_from it)) entered
+    -- The request shows on both sides.
+    has_sent :
+        {function : Function} {left : ℕ} {row : Row} (it : Found) (sent : List (List ℕ))
+        → answers_by function ≡ some row
+        → IsFound function row registers it
+        → request_for (transfer_from it) sent ≡ request_of it.request
+        → length it.places + 8 ≤ left
+        → IsServed function left false []
+            (to_answer function row s it)
+            (transfers (transfer_from it))
+            (asking sent)
+    -- The outside has decided, which shows nowhere yet.
+    has_answer :
+        {function : Function} {left : ℕ} {row : Row} (it : Found) (sent : List (List ℕ))
+        (reply : Reply)
+        → answers_by function ≡ some row
+        → IsFound function row registers it
+        → request_for (transfer_from it) sent ≡ request_of it.request
+        → allows row it.request.arguments reply ≡ true
+        → length it.places + 6 ≤ left
+        → IsServed function left false []
+            (to_show function row s it reply)
+            (transfers (transfer_from it))
+            (asking sent)
+    -- The answer shows, and these stores are left.
+    fills :
+        {function : Function} {left : ℕ} {row : Row} (it : Found) (reply : Reply)
+        (places : List ℕ) (contents : List (List ℕ)) (wanted : ℕ → ℕ)
+        → answers_by function ≡ some row
+        → allows row it.request.arguments reply ≡ true
+        → FillsWithin (in_ranges it.filled) places contents
+        → ((address : ℕ)
+            → in_ranges it.filled address ≡ true
+            → filled_by places contents w.sees address ≡ wanted address)
+        → length places + 2 ≤ left
+        → IsServed function left false []
+            (to_fill function row s it places contents reply)
+            (transfers (transfer_from it))
+            (copying wanted (result_of row.result reply))
+    -- ### Pages
+    maps_next : {left : ℕ} {service : Service}
+        → enough + 8 ≤ left
+        → IsServed mmap left false [] (to_map s) service entered
+    -- Beside, there are no pages yet.
+    has_mapped : {left : ℕ} {service : Service} (start : ℕ)
+        → HasPages region_start w service start (s.x 1)
+        → enough + 6 ≤ left
+        → IsServed mmap left true [] (tells_mapped s start) service entered
+    has_told : {left : ℕ} {service : Service} (start : ℕ)
+        → HasPages region_start w service start (s.x 1)
+        → enough + 4 ≤ left
+        → IsServed mmap left true []
+            (to_open s start)
+            service
+            (cond (claims service) entered working)
+    maps_nothing : {left : ℕ} {service : Service}
+        → enough + 6 ≤ left
+        → IsServed mmap left false [] (tells_refused s) service entered
+    -- What the thread has stored is in memory by now: `ghost.is_clean` said so at the call.
+    decides_unmapping : {left : ℕ} {service : Service}
+        → w.stores ≡ []
+        → enough + 8 ≤ left
+        → IsServed munmap left false [] (to_unmap_or_not s) service entered
+    unmaps_next : {left : ℕ} {service : Service}
+        → w.stores ≡ []
+        → enough + 6 ≤ left
+        → IsServed munmap left false [] (to_unmap s) service entered
+    has_unmapped : {left : ℕ} {service : Service} (result : ℤ)
+        → enough + 4 ≤ left
+        → IsServed munmap left false [] (tells_unmapped s) service (answered result)
+    -- ### Threads
+    lends_name : {left : ℕ} {service : Service}
+        → 12 ≤ left
+        → IsServed create_thread left false [] (to_lend_name s) service entered
+    reads_attribute : {left : ℕ} {service : Service}
+        → 11 ≤ left
+        → IsServed create_thread left false []
+            (to_read_attribute s (s.x 1) (to_spawn s))
+            service entered
+    has_read_attribute : {left : ℕ} {service : Service} (bytes : List ℕ)
+        → bytes ≡ bytes_at w.sees fixed.attribute_at attribute_bytes
+        → 10 ≤ left
+        → IsServed create_thread left false []
+            (to_compare s (s.x 1) bytes (to_spawn s))
+            service entered
+    spawns_next : {left : ℕ} {service : Service}
+        → 9 ≤ left
+        → IsServed create_thread left false [] (to_spawn s true) service entered
+    has_spawned : {left number : ℕ} {service : Service}
+        → 6 ≤ left
+        → IsServed create_thread left false []
+            (to_name s (gives_int 0))
+            service
+            (answered (pos (suc number)))
+    has_named : {left number : ℕ} {service : Service} (name : ℕ)
+        → 5 ≤ left
+        → IsServed create_thread left false []
+            (to_write_name s name (gives_int 0))
+            service
+            (answered (pos (suc number)))
+    spawns_nothing : {left : ℕ} {service : Service}
+        → 8 ≤ left
+        → IsServed create_thread left false [] (tells_no_thread s) service entered
+    has_refused : {left error : ℕ} {service : Service}
+        → 7 ≤ left
+        → IsServed create_thread left false []
+            (to_name s (gives_any_error s))
+            service
+            (answered (negsuc error))
+    has_named_none : {left error : ℕ} {service : Service} (name : ℕ)
+        → 6 ≤ left
+        → IsServed create_thread left false []
+            (to_write_name s name (gives_any_error s))
+            service
+            (answered (negsuc error))
+    -- ### Waiting
+    decides_sleeping : {function : Function} {left : ℕ} {service : Service}
+        → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+        → 9 ≤ left
+        → IsServed function left false []
+            (to_sleep_or_not s (has_limit function))
+            service entered
+    sleeps_next : {function : Function} {left : ℕ} {service : Service}
+        → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+        → 8 ≤ left
+        → IsServed function left false [] (to_sleep s (has_limit function)) service entered
+    is_asleep : {function : Function} {left : ℕ} {service : Service}
+        → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+        → 6 ≤ left
+        → IsServed function left false
+            [ record { thread = id; address = s.x 0; is_woken = false } ]
+            (to_wait s (has_limit function))
+            service
+            (asleep false)
+    -- Another thread has woken it.
+    is_awake : {function : Function} {left : ℕ} {service : Service}
+        → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+        → 6 ≤ left
+        → IsServed function left false
+            [ record { thread = id; address = s.x 0; is_woken = true } ]
+            (to_wait s (has_limit function))
+            service
+            (answered (pos 0))
+    wakes_one : {left : ℕ} {service : Service}
+        → 6 ≤ left
+        → IsServed wake_any left false [] (to_wake s false) service entered
+    wakes_all : {left : ℕ} {service : Service}
+        → 6 ≤ left
+        → IsServed wake_all left false [] (to_wake s true) service entered
+    -- ### The start
+    reads_action : {left : ℕ} {service : Service}
+        → w.stores ≡ []
+        → 8 ≤ left
+        → IsServed sigaction left false [] (to_read_action s) service entered
+    ignores_next : {left : ℕ} {service : Service}
+        → w.stores ≡ []
+        → 6 ≤ left
+        → IsServed sigaction left false [] (to_ignore s) service entered
+    ignores : {left : ℕ} {service : Service}
+        → w.stores ≡ []
+        → 4 ≤ left
+        → IsServed sigaction left false [] (tells_ignored s) service working
+    -- ### All
+    -- The kernel beside has answered.
+    is_going :
+        {function : Function} {left steps : ℕ} {rest : Mac.Service} {service : Service}
+        {result : ℤ}
+        → IsGoing ghost.errno
+            (IsRightAfter function registers (resumed fixed region_start registers ghost result).doing)
+            steps rest
+        → enough + suc steps ≤ left
+        → IsServed function left (is_claimed service result) [] rest service (answered result)
+
+  -- ## In a call that the kernel beside knows nothing of
+
+  -- The index after `left`: whether the attribute still is as the chip's note says.
+  pub data IsQuiet : Function → (left : ℕ) (keeps_attribute : Bool) → Mac.Service → Type 0 where
+    -- The runtime asks for the size of a page. The trace doesn't have this.
+    takes_name : {left steps : ℕ} {rest : Mac.Service} {row : Row} (it : Found)
+        → row_of sysconf ≡ some row
+        → sizes_pages it.request ≡ true
+        → it.places ≡ []
+        → Walks w.sees (λ _. ⊥) (to_request sysconf row s it) steps rest
+        → steps + 10 ≤ left
+        → IsQuiet sysconf left true rest
+    asks_size : {left : ℕ} {row : Row} (it : Found)
+        → row_of sysconf ≡ some row
+        → sizes_pages it.request ≡ true
+        → it.places ≡ []
+        → 8 ≤ left
+        → IsQuiet sysconf left true (to_answer sysconf row s it)
+    has_size : {left : ℕ} {row : Row} (it : Found) (reply : Reply)
+        → row_of sysconf ≡ some row
+        → sizes_pages it.request ≡ true
+        → it.places ≡ []
+        → 6 ≤ left
+        → IsQuiet sysconf left true (to_show sysconf row s it reply)
+    -- The lowest page of the first thread's region.
+    decides_protecting : {left : ℕ} → 8 ≤ left → IsQuiet mprotect left true (to_protect s)
+    protects_next : {left : ℕ} → 6 ≤ left → IsQuiet mprotect left true (to_forbid s)
+    has_protected : {left : ℕ} → 4 ≤ left → IsQuiet mprotect left true (tells_protected s)
+    protects_nothing : {left : ℕ} (error : ℕ)
+        → is_error error ≡ true
+        → 4 ≤ left
+        → IsQuiet mprotect left true (tells_unprotected s error)
+    -- The attribute.
+    lends_attribute : {left : ℕ}
+        → 12 ≤ left
+        → IsQuiet attribute_init left true (to_lend_attribute s (to_make_or_not s))
+    decides_making : {left : ℕ} → 11 ≤ left → IsQuiet attribute_init left true (to_make_or_not s)
+    makes_nothing : {left : ℕ} (error : ℕ)
+        → is_error error ≡ true
+        → 2 ≤ left
+        → IsQuiet attribute_init left true (gives_int error)
+    lends_made : {left : ℕ}
+        → 13 ≤ left
+        → IsQuiet attribute_set_detached left true
+            (to_lend_attribute s (to_read_attribute s (s.x 0) (detaches s)))
+    reads_made : {left : ℕ}
+        → 12 ≤ left
+        → IsQuiet attribute_set_detached left true (to_read_attribute s (s.x 0) (detaches s))
+    has_read_made : {left : ℕ} (bytes : List ℕ)
+        → bytes ≡ bytes_at w.sees fixed.attribute_at attribute_bytes
+        → 11 ≤ left
+        → IsQuiet attribute_set_detached left true (to_compare s (s.x 0) bytes (detaches s))
+    -- Both functions end like this.
+    chooses_bytes : {function : Function} {left : ℕ} (is_detached : Bool)
+        → function ≡ cond is_detached attribute_set_detached attribute_init
+        → 10 ≤ left
+        → IsQuiet function left true (to_choose s is_detached)
+    stores_bytes : {function : Function} {left : ℕ} (is_detached : Bool) (content : ℕ)
+        → function ≡ cond is_detached attribute_set_detached attribute_init
+        → 9 ≤ left
+        → IsQuiet function left true (to_store s is_detached content)
+    -- The bytes and the model's note of them differ.
+    notes_bytes : {function : Function} {left : ℕ} (is_detached : Bool) (content : ℕ)
+        → function ≡ cond is_detached attribute_set_detached attribute_init
+        → bytes_at w.sees fixed.attribute_at attribute_bytes ≡ bytes_of attribute_bytes content
+        → 8 ≤ left
+        → IsQuiet function left false (to_note s content is_detached)
+    has_noted : {function : Function} {left : ℕ} (is_detached : Bool)
+        → function ≡ cond is_detached attribute_set_detached attribute_init
+        → AttributeFits fixed.attribute_at region_start id w (cond is_detached detached made)
+        → 2 ≤ left
+        → IsQuiet function left false (gives_int 0)
+    -- Where `errno` is.
+    asks_errno : {left : ℕ} → 300 ≤ left → IsQuiet errno_address left true (to_find_errno s id)
+    has_errno : {left : ℕ} → 299 ≤ left → IsQuiet errno_address left true (gives_errno_at s w.errno_at)
+    -- The runtime doesn't use the result of these.
+    leaves : {function : Function} {left steps : ℕ} {rest : Mac.Service}
+        → (function ≡ sysconf) ⊎ (function ≡ mprotect)
+        → IsGoing ghost.errno (λ _ _. Unit) steps rest
+        → suc steps ≤ left
+        → IsQuiet function left true rest

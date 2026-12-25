@@ -1,0 +1,829 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The third and the fourth link together: a process that has the thread library's machine beside it does what MIR
+-- allows, if that machine follows the source.
+
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Interface use ThreadId, killed
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use Next as NextStep, Process, next_at
+from MacOS.Machine.Run use IsFair, IsNext, IsStepOf, Reachable, Run, at_start, later, may_wait
+use MacOS.Machine.Step.{RawStep}
+from MacOS.Machine.Step use Label, RawStep, Step, add_event, ends_with, takes
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Snapshot, deadlocked, running
+from RattleDarwin.Executable use IsNeverKilled, may_wait as may_wait_for, without_start
+from RattleDarwin.Observe use all_stuck, snapshot, status_of, was_killed
+from RattleDarwin.Rights use IsOurs
+from RattleDarwinLemmas.Bools use no_way
+from RattleDarwinLemmas.Services use same_status, same_with_event
+from RattleInstances.Behavior use Allows, Source
+from RattleLanguage.Options use any, is_some
+use RattleRaces.Races
+use RattleThreads.Machine as Middle
+from RattleThreads.Proofs.Forward use IsAccessible, accessible
+from RattleThreads.Runs use
+    FairRun, FollowsSource, HasStatus, IsShown, LooksLike, ProcessSteps, is_advance_of,
+    is_landing_of, stays
+from RattleWhole.Boots use Boots, IsStillEarly
+from RattleWhole.Often use happens_often
+from RattleWhole.Sides use
+    Fits, IsSafeState, Keeps, KeepsCalm, Relation, Sides, has_gone, has_landed, or_found,
+    steps_append
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The claim about one start, for programs with instances. The table of descriptors is proved of every process.
+pub record RunsSafely {M : MemoryModel} (source : Source) (may_hang : HangingCalls)
+    (start : Process M) : Type 0 where
+  pub is_safe : (now : Process M) → Reachable start now → IsSafeState now
+  pub is_explained : (now : Process M)
+      → Reachable start now
+      → ∥ IsShown source (without_start source.config (snapshot now)) ∥₁
+  pub is_allowed : (run : Run start)
+      → IsFair (may_wait_for may_hang) run
+      → IsNeverKilled run.state
+      → Allows source may_hang λ time. without_start source.config (snapshot (run.state time))
+
+either : {A B : Type 0} → Dec A → (A → B) → (¬ A → B) → B
+either (yes it) one _ = one it
+either (no never) _ other = other never
+
+mod _ {M : MemoryModel} where
+  -- ## How a process ends
+
+  by_kind : {now : Process M} {label : Label} {after : Process M}
+      → now.status ≡ none
+      → RawStep now label after
+      → ((add_event label.event after).status ≡ none)
+        ⊎ ((status : Mac.Status) × (add_event label.event after ≡ ends_with now status))
+  by_kind _ (RawStep.kill _) = inr (_, refl)
+  by_kind _ (RawStep.fault _ _ _) = inr (_, refl)
+  by_kind _ (RawStep.fault_at_code _ _ _) = inr (_, refl)
+  by_kind _ (RawStep.trap _) = inr (_, refl)
+  by_kind _ (RawStep.illegal _) = inr (_, refl)
+  by_kind _ (RawStep.exit _) = inr (_, refl)
+  by_kind {now} runs (RawStep.serve {event} {after} _ serves) =
+      inl (same_with_event event ∙ same_status serves ∙ runs)
+  by_kind runs _ = inl runs
+
+  by_step : {now : Process M} {label : Label} {after : Process M}
+      → Step now label after
+      → (after.status ≡ none) ⊎ ((status : Mac.Status) × (after ≡ ends_with now status))
+  by_step (takes runs raw _) = by_kind runs raw
+
+  was_running : {now : Process M} {label : Label} {after : Process M}
+      → Step now label after
+      → now.status ≡ none
+  was_running (takes runs _ _) = runs
+
+  -- What is said of the threads of a process stays true once it has ended.
+  still_safe :
+      {now : Process M} (status : Mac.Status) → IsSafeState now → IsSafeState (ends_with now status)
+  still_safe {now} status it = record {
+    is_defined = λ never. no_way (sym never);
+    keeps_to_subset =
+        λ id s found. same_ours (next_at now.environment id s.pc) (it.keeps_to_subset id s found);
+    has_rights = it.has_rights;
+    waits_for_return = it.waits_for_return;
+  }
+    where
+      same_ours : (next : NextStep) → IsOurs now next → IsOurs (ends_with now status) next
+      same_ours (NextStep.instruction _) ours = ours
+      same_ours (NextStep.call _) ours = ours
+      same_ours NextStep.finish ours = ours
+      same_ours NextStep.no_code ours = ours
+      same_ours NextStep.unknown ours = ours
+
+  -- A killed process shows as one that was running.
+  looks_killed :
+      {now : Process M} {source : Source} {processor : _} {beside : Middle.Process processor}
+      (signal : ℕ)
+      → now.status ≡ none
+      → LooksLike beside (without_start source.config (snapshot now))
+      → LooksLike beside (without_start source.config (snapshot (ends_with now (killed signal))))
+  looks_killed {now} {beside} signal runs it = record {
+    status =
+        by_test (all_stuck now now.thread_count)
+          (subst (λ status. HasStatus beside (status_of now status)) runs it.status);
+    trace = it.trace;
+    asked = it.asked;
+    refused_maps = it.refused_maps;
+    refused_threads = it.refused_threads;
+  }
+    where
+      by_test :
+          (test : Bool) → HasStatus beside (cond test deadlocked running) → beside.ended ≡ none
+      by_test true both = both.0
+      by_test false same = same
+
+-- A process that runs shows as one that runs, or as one whose threads all wait.
+beside_runs : {M : MemoryModel} {now : Process M} {processor : _} {beside : Middle.Process processor}
+    {source : Source}
+    → now.status ≡ none
+    → LooksLike beside (without_start source.config (snapshot now))
+    → beside.ended ≡ none
+beside_runs {now} {beside} runs it =
+    by_test (all_stuck now now.thread_count)
+      (subst (λ status. HasStatus beside (status_of now status)) runs it.status)
+  where
+    by_test : (test : Bool) → HasStatus beside (cond test deadlocked running) → beside.ended ≡ none
+    by_test true both = both.0
+    by_test false same = same
+
+mod _ {M : MemoryModel} {source : Source} {may_hang : HangingCalls} {it : Relation M}
+    {start : Process M} (sides : Sides source may_hang it start)
+    (follows : (place : it.Place) → FollowsSource (it.host place) source (it.first place))
+    (free : (place : it.Place) → Races.IsRaceFree (it.host place) (it.first place))
+    (boots : (place : it.Place) → Boots (it.host place) (it.first place)) where
+  abbrev Beside : Type 0
+  Beside = Middle.Process it.processor
+
+  abbrev Seen : Process M → Snapshot
+  Seen now = without_start source.config (snapshot now)
+
+  data Meets (is_chosen : Bool) (place : it.Place) (now : Process M) (beside : Beside)
+      : Type 0 where
+    lives :
+        now.status ≡ none → it.Stage is_chosen place now beside → Meets is_chosen place now beside
+    over :
+        is_some now.status ≡ true
+        → IsSafeState now
+        → LooksLike beside (Seen now)
+        → (was_killed now ≡ false → is_some beside.ended ≡ true)
+        → Meets is_chosen place now beside
+
+  record At (is_chosen : Bool) (place : it.Place) (now : Process M) : Type 0 where
+    beside : Beside
+    path : List Middle.Label
+    steps : ProcessSteps (it.host place) (it.first place) path beside
+    meets : Meets is_chosen place now beside
+
+  mod _ {is_chosen : Bool} {place : it.Place} {now : Process M} where
+    -- One more than the relation says, so that an end is less than all that came before.
+    abbrev left_in : {beside : Beside} → Meets is_chosen place now beside → ThreadId → ℕ
+    left_in (lives _ stage) id = suc (it.left stage id)
+    left_in (over _ _ _ _) _ = 0
+
+    abbrev ahead_in : {beside : Beside} → Meets is_chosen place now beside → ThreadId → ℕ
+    ahead_in (lives _ stage) id = suc (it.ahead stage id)
+    ahead_in (over _ _ _ _) _ = 0
+
+    kept : (at : At is_chosen place now) → Keeps (it.host place) at.beside
+    kept at = record {
+      stays_sound = λ _ last more runs.
+          (follows place).is_sound _ last (steps_append _ at.steps more) runs;
+      stays_calm = λ _ last more runs. free place _ last (steps_append _ at.steps more) runs;
+    }
+
+    safe_at : (at : At is_chosen place now) → IsSafeState now
+    safe_at at = by_meets at.meets (kept at)
+      where
+        by_meets : {beside : Beside}
+            → Meets is_chosen place now beside
+            → Keeps (it.host place) beside
+            → IsSafeState now
+        by_meets (lives runs stage) keeps = sides.is_safe stage keeps runs
+        by_meets (over _ safe _ _) _ = safe
+
+    looks_at : (at : At is_chosen place now) → LooksLike at.beside (Seen now)
+    looks_at at = elim at.meets [
+      | lives runs stage ↦ sides.looks stage runs
+      | over _ _ looks _ ↦ looks
+    ]
+
+  abbrev chosen_in :
+      {now after : Process M} (label : Option Label) → IsNext now label after → Option it.Place
+  chosen_in none _ = none
+  chosen_in (some _) step = it.chosen step
+
+  record Goes {is_chosen : Bool} {place : it.Place} {now : Process M} (old : At is_chosen place now)
+      (label : Option Label) (after : Process M) (found : Option it.Place) : Type 0 where
+    labels : List Middle.Label
+    at : At (or_found is_chosen found) place after
+    steps : ProcessSteps (it.host place) old.beside labels at.beside
+    quiet : (id : ThreadId)
+        → (has_gone may_hang old.beside labels id ≡ true)
+          ⊎ (left_in at.meets id ≤ left_in old.meets id)
+    gets_on : (id : ThreadId)
+        → IsStepOf {M = M} id label
+        → (has_gone may_hang old.beside labels id ≡ true)
+          ⊎ (left_in at.meets id < left_in old.meets id)
+    lands_quiet : (id : ThreadId)
+        → (has_landed may_hang old.beside labels id ≡ true)
+          ⊎ (ahead_in at.meets id ≤ ahead_in old.meets id)
+    lands : (id : ThreadId)
+        → is_some label ≡ true
+        → it.Arrives id now after
+        → (has_landed may_hang old.beside labels id ≡ true)
+          ⊎ (ahead_in at.meets id < ahead_in old.meets id)
+
+  mod _ {is_chosen : Bool} {place : it.Place} {now : Process M} (old : At is_chosen place now) where
+    stands : Goes old none now none
+    stands = record {
+      labels = [];
+      at = old;
+      steps = stays;
+      quiet = λ _. inr omega;
+      gets_on = λ _ never. absurd (none-ne-some _ never.1);
+      lands_quiet = λ _. inr omega;
+      lands = λ _ never. no_way never;
+    }
+
+    -- The process has ended. The numbers are 0 from then on.
+    ends_as :
+        {label : Label} {after : Process M} {found : Option it.Place} (labels : List Middle.Label)
+        (last : Beside)
+        → now.status ≡ none
+        → ProcessSteps (it.host place) old.beside labels last
+        → is_some after.status ≡ true
+        → IsSafeState after
+        → LooksLike last (Seen after)
+        → (was_killed after ≡ false → is_some last.ended ≡ true)
+        → Goes old (some label) after found
+    ends_as {label} {after} {found} labels last runs steps has_ended safe looks has_stopped =
+        by_meets old.meets refl
+      where
+        by_meets : (meets : Meets is_chosen place now old.beside)
+            → old.meets ≡ meets
+            → Goes old (some label) after found
+        by_meets (over never _ _ _) _ = no_way (sym (ap is_some runs) ∙ never)
+        by_meets (lives _ stage) same = record {
+          labels = labels;
+          at = record {
+            beside = last;
+            path = old.path ++ labels;
+            steps = steps_append _ old.steps steps;
+            meets = over has_ended safe looks has_stopped;
+          };
+          steps = steps;
+          quiet = λ _. inr omega;
+          gets_on = λ id _. inr (rw same omega);
+          lands_quiet = λ _. inr omega;
+          lands = λ id _ _. inr (rw same omega);
+        }
+
+    goes_on : {label : Label} {after : Process M} (step : Step now label after)
+        → Fits is_chosen place (it.chosen step)
+        → Goes old (some label) after (it.chosen step)
+    goes_on {label} {after} step fits = by_meets old.meets refl
+      where
+        by_meets : (meets : Meets is_chosen place now old.beside)
+            → old.meets ≡ meets
+            → Goes old (some label) after (it.chosen step)
+        by_meets (over never _ _ _) _ = no_way (sym (ap is_some (was_running step)) ∙ never)
+        by_meets (lives runs stage) same = by_end (by_step step)
+          where
+            itself : (status : Mac.Status)
+                → after ≡ ends_with now status
+                → was_killed after ≡ false
+                → Goes old (some label) after (it.chosen step)
+            itself status is is_alive =
+                let has_ended = ap (λ (it : Process M). is_some it.status) is in
+                let ends = sides.ends stage (kept old) step has_ended is_alive in
+                ends_as ends.labels ends.last runs ends.steps has_ended
+                  (subst⁻¹ IsSafeState is (still_safe status (safe_at old))) ends.looks
+                  λ _. ends.has_ended
+
+            by_status : (status : Mac.Status)
+                → after ≡ ends_with now status
+                → Goes old (some label) after (it.chosen step)
+            by_status (killed signal) is =
+                ends_as [] old.beside runs stays (ap (λ (it : Process M). is_some it.status) is)
+                  (subst⁻¹ IsSafeState is (still_safe (killed signal) (safe_at old)))
+                  (subst⁻¹ (λ now. LooksLike old.beside (Seen now)) is
+                    (looks_killed {M = M} {now = now} {source = source} signal runs (looks_at old)))
+                  λ never. no_way (sym never ∙ ap was_killed is)
+            by_status (Mac.Status.exited code) is =
+                itself (Mac.Status.exited code) is (ap was_killed is)
+            by_status (Mac.Status.crashed signal) is =
+                itself (Mac.Status.crashed signal) is (ap was_killed is)
+
+            by_end :
+                (after.status ≡ none) ⊎ ((status : Mac.Status) × (after ≡ ends_with now status))
+                → Goes old (some label) after (it.chosen step)
+            by_end (inr (status, is)) = by_status status is
+            by_end (inl alive) =
+                let next = sides.next stage (kept old) step alive fits in
+                let left_was = λ (id : ThreadId).
+                  ap (λ (it : Meets is_chosen place now old.beside). left_in it id) same in
+                let ahead_was = λ (id : ThreadId).
+                  ap (λ (it : Meets is_chosen place now old.beside). ahead_in it id) same in
+                record {
+                  labels = next.labels;
+                  at = record {
+                    beside = next.last;
+                    path = old.path ++ next.labels;
+                    steps = steps_append _ old.steps next.steps;
+                    meets = lives alive next.stage;
+                  };
+                  steps = next.steps;
+                  quiet = λ id. elim (next.quiet id) [
+                    | inl it ↦ inl it
+                    | inr less ↦ inr (omega only (less, left_was id))
+                  ];
+                  gets_on = λ id moves. elim (next.gets_on id moves) [
+                    | inl it ↦ inl it
+                    | inr less ↦ inr (omega only (less, left_was id))
+                  ];
+                  lands_quiet = λ id. elim (next.lands_quiet id) [
+                    | inl it ↦ inl it
+                    | inr less ↦ inr (omega only (less, ahead_was id))
+                  ];
+                  lands = λ id _ arrives. elim (next.lands id arrives) [
+                    | inl it ↦ inl it
+                    | inr less ↦ inr (omega only (less, ahead_was id))
+                  ];
+                }
+
+    goes : (label : Option Label) {after : Process M} (step : IsNext now label after)
+        → Fits is_chosen place (chosen_in label step)
+        → Goes old label after (chosen_in label step)
+    goes none same _ = subst⁻¹ (λ (after : Process M). Goes old none after none) same stands
+    goes (some _) step fits = goes_on step fits
+
+    -- The same, where it is known what the step chooses.
+    goes_as :
+        (label : Option Label) {after : Process M} (step : IsNext now label after)
+        (found : Option it.Place)
+        → chosen_in label step ≡ found
+        → Fits is_chosen place found
+        → Goes old label after found
+    goes_as label {after} step found same fits =
+        subst (Goes old label after) same
+          (goes label step (subst⁻¹ (Fits is_chosen place) same fits))
+
+  -- ## Up to a state
+
+  data Found (now : Process M) : Type 0 where
+    open_yet : ((place : it.Place) → At false place now) → Found now
+    is_found : (place : it.Place) → At true place now → Found now
+
+  find : {now : Process M} → Reachable start now → Found now
+  find at_start = open_yet λ place. record {
+    beside = it.first place;
+    path = [];
+    steps = stays;
+    meets = lives sides.is_running (sides.begins place);
+  }
+  find (later {now} {after} before step) = by_found (find before)
+    where
+      by_choice : {now : Process M} {label : Label} (step : Step now label after)
+          → ((place : it.Place) → At false place now)
+          → (found : Option it.Place) → it.chosen step ≡ found
+          → Found after
+      by_choice step all none same =
+          open_yet λ place. (goes_as (all place) (some _) step none same tt).at
+      by_choice step all (some place) same =
+          is_found place (goes_as (all place) (some _) step (some place) same refl).at
+
+      by_more : {now : Process M} {label : Label} (step : Step now label after) (place : it.Place)
+          → At true place now
+          → (found : Option it.Place) → it.chosen step ≡ found
+          → Found after
+      by_more step place at none same = is_found place (goes_as at (some _) step none same tt).at
+      by_more step place at (some other) same =
+          is_found place (goes_as at (some _) step (some other) same tt).at
+
+      by_found : Found now → Found after
+      by_found (open_yet all) = by_choice step all (it.chosen step) refl
+      by_found (is_found place at) = by_more step place at (it.chosen step) refl
+
+  some_state : {now : Process M}
+      → Found now
+      → (is_chosen : Bool) × (place : it.Place) × At is_chosen place now
+  some_state (open_yet all) = (false, it.some_place, all it.some_place)
+  some_state (is_found place at) = (true, place, at)
+
+  -- ## Along a run
+
+  or_left : (a b c : Bool) → a ≡ true → a || b || c ≡ true
+  or_left a b c is = ap (λ it. it || b || c) is
+
+  or_right : (a b c : Bool) → c ≡ true → a || b || c ≡ true
+  or_right true _ _ _ = refl
+  or_right false true _ _ = refl
+  or_right false false _ is = is
+
+  mod _ (run : Run start) where
+    abbrev chosen_at : (time : ℕ) → Option it.Place
+    chosen_at time = chosen_in (run.label time) (run.steps time)
+
+    decided_at : (time : ℕ) → Bool
+    decided_at zero = false
+    decided_at (suc time) = or_found (decided_at time) (chosen_at time)
+
+    begins_at : (place : it.Place) → At false place (run.state 0)
+    begins_at place = record {
+      beside = it.first place;
+      path = [];
+      steps = stays;
+      meets =
+          subst⁻¹ (λ (now : Process M). Meets false place now (it.first place)) run.first
+            (lives sides.is_running (sides.begins place));
+    }
+
+    mod _ (place : it.Place)
+        (fits : (time : ℕ) → Fits (decided_at time) place (chosen_at time)) where
+      at : (time : ℕ) → At (decided_at time) place (run.state time)
+      unfolding decided_at
+      at zero = begins_at place
+      at (suc time) = (goes (at time) (run.label time) (run.steps time) (fits time)).at
+
+      abbrev link :
+          (time : ℕ) → Goes (at time) (run.label time) (run.state (suc time)) (chosen_at time)
+      link time = goes (at time) (run.label time) (run.steps time) (fits time)
+
+      mod _ (fair : IsFair (may_wait_for may_hang) run) (unkilled : IsNeverKilled run.state) where
+        ended_if : {is_chosen : Bool} {now : Process M} {beside : Beside}
+            → was_killed now ≡ false
+            → is_some now.status ≡ true
+            → Meets is_chosen place now beside
+            → is_some beside.ended ≡ true
+        ended_if _ never (lives runs _) = no_way (sym (ap is_some runs) ∙ never)
+        ended_if is_alive _ (over _ _ _ has_ended) = has_ended is_alive
+
+        goes_often : (id : ThreadId) (now : ℕ)
+            → (then : ℕ) × (now ≤ then)
+              × (IsStepOf {M = M} id (run.label then)
+                  ⊎ (has_gone may_hang (at then).beside (link then).labels id ≡ true))
+        goes_often id now =
+            let (then, late, what) = fair.threads_go_on id now in
+            (then, late, by_kind_of then what (at then).beside (at then).meets (link then).labels)
+          where
+            by_kind_of : (then : ℕ)
+                → IsStepOf {M = M} id (run.label then)
+                  ⊎ (may_wait (may_wait_for may_hang) (run.state then) id ≡ true)
+                  ⊎ (is_some (run.state then).status ≡ true)
+                → (beside : Beside) → Meets (decided_at then) place (run.state then) beside
+                → (labels : List Middle.Label)
+                → IsStepOf {M = M} id (run.label then) ⊎ (has_gone may_hang beside labels id ≡ true)
+            by_kind_of _ (inl moves) _ _ _ = inl moves
+            by_kind_of _ (inr (inl still)) beside (lives _ stage) labels = inr (
+                or_right (is_some beside.ended) (any (is_advance_of id) labels) _
+                  (sides.waits stage id still))
+            by_kind_of then (inr (inl _)) _ (over _ _ _ has_ended) _ =
+                inr (or_left _ _ _ (has_ended (unkilled then)))
+            by_kind_of then (inr (inr stops)) _ meets _ =
+                inr (or_left _ _ _ (ended_if (unkilled then) stops meets))
+
+        lands_often : (id : ThreadId) (now : ℕ)
+            → (then : ℕ) × (now ≤ then)
+              × (((is_some (run.label then) ≡ true)
+                    × it.Arrives id (run.state then) (run.state (suc then)))
+                  ⊎ (has_landed may_hang (at then).beside (link then).labels id ≡ true))
+        lands_often id now =
+            let (then, late, what) = sides.arrive run fair.stores_arrive id now in
+            (then, late,
+              elim what [
+                | inl arrives ↦ inl arrives
+                | inr nothing ↦
+                    inr (by_meets then nothing (at then).beside (at then).meets (link then).labels)
+              ])
+          where
+            by_meets : (then : ℕ)
+                → it.HasNone id (run.state then)
+                → (beside : Beside) → Meets (decided_at then) place (run.state then) beside
+                → (labels : List Middle.Label) → has_landed may_hang beside labels id ≡ true
+            by_meets _ nothing beside (lives _ stage) labels =
+                or_right (is_some beside.ended) (any (is_landing_of id) labels) _
+                  (sides.no_stores stage id nothing)
+            by_meets then _ _ (over _ _ _ has_ended) _ = or_left _ _ _ (has_ended (unkilled then))
+
+        middle : FairRun (it.host place) may_hang
+        unfolding at goes
+        middle = record {
+          state = λ time. (at time).beside;
+          labels = λ time. (link time).labels;
+          steps = λ time. (link time).steps;
+          to_threads = λ id.
+              happens_often (λ time. has_gone may_hang (at time).beside (link time).labels id)
+                (λ time. left_in (at time).meets id) (λ time. IsStepOf {M = M} id (run.label time))
+                (λ time. (link time).quiet id) (λ time. (link time).gets_on id) (goes_often id);
+          to_stores = λ id.
+              happens_often (λ time. has_landed may_hang (at time).beside (link time).labels id)
+                (λ time. ahead_in (at time).meets id)
+                (λ time.
+                  (is_some (run.label time) ≡ true)
+                  × it.Arrives id (run.state time) (run.state (suc time)))
+                (λ time. (link time).lands_quiet id)
+                (λ time (labelled, arrives). (link time).lands id labelled arrives)
+                (lands_often id);
+        }
+
+        allows_it : Allows source may_hang λ time. Seen (run.state time)
+        unfolding middle at begins_at
+        allows_it = (follows place).is_allowed may_hang middle _ refl λ time. looks_at (at time)
+
+    -- ## Where the first stack is
+
+    abbrev Nones : (time : ℕ) → Type 0
+    Nones time = (other : ℕ) → other < time → chosen_at other ≡ none
+
+    -- The first place that is chosen, or an end before any is.
+    data Searched : Type 0 where
+      stops_at : (time : ℕ) → is_some (run.state time).status ≡ true → Nones time → Searched
+      found_at : (then : ℕ) (place : it.Place) → chosen_at then ≡ some place → Nones then → Searched
+
+    one_more : (time : ℕ) → Nones time → chosen_at time ≡ none → Nones (suc time)
+    one_more time nones is other less =
+        either (ℕ_discrete other time)
+          (λ same. subst⁻¹ (λ (it : ℕ). chosen_at it ≡ none) (omega same) is)
+          λ differ. nones other (omega (less, differ))
+
+    abbrev What : ℕ → Type 0
+    What time =
+        IsStepOf {M = M} 0 (run.label time)
+        ⊎ (may_wait (may_wait_for may_hang) (run.state time) 0 ≡ true)
+        ⊎ (is_some (run.state time).status ≡ true)
+
+    abbrev some_host : Middle.Host it.processor
+    some_host = it.host it.some_place
+
+    abbrev Yet : ℕ → Type 0
+    Yet time = At false it.some_place (run.state time)
+
+    -- From `origin` beside, and with fewer than `most` steps left.
+    abbrev Searches : (origin : Beside) (most : ℕ) → Type 0
+    Searches origin most =
+        (now : ℕ) → Nones now
+        → (at : Yet now) (labels : List Middle.Label)
+        → ProcessSteps some_host origin labels at.beside
+        → left_in at.meets 0 < most
+        → Searched
+
+    has_advanced : (one two three : Bool) → one ≡ false → three ≡ false → one || two || three ≡ true
+        → two ≡ true
+    has_advanced true _ _ never _ _ = no_way (sym never)
+    has_advanced false true _ _ _ _ = refl
+    has_advanced false false _ _ never is = no_way (sym never ∙ is)
+
+    any_later : {A : Type 0} (test : A → Bool) (one other : List A)
+        → any test other ≡ true
+        → any test (one ++ other) ≡ true
+    any_later _ [] _ is = is
+    any_later test (it ∷ rest) other is =
+        ap (λ rest. test it || rest) (any_later test rest other is) ∙ always (test it)
+      where
+        always : (one : Bool) → one || true ≡ true
+        always true = refl
+        always false = refl
+
+    -- Without a stack and with the process beside running, the first thread is busy there.
+    mod _ {time : ℕ} (at : Yet time) (runs : (run.state time).status ≡ none)
+        (stage : it.Stage false it.some_place (run.state time) at.beside) where
+      is_alive : at.beside.ended ≡ none
+      is_alive =
+          beside_runs {M = M} {now = run.state time} {source = source} runs (sides.looks stage runs)
+
+      moves_beside : (labels : List Middle.Label)
+          → has_gone may_hang at.beside labels 0 ≡ true
+          → any (is_advance_of 0) labels ≡ true
+      moves_beside labels gone =
+          has_advanced (is_some at.beside.ended) (any (is_advance_of 0) labels) _ (ap is_some is_alive)
+            ((boots it.some_place).is_busy at.path at.beside at.steps is_alive
+              (sides.starts_on stage (kept at)).1 may_hang)
+            gone
+
+    mod _ (origin : Beside)
+        (closer : (after : Beside)
+          → IsStillEarly some_host after origin
+          → (most : ℕ) → Searches after most) where
+      record Further (now : ℕ) (old : Yet now) : Type 0 where
+        nones : Nones (suc now)
+        at : Yet (suc now)
+        labels : List Middle.Label
+        steps : ProcessSteps some_host origin labels at.beside
+        no_more : left_in at.meets 0 ≤ left_in old.meets 0
+        fewer : What now → Searched ⊎ (left_in at.meets 0 < left_in old.meets 0)
+
+      one_step : (now : ℕ) → Nones now
+          → (old : Yet now) (labels : List Middle.Label)
+          → ProcessSteps some_host origin labels old.beside
+          → Searched ⊎ Further now old
+      one_step now nones old labels steps = by_choice (chosen_at now) refl
+        where
+          by_choice :
+              (found : Option it.Place) → chosen_at now ≡ found → Searched ⊎ Further now old
+          by_choice (some place) same = inl (found_at now place same nones)
+          by_choice none same = by_meets old.meets
+            where
+              moved : Goes old (run.label now) (run.state (suc now)) none
+              moved = goes_as old (run.label now) (run.steps now) none same tt
+
+              later_nones : Nones (suc now)
+              later_nones = one_more now nones same
+
+              by_meets : Meets false it.some_place (run.state now) old.beside
+                  → Searched ⊎ Further now old
+              by_meets (over stops _ _ _) = inl (stops_at now stops nones)
+              by_meets (lives runs stage) = by_next moved.at.meets
+                where
+                  by_next : Meets false it.some_place (run.state (suc now)) moved.at.beside
+                      → Searched ⊎ Further now old
+                  by_next (over stops _ _ _) = inl (stops_at (suc now) stops later_nones)
+                  by_next (lives still later_stage) = elim (moved.quiet 0) [
+                    | inl gone ↦ inl (advanced gone)
+                    | inr no_more ↦
+                        inr (record {
+                          nones = later_nones;
+                          at = moved.at;
+                          labels = labels ++ moved.labels;
+                          steps = steps_append some_host steps moved.steps;
+                          no_more = no_more;
+                          fewer = by_what;
+                        })
+                  ]
+                    where
+                      advanced : has_gone may_hang old.beside moved.labels 0 ≡ true → Searched
+                      advanced gone =
+                          closer moved.at.beside
+                            (record {
+                              labels = labels ++ moved.labels;
+                              steps = steps_append some_host steps moved.steps;
+                              has_moved =
+                                  any_later (is_advance_of 0) labels moved.labels
+                                    (moves_beside old runs stage moved.labels gone);
+                              is_running = is_alive moved.at still later_stage;
+                              no_stack = (sides.starts_on later_stage (kept moved.at)).1;
+                            })
+                            (suc (left_in moved.at.meets 0)) (suc now) later_nones moved.at [] stays omega
+
+                      by_what : What now
+                          → Searched ⊎ (left_in moved.at.meets 0 < left_in old.meets 0)
+                      by_what (inl moves) = elim (moved.gets_on 0 moves) [
+                        | inl gone ↦ inl (advanced gone)
+                        | inr fewer ↦ inr fewer
+                      ]
+                      by_what (inr (inl still)) =
+                          no_way (sym (sides.starts_on stage (kept old)).0 ∙ still)
+                      by_what (inr (inr stops)) = no_way (sym (ap is_some runs) ∙ stops)
+
+      mod _ (most : ℕ) (fewer : Searches origin most) (then : ℕ) (what : What then) where
+        walks : (gap now : ℕ) → now + gap ≡ then
+            → Nones now
+            → (at : Yet now) (labels : List Middle.Label)
+            → ProcessSteps some_host origin labels at.beside
+            → left_in at.meets 0 < suc most
+            → Searched
+        walks zero now is nones at labels steps few =
+            let is : then ≡ now = omega is in
+            elim (one_step now nones at labels steps) [
+              | inl it ↦ it
+              | inr it ↦ elim (it.fewer (subst What is what)) [
+                | inl it ↦ it
+                | inr less ↦ fewer (suc now) it.nones it.at it.labels it.steps (omega (few, less))
+              ]
+            ]
+        walks (suc gap) now is nones at labels steps few =
+            elim (one_step now nones at labels steps) [
+              | inl it ↦ it
+              | inr it ↦
+                  walks gap (suc now) (omega is) it.nones it.at it.labels it.steps
+                    (omega (few, it.no_more))
+            ]
+
+    mod _ (fair : IsFair (may_wait_for may_hang) run) where
+      searches : {origin : Beside}
+          → IsAccessible (IsStillEarly some_host) origin
+          → (most : ℕ) → Searches origin most
+      searches _ zero _ _ _ _ _ never = absurd (omega never)
+      searches {origin} (accessible lower) (suc most) now nones at labels steps few =
+          let (then, late, what) = fair.threads_go_on 0 now in
+          walks origin (λ after early. searches (lower after early)) most
+            (searches (accessible lower) most) then what (then - now) now (omega late) nones at labels
+            steps few
+
+      searched : Searched
+      unfolding begins_at
+      searched =
+          let at = begins_at it.some_place in
+          searches (boots it.some_place).gets_on (suc (left_in at.meets 0)) 0
+            (λ _ never. absurd (omega never)) at [] stays omega
+
+    -- After its end the process chooses nothing.
+    stays_ended : (first steps : ℕ)
+        → is_some (run.state first).status ≡ true
+        → is_some (run.state (first + steps)).status ≡ true
+    stays_ended first zero stops =
+        let same : first ≡ first + 0 = omega in
+        subst (λ (it : ℕ). is_some (run.state it).status ≡ true) same stops
+    stays_ended first (suc steps) stops =
+        let same : suc (first + steps) ≡ first + suc steps = omega in
+        subst (λ (it : ℕ). is_some (run.state it).status ≡ true) same
+          (by_label (run.label (first + steps)) (run.steps (first + steps))
+            (stays_ended first steps stops))
+      where
+        by_label : {now after : Process M} (label : Option Label)
+            → IsNext now label after
+            → is_some now.status ≡ true
+            → is_some after.status ≡ true
+        by_label none same stops = ap (λ (it : Process M). is_some it.status) same ∙ stops
+        by_label (some _) step stops = no_way (sym (ap is_some (was_running step)) ∙ stops)
+
+    chooses_none : (time : ℕ) → is_some (run.state time).status ≡ true → chosen_at time ≡ none
+    chooses_none time = by_label (run.label time) (run.steps time)
+      where
+        by_label : {now after : Process M} (label : Option Label) (step : IsNext now label after)
+            → is_some now.status ≡ true
+            → chosen_in label step ≡ none
+        by_label none _ _ = refl
+        by_label (some _) step stops = no_way (sym (ap is_some (was_running step)) ∙ stops)
+
+    Fitting : it.Place → Type 0
+    Fitting place = (time : ℕ) → Fits (decided_at time) place (chosen_at time)
+
+    fits_none : (is_chosen : Bool) (place : it.Place) {found : Option it.Place}
+        → found ≡ none
+        → Fits is_chosen place found
+    fits_none true _ _ = tt
+    fits_none false place same = subst⁻¹ (Fits false place) same tt
+
+    -- Once chosen, it stays chosen.
+    stays_decided : (then : ℕ) {place : it.Place} (steps : ℕ)
+        → chosen_at then ≡ some place
+        → decided_at (suc then + steps) ≡ true
+    unfolding decided_at
+    stays_decided then zero same =
+        let next : suc then ≡ suc then + 0 = omega in
+        subst (λ (it : ℕ). decided_at it ≡ true) next (ap (or_found (decided_at then)) same)
+    stays_decided then (suc steps) same =
+        let next : suc (suc then + steps) ≡ suc then + suc steps = omega in
+        subst (λ (it : ℕ). decided_at it ≡ true) next
+          (by_found (chosen_at (suc then + steps)) (stays_decided then steps same))
+      where
+        by_found : {is_chosen : Bool} (found : Option it.Place)
+            → is_chosen ≡ true
+            → or_found is_chosen found ≡ true
+        by_found none is = is
+        by_found (some _) _ = refl
+
+    fits_found :
+        (then : ℕ) (place : it.Place) → chosen_at then ≡ some place → Nones then → Fitting place
+    unfolding Fitting
+    fits_found then place same nones time =
+        either (dec_lt time then)
+          (λ less. fits_none (decided_at time) place (nones time (omega less)))
+          λ late.
+            either (ℕ_discrete time then)
+              (λ is.
+                let is : time ≡ then = omega is in
+                subst⁻¹ (λ (it : ℕ). Fits (decided_at it) place (chosen_at it)) is
+                  (here (decided_at then)))
+              λ differ.
+                let is : time ≡ suc then + (time - suc then) = omega (late, differ) in
+                subst⁻¹ (λ (it : Bool). Fits it place (chosen_at time))
+                  (ap decided_at is ∙ stays_decided then (time - suc then) same) tt
+      where
+        here : (is_chosen : Bool) → Fits is_chosen place (chosen_at then)
+        here true = tt
+        here false = subst⁻¹ (Fits false place) same refl
+
+    chooses : IsFair (may_wait_for may_hang) run → (place : it.Place) × Fitting place
+    unfolding Fitting
+    chooses fair = elim (searched fair) [
+      | found_at then place same nones ↦ (place, fits_found then place same nones)
+      | stops_at time stops nones ↦ (it.some_place,
+          λ other.
+            either (dec_lt other time)
+              (λ less. fits_none (decided_at other) it.some_place (nones other (omega less)))
+              λ late.
+                let is : time + (other - time) ≡ other = omega late in
+                fits_none (decided_at other) it.some_place (
+                  chooses_none other (
+                    subst (λ (it : ℕ). is_some (run.state it).status ≡ true) is
+                      (stays_ended time (other - time) stops))))
+    ]
+
+  -- With store buffers, the process on the Mac has no race that the thread library's machine doesn't have.
+  pub stays_calm : {IsCalm : Process M → Type 0}
+      → KeepsCalm it IsCalm
+      → (now : Process M) → Reachable start now
+      → now.status ≡ none
+      → IsCalm now
+  stays_calm {IsCalm} keeps now reached runs =
+      let (_, place, its) = some_state (find reached) in by_meets place its its.meets (kept its)
+    where
+      by_meets : {is_chosen : Bool} (place : it.Place) (its : At is_chosen place now)
+          → Meets is_chosen place now its.beside
+          → Keeps (it.host place) its.beside
+          → IsCalm now
+      by_meets _ _ (lives runs stage) keeps_beside = keeps.keeps_calm stage keeps_beside runs
+      by_meets _ _ (over never _ _ _) _ = no_way (sym (ap is_some runs) ∙ never)
+
+  -- Links 3 and 4 give the claim about one start, for programs with instances.
+  pub runs_safely : RunsSafely source may_hang start
+  unfolding Fitting
+  runs_safely = record {
+    is_safe = λ now reached. safe_at (some_state (find reached)).2;
+    is_explained = λ now reached.
+        let (_, place, at) = some_state (find reached) in
+        ∣ (follows place).is_explained at.path at.beside at.steps _ (looks_at at) ∣₁;
+    is_allowed = λ run fair unkilled.
+        let (place, fits) = chooses run fair in allows_it run place fits fair unkilled;
+  }

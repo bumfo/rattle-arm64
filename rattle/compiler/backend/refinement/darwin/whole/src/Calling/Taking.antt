@@ -1,0 +1,538 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a function takes its arguments: by the parameters of its row it takes the buffers that the chip has found, one
+-- after the other, and comes to its request. A list of buffers isn't here, nor a size that is itself in a buffer.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at, has_zero, number_of
+from MacOS.Contracts.Contract use Taken, add, as_row_says, ask_outside, by_row, contract, has_stacked, mark_of, take, take_from, take_output
+from MacOS.Contracts.Param use Extent, Param, Result, fixed, items, stored
+use MacOS.Contracts.Param.{Param}
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, create_thread, errno_address, exit, fcntl, mmap, mprotect, munmap,
+    recvmsg, sched_yield, sendmsg, sigaction, wait_on, wait_on_with_timeout, wake_all, wake_any
+from MacOS.Machine.Interface use Arg, Request, ThreadId, null, value
+use MacOS.Machine.Interface.{Arg}
+use MacOS.Machine.Process.{IsString}
+from MacOS.Machine.Process use IsString, Pin, arguments
+use MacOS.Machine.Service as Mac
+use MacOS.Machine.Service.{Service}
+from MacOS.Machine.Service use Service, ask
+from MacOS.Numbers use path_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Aarch64.Chip use but_x18
+from RattleDarwin.Observe use is_list, is_report, report_of, request_named, request_of, sent_in
+from RattleDenotation.Platform use SystemRequest
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use all
+from RattleWhole.Alike use Alike
+from RattleWhole.Asking use left_of, right_of
+from RattleWhole.Calling.Outside use starts_of
+from RattleWhole.Calling.Rows use is_message, map_append
+from RattleWhole.Calls use Walks
+from RattleWhole.Finding use Found, Site, contents, found_at, gathered, mere, site, sites, size_of, string_from
+from RattleWhole.Finding use by_row as found_by_row
+from RattleWhole.Services use to_request
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The end of a string
+
+-- These bytes are a string's, and its zero is after them.
+abbrev HasEnd : (sees : ℕ → ℕ) (start : ℕ) → List ℕ → Type 0
+HasEnd sees start bytes =
+    (bytes_at sees start (suc (length bytes)) ≡ bytes ++ [ 0 ]) × (has_zero bytes ≡ false)
+
+string_there : (sees : ℕ → ℕ) (left start : ℕ)
+    → ltb (length (string_from sees left start)) left ≡ true
+    → HasEnd sees start (string_from sees left start)
+string_there _ zero _ never = absurd (false≢true never)
+string_there sees (suc left) start short =
+    by_first (eqb (sees start) 0) refl short (string_there sees left (suc start))
+  where
+    rest : List ℕ
+    rest = string_from sees left (suc start)
+
+    by_first : (test : Bool)
+        → eqb (sees start) 0 ≡ test
+        → ltb (length (cond test [] (sees start ∷ rest))) (suc left) ≡ true
+        → (ltb (length rest) left ≡ true → HasEnd sees (suc start) rest)
+        → HasEnd sees start (cond test [] (sees start ∷ rest))
+    by_first true is _ _ = (ap (λ (byte : ℕ). [ byte ]) (grind only is), refl)
+    by_first false isnt fits later =
+        let has_end = later (grind only fits) in
+        (ap (λ (bytes : List ℕ). sees start ∷ bytes) has_end.0, rw (isnt, has_end.1) refl)
+
+-- ## Which parameters these are
+
+abbrev pub is_sized : Extent → Bool
+is_sized (stored _) = false
+is_sized _ = true
+
+abbrev pub is_simple : Param → Bool
+is_simple (Param.input extent) = is_sized extent
+is_simple (Param.output extent) = is_sized extent
+is_simple (Param.filled extent) = is_sized extent
+is_simple (Param.named extent) = is_sized extent
+is_simple (Param.update extent) = is_sized extent
+is_simple (Param.optional param) = is_simple param
+is_simple Param.sent_list = false
+is_simple Param.filled_list = false
+is_simple _ = true
+
+pub data AllOf (Holds : Range → Type 0) : List Range → Type 0 where
+  none_left : AllOf Holds []
+  and_all : {part : Range} {rest : List Range} → Holds part → AllOf Holds rest → AllOf Holds (part ∷ rest)
+
+mod _ (sees : ℕ → ℕ) (MayHold : Pin → Type 0) (goal : Service) where
+  abbrev pub MayTake : Range → Type 0
+  MayTake part = MayHold (record { address = part.start; size = part.size; is_lent = false })
+
+  abbrev pub MayLend : Range → Type 0
+  MayLend part = MayHold (record { address = part.start; size = part.size; is_lent = true })
+
+  abbrev pub Comes : Service → Type 0
+  Comes next = (steps : ℕ) × Walks sees MayHold goal steps next
+
+  mod _ (function : Function) (s : State) where
+    abbrev its : Param → (register : ℕ) → Site
+    its = site sees function s
+
+    -- A buffer that the kernel fills.
+    lends_one : (extent : Extent) (register : ℕ) (next : Arg → List ℕ → Service)
+        → is_sized extent ≡ true
+        → AllOf MayLend [ range (s.x register) (size_of sees function s extent) ]
+        → Comes (next (Arg.output (size_of sees function s extent)) [ s.x register ])
+        → Comes (take_output function s extent (s.x register) next)
+    lends_one (fixed _) _ _ _ (and_all holds _) (_, walks) = (_, Walks.lends holds walks)
+    lends_one (items _ _) _ _ _ (and_all holds _) (_, walks) = (_, Walks.lends holds walks)
+    lends_one (stored _) _ _ never _ _ = absurd (false≢true never)
+
+    takes_one : (param : Param) (register : ℕ) (next : Arg → List ℕ → Service)
+        → is_simple param ≡ true
+        → (its param register).is_valid ≡ true
+        → AllOf MayTake (its param register).hidden
+        → AllOf MayTake (its param register).shown
+        → AllOf MayLend (its param register).filled
+        → Comes (next (its param register).arg (starts_of (its param register).filled))
+        → Comes (take function s param register next)
+    takes_one Param.int _ _ _ _ _ _ _ comes = comes
+    takes_one Param.long _ _ _ _ _ _ _ comes = comes
+    takes_one Param.path register _ _ valid _ (and_all holds _) _ (_, walks) =
+        let has_end = string_there sees path_bytes (s.x register) valid in
+        (_, Walks.reads_string _ (IsString.ends (rw (valid, has_end.1) refl)) has_end.0 holds walks)
+    takes_one (Param.input (fixed _)) _ _ _ _ _ (and_all holds _) _ (_, walks) = (_, Walks.reads holds walks)
+    takes_one (Param.input (items _ _)) _ _ _ _ _ (and_all holds _) _ (_, walks) = (_, Walks.reads holds walks)
+    takes_one (Param.input (stored _)) _ _ never _ _ _ _ _ = absurd (false≢true never)
+    takes_one (Param.output extent) register next sized _ _ _ held comes =
+        lends_one extent register next sized held comes
+    takes_one (Param.filled extent) register next sized _ _ _ held comes =
+        lends_one extent register next sized held comes
+    takes_one (Param.named extent) register next simple valid _ _ held comes =
+        by_address (eqb (s.x register) 0) valid (lends_one extent register next simple held comes)
+      where
+        by_address : (test : Bool)
+            → not test ≡ true
+            → Comes (take function s (Param.filled extent) register next)
+            → Comes (cond test Service.undefined (take function s (Param.filled extent) register next))
+        by_address true never _ = absurd (false≢true never)
+        by_address false _ comes = comes
+    takes_one (Param.update (fixed _)) _ _ _ _ _ (and_all holds _) (and_all lent _) (_, walks) =
+        (_, Walks.lends lent (Walks.reads holds walks))
+    takes_one (Param.update (items _ _)) _ _ _ _ _ (and_all holds _) (and_all lent _) (_, walks) =
+        (_, Walks.lends lent (Walks.reads holds walks))
+    takes_one (Param.update (stored _)) _ _ never _ _ _ _ _ = absurd (false≢true never)
+    takes_one (Param.optional param) register next simple valid hidden shown filled comes =
+        by_address (eqb (s.x register) 0) valid hidden shown filled comes (takes_one param register next simple)
+      where
+        found : (test : Bool) → Site
+        found test = cond test (mere null) (its param register)
+
+        by_address : (test : Bool)
+            → (found test).is_valid ≡ true
+            → AllOf MayTake (found test).hidden
+            → AllOf MayTake (found test).shown
+            → AllOf MayLend (found test).filled
+            → Comes (next (found test).arg (starts_of (found test).filled))
+            → ((its param register).is_valid ≡ true
+                → AllOf MayTake (its param register).hidden
+                → AllOf MayTake (its param register).shown
+                → AllOf MayLend (its param register).filled
+                → Comes (next (its param register).arg (starts_of (its param register).filled))
+                → Comes (take function s param register next))
+            → Comes (cond test (next null []) (take function s param register next))
+        by_address true _ _ _ _ comes _ = comes
+        by_address false valid hidden shown filled comes takes = takes valid hidden shown filled comes
+    takes_one Param.stacked _ next _ _ hidden _ _ comes = by_test (has_stacked function s) hidden comes
+      where
+        found : (test : Bool) → Site
+        found test =
+            cond test
+              (record (mere (value (number_of (bytes_at sees s.sp 4)))) { hidden = [ range s.sp 4 ] })
+              (mere null)
+
+        by_test : (test : Bool)
+            → AllOf MayTake (found test).hidden
+            → Comes (next (found test).arg (starts_of (found test).filled))
+            → Comes (
+              cond test (ask (Mac.read s.sp 4) λ bytes. next (value (number_of bytes)) []) (next null []))
+        by_test true (and_all holds _) (_, walks) = (_, Walks.reads holds walks)
+        by_test false _ comes = comes
+    takes_one Param.sent_list _ _ never _ _ _ _ _ = absurd (false≢true never)
+    takes_one Param.filled_list _ _ never _ _ _ _ _ = absurd (false≢true never)
+
+    all_in : {Holds : Range → Type 0} (one : List Range) {other : List Range}
+        → AllOf Holds (one ++ other)
+        → AllOf Holds one × AllOf Holds other
+    all_in [] all_hold = (none_left, all_hold)
+    all_in (_ ∷ one) (and_all holds rest) = let both = all_in one rest in (and_all holds both.0, both.1)
+
+    starts_after : (one other : List Range) → starts_of (one ++ other) ≡ starts_of one ++ starts_of other
+    starts_after [] _ = refl
+    starts_after (part ∷ one) other = λ i. part.start ∷ starts_after one other i
+
+    -- All parameters from this register on, after what was taken already.
+    takes_all : (params : List Param) (register : ℕ) (so_far : Taken) (next : Taken → Service)
+        → all is_simple params ≡ true
+        → all (λ (it : Site). it.is_valid) (sites sees function s register params) ≡ true
+        → AllOf MayTake (gathered (λ it. it.hidden) (sites sees function s register params))
+        → AllOf MayTake (gathered (λ it. it.shown) (sites sees function s register params))
+        → AllOf MayLend (gathered (λ it. it.filled) (sites sees function s register params))
+        → Comes (next (record {
+          arguments = so_far.arguments ++ map (λ (it : Site). it.arg) (sites sees function s register params);
+          places = so_far.places ++ starts_of (gathered (λ it. it.filled) (sites sees function s register params));
+        }))
+        → Comes (take_from function s register params so_far next)
+    takes_all [] _ so_far next _ _ _ _ _ comes =
+        subst (λ (taken : Taken). Comes (next taken))
+          (λ i. record { arguments = append-nil so_far.arguments i; places = append-nil so_far.places i }) comes
+    takes_all (param ∷ params) register so_far next simple valid hidden shown filled comes =
+        let it = its param register in
+        let rest = sites sees function s (suc register) params in
+        let hidden_both = all_in it.hidden hidden in
+        let shown_both = all_in it.shown shown in
+        let filled_both = all_in it.filled filled in
+        takes_one param register
+          (λ arg places. take_from function s (suc register) params (add arg places so_far) next)
+          (left_of (is_simple param) simple) (left_of it.is_valid valid) hidden_both.0 shown_both.0 filled_both.0
+          (takes_all params (suc register) (add it.arg (starts_of it.filled) so_far) next
+            (right_of (is_simple param) simple) (right_of it.is_valid valid) hidden_both.1 shown_both.1 filled_both.1
+            (subst (λ (taken : Taken). Comes (next taken))
+              (λ i. record {
+                arguments =
+                    sym (append_assoc so_far.arguments [ it.arg ] (map (λ (it : Site). it.arg) rest)) i;
+                places =
+                    (ap (λ (more : List ℕ). so_far.places ++ more)
+                        (starts_after it.filled (gathered (λ it. it.filled) rest))
+                      ∙ sym (append_assoc so_far.places (starts_of it.filled)
+                        (starts_of (gathered (λ it. it.filled) rest)))) i;
+              })
+              comes))
+
+    -- By a whole row it comes to its request.
+    takes_row : (row : Row)
+        → row_of function ≡ some row
+        → all is_simple row.params ≡ true
+        → goal ≡ to_request function row s (found_by_row sees function s row)
+        → (found_by_row sees function s row).is_valid ≡ true
+        → AllOf MayTake (found_by_row sees function s row).hidden
+        → AllOf MayTake (found_by_row sees function s row).shown
+        → AllOf MayLend (found_by_row sees function s row).filled
+        → Comes (by_row function s)
+    takes_row row is simple its_goal valid hidden shown filled =
+        subst⁻¹
+          (λ (found : Option Row).
+            Comes (elim found [ some row ↦ as_row_says function s row | none ↦ Service.undefined ]))
+          is
+          (takes_all row.params 0 (record { arguments = []; places = [] })
+            (ask_outside function s row.params row.result) simple valid hidden shown filled
+            (subst Comes its_goal (zero, Walks.is_there)))
+
+-- ## What the request shows
+
+mod _ (sees : ℕ → ℕ) (function : Function) (s : State) where
+  abbrev found_there : Param → (register : ℕ) → Site
+  found_there = site sees function s
+
+  -- No parameter here gives a list.
+  no_list : (param : Param) (register : ℕ)
+      → is_simple param ≡ true
+      → is_list (found_there param register).arg ≡ false
+  no_list (Param.optional param) register simple = by_test (eqb (s.x register) 0) (no_list param register simple)
+    where
+      by_test : (test : Bool)
+          → is_list (found_there param register).arg ≡ false
+          → is_list (cond test (mere null) (found_there param register)).arg ≡ false
+      by_test true _ = refl
+      by_test false isnt = isnt
+  no_list Param.stacked _ _ = by_test (has_stacked function s)
+    where
+      by_test : (test : Bool) {n : ℕ} {hidden : List Range}
+          → is_list (cond test (record (mere (value n)) { hidden = hidden }) (mere null)).arg ≡ false
+      by_test true = refl
+      by_test false = refl
+  no_list Param.sent_list _ never = absurd (false≢true never)
+  no_list Param.filled_list _ never = absurd (false≢true never)
+  no_list _ _ _ = refl
+
+  shows_one : (param : Param) (register : ℕ) (rest : List Arg)
+      → is_simple param ≡ true
+      → (found_there param register).is_valid ≡ true
+      → sent_in ((found_there param register).arg ∷ rest)
+        ≡ map (contents sees) (found_there param register).shown ++ sent_in rest
+  shows_one Param.path register rest _ valid = 
+      ap (λ (first : List ℕ). first ∷ sent_in rest) (sym (string_there sees path_bytes (s.x register) valid).0)
+  shows_one (Param.optional param) register rest simple valid =
+      by_test (eqb (s.x register) 0) valid (shows_one param register rest simple)
+    where
+      by_test : (test : Bool)
+          → (cond test (mere null) (found_there param register)).is_valid ≡ true
+          → ((found_there param register).is_valid ≡ true
+              → sent_in ((found_there param register).arg ∷ rest)
+                ≡ map (contents sees) (found_there param register).shown ++ sent_in rest)
+          → sent_in ((cond test (mere null) (found_there param register)).arg ∷ rest)
+            ≡ map (contents sees) (cond test (mere null) (found_there param register)).shown ++ sent_in rest
+      by_test true _ _ = refl
+      by_test false valid same = same valid
+  shows_one Param.stacked _ rest _ _ = by_test (has_stacked function s)
+    where
+      by_test : (test : Bool) {n : ℕ} {hidden : List Range}
+          → sent_in ((cond test (record (mere (value n)) { hidden = hidden }) (mere null)).arg ∷ rest)
+            ≡ map (contents sees) (cond test (record (mere (value n)) { hidden = hidden }) (mere null)).shown
+              ++ sent_in rest
+      by_test true = refl
+      by_test false = refl
+  shows_one Param.sent_list _ _ never _ = absurd (false≢true never)
+  shows_one Param.filled_list _ _ never _ = absurd (false≢true never)
+  shows_one _ _ _ _ _ = refl
+
+  shows_all : (params : List Param) (register : ℕ)
+      → all is_simple params ≡ true
+      → all (λ (it : Site). it.is_valid) (sites sees function s register params) ≡ true
+      → sent_in (map (λ (it : Site). it.arg) (sites sees function s register params))
+        ≡ map (contents sees) (gathered (λ it. it.shown) (sites sees function s register params))
+  shows_all [] _ _ _ = refl
+  shows_all (param ∷ params) register simple valid =
+      let it = found_there param register in
+      let rest = sites sees function s (suc register) params in
+      shows_one param register (map (λ (it : Site). it.arg) rest) (left_of (is_simple param) simple)
+        (left_of it.is_valid valid)
+      ∙ ap (λ more. map (contents sees) it.shown ++ more)
+          (shows_all params (suc register) (right_of (is_simple param) simple) (right_of it.is_valid valid))
+      ∙ sym (map_append (contents sees) it.shown (gathered (λ it. it.shown) rest))
+
+  no_lists : (params : List Param) (register : ℕ)
+      → all is_simple params ≡ true
+      → all (λ arg. not (is_list arg)) (map (λ (it : Site). it.arg) (sites sees function s register params)) ≡ true
+  no_lists [] _ _ = refl
+  no_lists (param ∷ params) register simple =
+      rw (no_list param register (left_of (is_simple param) simple))
+        (no_lists params (suc register) (right_of (is_simple param) simple))
+
+named_shows : (name : String) (args : List Arg)
+    → all (λ arg. not (is_list arg)) args ≡ true
+    → (request_named name args).sent ≡ sent_in args
+named_shows _ [] _ = refl
+named_shows _ [ _ ] _ = refl
+named_shows _ [ _, _ ] _ = refl
+named_shows name (descriptor ∷ second ∷ third ∷ rest) none_here =
+    by_test (is_list second) (is_list third) (right_of (not (is_list descriptor)) none_here)
+  where
+    by_test : (one other : Bool) {more : Bool} {listed further : SystemRequest} {plain : SystemRequest}
+        → not one && (not other && more) ≡ true
+        → (cond one listed (cond other further plain)).sent ≡ plain.sent
+    by_test false false _ = refl
+    by_test true _ never = absurd (false≢true never)
+    by_test false true never = absurd (false≢true never)
+
+request_shows : (asked : Request)
+    → all (λ arg. not (is_list arg)) asked.arguments ≡ true
+    → (request_of asked).sent ≡ sent_in asked.arguments
+request_shows asked none_here = by_test (is_report asked) (named_shows _ asked.arguments none_here)
+  where
+    by_test : (test : Bool) {named : SystemRequest}
+        → named.sent ≡ sent_in asked.arguments
+        → (cond test (report_of asked.arguments) named).sent ≡ sent_in asked.arguments
+    by_test true _ = refl
+    by_test false same = same
+
+-- ## Functions
+
+-- The functions of the table whose buffers all have their size in a register. The others are `sendmsg`, `recvmsg`,
+-- `readv` and its like, and `_NSGetExecutablePath`.
+abbrev pub is_easy : Function → Bool
+is_easy function =
+    not (is_message function)
+    && elim (row_of function) [ some row ↦ all is_simple row.params | none ↦ false ]
+
+pub its_params : (function : Function) {row : Row}
+    → is_easy function ≡ true
+    → row_of function ≡ some row
+    → all is_simple row.params ≡ true
+its_params function easy is =
+    subst (λ (found : Option Row). elim found [ some row ↦ all is_simple row.params | none ↦ false ] ≡ true) is
+      (right_of (not (is_message function)) easy)
+
+-- The function finds the same whether it looks at all registers or only at those of its arguments.
+found_alike : (sees : ℕ → ℕ) (function : Function) (s : State)
+    → elim (row_of function) [
+      | some row ↦ found_at sees function (arguments s) row ≡ found_at sees function s row
+      | none ↦ Unit
+    ]
+found_alike _ munmap _ = tt
+found_alike _ create_thread _ = tt
+found_alike _ wait_on _ = tt
+found_alike _ wait_on_with_timeout _ = tt
+found_alike _ wake_any _ = tt
+found_alike _ wake_all _ = tt
+found_alike _ sched_yield _ = tt
+found_alike _ sigaction _ = tt
+found_alike _ exit _ = tt
+found_alike _ mmap _ = tt
+found_alike _ mprotect _ = tt
+found_alike _ attribute_init _ = tt
+found_alike _ attribute_set_detached _ = tt
+found_alike _ errno_address _ = tt
+found_alike _ _ _ = refl
+
+asks_alike : (function : Function) (s : State) (it : Found)
+    → elim (row_of function) [
+      | some row ↦ to_request function row (arguments s) it ≡ to_request function row s it
+      | none ↦ Unit
+    ]
+asks_alike munmap _ _ = tt
+asks_alike create_thread _ _ = tt
+asks_alike wait_on _ _ = tt
+asks_alike wait_on_with_timeout _ _ = tt
+asks_alike wake_any _ _ = tt
+asks_alike wake_all _ _ = tt
+asks_alike sched_yield _ _ = tt
+asks_alike sigaction _ _ = tt
+asks_alike exit _ _ = tt
+asks_alike mmap _ _ = tt
+asks_alike mprotect _ _ = tt
+asks_alike attribute_init _ _ = tt
+asks_alike attribute_set_detached _ _ = tt
+asks_alike errno_address _ _ = tt
+asks_alike _ _ _ = refl
+
+-- From the first step to the request.
+comes_to_request : (sees : ℕ → ℕ) (MayHold : Pin → Type 0) (function : Function) (id : ThreadId) (s : State)
+    (row : Row) (goal : Service)
+    → is_easy function ≡ true
+    → row_of function ≡ some row
+    → goal ≡ to_request function row s (found_at sees function s row)
+    → (found_at sees function s row).is_valid ≡ true
+    → AllOf (MayTake sees MayHold goal) (found_at sees function s row).hidden
+    → AllOf (MayTake sees MayHold goal) (found_at sees function s row).shown
+    → AllOf (MayLend sees MayHold goal) (found_at sees function s row).filled
+    → Comes sees MayHold goal (contract function id s)
+comes_to_request _ _ munmap _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ create_thread _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ wait_on _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ wait_on_with_timeout _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ wake_any _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ wake_all _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ sched_yield _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ sigaction _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ exit _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ mmap _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ mprotect _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ attribute_init _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ attribute_set_detached _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ errno_address _ _ _ _ _ never _ _ _ _ _ = absurd (none-ne-some _ never)
+comes_to_request _ _ sendmsg _ _ _ _ never _ _ _ _ _ _ = absurd (false≢true never)
+comes_to_request _ _ recvmsg _ _ _ _ never _ _ _ _ _ _ = absurd (false≢true never)
+comes_to_request sees MayHold fcntl _ s row goal easy is its_goal valid hidden shown filled =
+    let it = found_by_row sees fcntl s row in
+    rw (right_of it.is_valid valid)
+      (takes_row sees MayHold goal fcntl s row is (its_params fcntl easy is) its_goal (left_of it.is_valid valid)
+        hidden shown filled)
+comes_to_request sees MayHold function _ s row goal easy is its_goal valid hidden shown filled =
+    takes_row sees MayHold goal function s row is (its_params function easy is) its_goal valid hidden shown filled
+
+row_shows : (sees : ℕ → ℕ) (function : Function) (s : State) (row : Row)
+    → all is_simple row.params ≡ true
+    → (found_by_row sees function s row).is_valid ≡ true
+    → map (contents sees) (found_by_row sees function s row).shown
+      ≡ (request_of (found_by_row sees function s row).request).sent
+row_shows sees function s row simple valid =
+    sym (request_shows (found_by_row sees function s row).request (no_lists sees function s row.params 0 simple)
+      ∙ shows_all sees function s row.params 0 simple valid)
+
+-- The buffers that the thread library has to send are those that the function shows.
+pub shows_its_buffers : (sees : ℕ → ℕ) (function : Function) (s : State) (row : Row)
+    → is_easy function ≡ true
+    → row_of function ≡ some row
+    → (found_at sees function s row).is_valid ≡ true
+    → map (contents sees) (found_at sees function s row).shown
+      ≡ (request_of (found_at sees function s row).request).sent
+shows_its_buffers _ sendmsg _ _ never _ _ = absurd (false≢true never)
+shows_its_buffers _ recvmsg _ _ never _ _ = absurd (false≢true never)
+shows_its_buffers sees fcntl s row easy is valid =
+    row_shows sees fcntl s row (its_params fcntl easy is) (left_of (found_by_row sees fcntl s row).is_valid valid)
+shows_its_buffers sees function s row easy is valid =
+    row_shows sees function s row (its_params function easy is) valid
+
+same_arguments : {s registers : State} → Alike s registers → arguments s ≡ arguments registers
+same_arguments {registers} (x18, is) = ap arguments is ∙ λ i. record (arguments registers) { x = same i }
+  where
+    same : (arguments (but_x18 x18 registers)).x ≡ (arguments registers).x
+    same = fun_ext λ n. by_test n (ltb n 8) refl
+      where
+        by_test : (n : ℕ) (test : Bool)
+            → ltb n 8 ≡ test
+            → cond test (cond (eqb n 18) x18 (registers.x n)) 0 ≡ cond test (registers.x n) 0
+        by_test n true is = let isnt : eqb n 18 ≡ false = grind only is in rw isnt refl
+        by_test _ false _ = refl
+
+at_row : {Holds : Row → Type 0} {found : Option Row} {row : Row}
+    → found ≡ some row
+    → elim found [ some row ↦ Holds row | none ↦ Unit ]
+    → Holds row
+at_row {Holds} is there = subst (λ (found : Option Row). elim found [ some row ↦ Holds row | none ↦ Unit ]) is there
+
+-- On the Mac the function has the caller's registers, and the chip beside has found the buffers by its own. They
+-- differ in x18 alone.
+pub takes_its_arguments : (sees : ℕ → ℕ) (MayHold : Pin → Type 0) (function : Function) (id : ThreadId)
+    (s registers : State) (row : Row)
+    → is_easy function ≡ true
+    → row_of function ≡ some row
+    → Alike s registers
+    → (it : Found)
+    → it ≡ found_at sees function registers row
+    → it.is_valid ≡ true
+    → AllOf (MayTake sees MayHold (to_request function row s it)) it.hidden
+    → AllOf (MayTake sees MayHold (to_request function row s it)) it.shown
+    → AllOf (MayLend sees MayHold (to_request function row s it)) it.filled
+    → Comes sees MayHold (to_request function row s it) (contract function id (arguments s))
+takes_its_arguments sees MayHold function id s registers row easy is alike it is_it valid hidden shown filled =
+    comes_to_request sees MayHold function id (arguments s) row (to_request function row s it) easy is
+      (sym (at_row {Holds = λ row. to_request function row (arguments s) it ≡ to_request function row s it} is
+          (asks_alike function s it))
+        ∙ ap (to_request function row (arguments s)) same)
+      (subst (λ (it : Found). it.is_valid ≡ true) same valid)
+      (subst (λ (it : Found). AllOf Takes it.hidden) same hidden)
+      (subst (λ (it : Found). AllOf Takes it.shown) same shown)
+      (subst (λ (it : Found). AllOf Lends it.filled) same filled)
+  where
+    Takes : Range → Type 0
+    Takes = MayTake sees MayHold (to_request function row s it)
+
+    Lends : Range → Type 0
+    Lends = MayLend sees MayHold (to_request function row s it)
+
+    same : it ≡ found_at sees function (arguments s) row
+    same =
+        is_it
+        ∙ sym (at_row
+          {Holds = λ row. found_at sees function (arguments registers) row ≡ found_at sees function registers row} is
+          (found_alike sees function registers))
+        ∙ ap (λ (s : State). found_at sees function s row) (sym (same_arguments alike))

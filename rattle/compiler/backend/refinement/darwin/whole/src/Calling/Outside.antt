@@ -1,0 +1,897 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call that the outside answers, from its first step in the function to the last one before the return, for any row
+-- of the table. On the Mac the function takes its arguments, asks, gets the answer, shows it and stores what came.
+-- Beside, the kernel gathers and sends, and then replies.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at, has_zero
+from MacOS.Contracts.Allowed use allows, are_done, fits, is_int, rooms
+from MacOS.Contracts.Contract use errno_after, result_after
+from MacOS.Contracts.Param use Result, int
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use Function, create_thread, fcntl, mmap, munmap, recvmsg, sendmsg
+from MacOS.Machine.Environment use Environment
+from MacOS.Machine.Interface use Arg, Event, Notice, Reply, ThreadId, noticed
+from MacOS.Machine.Process use IsString, Pin, Process, calling, ends, goes_on, ready
+from MacOS.Machine.Service use Ask, Gives, Service as MacService, ask, give
+from MacOS.Machine.Step use IsReturn, MayAnswer, SetsErrno, after_answer, progress, set_all
+from MacOS.Numbers use room
+from MacOSOrder.Buffers use Buffer, Fills, buffers
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Observe use
+    asked_bytes, asks_for_thread, count, events_of, exchange_of, is_refused_map, is_refused_thread,
+    is_unmapping, ledger_of, request_of, result_of, sizes_pages, trace_of
+from RattleDarwinLemmas.Kernel use may_reply
+from RattleDarwinLemmas.Plain use IsFine
+from RattleDarwinLemmas.Requests use IsAllowed
+use RattleDenotation.Platform as Beside
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleThreads.Buffers use assigned, seen_by
+from RattleThreads.Kernel use
+    Service, bytes_in, filled_with, in_ranges, kernel_reads, kernel_writes, request_for, sent_from,
+    transfers
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, asking, copying, entered, holding, in_kernel
+from RattleThreads.Runs use ProcessSteps, is_pinned, stays, then_steps
+from RattleWhole.Asking use HasRegion, in_first, in_other
+from RattleWhole.Calling.Entering use asked_with_region, has_region, with_region
+from RattleWhole.Calling.Finds use finds, finds_after, isnt_in_x18
+from RattleWhole.Calling.Quieting use same_twice
+from RattleWhole.Calling.Returning use has_filled, returns_home
+from RattleWhole.Calls use
+    FillsWithin, IsFound, IsServed, PinFits, PinsFit, Walks, filled_by, writes_in
+from RattleWhole.Finding use Found, contents, found_at, transfer_from
+from RattleWhole.Frames use or_left, or_right
+from RattleWhole.Going use Outside, inside, its_own, nothing_beside, turns_outside
+from RattleWhole.Host use Loading, PlaceOf, mac_host, resumed
+from RattleWhole.Libsystem use Finds, Fixed, Ghost, Home, is_outside, mac_chip, returns
+from RattleWhole.Memory use is_live, is_visible, sees_same, sees_same_bytes
+from RattleWhole.Positions use InCall, Position
+from RattleWhole.Services use answers_by, to_answer, to_fill, to_request, to_show
+from RattleWhole.Sides use Keeps, Next, has_gone
+from RattleWhole.Stage use Stage, has_asked, mac_relation, owes
+from RattleWhole.Tables use at_own
+from RattleWhole.World use Owns, World, world_of
+from native.List use drop, get_or, length, length-append
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub has_one : {home : Home} → HasRegion home → has_region home ≡ true
+has_one in_first = refl
+has_one in_other = refl
+
+-- ## What shows
+
+trace_ends : (before : List Event) (event : Event)
+    → trace_of (before ++ [ event ]) ≡ trace_of before ++ events_of event
+trace_ends [] event = append-nil (events_of event)
+trace_ends (first ∷ rest) event =
+    ap (λ it. events_of first ++ it) (trace_ends rest event)
+    ∙ sym (append_assoc (events_of first) (trace_of rest) (events_of event))
+
+-- Only a notice has to do with memory or threads.
+abbrev pub is_notice : Event → Bool
+is_notice (noticed _ _) = true
+is_notice _ = false
+
+counts_same : (amount : Notice → ℕ) (before : List Event) (event : Event)
+    → is_notice event ≡ false
+    → count amount (before ++ [ event ]) ≡ count amount before
+counts_same _ [] (Event.requested _ _) _ = refl
+counts_same _ [] (Event.replied _ _ _) _ = refl
+counts_same _ [] (noticed _ _) never = absurd (false≢true (sym never))
+counts_same amount (Event.requested _ _ ∷ rest) event isnt = counts_same amount rest event isnt
+counts_same amount (Event.replied _ _ _ ∷ rest) event isnt = counts_same amount rest event isnt
+counts_same amount (noticed _ it ∷ rest) event isnt =
+    ap (λ (n : ℕ). amount it + n) (counts_same amount rest event isnt)
+
+ledger_same : (before : List Event) (event : Event)
+    → is_notice event ≡ false
+    → ledger_of (before ++ [ event ]) ≡ ledger_of before
+ledger_same before event isnt = λ i. record {
+  asked =
+      fun_ext {f = (ledger_of (before ++ [ event ])).asked} {g = (ledger_of before).asked}
+        (elim [
+          | mapped_bytes ↦ counts_same asked_bytes before event isnt
+          | unmappings ↦ counts_same is_unmapping before event isnt
+          | new_threads ↦ counts_same asks_for_thread before event isnt
+        ])
+        i;
+  refused_maps = λ has_size. counts_same (is_refused_map has_size) before event isnt i;
+  refused_threads = counts_same is_refused_thread before event isnt i;
+}
+
+-- ## One step
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    {function : Function} {s : State} {pins : List Pin} {rest : MacService} {registers : Registers}
+    {ghost : Ghost} {service : Service} {phase : Phase}
+    (is_there : now.threads id ≡ calling function s pins rest)
+    (is_beside : beside.tasks id ≡ in_kernel (registers, ghost) service phase)
+    (at : InCall loading.fixed place.start id
+      (world_of loading.fixed.attribute_at is_chosen now id)
+      (old.left id)
+      function s pins rest registers ghost service phase)
+    (region : HasRegion ghost.home) where
+  -- The thread is in the same call afterwards, with these buffers and this left to do.
+  pub stays_in_call :
+      (shown : Outside loading abi old id) (more : List Pin) (next : MacService) (then : Phase)
+      {left : ℕ} {event : Option Event} {labels : List Middle.Label} (some_place : PlaceOf loading)
+      (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+      (may_hang : HangingCalls)
+      → owes (calling function s more next) ≡ owes (calling function s pins rest)
+      → PinsFit loading.fixed registers.state
+          (kernel_reads service)
+          (writes_in loading.fixed registers.state function service)
+          more
+      → IsServed loading.fixed place.start id
+          (world_of loading.fixed.attribute_at is_chosen now id)
+          ghost s registers.state function left at.has_place at.asleep next service then
+      → ProcessSteps (mac_host loading abi place) beside labels (record beside {
+        tasks = assigned beside.tasks id (in_kernel (registers, ghost) service then);
+        trace = shown.there;
+      })
+      → (has_gone may_hang beside labels id ≡ true) ⊎ (left < old.left id)
+      → Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = event })
+          (record (set_all now id (calling function s more next) now.memory (now.views id)) {
+            environment = record now.environment { is_open = shown.is_open };
+            trace = shown.trace;
+          })
+          none
+  stays_in_call shown more next then some_place first may_hang same_debt fits serves steps nearer =
+      turns_outside loading abi old id shown beside.stable old.stable some_place first may_hang
+        (subst⁻¹ (λ thread. is_live thread ≡ true) is_there refl) refl
+        (same_debt ∙ sym (ap owes is_there))
+        (λ _ early. absurd (false≢true (
+            sym early
+            ∙ asked_with_region function next {s = s} {pins = more} ghost (has_one region))))
+        (Position.in_call (record {
+          in_function = at.in_function;
+          runs = at.runs;
+          asked = at.asked;
+          asks = at.asks;
+          is_asked = at.is_asked;
+          pins_fit = fits;
+          has_place = at.has_place;
+          asleep = at.asleep;
+          is_served = serves;
+          owns = at.owns;
+          attribute = at.attribute;
+        }))
+        steps (its_own loading abi old id) nearer
+
+  -- ## Asking
+
+  -- Memory that both machines have.
+  pub pinned_is_shown :
+      Keeps (mac_host loading abi place) beside
+      → (address : ℕ) → is_pinned (beside.tasks id) address ≡ true
+      → is_visible loading.fixed.attribute_at (mac_host loading abi place) beside address ≡ true
+  pinned_is_shown keeps address pinned =
+      ((keeps.stays_sound [] beside stays old.runs id).pins address pinned).is_mapped
+
+pub among_later : (one other : List Range) (address : ℕ)
+    → in_ranges other address ≡ true
+    → in_ranges (one ++ other) address ≡ true
+among_later [] _ _ inside = inside
+among_later (part ∷ rest) other address inside =
+    or_right (in_range part address) (among_later rest other address inside)
+
+-- ## The row
+
+-- The request names the call's own function.
+asks_as : (function : Function) (bytes : ℕ → ℕ) (s : State) (row : Row)
+    → (found_at bytes function s row).request.function ≡ function
+asks_as sendmsg _ _ _ = refl
+asks_as recvmsg _ _ _ = refl
+asks_as fcntl _ _ _ = refl
+asks_as _ _ _ _ = refl
+
+pub names_it : {function : Function} {row : Row} {registers : State} {it : Found}
+    → IsFound function row registers it
+    → it.request.function ≡ function
+names_it {function} {row} {registers} found =
+    ap (λ (it : Found). it.request.function) found.is_it
+    ∙ asks_as function found.bytes registers row
+
+-- `answers_by` gives a message its first parameter, and the table gives it none. For an answer that is the same.
+nothing_done :
+    (arguments : List Arg) (given : List (List ℕ)) → are_done [ int ] arguments given ≡ true
+nothing_done [] _ = refl
+nothing_done (_ ∷ _) _ = refl
+
+pub record AreAlike (one other : Row) : Type 0 where
+  pub result : one.result ≡ other.result
+  pub allows_too : (arguments : List Arg) (reply : Reply)
+      → allows one arguments reply ≡ allows other arguments reply
+
+its_row : (function : Function) {row : Row}
+    → answers_by function ≡ some row
+    → (one : Row) × (row_of function ≡ some one)
+its_row sendmsg _ = (_, refl)
+its_row recvmsg _ = (_, refl)
+its_row _ {row} is = (row, is)
+
+same_answers : (function : Function) {one other : Row}
+    → row_of function ≡ some one
+    → answers_by function ≡ some other
+    → AreAlike one other
+same_answers sendmsg {one} {other} is_one is_other =
+    subst (λ (rows : Row × Row). AreAlike rows.0 rows.1)
+      (λ i. (some-injective _ _ is_one i, some-injective _ _ is_other i))
+      (record {
+        result = refl;
+        allows_too = λ arguments reply. rw (nothing_done arguments reply.outputs) refl;
+      })
+same_answers recvmsg {one} {other} is_one is_other =
+    subst (λ (rows : Row × Row). AreAlike rows.0 rows.1)
+      (λ i. (some-injective _ _ is_one i, some-injective _ _ is_other i))
+      (record {
+        result = refl;
+        allows_too = λ arguments reply. rw (nothing_done arguments reply.outputs) refl;
+      })
+same_answers _ {one} is_one is_other =
+    subst (AreAlike one) (some-injective _ _ (sym is_one ∙ is_other))
+      (record { result = refl; allows_too = λ _ _. refl })
+
+-- The thread keeps its region: only `mmap` and `munmap` do anything about that.
+pub resumes_plainly :
+    (fixed : Fixed) (region_start : ℕ) (s : State) (ghost : Ghost) (answer : ℤ)
+    (function : Function) {row : Row}
+    → fixed.entries s.pc ≡ some function
+    → answers_by function ≡ some row
+    → resumed fixed region_start s ghost answer ≡ record ghost { doing = returns answer }
+resumes_plainly _ _ _ _ _ mmap _ never = absurd (none-ne-some _ never)
+resumes_plainly _ _ _ _ _ munmap _ never = absurd (none-ne-some _ never)
+resumes_plainly _ _ _ _ _ _ is _ = rw is refl
+
+-- Only `pthread_create` has a buffer that its kernel doesn't write.
+pub writes_alike : (fixed : Fixed) (s : State) (service : Service) (function : Function) {row : Row}
+    → answers_by function ≡ some row
+    → writes_in fixed s function service ≡ kernel_writes service
+writes_alike _ _ _ create_thread never = absurd (none-ne-some _ never)
+writes_alike _ _ _ _ _ = refl
+
+-- What a buffer of the call must satisfy, as `takes` says it.
+abbrev pub MayHold : (fixed : Fixed) (registers : State) (it : Found) → Pin → Type 0
+MayHold fixed registers it pin =
+    PinFits fixed registers (kernel_reads (transfers (transfer_from it)))
+      (kernel_writes (transfers (transfer_from it))) pin
+    × (is_outside registers (range pin.address pin.size) ≡ true)
+
+walks_owe_nothing :
+    {sees : ℕ → ℕ} {Holds : Pin → Type 0} {function : Function} {row : Row} {s : State} {it : Found}
+    {steps : ℕ} {next : MacService} {pins : List Pin}
+    → Walks sees Holds (to_request function row s it) steps next
+    → owes (calling function s pins next) ≡ false
+walks_owe_nothing Walks.is_there = refl
+walks_owe_nothing (Walks.reads _ _) = refl
+walks_owe_nothing (Walks.reads_string _ _ _ _ _) = refl
+walks_owe_nothing (Walks.lends _ _) = refl
+
+-- ## Strings
+
+-- The first zero after an address is at one place.
+same_string : (sees : ℕ → ℕ) (start : ℕ) (one other : List ℕ)
+    → bytes_at sees start (length one) ≡ one
+    → bytes_at sees start (length other) ≡ other
+    → has_zero one ≡ false
+    → has_zero other ≡ false
+    → (sees (start + length one) ≡ 0) ⊎ (length other < length one)
+    → sees (start + length other) ≡ 0
+    → one ≡ other
+same_string _ _ [] [] _ _ _ _ _ _ = refl
+same_string sees start [] (byte ∷ _) _ there _ none_there where_one _ = elim where_one [
+  | inl is_zero ↦
+      let here : start + 0 ≡ start = omega in
+      let same : byte ≡ 0 =
+        sym (ap (λ bytes. get_or bytes 0 0) there) ∙ sym (ap sees here) ∙ is_zero in
+      absurd (grind only (same, none_there))
+  | inr never ↦ absurd (omega only never)
+]
+same_string sees start (byte ∷ _) [] there _ none_there _ _ is_zero =
+    let here : start + 0 ≡ start = omega in
+    let same : byte ≡ 0 =
+      sym (ap (λ bytes. get_or bytes 0 0) there) ∙ sym (ap sees here) ∙ is_zero in
+    absurd (grind only (same, none_there))
+same_string sees start (byte ∷ one) (first ∷ other) there too none_one none_other where_one
+      is_zero =
+    let same : byte ≡ first =
+      sym (ap (λ bytes. get_or bytes 0 0) there) ∙ ap (λ bytes. get_or bytes 0 0) too in
+    let next : (count : ℕ) → start + suc count ≡ suc start + count = λ count. omega in
+    let rest =
+      same_string sees (suc start) one other (ap (drop 1) there) (ap (drop 1) too)
+        (grind only none_one) (grind only none_other)
+        (elim where_one [
+          | inl is ↦ inl (sym (ap sees (next (length one))) ∙ is)
+          | inr less ↦ inr (omega only less)
+        ])
+        (sym (ap sees (next (length other))) ∙ is_zero) in
+    λ i. same i ∷ rest i
+
+read_parts : (sees : ℕ → ℕ) (start : ℕ) (one after : List ℕ)
+    → bytes_at sees start (length (one ++ after)) ≡ one ++ after
+    → (bytes_at sees start (length one) ≡ one)
+      × (bytes_at sees (start + length one) (length after) ≡ after)
+read_parts sees start [] after there =
+    let here : start + 0 ≡ start = omega in
+    (refl, ap (λ start. bytes_at sees start (length after)) here ∙ there)
+read_parts sees start (byte ∷ one) after there =
+    let rest = read_parts sees (suc start) one after (ap (drop 1) there) in
+    let next : start + suc (length one) ≡ suc start + length one = omega in
+    (λ i. ap (λ bytes. get_or bytes 0 0) there i ∷ rest.0 i,
+      ap (λ start. bytes_at sees start (length after)) next ∙ rest.1)
+
+-- What the function reads on the Mac is the string that the chip found.
+pub reads_the_string : (sees : ℕ → ℕ) (start : ℕ) (one after other : List ℕ)
+    → IsString one after
+    → bytes_at sees start (length (one ++ after)) ≡ one ++ after
+    → IsString other [ 0 ]
+    → bytes_at sees start (suc (length other)) ≡ other ++ [ 0 ]
+    → one ≡ other
+reads_the_string sees start one after other is_one one_there (ends fine) other_there =
+    same_string sees start one other its.0 others.0 (none is_one) (grind only fine)
+      (where_it_ends is_one its.1) (ap (λ bytes. get_or bytes 0 0) others.1)
+  where
+    its :
+        (bytes_at sees start (length one) ≡ one)
+        × (bytes_at sees (start + length one) (length after) ≡ after)
+    its = read_parts sees start one after one_there
+
+    others :
+        (bytes_at sees start (length other) ≡ other)
+        × (bytes_at sees (start + length other) 1 ≡ [ 0 ])
+    others = read_parts sees start other [ 0 ] (
+        ap (bytes_at sees start) (
+          length-append other [ 0 ]
+          ∙ let next : length other + 1 ≡ suc (length other) = omega in next)
+        ∙ other_there)
+
+    none : {after : List ℕ} → IsString one after → has_zero one ≡ false
+    none (ends is) = grind only is
+    none (goes_on is) = grind only is
+
+    where_it_ends : {after : List ℕ}
+        → IsString one after
+        → bytes_at sees (start + length one) (length after) ≡ after
+        → (sees (start + length one) ≡ 0) ⊎ (length other < length one)
+    where_it_ends (ends _) there = inl (ap (λ bytes. get_or bytes 0 0) there)
+    where_it_ends (goes_on is) _ = inr (grind only (is, fine))
+
+-- ## What comes back
+
+abbrev pub starts_of : List Range → List ℕ
+starts_of parts = map (λ (part : Range). part.start) parts
+
+-- On both sides each list goes to the start of its buffer.
+filled_alike : (parts : List Range) (given : List (List ℕ)) (one other : ℕ → ℕ) (address : ℕ)
+    → one address ≡ other address
+    → filled_by (starts_of parts) given one address ≡ filled_with parts given other address
+filled_alike [] _ _ _ _ same = same
+filled_alike (_ ∷ _) [] _ _ _ same = same
+filled_alike (part ∷ parts) (first ∷ rest) one other address same =
+    filled_alike parts rest _ _ address (
+      ap
+        (cond (in_range (range part.start (length first)) address)
+          (get_or first (address - part.start) 0))
+        same)
+
+fills_within : (own : ℕ → Bool) (parts : List Range) (given : List (List ℕ))
+    → fits (map (λ (part : Range). part.size) parts) given ≡ true
+    → ((address : ℕ) → in_ranges parts address ≡ true → own address ≡ true)
+    → FillsWithin own (starts_of parts) given
+fills_within _ [] [] _ _ = tt
+fills_within _ [] (_ ∷ _) never _ = absurd (false≢true never)
+fills_within _ (_ ∷ _) [] never _ = absurd (false≢true never)
+fills_within own (part ∷ parts) (first ∷ rest) fit inside =
+    let small : length first ≤ part.size = grind only fit in
+    let others : fits (map (λ (part : Range). part.size) parts) rest ≡ true = grind only fit in
+    (λ address is. inside address (or_left (in_range part address) (grind only (is, small))),
+      grind only fit,
+      fills_within own parts rest others
+        λ address is. inside address (or_right (in_range part address) is))
+
+pub owes_no_more :
+    (function : Function) (row : Row) (s : State) (it : Found) (pins : List Pin) (reply : Reply)
+    (places : List ℕ) (given : List (List ℕ))
+    → owes (calling function s pins (to_fill function row s it places given reply)) ≡ false
+owes_no_more _ _ _ _ _ _ [] _ = refl
+owes_no_more _ _ _ _ _ _ (_ ∷ _) [] = refl
+owes_no_more _ _ _ _ _ _ (_ ∷ _) (_ ∷ _) = refl
+
+drop_map : {A B : Type 0} (f : A → B) (one other : List A)
+    → drop (length one) (map f (one ++ other)) ≡ map f other
+drop_map _ [] _ = refl
+drop_map f (_ ∷ one) other = drop_map f one other
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    {function : Function} {s : State} {pins : List Pin} {registers : Registers} {ghost : Ghost}
+    {row : Row} (it : Found) (answers : answers_by function ≡ some row)
+    (found : IsFound function row registers.state it)
+    -- The size of a page doesn't show, and the kernel beside isn't asked for it.
+    (shows : sizes_pages it.request ≡ false) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev asked_beside : Service
+  asked_beside = transfers (transfer_from it)
+
+  -- One step of taking the arguments. The kernel beside has all of them already.
+  pub walks_on : {rest next : MacService} {steps : ℕ} (pin : Pin)
+      → now.threads id ≡ calling function s pins rest
+      → beside.tasks id ≡ in_kernel (registers, ghost) asked_beside entered
+      → (at : InCall loading.fixed place.start id w
+          (old.left id)
+          function s pins rest registers ghost asked_beside entered)
+      → at.has_place ≡ false
+      → at.asleep ≡ []
+      → HasRegion ghost.home
+      → map (contents w.sees) it.shown ≡ (request_of it.request).sent
+      → owes (calling function s pins rest) ≡ false
+      → Walks w.sees
+          (MayHold loading.fixed registers.state it)
+          (to_request function row s it)
+          steps next
+      → MayHold loading.fixed registers.state it pin
+      → suc steps + length it.places + 10 ≤ old.left id
+      → (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P)
+        (may_hang : HangingCalls)
+      → Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = none })
+          (set_all now id (calling function s (pin ∷ pins) next) now.memory (now.views id))
+          none
+  walks_on {next} {steps} pin is_there is_beside at no_place awake region sends owed walks holds
+        enough some_place first may_hang =
+      stays_in_call loading abi old id is_there is_beside at region (inside loading abi old id)
+        (pin ∷ pins) next entered {left = steps + length it.places + 10} some_place first may_hang
+        (walks_owe_nothing {function = function} {row = row} {s = s} {it = it} {pins = pin ∷ pins}
+            walks
+          ∙ sym owed)
+        (subst⁻¹
+            (λ writes. PinFits loading.fixed registers.state (kernel_reads asked_beside) writes pin)
+            (writes_alike loading.fixed registers.state asked_beside function answers) holds.0,
+          at.pins_fit)
+        (subst⁻¹
+          (λ has.
+            IsServed loading.fixed place.start id w ghost s registers.state function
+              (steps + length it.places + 10) has at.asleep next asked_beside entered)
+          no_place
+          (subst⁻¹
+            (λ asleep.
+              IsServed loading.fixed place.start id w ghost s registers.state function
+                (steps + length it.places + 10) false asleep next asked_beside entered)
+            awake (IsServed.takes it answers found sends walks omega)))
+        (nothing_beside loading abi old id is_beside) (inr omega)
+
+  pub requests :
+      now.threads id ≡ calling function s pins (to_request function row s it)
+      → beside.tasks id ≡ in_kernel (registers, ghost) asked_beside entered
+      → (at : InCall loading.fixed place.start id w
+          (old.left id)
+          function s pins
+          (to_request function row s it)
+          registers ghost asked_beside entered)
+      → at.has_place ≡ false
+      → at.asleep ≡ []
+      → HasRegion ghost.home
+      → map (contents w.sees) it.shown ≡ (request_of it.request).sent
+      → length it.places + 10 ≤ old.left id
+      → Keeps (mac_host loading abi place) beside
+      → (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P)
+        (may_hang : HangingCalls)
+      → Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = some (Event.requested id it.request) })
+          (record (set_all now id
+            (calling function s pins (to_answer function row s it))
+            now.memory
+            (now.views id)) { trace = now.trace ++ [ Event.requested id it.request ] })
+          none
+  requests is_there is_beside at no_place awake region sends enough keeps some_place first
+        may_hang =
+      stays_in_call loading abi old id is_there is_beside at region shown pins
+        (to_answer function row s it) (asking sent) {left = length it.places + 9} some_place first
+        may_hang refl at.pins_fit
+        (subst⁻¹
+          (λ has.
+            IsServed loading.fixed place.start id w ghost s registers.state function
+              (length it.places + 9) has at.asleep (to_answer function row s it) asked_beside
+              (asking sent))
+          no_place
+          (subst⁻¹
+            (λ asleep.
+              IsServed loading.fixed place.start id w ghost s registers.state function
+                (length it.places + 9) false asleep (to_answer function row s it) asked_beside
+                (asking sent))
+            awake (IsServed.has_sent it sent answers found same_request omega)))
+        steps (inr omega)
+    where
+      sent : List (List ℕ)
+      sent = sent_from (seen_by beside.memory id) (transfer_from it)
+
+      same_contents : (parts : List Range)
+          → ((address : ℕ)
+              → in_ranges parts address ≡ true
+              → is_visible loading.fixed.attribute_at (mac_host loading abi place) beside address
+                ≡ true)
+          → map (λ (part : Range). bytes_in (seen_by beside.memory id) part.start part.size) parts
+            ≡ map (contents w.sees) parts
+      same_contents [] _ = refl
+      same_contents (part ∷ rest) shown = λ i.
+          sees_same_bytes loading.fixed.attribute_at (mac_host loading abi place) old.memory id
+            part.start part.size
+            (λ address inside. shown address (or_left (in_range part address) inside)) i
+          ∷ same_contents rest
+              (λ address inside. shown address (or_right (in_range part address) inside)) i
+
+      same_request : request_for (transfer_from it) sent ≡ request_of it.request
+      same_request = λ i. record {
+        name = (request_of it.request).name;
+        arguments = (request_of it.request).arguments;
+        sent =
+            (drop_map (λ (part : Range). bytes_in (seen_by beside.memory id) part.start part.size)
+                  it.hidden it.shown
+                ∙ same_contents it.shown (λ address inside.
+                  pinned_is_shown loading abi old id is_there is_beside at region keeps address (
+                    subst⁻¹ (λ task. is_pinned task address ≡ true) is_beside
+                      (or_left _ (among_later it.hidden it.shown address inside))))
+                ∙ sends)
+              i;
+      }
+
+      shown : Outside loading abi old id
+      shown = record {
+        is_open = now.environment.is_open;
+        trace = now.trace ++ [ Event.requested id it.request ];
+        there = beside.trace ++ [ Beside.requested id (request_for (transfer_from it) sent) ];
+        same_trace =
+            (λ i. old.same_trace i ++ [ Beside.requested id (same_request i) ])
+            ∙ sym (trace_ends now.trace (Event.requested id it.request) ∙ rw shows refl);
+        same_ledger = ledger_same now.trace (Event.requested id it.request) refl;
+      }
+
+      steps :
+          ProcessSteps
+            (mac_host loading abi place)
+            beside
+            [ Middle.other_step, Middle.other_step ]
+            (record beside {
+              tasks =
+                  assigned beside.tasks id
+                    (in_kernel (registers, ghost) asked_beside (asking sent));
+              trace = beside.trace ++ [ Beside.requested id (request_for (transfer_from it) sent) ];
+            })
+      steps = then_steps id old.runs (Middle.by_kernel is_beside Middle.gathers) (
+          subst
+            (λ last.
+              ProcessSteps (mac_host loading abi place)
+                (Middle.with_task beside id
+                  (in_kernel (registers, ghost) asked_beside (holding sent)))
+                [ Middle.other_step ] last)
+            (λ i. record beside {
+              tasks =
+                  same_twice beside.tasks id
+                    (in_kernel (registers, ghost) asked_beside (holding sent))
+                    (in_kernel (registers, ghost) asked_beside (asking sent)) i;
+              trace = beside.trace ++ [ Beside.requested id (request_for (transfer_from it) sent) ];
+            })
+            (then_steps id old.runs (Middle.by_kernel (at_own beside.tasks id _) Middle.sends)
+              stays))
+
+  -- ## The answer
+
+  -- It shows nowhere yet, so nothing happens beside.
+  pub answers_it : {sent : List (List ℕ)} {reply : Reply}
+      → now.threads id ≡ calling function s pins (to_answer function row s it)
+      → beside.tasks id ≡ in_kernel (registers, ghost) asked_beside (asking sent)
+      → (at : InCall loading.fixed place.start id w
+          (old.left id)
+          function s pins
+          (to_answer function row s it)
+          registers ghost asked_beside
+          (asking sent))
+      → at.has_place ≡ false
+      → at.asleep ≡ []
+      → HasRegion ghost.home
+      → request_for (transfer_from it) sent ≡ request_of it.request
+      → length it.places + 8 ≤ old.left id
+      → MayAnswer now.environment it.request reply
+      → (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P)
+        (may_hang : HangingCalls)
+      → Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = none })
+          (record (set_all now id
+            (calling function s pins (to_show function row s it reply))
+            now.memory
+            (now.views id)) { environment = after_answer it.request reply now.environment })
+          none
+  answers_it {sent} {reply} is_there is_beside at no_place awake region same enough may some_place
+        first may_hang =
+      stays_in_call loading abi old id is_there is_beside at region shown pins
+        (to_show function row s it reply) (asking sent) {left = length it.places + 7} some_place
+        first may_hang refl at.pins_fit
+        (subst⁻¹
+          (λ has.
+            IsServed loading.fixed place.start id w ghost s registers.state function
+              (length it.places + 7) has at.asleep (to_show function row s it reply) asked_beside
+              (asking sent))
+          no_place
+          (subst⁻¹
+            (λ asleep.
+              IsServed loading.fixed place.start id w ghost s registers.state function
+                (length it.places + 7) false asleep (to_show function row s it reply) asked_beside
+                (asking sent))
+            awake (IsServed.has_answer it sent reply answers found same allowed omega)))
+        (nothing_beside loading abi old id is_beside) (inr omega)
+    where
+      allowed : allows row it.request.arguments reply ≡ true
+      allowed =
+          let its_row = ap row_of (sym (names_it found)) ∙ may.is_its_row in
+          sym ((same_answers function its_row answers).allows_too it.request.arguments reply)
+          ∙ may.is_allowed
+
+      shown : Outside loading abi old id
+      shown = record (inside loading abi old id) {
+        is_open = (after_answer it.request reply now.environment).is_open;
+      }
+
+  -- It shows on both sides, and the kernel begins to fill the buffers.
+  pub shows_it : {sent : List (List ℕ)} {reply : Reply}
+      → now.threads id ≡ calling function s pins (to_show function row s it reply)
+      → beside.tasks id ≡ in_kernel (registers, ghost) asked_beside (asking sent)
+      → (at : InCall loading.fixed place.start id w
+          (old.left id)
+          function s pins
+          (to_show function row s it reply)
+          registers ghost asked_beside
+          (asking sent))
+      → at.has_place ≡ false
+      → at.asleep ≡ []
+      → HasRegion ghost.home
+      → request_for (transfer_from it) sent ≡ request_of it.request
+      → allows row it.request.arguments reply ≡ true
+      → length it.places + 6 ≤ old.left id
+      -- `recvmsg` is the only one that gets more of its caller's bytes than it fills.
+      → it.places ≡ starts_of it.filled
+      → map (λ (part : Range). part.size) it.filled ≡ rooms it.request.arguments
+      -- The model of the calls allows whatever macOS answers.
+      → IsFine it.request
+      → Keeps (mac_host loading abi place) beside
+      → (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P)
+        (may_hang : HangingCalls)
+      → Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = some (Event.replied id it.request reply) })
+          (record (set_all now id
+            (calling function s pins (to_fill function row s it it.places reply.outputs reply))
+            now.memory
+            (now.views id)) { trace = now.trace ++ [ Event.replied id it.request reply ] })
+          none
+  shows_it {sent} {reply} is_there is_beside at no_place awake region same allowed enough places
+        sizes fine keeps some_place first may_hang =
+      stays_in_call loading abi old id is_there is_beside at region shown pins
+        (to_fill function row s it it.places reply.outputs reply)
+        (copying wanted (result_of row.result reply)) {left = length it.places + 5} some_place first
+        may_hang (owes_no_more function row s it pins reply it.places reply.outputs) at.pins_fit
+        (subst⁻¹
+          (λ has.
+            IsServed loading.fixed place.start id w ghost s registers.state function
+              (length it.places + 5) has at.asleep
+              (to_fill function row s it it.places reply.outputs reply) asked_beside
+              (copying wanted (result_of row.result reply)))
+          no_place
+          (subst⁻¹
+            (λ asleep.
+              IsServed loading.fixed place.start id w ghost s registers.state function
+                (length it.places + 5) false asleep
+                (to_fill function row s it it.places reply.outputs reply) asked_beside
+                (copying wanted (result_of row.result reply)))
+            awake
+            (IsServed.fills it reply it.places reply.outputs wanted answers allowed within gets
+              omega)))
+        steps (inr omega)
+    where
+      wanted : ℕ → ℕ
+      wanted = filled_with it.filled reply.outputs (seen_by beside.memory id)
+
+      table : (one : Row) × (row_of function ≡ some one)
+      table = its_row function answers
+
+      in_table : row_of it.request.function ≡ some table.0
+      in_table = ap row_of (names_it found) ∙ table.1
+
+      alike : AreAlike table.0 row
+      alike = same_answers function table.1 answers
+
+      right : IsAllowed it.request reply
+      right =
+          (fine reply (record {
+            row = table.0;
+            is_its_row = in_table;
+            is_allowed = alike.allows_too it.request.arguments reply ∙ allowed;
+          })).0
+
+      same_result : (exchange_of it.request reply).result ≡ result_of row.result reply
+      same_result =
+          ap
+            (λ (found : Option Row). elim found [
+              | some row ↦ result_of row.result reply
+              | none ↦ pos reply.result
+            ])
+            in_table
+          ∙ ap (λ (kind : Result). result_of kind reply) alike.result
+
+      within : FillsWithin (in_ranges it.filled) it.places reply.outputs
+      within =
+          subst⁻¹ (λ places. FillsWithin (in_ranges it.filled) places reply.outputs) places
+            (fills_within (in_ranges it.filled) it.filled reply.outputs
+              (subst⁻¹ (λ sizes. fits sizes reply.outputs ≡ true) sizes (grind only allowed))
+              λ _ inside. inside)
+
+      gets : (address : ℕ)
+          → in_ranges it.filled address ≡ true
+          → filled_by it.places reply.outputs w.sees address ≡ wanted address
+      gets address inside =
+          ap (λ places. filled_by places reply.outputs w.sees address) places
+          ∙ filled_alike it.filled reply.outputs w.sees (seen_by beside.memory id) address (
+              sym (
+                sees_same loading.fixed.attribute_at (mac_host loading abi place) old.memory id
+                  address
+                  (pinned_is_shown loading abi old id is_there is_beside at region keeps address (
+                    subst⁻¹ (λ task. is_pinned task address ≡ true) is_beside
+                      (or_right (kernel_reads asked_beside address) inside)))))
+
+      shown : Outside loading abi old id
+      shown = record {
+        is_open = now.environment.is_open;
+        trace = now.trace ++ [ Event.replied id it.request reply ];
+        there = beside.trace ++ [ Beside.replied id (exchange_of it.request reply) ];
+        same_trace =
+            ap
+              (λ (trace : List Beside.Event).
+                trace ++ [ Beside.replied id (exchange_of it.request reply) ])
+              old.same_trace
+            ∙ sym (trace_ends now.trace (Event.replied id it.request reply) ∙ rw shows refl);
+        same_ledger = ledger_same now.trace (Event.replied id it.request reply) refl;
+      }
+
+      steps :
+          ProcessSteps (mac_host loading abi place) beside [ Middle.other_step ] (record beside {
+            tasks = assigned beside.tasks id (
+                in_kernel
+                  (registers, ghost)
+                  asked_beside
+                  (copying wanted (result_of row.result reply)));
+            trace = beside.trace ++ [ Beside.replied id (exchange_of it.request reply) ];
+          })
+      steps =
+          then_steps id old.runs
+            (Middle.by_kernel is_beside (
+              subst
+                (λ (result : ℤ).
+                  Middle.KernelStep (mac_host loading abi place) beside id (registers, ghost)
+                    asked_beside (asking sent) (copying wanted result)
+                    (record beside {
+                      trace = beside.trace ++ [ Beside.replied id (exchange_of it.request reply) ];
+                    }))
+                same_result
+                (may_reply (mac_host loading abi place) beside id (registers, ghost) refl same sizes
+                  right)))
+            stays
+
+-- ## The return
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    {function : Function} {s : State} {pins : List Pin} {registers : Registers} {ghost : Ghost}
+    {row : Row} (it : Found) (answers : answers_by function ≡ some row) where
+  abbrev Its : Processor
+  Its = processor_of (mac_chip loading.fixed) abi
+
+  abbrev its_world : World
+  its_world = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev asked_there : Service
+  asked_there = transfers (transfer_from it)
+
+  -- All is stored that came back, so the kernel beside has answered.
+  pub leaves_it :
+      {reply : Reply} {wanted : ℕ → ℕ} {after : State} {left : List ℕ} {memory with_errno : ℕ → ℕ}
+      {view seen : Buffer}
+      → now.threads id
+        ≡ calling function s pins (
+            give
+              (is_int row.result)
+              (result_after function s row.result reply)
+              (errno_after function s row.result reply))
+      → beside.tasks id
+        ≡ in_kernel (registers, ghost) asked_there (copying wanted (result_of row.result reply))
+      → (at : InCall loading.fixed place.start id its_world
+          (old.left id)
+          function s pins
+          (give
+            (is_int row.result)
+            (result_after function s row.result reply)
+            (errno_after function s row.result reply))
+          registers ghost asked_there
+          (copying wanted (result_of row.result reply)))
+      → at.has_place ≡ false
+      → at.asleep ≡ []
+      → HasRegion ghost.home
+      → isnt_in_x18 row.result ≡ true
+      → allows row it.request.arguments reply ≡ true
+      → ((address : ℕ)
+          → in_ranges it.filled address ≡ true
+          → its_world.sees address ≡ wanted address)
+      → Keeps (mac_host loading abi place) beside
+      → (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process Its)
+        (may_hang : HangingCalls)
+      → IsReturn s (is_int row.result) (result_after function s row.result reply) after
+      → length left ≡ room
+      → Fills now.memory (now.views id) (s.sp - room) left memory view
+      → SetsErrno {M = buffers} id its_world.errno_at memory view
+          (errno_after function s row.result reply)
+          with_errno seen
+      → Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = none })
+          (set_all now id (ready after) with_errno seen)
+          none
+  leaves_it {reply} is_there is_beside at no_place awake region in_x allowed gets keeps =
+      returns_home loading abi old id is_there is_beside
+        (has_filled λ address inside.
+          sees_same loading.fixed.attribute_at (mac_host loading abi place) old.memory id address (
+            pinned_is_shown loading abi old id is_there is_beside at region keeps address (
+              subst⁻¹ (λ task. is_pinned task address ≡ true) is_beside
+                (or_right (kernel_reads asked_there address) inside)))
+          ∙ gets address inside)
+        at.in_function
+        (resumes_plainly loading.fixed place.start registers.state ghost
+          (result_of row.result reply) function at.in_function.is_there answers)
+        (subst (λ has. Owns loading.fixed.attribute_at place.start id its_world ghost has [])
+          no_place
+          (subst (Owns loading.fixed.attribute_at place.start id its_world ghost at.has_place) awake
+            at.owns))
+        at.attribute
+        (λ _ early. absurd (false≢true (sym early ∙ with_region ghost.home (has_one region))))
+        (λ x0 later gives _ leaves.
+          let (one, is_one) = its_row function answers in
+          finds_after function registers.state (result_of row.result reply) x0 later is_one (
+            subst⁻¹
+              (λ (kind : Result). Finds kind registers.state (result_of row.result reply) x0 later)
+              (same_answers function is_one answers).result
+              (finds function row.params it.request.arguments s registers.state at.in_function.alike
+                reply x0 ghost.errno later row.result in_x allowed gives leaves)))
+        keeps

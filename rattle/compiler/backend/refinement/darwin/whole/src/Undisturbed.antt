@@ -1,0 +1,214 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread comes to by itself doesn't depend on bytes that its instructions don't use.
+
+from A64.Machine.Program use
+    Program, acquires, acquires_pc, ask, barrier, exit, load as load_request, plain, releases, ret,
+    store as store_request, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from MacOS.Machine.Process use Thread, absent, calling, ended, ready, running
+from A64.Syntax.Instruction use Instruction
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, instruction_at
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Machine use load, stored
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use bind
+from RattleRacesA64.Patches use stored_is
+from RattleRacesA64.Steps use code_at
+from RattleWhole.Alike use asks_within, comes_to, ends_as, runs_alone
+from native.Bool use leb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Two memories with the same bytes there.
+abbrev pub Agree : (part : Range) (one other : ℕ → ℕ) → Type 0
+Agree part one other =
+    (address : ℕ) → in_range part address ≡ true → other address ≡ one address
+
+-- The same outcome from another memory. Outside of the part neither run has changed anything.
+pub record SameEnd (part : Range) (sees others : ℕ → ℕ) (last : Outcome) (found : Option Outcome)
+    : Type 0 where
+  pub after : ℕ → ℕ
+  pub is_found : found ≡ some (record { state = last.state; memory = after })
+  pub agree : Agree part last.memory after
+  pub keeps : (address : ℕ)
+      → in_range part address ≡ false
+      → (last.memory address ≡ sees address) × (after address ≡ others address)
+
+mod _ (part : Range) where
+  same_number : (address bytes : ℕ) (sees others : ℕ → ℕ)
+      → leb part.start address && leb (address + bytes) (part.start + part.size) ≡ true
+      → Agree part sees others
+      → load bytes address others ≡ load bytes address sees
+  same_number address bytes sees others within agree =
+      load_cong bytes address address sees others λ i inside.
+        ap (◌% 256) (agree (address + i) (grind only (within, inside)))
+
+  stored_same : (address bytes value : ℕ) (sees others : ℕ → ℕ)
+      → Agree part sees others
+      → Agree part (stored bytes address value sees) (stored bytes address value others)
+  stored_same address bytes value sees others agree at inside =
+      stored_is bytes address value others at
+      ∙ ap (cond (in_range (range address bytes) at) (stored bytes address value (λ _. 0) at))
+        (agree at inside)
+      ∙ sym (stored_is bytes address value sees at)
+
+  stored_beside : (address bytes value : ℕ) (sees : ℕ → ℕ)
+      → leb part.start address && leb (address + bytes) (part.start + part.size) ≡ true
+      → (at : ℕ) → in_range part at ≡ false
+      → stored bytes address value sees at ≡ sees at
+  stored_beside address bytes value sees within at outside =
+      stored_is bytes address value sees at
+      ∙ rw (let isnt : in_range (range address bytes) at ≡ false = grind only (within, outside) in isnt)
+        refl
+
+  absurd_none : {A : Type 0} {last : Outcome} → ◌≡◌ {A = Option Outcome} none (some last) → A
+  absurd_none never = absurd (none-ne-some _ never)
+
+  if_within : (test : Bool) {found : Option Outcome} {last : Outcome}
+      → cond test found none ≡ some last
+      → (test ≡ true) × (found ≡ some last)
+  if_within true is = (refl, is)
+  if_within false never = absurd_none never
+
+  pub ends_same : (program : Program State) (sees others : ℕ → ℕ) (last : Outcome)
+      → Agree part sees others
+      → ends_as part program sees ≡ some last
+      → SameEnd part sees others last (ends_as part program others)
+  unfolding ends_as
+  ends_same (ret s) sees others last agree is =
+      let same : record { state = s; memory = sees } ≡ last = some-injective _ _ is in
+      subst (λ it. SameEnd part sees others it (some (record { state = s; memory = others }))) same
+        (record {
+          after = others;
+          is_found = refl;
+          agree = agree;
+          keeps = λ _ _. (refl, refl);
+        })
+  ends_same (exit _) _ _ _ _ never = absurd_none never
+  ends_same (ask (load_request plain address bytes) rest) sees others last agree is =
+      let (within, goes) =
+        if_within (leb part.start address && leb (address + bytes) (part.start + part.size)) is in
+      let same = same_number address bytes sees others within agree in
+      subst⁻¹
+        (λ test. SameEnd part sees others last
+          (cond test (ends_as part (rest (load bytes address others)) others) none))
+        within
+        (subst⁻¹ (λ number. SameEnd part sees others last (ends_as part (rest number) others)) same
+          (ends_same (rest (load bytes address sees)) sees others last agree goes))
+  ends_same (ask (load_request acquires _ _) _) _ _ _ _ never = absurd_none never
+  ends_same (ask (load_request acquires_pc _ _) _) _ _ _ _ never = absurd_none never
+  ends_same (ask (store_request plain address bytes value) rest) sees others last agree is =
+      let (within, goes) =
+        if_within (leb part.start address && leb (address + bytes) (part.start + part.size)) is in
+      let there = ends_same (rest tt) (stored bytes address value sees)
+          (stored bytes address value others) last
+          (stored_same address bytes value sees others agree) goes in
+      subst⁻¹
+        (λ test. SameEnd part sees others last
+          (cond test (ends_as part (rest tt) (stored bytes address value others)) none))
+        within
+        (record {
+          after = there.after;
+          is_found = there.is_found;
+          agree = there.agree;
+          keeps = λ at outside.
+              ((there.keeps at outside).0 ∙ stored_beside address bytes value sees within at outside,
+                (there.keeps at outside).1
+                ∙ stored_beside address bytes value others within at outside);
+        })
+  ends_same (ask (store_request releases _ _ _) _) _ _ _ _ never = absurd_none never
+  ends_same (ask (update _ _ _) _) _ _ _ _ never = absurd_none never
+  ends_same (ask (barrier _) _) _ _ _ _ never = absurd_none never
+
+  joined : {between last : Outcome} {sees others : ℕ → ℕ} {found : Option Outcome}
+      (first : SameEnd part sees others between found) {more : Outcome → Option Outcome}
+      → SameEnd part between.memory first.after last
+          (more (record { state = between.state; memory = first.after }))
+      → SameEnd part sees others last (bind found more)
+  joined {between} {last} {sees} {others} first {more} then_ = record {
+    after = then_.after;
+    is_found = ap (λ found. bind found more) first.is_found ∙ then_.is_found;
+    agree = then_.agree;
+    keeps = λ address outside.
+        ((then_.keeps address outside).0 ∙ (first.keeps address outside).0,
+          (then_.keeps address outside).1 ∙ (first.keeps address outside).1);
+  }
+
+  pub runs_same : (image : Image) (count : ℕ) (s : State) (sees others : ℕ → ℕ) (last : Outcome)
+      → Agree part sees others
+      → runs_alone part image count s sees ≡ some last
+      → SameEnd part sees others last (runs_alone part image count s others)
+  unfolding runs_alone
+  runs_same _ zero s sees others last agree is =
+      let same : record { state = s; memory = sees } ≡ last = some-injective _ _ is in
+      subst (λ it. SameEnd part sees others it (some (record { state = s; memory = others }))) same
+        (record {
+          after = others;
+          is_found = refl;
+          agree = agree;
+          keeps = λ _ _. (refl, refl);
+        })
+  runs_same image (suc count) s sees others last agree is =
+      by_instruction
+        (λ it memory same goes. runs_same image count it.state it.memory memory last same goes)
+        (code_at image s.pc) is
+    where
+      more : Outcome → Option Outcome
+      more it = runs_alone part image count it.state it.memory
+
+      GoesOn : Type 0
+      GoesOn =
+          (it : Outcome) (memory : ℕ → ℕ)
+          → Agree part it.memory memory
+          → more it ≡ some last
+          → SameEnd part it.memory memory last
+              (more (record { state = it.state; memory = memory }))
+
+      by_end : GoesOn
+          → (next : Instruction) (found : Option Outcome) → ends_as part (step next s) sees ≡ found
+          → bind found more ≡ some last
+          → SameEnd part sees others last (bind (ends_as part (step next s) others) more)
+      by_end _ _ none _ never = absurd_none never
+      by_end again next (some between) ends goes =
+          let first = ends_same (step next s) sees others between agree ends in
+          joined first {more = more} (again between first.after first.agree goes)
+
+      by_instruction : GoesOn
+          → (found : Option Instruction)
+          → bind found (λ next. bind (ends_as part (step next s) sees) more) ≡ some last
+          → SameEnd part sees others last
+              (bind found λ next. bind (ends_as part (step next s) others) more)
+      by_instruction _ none never = absurd_none never
+      by_instruction again (some next) goes =
+          by_end again next (ends_as part (step next s) sees) refl goes
+
+  -- So a store of another thread to other bytes changes nothing of what the thread comes to.
+  pub comes_same :
+      (image : Image) (count : ℕ) (thread : Thread) (sees others : ℕ → ℕ) (last : Outcome)
+      → Agree part sees others
+      → comes_to part image count thread sees ≡ some last
+      → SameEnd part sees others last (comes_to part image count thread others)
+  comes_same image count (ready s) sees others last agree is =
+      runs_same image count s sees others last agree is
+  comes_same image count (running _ rest) sees others last agree is =
+      by_end (ends_as part rest sees) refl is
+    where
+      by_end : (found : Option Outcome)
+          → ends_as part rest sees ≡ found
+          → bind found (λ it. runs_alone part image count it.state it.memory) ≡ some last
+          → SameEnd part sees others last
+              (bind (ends_as part rest others) λ it. runs_alone part image count it.state it.memory)
+      by_end none _ never = absurd_none never
+      by_end (some between) ends goes =
+          let first = ends_same rest sees others between agree ends in
+          joined first
+            (runs_same image count between.state between.memory first.after last first.agree goes)
+  comes_same _ _ absent _ _ _ _ never = absurd_none never
+  comes_same _ _ ended _ _ _ _ never = absurd_none never
+  comes_same _ _ (calling _ _ _ _) _ _ _ _ never = absurd_none never

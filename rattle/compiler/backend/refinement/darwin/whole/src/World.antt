@@ -1,0 +1,114 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the relation says of one thread of the Mac, wherever it is: `errno`, C's registers on its first stack, the
+-- attribute for new threads. It uses only what is in `World`. So a step of another thread keeps all of it, if that
+-- step keeps these few facts and the bytes that only this thread uses.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at
+from MacOS.Machine.Environment use Environment, Sleeper, is_sleeper, is_thread
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process
+from MacOS.Numbers use attribute_bytes
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from RattleWhole.Host use saved_bytes
+from RattleWhole.Libsystem use
+    Attribute, Ghost, Home, detached, made, none_yet, of_first_thread, of_other_thread, refused,
+    unmade
+from RattleWhole.Memory use sees
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record World : Type 0 where
+  -- The bytes, with the thread's own stores first.
+  pub sees : (address : ℕ) → ℕ
+  pub stores : Buffer
+  pub errno_at : ℕ
+  pub first_registers : State
+  -- The model's note of the runtime's attribute.
+  pub attribute : Option (List ℕ × Bool)
+  pub is_alone : Bool
+  -- Whether macOS has chosen the place of the first thread's region.
+  pub is_chosen : Bool
+  -- Its own.
+  pub sleepers : List Sleeper
+  -- The pages that its call has mapped and nobody else may use yet.
+  pub opens : (page : ℕ) → Bool
+
+abbrev pub sleepers_of : ThreadId → List Sleeper → List Sleeper
+sleepers_of _ [] = []
+sleepers_of id (first ∷ rest) =
+    cond (is_sleeper id first) (first ∷ sleepers_of id rest) (sleepers_of id rest)
+
+abbrev pub is_opening : Environment → ThreadId → (page : ℕ) → Bool
+is_opening now id page =
+    elim (now.pages page) [ some it ↦ is_thread it.opened_by id | none ↦ false ]
+
+abbrev pub world_of : (attribute_at : ℕ) (is_chosen : Bool) → Process buffers → ThreadId → World
+world_of attribute_at is_chosen now id = record {
+  sees = sees now id;
+  stores = now.views id;
+  errno_at = now.environment.errno_at id;
+  first_registers = now.environment.first_registers id;
+  attribute = now.environment.attributes attribute_at;
+  is_alone = eqb now.thread_count 1;
+  is_chosen = is_chosen;
+  sleepers = sleepers_of id now.environment.sleepers;
+  opens = is_opening now.environment id;
+}
+
+-- ## C's registers
+
+-- `save_c` stores x19 to x30 from the new `sp` on, and then the whole of v8 to v15.
+pub record HasSaved (w : World) (c_stack : ℕ) : Type 0 where
+  pub stack : c_stack + saved_bytes ≡ w.first_registers.sp
+  pub general : (n : ℕ) → 19 ≤ n → n ≤ 30
+      → load 8 (c_stack + 8 * (n - 19)) w.sees ≡ w.first_registers.x n
+  pub vectors : (n : ℕ) → 8 ≤ n → n ≤ 15
+      → load 8 (c_stack + 96 + 16 * (n - 8)) w.sees
+          + 2 ^ 64 * load 8 (c_stack + 104 + 16 * (n - 8)) w.sees
+        ≡ w.first_registers.v n
+
+-- ## What the chip's notes say
+
+mod _ (attribute_at region_start : ℕ) (id : ThreadId) (w : World) where
+  -- The first thread is the only one until it has a region: `pthread_create` asks for that.
+  abbrev pub HomeFits : (c_stack : ℕ) → Home → Type 0
+  HomeFits _ none_yet = (id ≡ 0) × (w.is_alone ≡ true)
+  HomeFits _ refused = (id ≡ 0) × (w.is_alone ≡ true) × (w.is_chosen ≡ false)
+  HomeFits _ (of_first_thread start) = (id ≡ 0) × (start ≡ region_start) × (w.is_chosen ≡ true)
+  HomeFits c_stack of_other_thread = ¬ (id ≡ 0) × (w.is_chosen ≡ true) × HasSaved w c_stack
+
+  -- Whether the place is known, of a thread that has no region yet.
+  abbrev pub PlaceFits : (has_place : Bool) → Home → Type 0
+  PlaceFits has_place none_yet = w.is_chosen ≡ has_place
+  PlaceFits _ _ = Unit
+
+  pub record HasAttribute (is_detached : Bool) : Type 0 where
+    pub known : List ℕ
+    pub is_noted : w.attribute ≡ some (known, is_detached)
+    pub is_there : bytes_at w.sees attribute_at attribute_bytes ≡ known
+
+  -- Only the first thread makes it, before there is any other.
+  abbrev pub AttributeFits : Attribute → Type 0
+  AttributeFits unmade = w.is_alone ≡ true
+  AttributeFits made = (w.is_alone ≡ true) × HasAttribute false
+  AttributeFits detached = HasAttribute true
+
+  pub record Owns (ghost : Ghost) (has_place : Bool) (asleep : List Sleeper) : Type 0 where
+    pub errno : ghost.errno ≡ load 4 w.errno_at w.sees
+    pub home : HomeFits ghost.c_stack ghost.home
+    pub place : PlaceFits has_place ghost.home
+    pub sleeps : w.sleepers ≡ asleep
+
+  -- Between two calls.
+  pub record IsUsual (ghost : Ghost) : Type 0 where
+    pub owns : Owns ghost false []
+    pub attribute : AttributeFits ghost.attribute
+    pub is_clean : ghost.is_clean ≡ true → w.stores ≡ []

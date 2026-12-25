@@ -1,0 +1,296 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is left of a function's contract at each of its steps, by the registers of the call. The names are used where a
+-- relation says how far a thread has got. For each function a lemma says that its contract begins like this, if the
+-- call is one that `Host.call_service` or `Libsystem.quiet_call` takes.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_of, number_of
+from MacOS.Contracts.Contract use
+    Taken, ask_outside, contract, errno_after, fill_all, int_in, is_plain_wait, mark_of,
+    result_after
+from MacOS.Contracts.Param use Param, Result, int, used
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Contracts.Allowed use is_int
+use MacOS.Function.{Function}
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, create_thread, errno_address, exit, mmap,
+    mprotect, munmap, recvmsg, sched_yield, sendmsg, sigaction, wait_on, wait_on_with_timeout,
+    wake_all, wake_any
+from MacOS.Machine.Environment use change as changed
+from MacOS.Machine.Interface use
+    Arg, Reply, Request, ThreadId, ignored_signal, map_refused, mapped, protected,
+    protection_refused, thread_refused, unmapped
+from MacOS.Machine.Process use arguments
+use MacOS.Machine.Service.{Service}
+from MacOS.Machine.Service use
+    Errno, Service, answer, any_error, anything, as_before, ask, change, choose, fill, forbid, give,
+    holds, lend, look, map, notify, open_up, read, request, show, sleep, spawn, undefined, unmap,
+    wait, wake
+from MacOS.Numbers use
+    OS_CLOCK_MACH_ABSOLUTE_TIME, PROT_NONE, PTHREAD_CREATE_DETACHED, SIGPIPE, SIG_IGN,
+    attribute_bytes, is_error, page_bytes, pages_for
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleWhole.Finding use Found
+from RattleWhole.Host use maps_plainly, wakes_plainly
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ## The end of a function
+
+abbrev pub gives_int : ℕ → Service
+gives_int result = give true result anything
+
+abbrev pub fails_with : (error : ℕ) → Service
+fails_with error = give true (2 ^ 32 - 1) (holds error)
+
+abbrev pub is_refusal : ℕ → Bool
+is_refusal number = eqb number 0 || is_error number
+
+mod _ (s : State) where
+  -- ## Pages
+
+  abbrev pub to_open : (start : ℕ) → Service
+  to_open start = ask open_up λ _. give false start anything
+
+  abbrev pub tells_mapped : (start : ℕ) → Service
+  tells_mapped start = ask (notify (mapped (s.x 1))) λ _. to_open start
+
+  abbrev pub gives_no_page : Service
+  gives_no_page = ask any_error λ error. give false (2 ^ 64 - 1) (holds error)
+
+  abbrev pub tells_refused : Service
+  tells_refused = ask (notify (map_refused (s.x 1))) λ _. gives_no_page
+
+  abbrev pub to_map : Service
+  to_map = ask (map (s.x 1) (pages_for (s.x 1)))
+      λ place. elim place [ some start ↦ tells_mapped start | none ↦ tells_refused ]
+
+  pub is_mmap : (id : ThreadId) → maps_plainly s ≡ true → contract mmap id (arguments s) ≡ to_map
+  is_mmap _ is_plain = rw is_plain refl
+
+  abbrev pub tells_unmapped : Service
+  tells_unmapped = ask (notify unmapped) λ _. gives_int 0
+
+  abbrev pub to_unmap : Service
+  to_unmap = ask (unmap (s.x 0 / page_bytes) (pages_for (s.x 1))) λ _. tells_unmapped
+
+  abbrev pub to_unmap_or_not : Service
+  to_unmap_or_not =
+      ask (choose is_refusal) λ refusal. cond (eqb refusal 0) to_unmap (fails_with refusal)
+
+  pub is_munmap : (id : ThreadId)
+      → eqb (s.x 0 % page_bytes) 0 && ltb 0 (s.x 1) ≡ true
+      → contract munmap id (arguments s) ≡ to_unmap_or_not
+  is_munmap _ is_plain = rw is_plain refl
+
+  abbrev pub tells_protected : Service
+  tells_protected = ask (notify protected) λ _. gives_int 0
+
+  abbrev pub to_forbid : Service
+  to_forbid = ask (forbid (s.x 0 / page_bytes) (pages_for (s.x 1))) λ _. tells_protected
+
+  abbrev pub tells_unprotected : (refusal : ℕ) → Service
+  tells_unprotected refusal = ask (notify protection_refused) λ _. fails_with refusal
+
+  abbrev pub to_protect : Service
+  to_protect = ask (choose is_refusal)
+      λ refusal. cond (eqb refusal 0) to_forbid (tells_unprotected refusal)
+
+  pub is_mprotect : (id : ThreadId)
+      → eqb (s.x 0 % page_bytes) 0 && ltb 0 (s.x 1) && eqb (int_in s 2) PROT_NONE ≡ true
+      → contract mprotect id (arguments s) ≡ to_protect
+  is_mprotect _ is_plain = rw is_plain refl
+
+  -- ## The attribute
+
+  -- The function is about to make a note of these bytes, which it has stored.
+  abbrev pub to_note : (content : ℕ) (is_detached : Bool) → Service
+  to_note content is_detached =
+      ask
+        (change λ now. record now {
+          attributes =
+              changed now.attributes (s.x 0) (some (bytes_of attribute_bytes content, is_detached));
+        })
+        λ _. gives_int 0
+
+  abbrev pub to_store : (is_detached : Bool) (content : ℕ) → Service
+  to_store is_detached content =
+      ask (fill (s.x 0) (bytes_of attribute_bytes content)) λ _. to_note content is_detached
+
+  abbrev pub to_choose : (is_detached : Bool) → Service
+  to_choose is_detached =
+      ask (choose λ content. ltb content (2 ^ (8 * attribute_bytes))) (to_store is_detached)
+
+  abbrev pub to_make_or_not : Service
+  to_make_or_not = ask (choose is_refusal)
+      λ refusal. cond (eqb refusal 0) (to_choose false) (gives_int refusal)
+
+  abbrev pub to_lend_attribute : Service → Service
+  to_lend_attribute next = ask (lend (s.x 0) attribute_bytes) λ _. next
+
+  pub is_attribute_init : (id : ThreadId)
+      → contract attribute_init id (arguments s) ≡ to_lend_attribute to_make_or_not
+  is_attribute_init _ = refl
+
+  abbrev pub to_compare : (address : ℕ) (bytes : List ℕ) → (next : (is_detached : Bool) → Service)
+      → Service
+  to_compare address bytes next = ask look λ now. elim (now.attributes address) [
+    | some (known, is_detached) ↦
+        cond (eqb (number_of known) (number_of bytes)) (next is_detached) undefined
+    | none ↦ undefined
+  ]
+
+  abbrev pub to_read_attribute : (address : ℕ) → (next : (is_detached : Bool) → Service) → Service
+  to_read_attribute address next =
+      ask (read address attribute_bytes) λ bytes. to_compare address bytes next
+
+  abbrev pub detaches : (is_detached : Bool) → Service
+  detaches _ = to_choose true
+
+  pub is_attribute_set_detached : (id : ThreadId)
+      → eqb (int_in s 1) PTHREAD_CREATE_DETACHED ≡ true
+      → contract attribute_set_detached id (arguments s)
+        ≡ to_lend_attribute (to_read_attribute (s.x 0) detaches)
+  is_attribute_set_detached _ is_detached = rw is_detached refl
+
+  -- ## Threads
+
+  abbrev pub to_write_name : (name : ℕ) → Service → Service
+  to_write_name name next = ask (fill (s.x 0) (bytes_of 8 name)) λ _. next
+
+  abbrev pub to_name : Service → Service
+  to_name next = ask (choose λ name. ltb name (2 ^ 64)) λ name. to_write_name name next
+
+  abbrev pub gives_any_error : Service
+  gives_any_error = ask any_error gives_int
+
+  abbrev pub tells_no_thread : Service
+  tells_no_thread = ask (notify thread_refused) λ _. to_name gives_any_error
+
+  abbrev pub to_spawn : (is_detached : Bool) → Service
+  to_spawn is_detached = cond is_detached
+      (ask (spawn (s.x 2) (s.x 3))
+        λ has_started. cond has_started (to_name (gives_int 0)) tells_no_thread)
+      undefined
+
+  abbrev pub to_lend_name : Service
+  to_lend_name = ask (lend (s.x 0) 8) λ _. to_read_attribute (s.x 1) to_spawn
+
+  pub is_create_thread :
+      (id : ThreadId) → contract create_thread id (arguments s) ≡ to_lend_name
+  is_create_thread _ = refl
+
+  -- ## Waiting
+
+  abbrev pub gives_left : Service
+  gives_left = ask (choose λ left. ltb left (2 ^ 31)) gives_int
+
+  abbrev pub gives_reason : Service
+  gives_reason = ask (choose is_refusal)
+      λ error. cond (eqb error 0) gives_left (fails_with error)
+
+  abbrev pub to_wait : (has_limit : Bool) → Service
+  to_wait has_limit = ask (wait has_limit) λ was_woken. cond was_woken gives_left gives_reason
+
+  abbrev pub to_sleep : (has_limit : Bool) → Service
+  to_sleep has_limit =
+      ask (sleep (s.x 0) (s.x 1)) λ is_asleep. cond is_asleep (to_wait has_limit) gives_left
+
+  abbrev pub to_sleep_or_not : (has_limit : Bool) → Service
+  to_sleep_or_not has_limit = ask (choose is_refusal)
+      λ refusal. cond (eqb refusal 0) (to_sleep has_limit) (fails_with refusal)
+
+  pub is_wait_on : (id : ThreadId)
+      → is_plain_wait s ≡ true
+      → contract wait_on id (arguments s) ≡ to_sleep_or_not false
+  is_wait_on _ is_plain = rw is_plain refl
+
+  pub is_wait_on_with_timeout : (id : ThreadId)
+      → is_plain_wait s && eqb (int_in s 4) OS_CLOCK_MACH_ABSOLUTE_TIME && ltb 0 (s.x 5) ≡ true
+      → contract wait_on_with_timeout id (arguments s) ≡ to_sleep_or_not true
+  is_wait_on_with_timeout _ is_plain = rw is_plain refl
+
+  abbrev pub fails_with_any : Service
+  fails_with_any = ask any_error fails_with
+
+  abbrev pub to_wake : (all : Bool) → Service
+  to_wake all = ask (wake (s.x 0) all) λ was_any. cond was_any (gives_int 0) fails_with_any
+
+  pub is_wake_any : (id : ThreadId)
+      → wakes_plainly s ≡ true
+      → contract wake_any id (arguments s) ≡ to_wake false
+  is_wake_any _ is_plain = rw is_plain refl
+
+  pub is_wake_all : (id : ThreadId)
+      → wakes_plainly s ≡ true
+      → contract wake_all id (arguments s) ≡ to_wake true
+  is_wake_all _ is_plain = rw is_plain refl
+
+  abbrev pub to_yield : Service
+  to_yield = ask (choose λ result. ltb result (2 ^ 32)) gives_int
+
+  pub is_sched_yield : (id : ThreadId) → contract sched_yield id (arguments s) ≡ to_yield
+  is_sched_yield _ = refl
+
+  -- ## Others
+
+  abbrev pub tells_ignored : Service
+  tells_ignored = ask (notify (ignored_signal SIGPIPE)) λ _. gives_int 0
+
+  abbrev pub to_ignore : Service
+  to_ignore =
+      ask (change λ now. record now { is_deadly = changed now.is_deadly SIGPIPE false })
+        λ _. tells_ignored
+
+  abbrev pub to_read_action : Service
+  to_read_action = ask (read (s.x 1) 16)
+      λ bytes. cond (eqb (number_of bytes) SIG_IGN) to_ignore undefined
+
+  pub is_sigaction : (id : ThreadId)
+      → eqb (int_in s 0) SIGPIPE && eqb (s.x 2) 0 ≡ true
+      → contract sigaction id (arguments s) ≡ to_read_action
+  is_sigaction _ is_plain = rw is_plain refl
+
+  abbrev pub gives_errno_at : (address : ℕ) → Service
+  gives_errno_at address = give false address as_before
+
+  abbrev pub to_find_errno : ThreadId → Service
+  to_find_errno id = ask look λ now. gives_errno_at (now.errno_at id)
+
+  pub is_errno_address :
+      (id : ThreadId) → contract errno_address id (arguments s) ≡ to_find_errno id
+  is_errno_address _ = refl
+
+  pub is_exit :
+      (id : ThreadId) → contract exit id (arguments s) ≡ Service.exit (int_in s 0 % 256)
+  is_exit _ = refl
+
+-- ## Calls that the outside answers
+
+-- How a function's answer shows, and its first parameters: a message has a descriptor, and the kind of `read`.
+abbrev pub answers_by : Function → Option Row
+answers_by sendmsg = some (record { params = [ int ]; result = used 2 })
+answers_by recvmsg = some (record { params = [ int ]; result = used 2 })
+answers_by function = row_of function
+
+mod _ (function : Function) (row : Row) (s : State) (it : Found) where
+  -- After the outside's answer has shown. These outputs are still to be stored.
+  abbrev pub to_fill : (places : List ℕ) (contents : List (List ℕ)) → Reply → Service
+  to_fill places contents reply = fill_all function s places contents
+      (give (is_int row.result) (result_after function s row.result reply)
+        (errno_after function s row.result reply))
+
+  abbrev pub to_show : Reply → Service
+  to_show reply = ask (show it.request reply) λ _. to_fill it.places reply.outputs reply
+
+  abbrev pub to_answer : Service
+  to_answer = ask (answer it.request) to_show
+
+  -- What the function comes to once it has read its arguments.
+  abbrev pub to_request : Service
+  to_request = ask (request it.request) λ _. to_answer

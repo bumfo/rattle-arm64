@@ -1,0 +1,262 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The transfer that a call of libSystem stands for, by its registers and the bytes that it reads. It goes through the
+-- parameters as the model's contract does, and the request is the model's, so that both machines show the same.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.Contracts.Contract use int_in, is_known_command, mark_of
+from MacOS.Contracts.Message use Header, header_bytes, header_of, written_back
+use MacOS.Contracts.Param.{Extent, Param}
+from MacOS.Contracts.Param use
+    Extent, Param, filled, filled_list, fixed, input, int, items, named, optional, output, path,
+    sent_list, stacked, stored, update
+from MacOS.Contracts.Table use Row
+use MacOS.Function.{Function}
+from MacOS.Function use Function, fcntl, openat, recvmsg, sendmsg
+use MacOS.Machine.Interface.{Arg}
+from MacOS.Machine.Interface use Arg, Request, null, string, value
+from MacOS.Numbers use
+    F_DUPFD_CLOEXEC, F_SETFD, F_SETFL, O_CREAT, is_among, may_receive_with, may_send_with,
+    path_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from RattleDarwin.Observe use request_of
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use all, only_if
+from RattleThreads.Kernel use Transfer
+from RattleWhole.Libsystem use is_outside
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none
+
+-- What one argument adds to a call.
+pub record Site : Type 0 where
+  pub arg : Arg
+  -- What the function loads and the request doesn't show: a list of buffers, a header, or an argument on the stack.
+  pub hidden : List Range
+  pub shown : List Range
+  pub filled : List Range
+  pub is_valid : Bool
+
+abbrev pub mere : Arg → Site
+mere arg = record { arg = arg; hidden = []; shown = []; filled = []; is_valid = true }
+
+-- The bytes before the first zero, and at most so many.
+abbrev pub string_from : (bytes : ℕ → ℕ) (left start : ℕ) → List ℕ
+string_from _ zero _ = []
+string_from bytes (suc left) start =
+    cond (eqb (bytes start) 0) [] (bytes start ∷ string_from bytes left (suc start))
+
+abbrev pub contents : (bytes : ℕ → ℕ) → Range → List ℕ
+contents bytes part = bytes_at bytes part.start part.size
+
+abbrev pub word_from : (bytes : ℕ → ℕ) (start : ℕ) → ℕ
+word_from bytes start = number_of (bytes_at bytes start 8)
+
+abbrev pub listed : (bytes : ℕ → ℕ) (count start : ℕ) → List Range
+listed _ zero _ = []
+listed bytes (suc count) start =
+    range (word_from bytes start) (word_from bytes (start + 8)) ∷ listed bytes count (start + 16)
+
+abbrev pub if_any : Range → List Range
+if_any it = cond (eqb it.size 0) [] [ it ]
+
+mod _ (bytes : ℕ → ℕ) where
+  -- macOS refuses more than 1024 buffers without a look at them, and MIR has no such call.
+  abbrev pub sends_list : (start count : ℕ) → Site
+  sends_list start count = record {
+    arg = Arg.inputs (map (contents bytes) (listed bytes count start));
+    hidden = if_any (range start (16 * count));
+    shown = listed bytes count start;
+    filled = [];
+    is_valid = leb count 1024;
+  }
+
+  abbrev pub fills_list : (start count : ℕ) → Site
+  fills_list start count = record {
+    arg = Arg.outputs (map (λ (it : Range). it.size) (listed bytes count start));
+    hidden = if_any (range start (16 * count));
+    shown = [];
+    filled = listed bytes count start;
+    is_valid = leb count 1024;
+  }
+
+  abbrev pub sends : Range → Site
+  sends part = record {
+    arg = Arg.input (contents bytes part);
+    hidden = [];
+    shown = [ part ];
+    filled = [];
+    is_valid = true;
+  }
+
+  abbrev pub fills : Range → Site
+  fills part = record {
+    arg = Arg.output part.size;
+    hidden = [];
+    shown = [];
+    filled = [ part ];
+    is_valid = true;
+  }
+
+  mod _ (function : Function) (s : State) where
+    abbrev pub size_of : Extent → ℕ
+    size_of (fixed size) = size
+    size_of (items argument size) = s.x argument * size
+    size_of (stored argument) = number_of (bytes_at bytes (s.x argument) 4)
+
+    abbrev pub has_stacked : Bool
+    has_stacked = elim function [
+      | openat ↦ eqb (int_in s 2 / O_CREAT % 2) 1
+      | _ ↦ is_among [ F_DUPFD_CLOEXEC, F_SETFD, F_SETFL ] (int_in s 1)
+    ]
+
+    abbrev pub site : Param → (register : ℕ) → Site
+    site int register = mere (value (int_in s register))
+    site Param.long register = mere (value (s.x register))
+    site path register =
+        let it = string_from bytes path_bytes (s.x register) in
+        record {
+          arg = string it;
+          hidden = [];
+          shown = [ range (s.x register) (suc (length it)) ];
+          filled = [];
+          is_valid = ltb (length it) path_bytes;
+        }
+    site (input extent) register = sends (range (s.x register) (size_of extent))
+    site (output extent) register = fills (range (s.x register) (size_of extent))
+    site (filled extent) register = fills (range (s.x register) (size_of extent))
+    site (named extent) register =
+        record (fills (range (s.x register) (size_of extent))) {
+          is_valid = not (eqb (s.x register) 0);
+        }
+    site (update extent) register =
+        let part = range (s.x register) (size_of extent) in
+        record {
+          arg = Arg.update (contents bytes part);
+          hidden = [];
+          shown = [ part ];
+          filled = [ part ];
+          is_valid = true;
+        }
+    site (optional param) register = cond (eqb (s.x register) 0) (mere null) (site param register)
+    site stacked _ =
+        cond has_stacked
+          (record (mere (value (number_of (bytes_at bytes s.sp 4)))) { hidden = [ range s.sp 4 ] })
+          (mere null)
+    site sent_list register = sends_list (s.x register) (int_in s (suc register))
+    site filled_list register = fills_list (s.x register) (int_in s (suc register))
+
+    abbrev pub sites : (register : ℕ) → List Param → List Site
+    sites _ [] = []
+    sites register (param ∷ params) = site param register ∷ sites (suc register) params
+
+-- ## A whole call
+
+pub record Found : Type 0 where
+  pub request : Request
+  pub hidden : List Range
+  pub shown : List Range
+  -- Where the model's contract fills something, in the order of the answer's outputs.
+  pub places : List ℕ
+  pub filled : List Range
+  pub is_valid : Bool
+
+abbrev pub gathered : (Site → List Range) → List Site → List Range
+gathered _ [] = []
+gathered part (first ∷ rest) = part first ++ gathered part rest
+
+abbrev pub found_by : Function → (mark : ℕ) → List Site → Found
+found_by function mark all_sites = record {
+  request = record {
+    function = function;
+    arguments = map (λ (it : Site). it.arg) all_sites;
+    mark = mark;
+  };
+  hidden = gathered (λ it. it.hidden) all_sites;
+  shown = gathered (λ it. it.shown) all_sites;
+  places = map (λ (part : Range). part.start) (gathered (λ it. it.filled) all_sites);
+  filled = gathered (λ it. it.filled) all_sites;
+  is_valid = all (λ (it : Site). it.is_valid) all_sites;
+}
+
+abbrev pub by_row : (bytes : ℕ → ℕ) → Function → State → Row → Found
+by_row bytes function s row =
+    found_by function (mark_of function s row.params) (sites bytes function s 0 row.params)
+
+-- ## Messages
+
+mod _ (bytes : ℕ → ℕ) (s : State) where
+  abbrev pub header : Header
+  header = header_of (bytes_at bytes (s.x 1) header_bytes)
+
+  abbrev pub header_range : Range
+  header_range = range (s.x 1) header_bytes
+
+  abbrev pub has_control : Bool
+  has_control = not (eqb header.control 0 && eqb header.control_size 0)
+
+  abbrev pub name_range : Range
+  name_range = range header.name header.name_size
+
+  -- The descriptor, the flags, the list and the name. The request shows the name after the list.
+  abbrev pub sent_message : Found
+  sent_message =
+      let parts = [ mere (value (int_in s 0)), mere (value (int_in s 2)),
+        sends_list bytes header.list header.list_count,
+        cond (eqb header.name 0) (mere null) (sends bytes name_range) ] in
+      let it = found_by sendmsg (s.x 0 / 2 ^ 32) parts in
+      record it {
+        hidden = header_range ∷ it.hidden;
+        is_valid = it.is_valid && not has_control && may_send_with (int_in s 2);
+      }
+
+  -- macOS writes the whole header back, so no other thread may use any of it meanwhile.
+  abbrev pub received_message : Found
+  received_message =
+      let parts = [ mere (value (int_in s 0)), mere (value (int_in s 2)),
+        fills_list bytes header.list header.list_count,
+        cond (eqb header.name 0) (mere null) (fills bytes name_range) ] in
+      let it = found_by recvmsg (s.x 0 / 2 ^ 32) parts in
+      record it {
+        request.arguments = it.request.arguments ++ [ Arg.output 8, Arg.output 8, Arg.output 8 ];
+        hidden = header_range ∷ it.hidden;
+        places = it.places ++ written_back (s.x 1);
+        filled =
+            it.filled ++ map (λ (place : ℕ). range place 8) (written_back (s.x 1))
+            ++ [ header_range ];
+        is_valid = it.is_valid && not has_control && may_receive_with (int_in s 2);
+      }
+
+abbrev pub found_at : (bytes : ℕ → ℕ) → Function → State → Row → Found
+found_at bytes sendmsg s _ = sent_message bytes s
+found_at bytes recvmsg s _ = received_message bytes s
+found_at bytes fcntl s row =
+    let it = by_row bytes fcntl s row in
+    record it { is_valid = it.is_valid && is_known_command (int_in s 1) }
+found_at bytes function s row = by_row bytes function s row
+
+-- ## As the thread library has it
+
+abbrev pub transfer_from : Found → Transfer
+transfer_from it = record {
+  name = (request_of it.request).name;
+  arguments = (request_of it.request).arguments;
+  sent = it.hidden ++ it.shown;
+  unshown = length it.hidden;
+  filled = it.filled;
+  lent = none;
+}
+
+-- No buffer may lie in the room that the function overwrites.
+abbrev pub is_possible : State → Found → Bool
+is_possible s it =
+    it.is_valid && all (is_outside s) it.hidden && all (is_outside s) it.shown
+    && all (is_outside s) it.filled
+
+abbrev pub transfer_at : Function → State → Row → (bytes : ℕ → ℕ) → Option Transfer
+transfer_at function s row bytes =
+    let it = found_at bytes function s row in only_if (is_possible s it) (transfer_from it)

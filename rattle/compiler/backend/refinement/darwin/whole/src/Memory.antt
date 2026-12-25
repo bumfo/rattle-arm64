@@ -1,0 +1,218 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the two machines have in common in memory. The thread library's has the bytes that the program may use. On the
+-- Mac there are more: `errno`, the stacks that libpthread makes, pages that `mmap` has yet to give out, and the
+-- attribute that threads are made with. Only one thread uses such bytes, and its stores to them are only in its buffer
+-- on the Mac.
+
+use ByteOrder.Buffers as Small
+from ByteOrder.Buffers use holds
+from ByteOrder.Language use Write, byte, covers
+from MacOS.Bytes use bytes_at
+from MacOS.Machine.Environment use Environment, Page, change, is_thread, of_thread, page_of
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process, Thread, absent, ended
+from MacOS.Numbers use attribute_bytes
+from MacOSOrder.Buffers use Buffer, Moves, Ram, buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use Buffered, IsWithin, Store, assigned, seen_by
+from RattleThreads.Kernel use bytes_in
+use RattleThreads.Machine as Middle
+from RattleThreads.Runs use ProcessSteps
+from RattleWhole.Lands use
+    Mirrors, both, lands_beside, none_here, nothing, only_here, only_there, patch_of, store_of,
+    through_same
+from RattleWhole.Tables use at_own, elsewhere
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes that only the Mac has
+
+abbrev pub is_live : Thread → Bool
+is_live absent = false
+is_live ended = false
+is_live _ = true
+
+-- The first thread's stack is the program's, and dyld has made it. So only the pages of the others count.
+abbrev pub is_own_page : ThreadId → Option Page → Bool
+is_own_page id (some it) =
+    elim it.owner [ of_thread it ↦ leb 1 it && eqb it id | _ ↦ false ] || is_thread it.opened_by id
+is_own_page _ none = false
+
+abbrev pub is_errno : Environment → ThreadId → (address : ℕ) → Bool
+is_errno now id address = leb (now.errno_at id) address && ltb address (now.errno_at id + 4)
+
+-- Bytes that nobody else uses now. The first thread makes the attribute while it is the only one.
+abbrev pub is_own : (attribute_at : ℕ) → Process buffers → ThreadId → (address : ℕ) → Bool
+is_own attribute_at now id address =
+    is_live (now.threads id)
+    && (is_errno now.environment id address
+      || is_own_page id (now.environment.pages (page_of address))
+      || (eqb id 0 && eqb now.thread_count 1)
+        && in_range (range attribute_at attribute_bytes) address)
+
+-- What a thread of the Mac sees, its own stores first.
+abbrev pub sees : Process buffers → ThreadId → (address : ℕ) → ℕ
+sees now id = Small.through (now.views id) now.memory
+
+-- ## The relation
+
+mod _ (attribute_at : ℕ) {P : Processor} (host : Middle.Host P) where
+  abbrev pub is_visible : Middle.Process P → (address : ℕ) → Bool
+  is_visible beside address = host.is_loaded address || beside.mapped address
+
+  pub record SameMemory (now : Process buffers) (beside : Middle.Process P) : Type 0 where
+    pub ram : (address : ℕ)
+        → is_visible beside address ≡ true
+        → beside.memory.ram address ≡ now.memory address
+    pub stores : (id : ThreadId)
+        → Mirrors (is_own attribute_at now id) false (now.views id) (beside.memory.buffers id)
+    pub apart : (id : ThreadId) (address : ℕ)
+        → is_visible beside address ≡ true
+        → is_own attribute_at now id address ≡ false
+
+  mod _ {now : Process buffers} {beside : Middle.Process P} (same : SameMemory now beside) where
+    -- A thread sees the same on both machines.
+    pub sees_same : (id : ThreadId) (address : ℕ)
+        → is_visible beside address ≡ true
+        → seen_by beside.memory id address ≡ sees now id address
+    sees_same id address shown =
+        through_same (is_own attribute_at now id) address (same.stores id)
+          (same.apart id address shown) (same.ram address shown)
+
+    pub sees_same_bytes : (id : ThreadId) (start size : ℕ)
+        → ((address : ℕ)
+            → in_range (range start size) address ≡ true
+            → is_visible beside address ≡ true)
+        → bytes_in (seen_by beside.memory id) start size ≡ bytes_at (sees now id) start size
+    sees_same_bytes _ _ zero _ = refl
+    sees_same_bytes id start (suc size) shown = λ i.
+        sees_same id start (shown start grind) i
+        ∷ sees_same_bytes id (suc start) size (λ address is. shown address (grind only is)) i
+
+    -- A thread that has nothing in its buffer on the Mac has nothing beside.
+    pub is_drained : (id : ThreadId) → now.views id ≡ [] → beside.memory.buffers id ≡ []
+    is_drained id is_empty =
+        none_here (is_own attribute_at now id)
+          (subst
+            (λ buffer.
+              Mirrors (is_own attribute_at now id) false buffer (beside.memory.buffers id))
+            is_empty (same.stores id))
+
+-- ## More stores
+
+mod _ {own : ℕ → Bool} where
+  unfoldable pub on_both : {is_behind : Bool} (all : Buffer) → Mirrors own is_behind all (map store_of all)
+  on_both [] = nothing
+  on_both (first ∷ rest) = both first (on_both rest)
+
+  unfoldable pub stored_behind : {is_behind : Bool} {there : Buffer} {here : List Store} (more : Buffer)
+      → Mirrors own is_behind there here
+      → Mirrors own is_behind (there ++ more) (here ++ map store_of more)
+  stored_behind more nothing = on_both more
+  stored_behind more (both it rest) = both it (stored_behind more rest)
+  stored_behind more (only_there within rest) = only_there within (stored_behind more rest)
+  stored_behind more (only_here rest) = only_here (stored_behind more rest)
+
+  pub data AreWithin : Buffer → Type 0 where
+    no_store : AreWithin []
+    one_store : {it : Small.Store} {rest : Buffer}
+        → IsWithin (patch_of it.write) own
+        → AreWithin rest
+        → AreWithin (it ∷ rest)
+
+  unfoldable pub hidden_behind : {is_behind : Bool} {there : Buffer} {here : List Store} {more : Buffer}
+      → AreWithin more
+      → Mirrors own is_behind there here
+      → Mirrors own is_behind (there ++ more) here
+  hidden_behind no_store nothing = nothing
+  hidden_behind (one_store within rest) nothing = only_there within (hidden_behind rest nothing)
+  hidden_behind more (both it rest) = both it (hidden_behind more rest)
+  hidden_behind more (only_there within rest) = only_there within (hidden_behind more rest)
+  hidden_behind more (only_here rest) = only_here (hidden_behind more rest)
+
+  pub hidden_before : {is_behind : Bool} {there : Buffer} {here : List Store} {more : Buffer}
+      → AreWithin more
+      → Mirrors own is_behind there here
+      → Mirrors own is_behind (more ++ there) here
+  hidden_before no_store rest = rest
+  hidden_before (one_store within more) rest = only_there within (hidden_before more rest)
+
+  pub with_more_own : {larger : ℕ → Bool} {is_behind : Bool} {there : Buffer} {here : List Store}
+      → ((address : ℕ) → own address ≡ true → larger address ≡ true)
+      → Mirrors own is_behind there here
+      → Mirrors larger is_behind there here
+  with_more_own _ nothing = nothing
+  with_more_own more (both it rest) = both it (with_more_own more rest)
+  with_more_own more (only_there within rest) =
+      only_there (λ address is. more address (within address is)) (with_more_own more rest)
+  with_more_own more (only_here rest) = only_here (with_more_own more rest)
+
+-- Another buffer for one thread on both sides.
+mod _ (attribute_at : ℕ) {P : Processor} {now : Process buffers} {beside : Middle.Process P}
+    (id : ThreadId) (there : Buffer) (here : List Store) where
+  pub one_changes :
+      ((other : ThreadId)
+        → Mirrors (is_own attribute_at now other) false (now.views other)
+            (beside.memory.buffers other))
+      → Mirrors (is_own attribute_at now id) false there here
+      → (other : ThreadId)
+      → Mirrors
+          (is_own attribute_at now other)
+          false
+          (change now.views id there other)
+          (assigned beside.memory.buffers id here other)
+  one_changes same own other = elim (ℕ_discrete other id) [
+    | yes is ↦
+        subst⁻¹
+          (λ it.
+            Mirrors (is_own attribute_at now it) false
+              (change now.views id there it) (assigned beside.memory.buffers id here it))
+          is
+          (subst⁻¹
+            (λ view.
+              Mirrors (is_own attribute_at now id) false view
+                (assigned beside.memory.buffers id here id))
+            (at_own now.views id there)
+            (subst⁻¹ (λ buffer. Mirrors (is_own attribute_at now id) false there buffer)
+              (at_own beside.memory.buffers id here) own))
+    | no differs ↦
+        subst⁻¹
+          (λ view.
+            Mirrors (is_own attribute_at now other) false view
+              (assigned beside.memory.buffers id here other))
+          (elsewhere now.views id there differs)
+          (subst⁻¹
+            (λ buffer. Mirrors (is_own attribute_at now other) false (now.views other) buffer)
+            (elsewhere beside.memory.buffers id here differs) (same other))
+  ]
+
+-- ## A store lands
+
+mod _ (attribute_at : ℕ) {P : Processor} (host : Middle.Host P) where
+  abbrev pub with_memory : Process buffers → Ram → (ThreadId → Buffer) → Process buffers
+  with_memory now memory views = record now { memory = memory; views = views }
+
+  pub lands_so :
+      {now : Process buffers} {beside : Middle.Process P} {after : Ram} {later : ThreadId → Buffer}
+      → SameMemory attribute_at host now beside
+      → beside.ended ≡ none
+      → Moves now.memory now.views after later
+      → (labels : List Middle.Label) × (memory : Buffered)
+        × ProcessSteps host beside labels (record beside { memory = memory })
+        × SameMemory attribute_at host
+            (with_memory now after later)
+            (record beside { memory = memory })
+  lands_so {now} {beside} same runs moves =
+      let (labels, memory, steps, ram, stores) =
+        lands_beside host (is_own attribute_at now) (is_visible attribute_at host beside) beside
+          moves runs same.ram same.stores same.apart in
+      (labels, memory, steps, record { ram = ram; stores = stores; apart = same.apart })

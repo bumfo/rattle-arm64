@@ -1,0 +1,328 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What came back is stored in the caller's buffers. On the Mac the function fills one buffer in one step. Beside, the
+-- kernel copies the same bytes, one after the other.
+
+from A64.Machine.State use State
+use ByteOrder.Buffers as Small
+from ByteOrder.Language use covers, written
+from MacOS.Bytes use are_bytes
+from MacOS.Contracts.Allowed use allows
+from MacOS.Contracts.Table use Row
+from MacOS.Function use Function
+from MacOS.Machine.Interface use Reply, ThreadId
+from MacOS.Machine.Process use Pin, Process, calling
+from MacOS.Machine.Step use progress, set_all
+use MacOSOrder.Buffers.{Fills}
+from MacOSOrder.Buffers use Buffer, Fills, buffers, filling
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Machine use stored
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage
+from RattleDarwin.Observe use result_of
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Store, stores
+from RattleThreads.Kernel use Service, in_ranges, kernel_reads, kernel_writes, transfers
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use copying, in_kernel
+from RattleThreads.Runs use ProcessSteps, is_pinned, stays, then_steps
+from RattleWhole.Asking use HasRegion
+from RattleWhole.Calling.Entering use asked_with_region
+from RattleWhole.Calling.Leaving use all_have, attribute_stays, each_has, home_stays
+from RattleWhole.Calling.Outside use has_one, owes_no_more, pinned_is_shown
+from RattleWhole.Calling.Quieting use is_byte, joined, none_more, with_more
+from RattleWhole.Calls use FillsWithin, IsServed, filled_by
+from RattleWhole.Filling use filling_is, filling_within, through_apart
+from RattleWhole.Finding use Found, transfer_from
+from RattleWhole.Frames use or_right, same_load, through_after
+from RattleWhole.Going use its_own, turns_with
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Lands use Mirrors, both, nothing, only_there, store_of
+from RattleWhole.Libsystem use Ghost, mac_chip
+from RattleWhole.Memory use AreWithin, is_live, is_visible, on_both, one_store, stored_behind
+from RattleWhole.Own use attribute_isnt_shown, errno_isnt_shown, saved_isnt_shown
+from RattleWhole.Positions use InCall, Position
+from RattleWhole.Services use answers_by, to_fill
+from RattleWhole.Sides use Keeps, Next
+from RattleWhole.Stage use Stage, hidden_first, mac_relation, owes
+from RattleWhole.Stores use write_of, written_is
+from RattleWhole.Tables use at_own
+from RattleWhole.World use PlaceFits, World, world_of
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading)
+    (id : ThreadId) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  mod _ (registers : P.Registers) (service : Service) (wanted : ℕ → ℕ) (result : ℤ) where
+    abbrev task : Middle.Task P
+    task = in_kernel registers service (copying wanted result)
+
+    pub copies_all : (more : Buffer)
+        → AreWithin {own = kernel_writes service} more
+        → (now : Middle.Process P) → now.ended ≡ none
+        → now.tasks id ≡ task
+        → (labels : List Middle.Label) × ProcessSteps
+            (mac_host loading abi place)
+            now labels
+            (with_more now id task more)
+    copies_all [] _ now _ is =
+        ([], subst⁻¹ (ProcessSteps (mac_host loading abi place) now []) (none_more now id is) stays)
+    copies_all (first ∷ rest) (one_store inside more) now runs is =
+        let it = store_of first in
+        let next = Middle.with_task (Middle.with_action now id (stores it)) id task in
+        let others = copies_all rest more next runs (at_own now.tasks id _) in
+        (Middle.other_step ∷ others.0,
+          then_steps id runs
+            (Middle.by_kernel is (
+              Middle.copies it
+                (record {
+                  finds = λ _ _ never. absurd (none-ne-some _ never);
+                  writes_bytes = is_byte first.write;
+                  is_drained = λ never. absurd never;
+                })
+                inside))
+            (subst (ProcessSteps (mac_host loading abi place) next others.0)
+              (joined now id task task first rest) others.1))
+
+-- ## The bytes
+
+-- What the thread sees after it.
+pub fills_so : (bytes : List ℕ) (start : ℕ) (ram : ℕ → ℕ) (address : ℕ)
+    → are_bytes bytes ≡ true
+    → Small.through (filling start bytes) ram address
+      ≡ cond
+          (in_range (range start (length bytes)) address)
+          (get_or bytes (address - start) 0)
+          (ram address)
+unfolding Small.through filling stored
+fills_so [] start ram address _ =
+    let none_there : in_range (range start 0) address ≡ false = grind in rw none_there refl
+fills_so (byte ∷ rest) start ram address fine =
+    ap (λ stores. Small.through stores ram address) (filling_is start byte rest)
+    ∙ fills_so rest (suc start) (written (write_of start 1 byte) ram) address (grind only fine)
+    ∙ ap
+        (λ (memory : ℕ → ℕ).
+          cond (in_range (range (suc start) (length rest)) address)
+            (get_or rest (address - suc start) 0) (memory address))
+        (written_is 1 start byte ram)
+    ∙ by_test (eqb address start) refl
+  where
+    small : byte < 256
+    small = grind only fine
+
+    by_test : (test : Bool)
+        → eqb address start ≡ test
+        → cond
+            (in_range (range (suc start) (length rest)) address)
+            (get_or rest (address - suc start) 0)
+            (stored 1 start byte ram address)
+          ≡ cond
+              (in_range (range start (length (byte ∷ rest))) address)
+              (get_or (byte ∷ rest) (address - start) 0)
+              (ram address)
+    by_test true is =
+        let none_later : in_range (range (suc start) (length rest)) address ≡ false =
+          grind only is in
+        let here : in_range (range start (suc (length rest))) address ≡ true = grind only is in
+        let first : address - start ≡ 0 = grind only is in
+        let whole : byte % 256 ≡ byte = omega only small in rw (none_later, here, first, is) whole
+    by_test false is = by_place (in_range (range (suc start) (length rest)) address) refl
+      where
+        by_place : (test : Bool)
+            → in_range (range (suc start) (length rest)) address ≡ test
+            → cond
+                (in_range (range (suc start) (length rest)) address)
+                (get_or rest (address - suc start) 0)
+                (stored 1 start byte ram address)
+              ≡ cond
+                  (in_range (range start (length (byte ∷ rest))) address)
+                  (get_or (byte ∷ rest) (address - start) 0)
+                  (ram address)
+        by_place true later =
+            let here : in_range (range start (suc (length rest))) address ≡ true =
+              grind only later in
+            let next : address - start ≡ suc (address - suc start) = grind only later in
+            rw (later, here, next) refl
+        by_place false isnt =
+            let none_there : in_range (range start (suc (length rest))) address ≡ false =
+              grind only (is, isnt) in
+            rw (isnt, none_there, is) refl
+
+-- ## The step
+
+-- No store that only the Mac has comes to stand before one that both have.
+behind_same :
+    (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {own : ℕ → Bool} {there : Buffer}
+    {here : List Store} (more : Buffer) (mirrors : Mirrors own false there here)
+    → hidden_first loading abi (stored_behind more mirrors) ≤ hidden_first loading abi mirrors
+unfolding on_both stored_behind
+behind_same _ _ [] nothing = omega
+behind_same _ _ (_ ∷ _) nothing = omega
+behind_same _ _ _ (both _ _) = omega
+behind_same loading abi more (only_there _ rest) =
+    let fewer = behind_same loading abi more rest in omega only fewer
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    {function : Function} {s : State} {pins : List Pin} {registers : Registers} {ghost : Ghost}
+    {row : Row} (it : Found) (answers : answers_by function ≡ some row) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev asked_beside : Service
+  asked_beside = transfers (transfer_from it)
+
+  -- The function stores the next list.
+  pub fills_it :
+      {reply : Reply} {wanted : ℕ → ℕ} {start : ℕ} {places bytes : List ℕ}
+      {contents : List (List ℕ)} {memory : ℕ → ℕ} {view : Buffer}
+      → now.threads id
+        ≡ calling function s pins
+            (to_fill function row s it (start ∷ places) (bytes ∷ contents) reply)
+      → beside.tasks id
+        ≡ in_kernel (registers, ghost) asked_beside (copying wanted (result_of row.result reply))
+      → (at : InCall loading.fixed place.start id w
+          (old.left id)
+          function s pins
+          (to_fill function row s it (start ∷ places) (bytes ∷ contents) reply)
+          registers ghost asked_beside
+          (copying wanted (result_of row.result reply)))
+      → at.has_place ≡ false
+      → at.asleep ≡ []
+      → HasRegion ghost.home
+      → allows row it.request.arguments reply ≡ true
+      → FillsWithin (in_ranges it.filled) (start ∷ places) (bytes ∷ contents)
+      → ((address : ℕ)
+          → in_ranges it.filled address ≡ true
+          → filled_by (start ∷ places) (bytes ∷ contents) w.sees address ≡ wanted address)
+      → suc (length places) + 2 ≤ old.left id
+      → Keeps (mac_host loading abi place) beside
+      → (some_place : PlaceOf loading)
+        (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+        (may_hang : HangingCalls)
+      → Fills now.memory (now.views id) start bytes memory view
+      → Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = none })
+          (set_all now id
+            (calling function s pins (to_fill function row s it places contents reply))
+            memory view)
+          none
+  fills_it {reply} {wanted} {start} {places} {bytes} {contents} is_there is_beside at no_place awake
+        region allowed within gets enough keeps some_place first may_hang Fills.fills =
+      turns_with loading abi old id beside.stable old.stable {left = length places + 2} some_place
+        first may_hang lives refl
+        (owes_no_more function row s it pins reply places contents ∙ sym (ap owes is_there))
+        (λ _ early. absurd (false≢true (
+            sym early
+            ∙ asked_with_region function (to_fill function row s it places contents reply) {s = s}
+                {pins = pins} ghost (has_one region))))
+        (all_have loading abi (now.views id) more (old.have_bytes id)
+          (each_has loading abi start bytes))
+        (stored_behind more (old.memory.stores id))
+        (Position.in_call (record {
+          in_function = at.in_function;
+          runs = at.runs;
+          asked = at.asked;
+          asks = at.asks;
+          is_asked = at.is_asked;
+          pins_fit = at.pins_fit;
+          has_place = false;
+          asleep = [];
+          is_served =
+              IsServed.fills it reply places contents wanted answers allowed within.2 gets_later
+                omega;
+          owns = record {
+            errno =
+                at.owns.errno
+                ∙ sym (
+                    same_load 4 w.errno_at λ address inside.
+                      stays_so address (errno_isnt_shown loading abi old id lives address inside));
+            home =
+                home_stays {attribute_at = loading.fixed.attribute_at} ghost.home refl refl refl
+                  (λ has address inside.
+                    stays_so address (saved_isnt_shown loading abi old id lives has address inside))
+                  at.owns.home;
+            place =
+                subst (λ has. PlaceFits loading.fixed.attribute_at place.start id w has ghost.home)
+                  no_place at.owns.place;
+            sleeps = at.owns.sleeps ∙ awake;
+          };
+          attribute =
+              attribute_stays ghost.attribute refl refl
+                (λ address inside.
+                  stays_so address (attribute_isnt_shown loading abi old id lives address inside))
+                at.attribute;
+        }))
+        copied.1 (its_own loading abi old id) (inr omega)
+        (behind_same loading abi more (old.memory.stores id)) (more, refl)
+    where
+      more : Buffer
+      more = filling start bytes
+
+      lives : is_live (now.threads id) ≡ true
+      lives = subst⁻¹ (λ thread. is_live thread ≡ true) is_there refl
+
+      all_within : AreWithin {own = kernel_writes asked_beside} more
+      all_within =
+          filling_within (kernel_writes asked_beside) start bytes
+            λ address inside. within.0 address inside
+
+      copied :
+          (labels : List Middle.Label) × ProcessSteps (mac_host loading abi place) beside labels (
+            with_more beside id
+              (in_kernel
+                (registers, ghost)
+                asked_beside
+                (copying wanted (result_of row.result reply)))
+              more)
+      copied =
+          copies_all loading abi place id (registers, ghost) asked_beside wanted
+            (result_of row.result reply) more all_within beside old.runs is_beside
+
+      sees_later : Small.through (now.views id ++ more) now.memory ≡ Small.through more w.sees
+      sees_later = through_after (now.views id) more now.memory
+
+      stays_so : (address : ℕ)
+          → is_visible loading.fixed.attribute_at (mac_host loading abi place) beside address
+            ≡ false
+          → Small.through (now.views id ++ more) now.memory address ≡ w.sees address
+      stays_so address isnt_shown =
+          ap (λ (sees : ℕ → ℕ). sees address) sees_later
+          ∙ through_apart more w.sees address all_within
+              (outside (kernel_writes asked_beside address) refl)
+        where
+          outside : (test : Bool)
+              → kernel_writes asked_beside address ≡ test
+              → kernel_writes asked_beside address ≡ false
+          outside false is = is
+          outside true is = absurd (false≢true (
+                sym isnt_shown
+                ∙ pinned_is_shown loading abi old id is_there is_beside at region keeps address (
+                    subst⁻¹ (λ task. is_pinned task address ≡ true) is_beside
+                      (or_right (kernel_reads asked_beside address) is))))
+
+      gets_later : (address : ℕ)
+          → in_ranges it.filled address ≡ true
+          → filled_by places contents (Small.through (now.views id ++ more) now.memory) address
+            ≡ wanted address
+      gets_later address inside =
+          ap (λ (sees : ℕ → ℕ). filled_by places contents sees address)
+            (sees_later ∙ fun_ext λ at. fills_so bytes start w.sees at within.1)
+          ∙ gets address inside
