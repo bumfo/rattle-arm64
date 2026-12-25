@@ -78,6 +78,8 @@ FPCR is 0 in all of this. Then Arm says:
 - The same holds for the stores that memory has had at any moment of a run (`ShowsNoMoreSoFar`).
 - Beside a run on Arm without an end there is one on that machine without an end (`ShowsNoMoreForEver`). It is one run: the steps from each moment to the next bring exactly Arm's next stores, in Arm's order. Memory gets each of Arm's stores, each thread executes as many instructions and is at the same places, and no store stays in a buffer for ever. The run on Arm has to meet `SeesAll`: from some time on, no thread loads anything older than a given store.
 
+Calls of the outside are barriers there. [Below](#calls-that-order-nothing) is what holds if they aren't.
+
 `Examples/Allowed.antt` applies it to a flag and to a lock, `Examples/Fencing.antt` to two threads with `dmb ish`, and `Examples/Waiting.antt` to a loop that never ends. `Examples/Choosing.antt` has what waits for a `csel` and what doesn't, and `Examples/Jumping.antt` a jump without the second part of `RunWaits`. `Examples/Comparing.antt` and `Examples/Waiting.antt` show that it is false without the first part of `RunWaits`, without `SeesAll` and without two of the three parts of `IsRaceFree`. For the third, `StoresAlone`, no such program is known.
 
 The premises are meant to come from the invariants that the compiler's proof has for its machine with store buffers, in `rattle/compiler/backend/refinement`. Nothing of that is written yet:
@@ -146,10 +148,29 @@ What instructions don't do is assumed of macOS and libSystem, in both:
 - What the system reads for a call are plain loads of the calling thread, one for each byte, and what it fills are plain stores. A function loads and stores its bytes after all that the thread has loaded before.
 - Each step on what the threads share (`Calls`) has a place in the order of memory: showing a request, its answer and its reply, new pages and lost ones, a new thread, falling asleep, a wait's end, a wake, and the end of a thread. It comes after all earlier loads of its thread, and everything after it comes later. Before new or lost pages, a new thread, a wake and a thread's end the thread's earlier stores are made too (`is_drained`). With Arm's memory each such step comes after all earlier stores, drained or not, so it is a full barrier (`is_drained_anyway` in [`Examples/Barriers.antt`](order/macos/MacOSOrder/Examples/Barriers.antt)). With store buffers one that isn't drained leaves them in the buffer.
 
-  **macOS doesn't do this in every function.** Seven that don't enter the kernel are no barriers on an M1 Max and an M5 Max: `clock_gettime` for the real time, `getpid`, `sysconf`, `_NSGetExecutablePath`, `__error`, `pthread_attr_init` and `pthread_attr_setdetachstate` ([`barriers.c`](macos/tests/barriers.c)). Each lets a later load pass an earlier store, and on the M1 Max each was seen to let two loads pass each other. So `arm` doesn't describe a program that calls one of the seven, unless there is a `dmb ish` before the call and one after it. (`__error` takes no such step in the model, so for it nothing is assumed.) No function that enters the kernel was seen to do this, which is no proof that none does.
+  macOS doesn't do this in every function, see [below](#calls-that-order-nothing).
 - A new thread begins with a step of this kind, so it sees what the one that started it had done. A thread that falls asleep compares the word between two of them, so it sees what those had done that woke threads there before.
 - What x19 to x29 and v8 to v15 rest on is the same after a function as before. The other registers rest on nothing (`returns`). `Examples/Returning.antt` has a store that waits for a number which was loaded before the call. If those registers rested on nothing too, a value that no thread has computed could go round there.
 - The system may change x18 between any two instructions. It then rests on nothing (`changes`).
+
+### Calls that order nothing
+
+Seven functions that don't enter the kernel are no barriers on an M1 Max and an M5 Max: `clock_gettime` for the real time, `getpid`, `sysconf`, `_NSGetExecutablePath`, `__error`, `pthread_attr_init` and `pthread_attr_setdetachstate` ([`barriers.c`](macos/tests/barriers.c)). Each lets a later load pass an earlier store, and on the M1 Max each was seen to let two loads pass each other. No function that enters the kernel was seen to do so, but Apple promises nothing here. In `arm` every step of a function is a full barrier. So **`arm` describes only programs that have a `dmb ish` directly before and directly after each call of libSystem** (`__error` takes no step in the model, so for it nothing is assumed). The model doesn't check this: a file without the barriers can meet a claim about `arm` that is false on a Mac.
+
+With the barriers a call has the order that `arm` gives it, whatever the function does about order. This is proved in the small language:
+
+- [`Loose.antt`](order/bytes/ByteOrder/Loose.antt) has a machine in which a call is no more than a store that only the outside looks at. Loads and stores pass it both ways, and its place is promised like that of any store. In a second one nobody promises a call, and it stands at the end of memory when it is made, as in `arm`.
+- `is_placed` in [`Proofs/Placing.antt`](order/bytes/ByteOrder/Proofs/Placing.antt): if a run of the first keeps to `RunFenced` and all promises are kept, then the second has a run with the same memory, the calls included, in which each thread is at the same place with the same registers. `hides_loose` adds that the machine with store buffers has one too, if there is no race.
+- `barred_fenced` in [`Proofs/Barring.antt`](order/bytes/ByteOrder/Proofs/Barring.antt): code with a `dmb ish` before and after each call keeps to `RunFenced` in all its runs. Between the two may stand what a function of the model does: loads of what it is asked with, its steps, and stores of what it was answered.
+- [`Examples/Loosened.antt`](order/bytes/ByteOrder/Examples/Loosened.antt): two threads each store, call, and load what the other stores. Without barriers both can find the old number in the first machine (`both_find_old`) and not in the second (`not_at_the_end`), and with barriers they can't in the first either (`one_sees_the_other`).
+
+What is still assumed of libSystem and the kernel:
+
+- `dmb ish` orders the steps of a function as it orders stores. A function's request comes after what it has read for it, what it fills comes after the answer, and its last step after what it has filled.
+- A function makes no access to the program's memory but those of its contract, and reads nothing after its first step. `os_sync_wait_on_address` does: it compares after it has begun. That it then sees what those had stored who woke threads there before is assumed of the kernel (`Compares`), and no barrier gives it.
+- With store buffers, `buffers` leaves the stores of a thread waiting at a step that isn't drained, so nothing changes there.
+
+The proof is about runs in which all promises are kept. It says nothing about a run that is stopped before, or one without an end, and `MacOSOrder` doesn't use it: that a process with such calls is one of `arm` isn't stated for the whole machine.
 
 ### A process with store buffers shows all that one on Arm does
 

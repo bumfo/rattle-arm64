@@ -47,7 +47,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Moves` | how memory changes by itself |
 | `changes` | that the system changed x18 |
 | `enters`, `Reads`, `Fills`, `returns` | what a function of libSystem does to its thread, and to the bytes of a call |
-| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores have to be made before it. With `arm` of `../order/macos` they always are, which macOS doesn't keep to in functions that don't enter the kernel: see `barriers.c` below |
+| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores have to be made before it. With `arm` of `../order/macos` they always are, which holds on a Mac only with a `dmb ish` before and after the call: see `barriers.c` below |
 | `Compares` | the load with which a thread that falls asleep compares the word |
 | `IsReal`, `IsSettled` | for models with stores that are promised: that each promise can still be kept, and that each is |
 | `IsFair` | what a run without an end must do, such as that stores arrive |

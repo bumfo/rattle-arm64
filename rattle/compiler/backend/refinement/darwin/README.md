@@ -125,6 +125,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | Its features | `Host.Feature` and `IsMacHost.has_features` |
 | Order of memory | `arm` in `a64-model/order/macos`, given for the parameter `M` of `IsCompiledForMac` |
 | What the system reads and fills for a call are plain loads and stores of the calling thread, and each of its steps on what threads share has a place in the order of memory | `Reads`, `Fills` and `Calls` of `arm` |
+| Before and after each call of libSystem the program has a `dmb ish` | Nothing: a file without them can meet the claim, and then `arm` doesn't describe it on a Mac, since functions such as `getpid` order nothing. See [Calls that order nothing](../../../../../a64-model/README.md#calls-that-order-nothing) |
 | Each store reaches the other threads in finite time | `IsFair` of `arm`, which `is_allowed` uses |
 | FPCR is 0 at the start and in new threads, and functions keep it | `HasFirstThread.fpcr` in `M/Start`, `Birth.fpcr` in `M/Machine/Step`, `IsKept.fpcr` in `M/Machine/Process` |
 | Pages of 16 KiB | `IsMacHost.has_pages` |
