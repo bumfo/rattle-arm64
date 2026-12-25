@@ -104,6 +104,7 @@ try id registers those code =
       count = 9;
       code = λ _ _. none;
       memory = λ _. 0;
+      starts_at = λ _. 0;
       registers = λ _. registers;
     } in
     shown (ends memory id code 30 (first_views program id))
