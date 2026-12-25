@@ -1,0 +1,843 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whoever holds a byte in a call of macOS. For each byte of a buffer that a function holds on the Mac, the machine
+-- beside has a reason why no other thread may use it: its kernel uses the byte as well, or the function's way back to
+-- its caller stores there, or only this thread ever uses it.
+
+from MacOSOrder.Buffers use buffers
+from A64.Machine.State use State
+use MacOS.Function.{Function}
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, create_thread, mmap, munmap, sigaction, wait_on, wait_on_with_timeout
+from MacOS.Machine.Environment use Page, Sleeper, of_thread, is_ours, is_thread, page_of, read_write
+from MacOS.Bytes use are_bytes
+from MacOS.Contracts.Table use Row
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, Thread, calling, ended, pins_of, running
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Service use Service as MacService
+from MacOS.Numbers use attribute_bytes, room
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, code_only
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+from RattleDarwin.Calls use darwin_calls
+from RattleDarwin.Observe use request_of
+from RattleDenotation.Platform use SystemCall
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some, only_if
+from RattleThreads.Kernel use Service, in_lent, kernel_reads, kernel_writes, maps, transfers, waits
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, Task, answered, copying, entered, in_kernel, working
+from RattleThreads.Runs use is_answered, is_being_filled, is_pinned, stays
+from RattleWhole.Alike use Alike, comes_to
+from RattleWhole.Asking use left_of, right_of
+from RattleWhole.Calls use
+    FillsWithin, HasPages, IsFound, IsQuiet, IsGoing, IsRightAfter, IsServed, PinsFit, claims, filled_by, is_transfer, makes_in, writes_in
+from RattleWhole.Ends.Asked use AsksFor, asks_for
+from RattleWhole.Ends.Back use CanAnswer, Comes, Holds, begins_there, comes_home, function_stores, stores_there
+from RattleWhole.Ends.Named use HasRow, has_call, its_call
+from RattleWhole.Finding use Found, transfer_from
+from RattleWhole.Host use Loading, PlaceOf, gives_up_region, has_code_bytes, ignores, is_granted, mac_host, resumed
+from RattleWhole.Libsystem use
+    Attribute, Ghost, Home, Quiet, detached, in_code, is_at_code, mac_chip, made, may_change, none_yet, of_first_thread, of_other_thread,
+    quiet_at, quiet_call, refused, returns, room_of, unmade
+from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page, is_visible, sees_same
+from RattleWhole.Positions use
+    ComingBack, InCall, InFunction, Position, after_instruction, at_trap, beginning, coming_back, ending, exiting, has_ended,
+    in_call, in_instruction, in_quiet_call, isnt_there, loading_errno
+from RattleWhole.Runtime.Refused use quiet_is_not_asked
+from RattleWhole.Services use answers_by
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.World use AttributeFits, HomeFits, World, is_opening, world_of
+from native.Bool use eqb, leb
+from native.Decide use ℕ_discrete
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+or_left : (one : Bool) {other : Bool} → one ≡ true → one || other ≡ true
+or_left true _ = refl
+or_left false never = absurd (false≢true never)
+
+or_right : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
+or_right true _ = refl
+or_right false is = is
+
+get_byte : (bytes : List ℕ) (index : ℕ) → are_bytes bytes ≡ true → get_or bytes index 0 < 256
+get_byte [] _ _ = omega
+get_byte (first ∷ rest) zero are = grind only are
+get_byte (first ∷ rest) (suc index) are = get_byte rest index (grind only are)
+
+-- What a function has yet to store are bytes. Everything else is there.
+filled_small : {part : ℕ → Bool} (places : List ℕ) (contents : List (List ℕ)) (memory : ℕ → ℕ)
+    (address : ℕ)
+    → FillsWithin part places contents
+    → (filled_by places contents memory address ≡ memory address)
+      ⊎ (filled_by places contents memory address < 256)
+filled_small [] _ _ _ _ = inl refl
+filled_small (_ ∷ _) [] _ _ _ = inl refl
+filled_small (place ∷ places) (bytes ∷ more) memory address (_, are, rest) =
+    by_test (in_range (range place (length bytes)) address)
+      (filled_small places more
+        (λ address.
+          cond (in_range (range place (length bytes)) address) (get_or bytes (address - place) 0)
+            (memory address))
+        address rest)
+  where
+    by_test : (inside : Bool) {result : ℕ}
+        → (result ≡ cond inside (get_or bytes (address - place) 0) (memory address)) ⊎ (result < 256)
+        → (result ≡ memory address) ⊎ (result < 256)
+    by_test _ (inr small) = inr small
+    by_test true (inl same) = inr (subst⁻¹ (λ n. n < 256) same (get_byte bytes (address - place) are))
+    by_test false (inl same) = inl same
+
+nothing_inside : (address : ℕ) → in_range (range 0 0) address ≡ true → ⊥
+nothing_inside address is = let high : address < 0 + 0 = grind only is in omega only high
+
+code_byte : (image : _) (start : ℕ) (bytes : List ℕ)
+    → has_code_bytes image start bytes ≡ true
+    → (address : ℕ) → in_range (range start (length bytes)) address ≡ true
+    → (byte : ℕ) × ((code_only image).bytes address ≡ some byte)
+code_byte _ start [] _ address inside =
+    let low : start ≤ address = grind only inside in
+    let high : address < start + 0 = grind only inside in
+    absurd (omega only (low, high))
+code_byte image start (first ∷ rest) has address inside =
+    let low : start ≤ address = grind only inside in
+    let high : address < start + suc (length rest) = grind only inside in
+    elim (ℕ_discrete address start) [
+      | yes same ↦
+          subst⁻¹ (λ address. (byte : ℕ) × ((code_only image).bytes address ≡ some byte)) same
+            (by_byte ((code_only image).bytes start) refl (left_of _ has))
+      | no differs ↦
+          code_byte image (start + 1) rest (right_of _ has) address
+            let above : start + 1 ≤ address = omega only (low, differs) in
+              let below : address < start + 1 + length rest = omega only high in
+              grind only (above, below)
+    ]
+  where
+    by_byte : (found : Option ℕ)
+        → (code_only image).bytes start ≡ found
+        → elim found [ some byte ↦ eqb byte first | none ↦ false ] ≡ true
+        → (byte : ℕ) × ((code_only image).bytes start ≡ some byte)
+    by_byte (some byte) is _ = (byte, is)
+    by_byte none _ never = absurd (false≢true never)
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (other : ThreadId) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now other
+
+  abbrev opens : (address : ℕ) → Bool
+  opens address = is_opening now.environment other (page_of address)
+
+  in_own : is_live (now.threads other) ≡ true
+      → (address : ℕ)
+      → is_errno now.environment other address
+          || is_own_page other (now.environment.pages (page_of address))
+        ≡ true
+      → is_own loading.fixed.attribute_at now other address ≡ true
+  in_own lives address is = rw lives (
+      by_test (is_errno now.environment other address)
+        (is_own_page other (now.environment.pages (page_of address))) is)
+    where
+      by_test : (one two : Bool) {rest : Bool} → one || two ≡ true → one || two || rest ≡ true
+      by_test true _ _ = refl
+      by_test false true _ = refl
+      by_test false false never = absurd (false≢true never)
+
+  abbrev in_attribute : (address : ℕ) → Bool
+  in_attribute = in_range (range loading.fixed.attribute_at attribute_bytes)
+
+  -- Why a byte that another thread's call holds is one that nobody else may use, or only to read it if it isn't lent.
+  pub data Held (is_lent : Bool) (address : ℕ) : Type 0 where
+    by_kernel :
+        is_pinned (beside.tasks other) address ≡ true
+        → (is_lent ≡ true → is_being_filled (beside.tasks other) address ≡ true)
+        → Held is_lent address
+    by_return :
+        Comes loading abi place opens beside other (Holds loading abi place opens other address)
+        → Held is_lent address
+    by_itself : is_own loading.fixed.attribute_at now other address ≡ true → Held is_lent address
+    reads_attribute : is_lent ≡ false → in_attribute address ≡ true → Held is_lent address
+    makes_attribute : now.thread_count ≡ 1 → in_attribute address ≡ true → Held is_lent address
+    reads_code : {byte : ℕ}
+        → is_lent ≡ false
+        → (code_only loading.fixed.image).bytes address ≡ some byte
+        → Held is_lent address
+
+  abbrev visible : (address : ℕ) → Bool
+  visible = is_visible loading.fixed.attribute_at (mac_host loading abi place) beside
+
+  -- ## What the kernel beside needs to answer
+
+  -- What `mmap` has just got isn't there beside.
+  free_beside : (address : ℕ)
+      → opens address ≡ true
+      → loading.is_loaded address || beside.mapped address || beside.leaving address ≡ false
+  free_beside address opened =
+      by_page (now.environment.pages (page_of address)) refl opened
+    where
+      is_some_opened : (by : Option ThreadId) → is_thread by other ≡ true → is_some by ≡ true
+      is_some_opened (some _) _ = refl
+      is_some_opened none never = never
+
+      by_test : (loaded mapped : Bool) {leaving : Bool}
+          → (loaded ≡ true → ⊥)
+          → (mapped ≡ true → ⊥)
+          → leaving ≡ false
+          → loaded || mapped || leaving ≡ false
+      by_test true _ never _ _ = absurd (never refl)
+      by_test false true _ never _ = absurd (never refl)
+      by_test false false _ _ is = is
+
+      by_page : (found : Option Page)
+          → now.environment.pages (page_of address) ≡ found
+          → elim found [ some it ↦ is_thread it.opened_by other | none ↦ false ] ≡ true
+          → loading.is_loaded address || beside.mapped address || beside.leaving address ≡ false
+      by_page none _ never = absurd (false≢true never)
+      by_page (some it) is opened =
+          let (owner, _) = old.pages.opening (page_of address) it is (is_some_opened it.opened_by opened) in
+          by_test (loading.is_loaded address) (beside.mapped address)
+            (λ loaded.
+              false≢true
+                (sym (old.pages.loaded_elsewhere address it loaded is) ∙ ap is_ours owner))
+            (λ mapped.
+              false≢true
+                (ap (λ (found : Option Page). elim found [ some it ↦ is_thread it.opened_by other | none ↦ true ])
+                    (sym (old.pages.mapped_too address mapped) ∙ is)
+                  ∙ opened))
+            (old.pages.none_leaves address)
+
+  abbrev is_over_phase : Phase → Bool
+  is_over_phase (answered _) = true
+  is_over_phase _ = false
+
+  abbrev Can : Service → Phase → Type 0
+  Can = CanAnswer loading abi place opens beside other
+
+  mod _ {s registers : State} {ghost : Ghost} (alike : Alike s registers) where
+    abbrev AsksFor_ : Function → Service → Type 0
+    AsksFor_ = AsksFor loading.fixed place.start registers ghost
+
+    -- A service that isn't a transfer needs nothing at first.
+    entered_so : {function : Function} {service : Service}
+        → is_some (answers_by function) ≡ false
+        → AsksFor_ function service
+        → Can service entered
+    entered_so isnt (AsksFor.a_transfer is) = absurd (false≢true (sym isnt ∙ is))
+    entered_so _ AsksFor.a_stack = CanAnswer.asks_stack
+    entered_so _ AsksFor.new_pages = CanAnswer.asks_pages
+    entered_so _ (AsksFor.old_pages _) = CanAnswer.gives_back
+    entered_so _ (AsksFor.a_thread _) = CanAnswer.asks_thread
+    entered_so _ (AsksFor.a_change _ _) = CanAnswer.goes_to_sleep
+    entered_so _ (AsksFor.others_to_wake _) = CanAnswer.wakes_others
+    entered_so _ AsksFor.nothing = CanAnswer.gives_way
+    entered_so _ (AsksFor.a_setting _) = CanAnswer.asks_setting
+
+    its_row : {function : Function} {row : Row} {it : Found}
+        → answers_by function ≡ some row
+        → IsFound function row registers it
+        → (call : SystemCall) × (darwin_calls (transfer_from it).name ≡ some call)
+    its_row {function} {row} {it} answers found =
+        let valid = left_of it.is_valid (left_of _ (left_of _ found.possible)) in
+        its_call
+          (subst⁻¹ (λ (it : Found). HasRow (request_of it.request).name) found.is_it
+            (has_call found.bytes registers answers
+              (subst (λ (it : Found). it.is_valid ≡ true) found.is_it valid)))
+
+    -- A function that waits or wakes isn't `mmap` or `sigaction`.
+    abbrev is_other : Function → Bool
+    is_other mmap = true
+    is_other sigaction = true
+    is_other _ = false
+
+    isnt_wait : {one other : Function} {is : is_other one ≡ true} {isnt : is_other other ≡ false}
+        → one ≡ other
+        → ⊥
+    isnt_wait {is = is} {isnt} same = false≢true (sym isnt ∙ sym (ap is_other same) ∙ is)
+
+    waits_so : {function : Function}
+        → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+        → is_some (answers_by function) ≡ false
+    waits_so (inl is) = ap (λ function. is_some (answers_by function)) is
+    waits_so (inr is) = ap (λ function. is_some (answers_by function)) is
+
+    pinned_so : Keeps (mac_host loading abi place) beside
+        → {service : Service} {wanted : ℕ → ℕ} {result : ℤ} {thread_registers : _}
+        → beside.tasks other ≡ in_kernel thread_registers service (copying wanted result)
+        → (address : ℕ)
+        → kernel_reads service address || kernel_writes service address ≡ true
+        → visible address ≡ true
+    pinned_so keeps {service} is_beside address pinned =
+        ((keeps.stays_sound [] beside stays old.runs other).pins address
+          (subst⁻¹ (λ task. is_pinned task address ≡ true) is_beside pinned)).is_mapped
+
+    abbrev Served_ : Function → ℕ → Bool → List Sleeper → MacService → Service → Phase → Type 0
+    Served_ = IsServed loading.fixed place.start other w ghost s registers
+
+    can_answer : Keeps (mac_host loading abi place) beside
+        → {function : Function} {left : ℕ} {has_place : Bool} {asleep : List Sleeper} {rest : MacService}
+          {service : Service} {phase : Phase} {thread_registers : _}
+        → beside.tasks other ≡ in_kernel thread_registers service phase
+        → AsksFor_ function service
+        → Served_ function left has_place asleep rest service phase
+        → Can service phase
+    can_answer _ _ _ (IsServed.takes it answers found _ _ _) =
+        CanAnswer.begins_transfer (its_row answers found).1
+    can_answer _ _ _ (IsServed.has_sent it _ answers found _ _) = CanAnswer.awaits (its_row answers found).1
+    can_answer _ _ _ (IsServed.has_answer it _ _ answers found _ _ _) =
+        CanAnswer.awaits (its_row answers found).1
+    can_answer keeps is_beside _ (IsServed.fills it reply places contents wanted _ _ within gets _) =
+        CanAnswer.fills λ address inside.
+          let shown =
+            pinned_so keeps is_beside address
+              (or_right (kernel_reads (transfers (transfer_from it)) address)
+                (or_right (in_lent (transfer_from it).lent address) inside)) in
+          elim (filled_small places contents w.sees address within) [
+            | inl same ↦
+                inl (sees_same loading.fixed.attribute_at (mac_host loading abi place) old.memory other
+                    address shown
+                  ∙ sym same ∙ gets address inside)
+            | inr small ↦ inr (subst (λ n. n < 256) (gets address inside) small)
+          ]
+    can_answer _ _ asks (IsServed.maps_next _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.has_mapped _ _ _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.has_told start pages _) = by_asked asks pages
+      where
+        by_asked : {service : Service}
+            → AsksFor_ mmap service
+            → HasPages place.start w service start (s.x 1)
+            → Can service (cond (claims service) entered working)
+        by_asked (AsksFor.a_transfer never) _ = absurd (false≢true never)
+        by_asked AsksFor.a_stack _ = CanAnswer.asks_stack
+        by_asked (AsksFor.a_change (inl (never, _)) _) _ = absurd (isnt_wait {is = refl} {isnt = refl} never)
+        by_asked (AsksFor.a_change (inr (never, _)) _) _ = absurd (isnt_wait {is = refl} {isnt = refl} never)
+        by_asked (AsksFor.others_to_wake (inl never)) _ = absurd (isnt_wait {is = refl} {isnt = refl} never)
+        by_asked (AsksFor.others_to_wake (inr never)) _ = absurd (isnt_wait {is = refl} {isnt = refl} never)
+        by_asked AsksFor.new_pages pages =
+            subst (λ size. Can (maps size) working) (ap (λ (it : State). it.x 1) alike.1)
+              (CanAnswer.has_place start pages.is_aligned pages.is_high pages.is_low λ address inside.
+                let opened = (pages.are_own address inside).0 in (free_beside address opened, opened))
+    can_answer _ _ asks (IsServed.maps_nothing _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.decides_unmapping _ _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.unmaps_next _ _) = entered_so refl asks
+    can_answer _ _ _ (IsServed.has_unmapped _ _) = CanAnswer.has_answered
+    can_answer _ _ asks (IsServed.lends_name _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.reads_attribute _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.has_read_attribute _ _ _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.spawns_next _) = entered_so refl asks
+    can_answer _ _ _ (IsServed.has_spawned _) = CanAnswer.has_answered
+    can_answer _ _ _ (IsServed.has_named _ _) = CanAnswer.has_answered
+    can_answer _ _ asks (IsServed.spawns_nothing _) = entered_so refl asks
+    can_answer _ _ _ (IsServed.has_refused _) = CanAnswer.has_answered
+    can_answer _ _ _ (IsServed.has_named_none _ _) = CanAnswer.has_answered
+    can_answer _ _ asks (IsServed.decides_sleeping which _) = entered_so (waits_so which) asks
+    can_answer _ _ asks (IsServed.sleeps_next which _) = entered_so (waits_so which) asks
+    can_answer _ _ _ (IsServed.is_asleep _ _) = CanAnswer.sleeps
+    can_answer _ _ _ (IsServed.is_awake _ _) = CanAnswer.has_answered
+    can_answer _ _ asks (IsServed.wakes_one _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.wakes_all _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.reads_action _ _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.ignores_next _ _) = entered_so refl asks
+    can_answer _ _ asks (IsServed.ignores _ _) = by_asked asks
+      where
+        by_asked : {service : Service} → AsksFor_ sigaction service → Can service working
+        by_asked (AsksFor.a_transfer never) = absurd (false≢true never)
+        by_asked (AsksFor.a_setting _) = CanAnswer.has_setting
+        by_asked (AsksFor.a_change (inl (never, _)) _) = absurd (isnt_wait {is = refl} {isnt = refl} never)
+        by_asked (AsksFor.a_change (inr (never, _)) _) = absurd (isnt_wait {is = refl} {isnt = refl} never)
+        by_asked (AsksFor.others_to_wake (inl never)) = absurd (isnt_wait {is = refl} {isnt = refl} never)
+        by_asked (AsksFor.others_to_wake (inr never)) = absurd (isnt_wait {is = refl} {isnt = refl} never)
+    can_answer _ _ _ (IsServed.is_going _ _ _) = CanAnswer.has_answered
+
+    not_transfer : {function : Function} {service : Service}
+        → is_some (answers_by function) ≡ false
+        → AsksFor_ function service
+        → is_transfer service ≡ false
+    not_transfer isnt (AsksFor.a_transfer is) = absurd (false≢true (sym isnt ∙ is))
+    not_transfer _ AsksFor.a_stack = refl
+    not_transfer _ AsksFor.new_pages = refl
+    not_transfer _ (AsksFor.old_pages _) = refl
+    not_transfer _ (AsksFor.a_thread _) = refl
+    not_transfer _ (AsksFor.a_change _ _) = refl
+    not_transfer _ (AsksFor.others_to_wake _) = refl
+    not_transfer _ AsksFor.nothing = refl
+    not_transfer _ (AsksFor.a_setting _) = refl
+
+    -- No answer that the kernel beside has given is a transfer's.
+    settled : {function : Function} {left : ℕ} {has_place : Bool} {asleep : List Sleeper} {rest : MacService}
+        {service : Service} {phase : Phase}
+        → AsksFor_ function service
+        → Served_ function left has_place asleep rest service phase
+        → is_over_phase phase ≡ true
+        → is_transfer service ≡ false
+    settled _ (IsServed.takes _ _ _ _ _ _) never = absurd (false≢true never)
+    settled _ (IsServed.has_sent _ _ _ _ _ _) never = absurd (false≢true never)
+    settled _ (IsServed.has_answer _ _ _ _ _ _ _ _) never = absurd (false≢true never)
+    settled _ (IsServed.fills _ _ _ _ _ _ _ _ _ _) never = absurd (false≢true never)
+    settled _ (IsServed.maps_next _) never = absurd (false≢true never)
+    settled _ (IsServed.has_mapped _ _ _) never = absurd (false≢true never)
+    settled _ (IsServed.has_told {service = service} _ _ _) never = absurd (isnt_over (claims service) never)
+      where
+        isnt_over : (claims_ : Bool) → is_over_phase (cond claims_ entered working) ≡ true → ⊥
+        isnt_over true never = absurd (false≢true never)
+        isnt_over false never = absurd (false≢true never)
+    settled _ (IsServed.maps_nothing _) never = absurd (false≢true never)
+    settled _ (IsServed.decides_unmapping _ _) never = absurd (false≢true never)
+    settled _ (IsServed.unmaps_next _ _) never = absurd (false≢true never)
+    settled asks (IsServed.has_unmapped _ _) _ = not_transfer refl asks
+    settled _ (IsServed.lends_name _) never = absurd (false≢true never)
+    settled _ (IsServed.reads_attribute _) never = absurd (false≢true never)
+    settled _ (IsServed.has_read_attribute _ _ _) never = absurd (false≢true never)
+    settled _ (IsServed.spawns_next _) never = absurd (false≢true never)
+    settled asks (IsServed.has_spawned _) _ = not_transfer refl asks
+    settled asks (IsServed.has_named _ _) _ = not_transfer refl asks
+    settled _ (IsServed.spawns_nothing _) never = absurd (false≢true never)
+    settled asks (IsServed.has_refused _) _ = not_transfer refl asks
+    settled asks (IsServed.has_named_none _ _) _ = not_transfer refl asks
+    settled _ (IsServed.decides_sleeping _ _) never = absurd (false≢true never)
+    settled _ (IsServed.sleeps_next _ _) never = absurd (false≢true never)
+    settled _ (IsServed.is_asleep _ _) never = absurd (false≢true never)
+    settled asks (IsServed.is_awake which _) _ = not_transfer (waits_so which) asks
+    settled _ (IsServed.wakes_one _) never = absurd (false≢true never)
+    settled _ (IsServed.wakes_all _) never = absurd (false≢true never)
+    settled _ (IsServed.reads_action _ _) never = absurd (false≢true never)
+    settled _ (IsServed.ignores_next _ _) never = absurd (false≢true never)
+    settled _ (IsServed.ignores _ _) never = absurd (false≢true never)
+    settled _ (IsServed.is_going isnt _ _) _ = isnt
+
+  -- ## Each byte that a call holds
+
+  abbrev has : Position loading.fixed abi place.start other w (old.left other) (now.threads other) (beside.tasks other)
+  has = old.positions other
+
+  -- Every byte of a pin has such a reason.
+  pub PinsHeld : List Pin → Type 0
+  PinsHeld [] = Unit
+  PinsHeld (pin ∷ rest) =
+      ((address : ℕ)
+        → in_range (range pin.address pin.size) address ≡ true
+        → Held pin.is_lent address)
+      × PinsHeld rest
+
+  each_held : (registers : State) {reads writes : ℕ → Bool} (pins : List Pin)
+      → ((is_lent : Bool) (address : ℕ) → in_range (room_of registers) address ≡ true → Held is_lent address)
+      → ((is_lent : Bool) (address : ℕ) → writes address ≡ true → Held is_lent address)
+      → ((address : ℕ) → reads address ≡ true → Held false address)
+      → PinsFit loading.fixed registers reads writes pins
+      → PinsHeld pins
+  unfolding PinsHeld
+  each_held _ [] _ _ _ _ = tt
+  each_held registers {reads} {writes} (pin ∷ rest) in_room by_write by_read (fits, more) =
+      (λ address inside.
+          by_test pin.is_lent (in_range (room_of registers) address) (in_attribute address)
+            (writes address) (reads address) (in_room _ address) (λ is. reads_attribute refl is)
+            (by_write _ address) (by_read address) (fits address inside),
+        each_held registers rest in_room by_write by_read more)
+    where
+      by_test : (is_lent room_ attribute writes_ reads_ : Bool) {address : ℕ}
+          → (room_ ≡ true → Held is_lent address)
+          → (attribute ≡ true → Held false address)
+          → (writes_ ≡ true → Held is_lent address)
+          → (reads_ ≡ true → Held false address)
+          → room_ || not is_lent && attribute || writes_ || not is_lent && reads_ ≡ true
+          → Held is_lent address
+      by_test _ true _ _ _ is _ _ _ _ = is refl
+      by_test _ false _ true _ _ _ is _ _ = is refl
+      by_test false false true false _ _ is _ _ _ = is refl
+      by_test false false false false true _ _ _ is _ = is refl
+      by_test false false false false false _ _ _ _ never = absurd (false≢true never)
+      by_test true false true false _ _ _ _ _ never = absurd (false≢true never)
+      by_test true false false false _ _ _ _ _ never = absurd (false≢true never)
+
+  no_pins : {part : _} {image : _} {count : ℕ} {thread : Thread} {sees : ℕ → ℕ} {last : _}
+      → comes_to part image count thread sees ≡ some last
+      → PinsHeld (pins_of thread)
+  unfolding PinsHeld
+  no_pins {thread = Mac.ready _} _ = tt
+  no_pins {thread = running _ _} _ = tt
+  no_pins {thread = calling _ _ _ _} never = absurd (none-ne-some _ never)
+  no_pins {thread = Mac.absent} _ = tt
+  no_pins {thread = ended} _ = tt
+
+  isnt_munmap : create_thread ≡ munmap → ⊥
+  isnt_munmap same = false≢true (ap is_munmap same)
+    where
+      is_munmap : Function → Bool
+      is_munmap munmap = true
+      is_munmap _ = false
+
+  abbrev is_detached : Attribute → Bool
+  is_detached detached = true
+  is_detached _ = false
+
+  abbrev is_other_home : Home → Bool
+  is_other_home of_other_thread = true
+  is_other_home _ = false
+
+  mod _ {function : Function} {s : State} {registers : Registers} {ghost : Ghost}
+      (at_entry : InFunction loading.fixed function s registers) where
+    no_code : is_at_code loading.fixed.image registers ≡ false
+    no_code = ap is_some (old.pages.functions registers.state.pc function at_entry.is_there)
+
+    changes_room : (what : Quiet) (address : ℕ)
+        → in_range (room_of registers.state) address ≡ true
+        → may_change what registers.state address ≡ true
+    changes_room (Quiet.comes_back create_thread _) _ inside = or_left _ inside
+    changes_room _ _ inside = inside
+
+    -- Beside, the function is one step, which has yet to begin.
+    quiet_room : {what : Quiet}
+        → beside.tasks other ≡ Middle.ready (registers, ghost)
+        → ghost.doing ≡ in_code
+        → quiet_call loading.fixed registers.state ghost function ≡ some what
+        → (is_lent : Bool) (address : ℕ)
+        → in_range (room_of registers.state) address ≡ true
+        → Held is_lent address
+    quiet_room {what} is_beside runs is_quiet _ address inside =
+        by_return
+          (begins_there loading abi place opens old.runs is_beside
+            (quiet_is_not_asked loading abi place old.pages.functions registers.state ghost is)
+            (function_stores loading abi place opens no_code is (changes_room what address inside)))
+      where
+        is : quiet_at loading.fixed registers.state ghost ≡ some what
+        is = rw (at_entry.is_there, runs, at_entry.may_call) is_quiet
+
+    -- What it does when the kernel beside has answered.
+    returns_so : (function ≡ munmap → gives_up_region loading.fixed place.start registers.state ghost ≡ false)
+        → (result : ℤ)
+        → (answer : ℤ)
+          × ((resumed loading.fixed place.start registers.state ghost result).doing ≡ returns answer)
+    returns_so stays_there result = by_function function at_entry.is_there stays_there
+      where
+        by_home : (home : Home) (granted : Bool)
+            → ghost.home ≡ home
+            → is_granted result ≡ granted
+            → loading.fixed.entries registers.state.pc ≡ some mmap
+            → (answer : ℤ)
+              × ((resumed loading.fixed place.start registers.state ghost result).doing ≡ returns answer)
+        by_home none_yet true is granted at_mmap = rw (at_mmap, is, granted) (_, refl)
+        by_home none_yet false is granted at_mmap = rw (at_mmap, is, granted) (_, refl)
+        by_home refused _ is _ at_mmap = rw (at_mmap, is) (_, refl)
+        by_home (of_first_thread _) _ is _ at_mmap = rw (at_mmap, is) (_, refl)
+        by_home of_other_thread _ is _ at_mmap = rw (at_mmap, is) (_, refl)
+
+        by_function : (function : Function)
+            → loading.fixed.entries registers.state.pc ≡ some function
+            → (function ≡ munmap
+                → gives_up_region loading.fixed place.start registers.state ghost ≡ false)
+            → (answer : ℤ)
+              × ((resumed loading.fixed place.start registers.state ghost result).doing ≡ returns answer)
+        by_function mmap is _ = by_home ghost.home (is_granted result) refl refl is
+        by_function munmap is stays_there = rw (is, stays_there refl) (_, refl)
+        by_function _ is _ = rw is (_, refl)
+
+    -- The step back to its caller, which has yet to come.
+    comes_back_at : {answer : ℤ}
+        → ghost.doing ≡ returns answer
+        → quiet_at loading.fixed registers.state ghost ≡ some (Quiet.comes_back function answer)
+    comes_back_at returns_it = rw (at_entry.is_there, returns_it) refl
+
+    -- It may use its room until it is back at its caller. The last `munmap` never is, and its room is on C's stack.
+    call_room : is_live (now.threads other) ≡ true
+        → HomeFits loading.fixed.attribute_at place.start other w ghost.c_stack ghost.home
+        → {service : Service} {phase : Phase}
+        → beside.tasks other ≡ in_kernel (registers, ghost) service phase
+        → Can service phase
+        → (is_lent : Bool) (address : ℕ)
+        → in_range (room_of registers.state) address ≡ true
+        → Held is_lent address
+    call_room lives home is_beside can _ address inside =
+        by_test (gives_up_region loading.fixed place.start registers.state ghost) refl
+      where
+        of_itself : ¬ (other ≡ 0)
+            → is_own_page other
+                (some (record { owner = of_thread other; rights = read_write; opened_by = none }))
+              ≡ true
+        of_itself isnt = grind only isnt
+
+        comes : {is_lent : Bool}
+            → (function ≡ munmap
+                → gives_up_region loading.fixed place.start registers.state ghost ≡ false)
+            → Held is_lent address
+        comes stays_there =
+            by_return
+              (comes_home loading abi place opens old.runs is_beside can at_entry.is_there no_code
+                (returns_so stays_there)
+                λ answer. changes_room (Quiet.comes_back function answer) address inside)
+
+        by_test : {is_lent : Bool} (test : Bool)
+            → gives_up_region loading.fixed place.start registers.state ghost ≡ test
+            → Held is_lent address
+        by_test false isnt = comes λ _. isnt
+        by_test true is = by_home ghost.home refl home
+          where
+            by_home : {is_lent : Bool} (at_home : Home)
+                → ghost.home ≡ at_home
+                → HomeFits loading.fixed.attribute_at place.start other w ghost.c_stack at_home
+                → Held is_lent address
+            by_home of_other_thread _ (isnt_first, _, saved) =
+                let stack = old.pages.stacks other lives isnt_first in
+                let top : registers.state.sp ≡ ghost.c_stack =
+                  let both : eqb registers.state.sp ghost.c_stack ≡ true =
+                    right_of _ (left_of _ (left_of _ (left_of _ is))) in
+                  grind only both in
+                let low : registers.state.sp - room ≤ address = grind only inside in
+                let has_room : room ≤ registers.state.sp =
+                  let may : leb room registers.state.sp ≡ true = right_of _ at_entry.may_call in
+                  grind only may in
+                let high : address < registers.state.sp = grind only (inside, has_room) in
+                let above = saved.stack in
+                let far = stack.is_enough in
+                by_itself
+                  (in_own lives address
+                    (or_right (is_errno now.environment other address)
+                      (ap (is_own_page other)
+                          (stack.pages address (omega only (top, low, high, above, far))
+                            (let over = stack.errno_is_above in omega only (top, high, above, over)))
+                        ∙ of_itself isnt_first)))
+            by_home none_yet at _ = absurd (false≢true (sym (ap is_other_home at) ∙ left_of _ (left_of _ (left_of _ (left_of _ is)))))
+            by_home refused at _ = absurd (false≢true (sym (ap is_other_home at) ∙ left_of _ (left_of _ (left_of _ (left_of _ is)))))
+            by_home (of_first_thread _) at _ = absurd (false≢true (sym (ap is_other_home at) ∙ left_of _ (left_of _ (left_of _ (left_of _ is)))))
+
+  -- Only one thread is there when the attribute is made.
+  makes_alone : (function : Function) {registers : State} {ghost : Ghost} {what : Quiet} {address : ℕ}
+      (keeps_it : Bool)
+      → quiet_call loading.fixed registers ghost function ≡ some what
+      → AttributeFits loading.fixed.attribute_at place.start other w (cond keeps_it ghost.attribute unmade)
+      → makes_in loading.fixed registers function address ≡ true
+      → (now.thread_count ≡ 1) × (in_attribute address ≡ true)
+  makes_alone function {registers} {ghost} {what} {address} keeps_it is_quiet attribute makes =
+      by_function function is_quiet makes
+    where
+      by_alone : w.is_alone ≡ true → now.thread_count ≡ 1
+      by_alone is = grind only is
+
+      by_note : (keeps_it : Bool) (note : Attribute)
+          → AttributeFits loading.fixed.attribute_at place.start other w (cond keeps_it note unmade)
+          → is_detached note ≡ false
+          → now.thread_count ≡ 1
+      by_note true unmade is _ = by_alone is
+      by_note true made is _ = by_alone is.0
+      by_note true detached _ never = absurd (false≢true (sym never))
+      by_note false _ is _ = by_alone is
+
+      init_isnt : (note : Attribute) {test : Bool} {what : Quiet}
+          → elim note [ unmade ↦ only_if test Quiet.makes_attribute | _ ↦ none ] ≡ some what
+          → is_detached note ≡ false
+      init_isnt unmade _ = refl
+      init_isnt made _ = refl
+      init_isnt detached never = absurd (none-ne-some _ never)
+
+      set_isnt : (note : Attribute) {test : Bool} {what : Quiet}
+          → elim note [ made ↦ only_if test Quiet.detaches | _ ↦ none ] ≡ some what
+          → is_detached note ≡ false
+      set_isnt unmade _ = refl
+      set_isnt made _ = refl
+      set_isnt detached never = absurd (none-ne-some _ never)
+
+      by_function : (function : Function)
+          → quiet_call loading.fixed registers ghost function ≡ some what
+          → makes_in loading.fixed registers function address ≡ true
+          → (now.thread_count ≡ 1) × (in_attribute address ≡ true)
+      by_function attribute_init is makes =
+          (by_note keeps_it ghost.attribute attribute (init_isnt ghost.attribute is), makes)
+      by_function attribute_set_detached is makes =
+          (by_note keeps_it ghost.attribute attribute (set_isnt ghost.attribute is), makes)
+      by_function _ _ never = absurd (false≢true never)
+
+  writes_none : {registers : State} {ghost : Ghost} {function : Function} {service : Service} {address : ℕ}
+      → AsksFor loading.fixed place.start registers ghost function service
+      → is_transfer service ≡ false
+      → kernel_writes service address ≡ false
+  writes_none (AsksFor.a_transfer _) isnt = absurd (false≢true (sym isnt))
+  writes_none AsksFor.a_stack _ = refl
+  writes_none AsksFor.new_pages _ = refl
+  writes_none (AsksFor.old_pages _) _ = refl
+  writes_none (AsksFor.a_thread _) _ = refl
+  writes_none (AsksFor.a_change _ _) _ = refl
+  writes_none (AsksFor.others_to_wake _) _ = refl
+  writes_none AsksFor.nothing _ = refl
+  writes_none (AsksFor.a_setting _) _ = refl
+
+  reads_code_ : {registers : State} {ghost : Ghost} {function : Function} {service : Service} {address : ℕ}
+      → AsksFor loading.fixed place.start registers ghost function service
+      → is_transfer service ≡ false
+      → kernel_reads service address ≡ true
+      → Held false address
+  reads_code_ (AsksFor.a_transfer _) isnt _ = absurd (false≢true (sym isnt))
+  reads_code_ {registers = registers} {address = address} (AsksFor.a_setting is) _ reads =
+      let has = right_of _ (left_of _ is) in
+      reads_code refl
+        (code_byte loading.fixed.image (registers.x 1) ignores has address reads).1
+  reads_code_ {registers = registers} {address = address} (AsksFor.a_change (inr (_, limit)) _) _ never =
+      let is : in_range (range 0 0) address ≡ true =
+        subst (λ timeout. kernel_reads (waits (registers.x 0) (registers.x 1) timeout) address ≡ true)
+          limit never in
+      absurd (nothing_inside address is)
+  reads_code_ {registers = registers} {address = address} (AsksFor.a_change (inl (_, limit)) _) _ never =
+      absurd
+        (false≢true
+          (subst (λ timeout. kernel_reads (waits (registers.x 0) (registers.x 1) timeout) address ≡ true)
+            limit never))
+  reads_code_ _ _ never = absurd (false≢true never)
+
+  -- What the kernel beside still uses, no other thread may touch. After its answer, it reads only code.
+  kernel_holds : {s registers : State} {cpu : Registers × Ghost} {ghost : Ghost}
+      (alike : Alike s registers) {function : Function}
+      {left : ℕ} {has_place : Bool} {asleep : List Sleeper} {rest : MacService} {service : Service}
+      (phase : Phase)
+      → beside.tasks other ≡ in_kernel cpu service phase
+      → AsksFor loading.fixed place.start registers ghost function service
+      → IsServed loading.fixed place.start other w ghost s registers function left has_place asleep rest service
+          phase
+      → (address : ℕ)
+      → ((is_lent : Bool) → kernel_writes service address ≡ true → Held is_lent address)
+        × (kernel_reads service address ≡ true → Held false address)
+  kernel_holds {registers = registers} {cpu} {ghost} alike {service = service} phase is_beside asks served address =
+      by_test (is_over_phase phase) refl
+    where
+      is_kernels : Registers × Ghost → Phase → Task (processor_of (mac_chip loading.fixed) abi)
+      is_kernels cpu phase = in_kernel cpu service phase
+
+      pinned_so_far : (phase : Phase) {reads writes : Bool}
+          → is_over_phase phase ≡ false
+          → reads || writes ≡ true
+          → not (is_answered (is_kernels cpu phase)) && (reads || writes)
+            ≡ true
+      pinned_so_far (answered _) never _ = absurd (false≢true (sym never))
+      pinned_so_far _ _ is = is
+
+      used : is_over_phase phase ≡ false
+          → kernel_reads service address || kernel_writes service address ≡ true
+          → is_pinned (beside.tasks other) address ≡ true
+      used isnt is =
+          subst⁻¹ (λ task. is_pinned task address ≡ true) is_beside 
+            (pinned_so_far phase {reads = kernel_reads service address} {writes = kernel_writes service address} isnt is)
+
+      by_test : (test : Bool)
+          → is_over_phase phase ≡ test
+          → ((is_lent : Bool) → kernel_writes service address ≡ true → Held is_lent address)
+            × (kernel_reads service address ≡ true → Held false address)
+      by_test false isnt =
+          (λ _ writes.
+              by_kernel (used isnt (or_right (kernel_reads service address) writes))
+                λ _.
+                  subst⁻¹ (λ task. is_being_filled task address ≡ true) is_beside
+                    (pinned_so_far phase {reads = false} isnt writes),
+            λ reads. by_kernel (used isnt (or_left (kernel_reads service address) reads)) λ never. absurd (false≢true never))
+      by_test true is =
+          (λ _ writes. absurd (false≢true (sym (writes_none asks isnt_one) ∙ writes)), λ reads. reads_code_ asks isnt_one reads)
+        where
+          isnt_one : is_transfer service ≡ false
+          isnt_one = settled alike asks served is
+
+  pub all_held : Keeps (mac_host loading abi place) beside → PinsHeld (pins_of (now.threads other))
+  unfolding PinsHeld
+  all_held keeps = by_position has refl refl
+    where
+      stored : {left : ℕ} {function : Function} {s : State} {pins : List Pin} {rest : MacService}
+          {registers : Registers} {ghost : Ghost} {log : _}
+          → (it : ComingBack loading.fixed place.start other w left function s pins rest registers ghost log)
+          → beside.tasks other ≡ Middle.executing (registers, ghost) log
+          → (is_lent : Bool) (address : ℕ)
+          → may_change (Quiet.comes_back function it.result) registers.state address ≡ true
+          → Held is_lent address
+      stored {ghost = ghost} it is_beside _ address may =
+          by_return
+            (stores_there loading abi place opens old.runs is_beside λ rights bytes alone.
+              function_stores loading abi place opens (no_code {ghost = ghost} it.in_function)
+                (comes_back_at {ghost = ghost} it.in_function it.returns_it) may rights bytes alone)
+
+      by_position : {left : ℕ} {thread : Thread} {task : _}
+          → Position loading.fixed abi place.start other w left thread task
+          → now.threads other ≡ thread
+          → beside.tasks other ≡ task
+          → PinsHeld (pins_of thread)
+      by_position (isnt_there _) _ _ = tt
+      by_position (has_ended _) _ _ = tt
+      by_position (Position.in_code _) _ _ = tt
+      by_position (in_instruction _) _ _ = tt
+      by_position (after_instruction _) _ _ = tt
+      by_position (at_trap _) _ _ = tt
+      by_position (loading_errno it) _ _ = no_pins it.ends_in
+      by_position (beginning it) _ _ = no_pins it.ends_in
+      by_position (ending it) _ _ = no_pins it.ends_in
+      by_position
+            (in_call {function = function} {registers = registers} {ghost} {service} {phase} it) is_thread_
+            is_beside =
+          each_held registers.state _
+            (call_room it.in_function (ap is_live is_thread_) it.owns.home is_beside can)
+            by_write (λ address. (holds address).1) it.pins_fit
+        where
+          asks : AsksFor loading.fixed place.start registers.state ghost function service
+          asks = asks_for loading.fixed place.start registers.state ghost it.asks it.is_asked
+
+          can : Can service phase
+          can = can_answer it.in_function.alike keeps is_beside asks it.is_served
+
+          holds : (address : ℕ)
+              → ((is_lent : Bool) → kernel_writes service address ≡ true → Held is_lent address)
+                × (kernel_reads service address ≡ true → Held false address)
+          holds = kernel_holds it.in_function.alike phase is_beside asks it.is_served
+
+          by_write : (is_lent : Bool) (address : ℕ)
+              → writes_in loading.fixed registers.state function service address ≡ true
+              → Held is_lent address
+          by_write is_lent address writes =
+              by_function function refl writes
+            where
+              by_kernel_ : kernel_writes service address ≡ true → Held is_lent address
+              by_kernel_ = (holds address).0 is_lent
+
+              by_function : (it_is : Function)
+                  → function ≡ it_is
+                  → writes_in loading.fixed registers.state it_is service address ≡ true
+                  → Held is_lent address
+              by_function create_thread is may =
+                  by_either (in_range (range (registers.state.x 0) 8) address) refl may
+                where
+                  by_either : (test : Bool)
+                      → in_range (range (registers.state.x 0) 8) address ≡ test
+                      → test || kernel_writes service address ≡ true
+                      → Held is_lent address
+                  by_either false _ writes = by_kernel_ writes
+                  by_either true inside _ =
+                      by_return
+                        (comes_home loading abi place opens old.runs is_beside can it.in_function.is_there
+                          (no_code {ghost = ghost} it.in_function)
+                          (returns_so {ghost = ghost} it.in_function λ never. absurd (isnt_munmap (sym is ∙ never)))
+                          λ answer.
+                            subst⁻¹
+                              (λ function.
+                                may_change (Quiet.comes_back function answer) registers.state address ≡ true)
+                              is
+                              (or_right (in_range (room_of registers.state) address) inside))
+              by_function _ _ may = by_kernel_ may
+      by_position (in_quiet_call {registers = registers} {ghost} it) _ is_beside =
+          each_held registers.state _ (quiet_room it.in_function is_beside it.runs it.is_quiet)
+            (λ _ address makes.
+              let (alone, inside) =
+                makes_alone _ {registers = registers.state} {ghost = ghost} it.keeps_attribute it.is_quiet it.attribute makes in
+              makes_attribute alone inside)
+            (λ _ never. absurd (false≢true never)) it.pins_fit
+      by_position (coming_back {registers = registers} it) _ is_beside =
+          each_held registers.state _
+            (λ is_lent address inside.
+              stored it is_beside is_lent address
+                (or_left (in_range (room_of registers.state) address) inside))
+            (stored it is_beside)
+            (λ _ never. absurd (false≢true never)) it.pins_fit
+      by_position (exiting {registers = registers} it) _ is_beside =
+          each_held registers.state _ (quiet_room it.in_function is_beside it.runs refl)
+            (λ _ _ never. absurd (false≢true never)) (λ _ never. absurd (false≢true never)) it.pins_fit
