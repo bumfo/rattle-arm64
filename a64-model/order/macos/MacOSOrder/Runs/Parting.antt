@@ -1,0 +1,237 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function's step does apart from memory, which is the same with every model of memory, and what it
+-- asks of memory. So a step with one model can be done with another whose memory gives the same.
+
+from MacOS.Bytes use repeat
+from MacOS.Machine.Environment use
+    Environment, IsFree, any_sleeper, change as change_at, change_sleepers, gone, is_asleep_at,
+    is_sleeper, map_pages, no_rights, open_pages, protect_pages, unmap_pages, with_settings, woken
+from MacOS.Machine.Interface use
+    Event, Notice, Reply, Request as Call, ThreadId, noticed, replied, requested, thread_started
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use IsString, Process, ready
+use MacOS.Machine.Service as Service
+from MacOS.Machine.Service use Ask, Gives
+use MacOS.Machine.Step as Step
+from MacOS.Machine.Step use Birth, MayAnswer, Serves, after_answer, new_page, with_thread
+from MacOS.Numbers use page_bytes
+from Prim use tt
+from Prim.Native.Nat use suc, ℕ, ◌*◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Steps that ask nothing of memory
+
+pub data Silent : (asked : Ask) → Gives asked → Type 0 where
+  lends : {address size : ℕ} → Silent (Service.lend address size) tt
+  chooses :
+      {test : ℕ → Bool} {number : ℕ} → test number ≡ true → Silent (Service.choose test) number
+  maps_nothing : {size count : ℕ} → Silent (Service.map size count) none
+  spawns_nothing : {start argument : ℕ} → Silent (Service.spawn start argument) false
+
+-- ## Steps that read
+
+pub data ReadsFor : (asked : Ask) → Gives asked → (address : ℕ) (bytes : List ℕ) → Type 0 where
+  buffer : {address size : ℕ} {bytes : List ℕ}
+      → length bytes ≡ size
+      → ReadsFor (Service.read address size) bytes address bytes
+  string : {address : ℕ} {bytes after : List ℕ}
+      → IsString bytes after
+      → ReadsFor (Service.read_string address) bytes address (bytes ++ after)
+
+-- ## Steps on what the threads share
+
+-- Those that are one such step and no more, with the environment before and after.
+pub data Shares (now : Environment) (id : ThreadId)
+    : (asked : Ask) → Gives asked → (is_drained : Bool) → Option Event → Environment → Type 0 where
+  request : {asked : Call}
+      → Shares now id (Service.request asked) tt false (some (requested id asked)) now
+  answer : {asked : Call} {reply : Reply}
+      → MayAnswer now asked reply
+      → Shares now id (Service.answer asked) reply false none (after_answer asked reply now)
+  show : {asked : Call} {reply : Reply}
+      → Shares now id (Service.show asked reply) tt false (some (replied id asked reply)) now
+  look : Shares now id Service.look now false none now
+  change : {f : Environment → Environment}
+      → Shares now id (Service.change f) tt false none (with_settings (f now) now)
+  notify : {notice : Notice}
+      → Shares now id (Service.notify notice) tt false (some (noticed id notice)) now
+  unmap : {first count : ℕ}
+      → Shares now id (Service.unmap first count) tt true none (unmap_pages first count now)
+  forbid : {first count : ℕ}
+      → Shares now id
+          (Service.forbid first count)
+          tt true none
+          (protect_pages first count no_rights now)
+  open_up : Shares now id Service.open_up tt true none (open_pages id now)
+  wait : {has_limit was_woken : Bool}
+      → any_sleeper (λ it. is_sleeper id it && it.is_woken) now.sleepers ≡ was_woken
+      → Shares now id
+          (Service.wait has_limit)
+          was_woken false none
+          (record now { sleepers = change_sleepers (is_sleeper id) gone now.sleepers })
+  wake_all : {address : ℕ}
+      → Shares now id
+          (Service.wake address true)
+          (any_sleeper (is_asleep_at address) now.sleepers)
+          true none
+          (record now { sleepers = change_sleepers (is_asleep_at address) woken now.sleepers })
+  wake_one : {address : ℕ} (other : ThreadId)
+      → any_sleeper (λ it. is_asleep_at address it && is_sleeper other it) now.sleepers ≡ true
+      → Shares now id (Service.wake address false) true true none (record now {
+        sleepers =
+            change_sleepers
+              (λ it. is_asleep_at address it && is_sleeper other it)
+              woken now.sleepers;
+      })
+  wake_nobody : {address : ℕ}
+      → any_sleeper (is_asleep_at address) now.sleepers ≡ false
+      → Shares now id (Service.wake address false) false true none now
+
+abbrev pub asleep : Environment → ThreadId → (address : ℕ) (is_same : Bool) → Environment
+asleep now id address is_same = elim is_same [
+  | true ↦ record now {
+    sleepers = record { thread = id; address = address; is_woken = false } ∷ now.sleepers;
+  }
+  | false ↦ now
+]
+
+-- ## Doing them
+
+mod _ {M : MemoryModel} (now : Process M) (id : ThreadId) where
+  -- The process after a step, but for the thread itself.
+  abbrev pub after_step : M.Memory → M.View → Environment → Process M
+  after_step memory view environment = record now {
+    memory = memory;
+    views = change_at now.views id view;
+    environment = environment;
+  }
+
+  pub silent :
+      {asked : Ask} {given : Gives asked} → Silent asked given → Serves now id asked given none now
+  silent lends = Step.lend
+  silent (chooses fits) = Step.choose fits
+  silent maps_nothing = Step.refuse_map
+  silent spawns_nothing = Step.refuse_spawn
+
+  pub reads_for :
+      {asked : Ask} {given : Gives asked} {address : ℕ} {bytes : List ℕ} {memory : M.Memory}
+      {view : M.View}
+      → ReadsFor asked given address bytes
+      → M.Reads id now.memory (now.views id) address bytes memory view
+      → Serves now id asked given none (after_step memory view now.environment)
+  reads_for (buffer size_so) step = Step.read size_so step
+  reads_for (string ends_so) step = Step.read_string ends_so step
+
+  pub shares :
+      {asked : Ask} {given : Gives asked} {is_drained : Bool} {event : Option Event}
+      {after : Environment} {memory : M.Memory} {view : M.View}
+      → Shares now.environment id asked given is_drained event after
+      → M.Calls is_drained id now.memory (now.views id) memory view
+      → Serves now id asked given event (after_step memory view after)
+  shares request step = Step.request step
+  shares (answer may) step = Step.answer may step
+  shares show step = Step.show step
+  shares look step = Step.look step
+  shares change step = Step.change step
+  shares notify step = Step.notify step
+  shares unmap step = Step.unmap step
+  shares forbid step = Step.forbid step
+  shares open_up step = Step.open_up step
+  shares (wait was_so) step = Step.wait was_so step
+  shares wake_all step = Step.wake_all step
+  shares (wake_one other there) step = Step.wake_one other step there
+  shares (wake_nobody none_there) step = Step.wake_nobody step none_there
+
+  -- ## All kinds of steps
+
+  pub data Kind : (asked : Ask) → Gives asked → Option Event → Process M → Type 0 where
+    is_silent : {asked : Ask} {given : Gives asked} → Silent asked given → Kind asked given none now
+    is_read :
+        {asked : Ask} {given : Gives asked} {address : ℕ} {bytes : List ℕ} {memory : M.Memory}
+        {view : M.View}
+        → ReadsFor asked given address bytes
+        → M.Reads id now.memory (now.views id) address bytes memory view
+        → Kind asked given none (after_step memory view now.environment)
+    is_fill : {address : ℕ} {bytes : List ℕ} {memory : M.Memory} {view : M.View}
+        → M.Fills id now.memory (now.views id) address bytes memory view
+        → Kind (Service.fill address bytes) tt none (after_step memory view now.environment)
+    is_shared :
+        {asked : Ask} {given : Gives asked} {is_drained : Bool} {event : Option Event}
+        {after : Environment} {memory : M.Memory} {view : M.View}
+        → Shares now.environment id asked given is_drained event after
+        → M.Calls is_drained id now.memory (now.views id) memory view
+        → Kind asked given event (after_step memory view after)
+    is_map : {size count first : ℕ} {between memory : M.Memory} {called view : M.View}
+        → IsFree now.environment first count
+        → M.Calls false id now.memory (now.views id) between called
+        → M.Fills id between called (first * page_bytes) (repeat (count * page_bytes) 0) memory view
+        → Kind
+            (Service.map size count)
+            (some (first * page_bytes))
+            none
+            (after_step memory view (map_pages first count (new_page id) now.environment))
+    is_spawn :
+        {start argument : ℕ} (birth : Birth now.environment start argument) {bytes : List ℕ}
+        {between begun memory : M.Memory} {view called view_there : M.View}
+        → M.Calls true id now.memory (now.views id) between view
+        → M.Calls false now.thread_count between M.first_view begun called
+        → length bytes ≡ birth.page_count * page_bytes
+        → M.Fills now.thread_count begun called
+            (birth.first_page * page_bytes)
+            bytes memory view_there
+        → Kind
+            (Service.spawn start argument)
+            true
+            (some (noticed id (thread_started now.thread_count)))
+            (record now {
+              threads = change_at now.threads now.thread_count (ready birth.registers);
+              thread_count = suc now.thread_count;
+              environment = with_thread now.thread_count birth;
+              memory = memory;
+              views = change_at (change_at now.views id view) now.thread_count view_there;
+            })
+    is_sleep :
+        {address value number : ℕ} {between compared memory : M.Memory}
+        {called looked view : M.View}
+        → M.Calls false id now.memory (now.views id) between called
+        → M.Compares id between called address number compared looked
+        → M.Calls false id compared looked memory view
+        → Kind
+            (Service.sleep address value)
+            (eqb number value)
+            none
+            (after_step memory view (asleep now.environment id address (eqb number value)))
+
+  pub kind_of : {asked : Ask} {given : Gives asked} {event : Option Event} {after : Process M}
+      → Serves now id asked given event after
+      → Kind asked given event after
+  kind_of (Step.read size_so step) = is_read (buffer size_so) step
+  kind_of (Step.read_string ends_so step) = is_read (string ends_so) step
+  kind_of Step.lend = is_silent lends
+  kind_of (Step.fill step) = is_fill step
+  kind_of (Step.request step) = is_shared request step
+  kind_of (Step.answer may step) = is_shared (answer may) step
+  kind_of (Step.show step) = is_shared show step
+  kind_of (Step.choose fits) = is_silent (chooses fits)
+  kind_of (Step.look step) = is_shared look step
+  kind_of (Step.change step) = is_shared change step
+  kind_of (Step.notify step) = is_shared notify step
+  kind_of (Step.unmap step) = is_shared unmap step
+  kind_of (Step.forbid step) = is_shared forbid step
+  kind_of (Step.map is_free step fills) = is_map is_free step fills
+  kind_of (Step.open_up step) = is_shared open_up step
+  kind_of Step.refuse_map = is_silent maps_nothing
+  kind_of (Step.spawn birth first second size_so fills) = is_spawn birth first second size_so fills
+  kind_of Step.refuse_spawn = is_silent spawns_nothing
+  kind_of (Step.sleep first looks second) = is_sleep first looks second
+  kind_of (Step.wait was_so step) = is_shared (wait was_so) step
+  kind_of (Step.wake_all step) = is_shared wake_all step
+  kind_of (Step.wake_one other step there) = is_shared (wake_one other there) step
+  kind_of (Step.wake_nobody step none_there) = is_shared (wake_nobody none_there) step
