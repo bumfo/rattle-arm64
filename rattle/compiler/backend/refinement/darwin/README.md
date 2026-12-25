@@ -72,6 +72,8 @@ The same threads sleep at each address on both sides (`Agree` in `Kernel`), and 
 
 A refused `munmap` isn't in the ledger, nor is `mprotect` or the stack that libpthread maps.
 
+`munmap` is the other way round than `mmap`: the pages are gone at the model's `unmap`, and another thread may get them, before the unmapping shows in the ledger. So MIR has to unmap at the first of the two steps. Its ledger is one ahead until the second, which `MayAsk` allows.
+
 ## One file at a time
 
 [`Simulates`](lemmas/src/Simulates.antt) is a relation between states of MIR and of the process that is enough for `RunsAs`. In it each step of a thread lowers a number, so it serves programs whose runs all end or wait for ever. `tests/src/Fine` gives such a relation for a process with one thread: `Fine left here mir` says that the thread runs well from here on and ends in fewer than `left` steps, whatever the outside answers and wherever new pages lie. `Rules` has a rule for each kind of step.
@@ -132,6 +134,8 @@ These weren't in the plan, and are assumed too:
 - `Examples`: `tiny_is_not_compiled_from_41`. The same file isn't compiled from the program that returns 41, although no premise fails.
 - `Shown`: what a snapshot has of calls, failures, panics, memory, threads, waits and ways to end, and which flags a message may have.
 - `FirstRegion`: `region_is_shown`. A process may show the region that its start maps, though its program asks for nothing. `start_takes_no_more`: it may ask for no more than that.
+- `KernelSteps`: the premises of the lemmas in `Kernel` can be met. One thread sleeps, and another wakes it, sleeps there too, or gets a page.
+- `ShowsReply`: so can those of `Replies`. The second file reaches the reply of its `write`, a failure with EINTR, and MIR allows it.
 - `Starts`: a run of MIR to compare with exists for every launch.
 
 What these files show is small. The model of memory is the simple one, for which nothing is claimed about a real processor. The programs of `Writes`, `GetsPage` and `StartsThread` are trees of MIR's steps, not functions with a body. They have no source in Rattle, and `has_signature` says nothing of them: it speaks only of a `main` that is among the program's functions. Upstream's has the same form. None of the four proofs uses `IsSafe`.
@@ -140,6 +144,7 @@ What the file with a thread shows about the statement:
 
 - What it says of a thread's end can be met: the registers are kept, no call of another uses the stack, and it isn't the first thread. A process whose last awake thread has ended shows as a deadlock (`ends_leave_a_deadlock` in `Shown`).
 - The ledger has no refused `pthread_attr_init`. MIR can explain the trap only as a stack overflow, which it allows only where it reserves a frame. So a program has to make the attribute before `main` runs, and trap there if it gets none. `bootstrap/darwin/start.c` makes it at each new thread now and ignores a failure.
+- A runtime may ask for no more than MIR's `map_pages` does: the size, in whole pages, and one unmapping. One that maps 2 MiB more to cut an aligned part out of it, and unmaps both ends, can't meet the claim (`cut_mappings_ask_for_more` in `Shown`). An address that is only a wish costs nothing, and so does `mach_vm_map` with a mask, but that needs a contract.
 - In the proof MIR's second thread never moves, since MIR lets a wait end for no reason. So the statement can't tell from the trace whether a wake was done. A missing one shows only if the process then sleeps for ever, which is a deadlock that MIR's program doesn't have.
 - MIR doesn't see the store of 1 either: nothing in a snapshot has the program's memory.
 
@@ -161,4 +166,4 @@ ANTT=.../antt python3 tests/refused.py FOLDER
 
 The first checks the definitions, the lemmas and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call, and MIR allows all those that the model does. This tests the definitions that `Replies` is about.
 
-The third makes mistakes, one after another, and expects a proof to fail for each: 46 in the statement, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 13 in the statement or the model that would let the model give a reply, a step or a descriptor that MIR doesn't allow, which the lemmas find.
+The third makes mistakes, one after another, and expects a proof to fail for each: 54 in the statement, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 17 in the statement or the model that would let the model give a reply, a step, a sleeper or a descriptor that MIR doesn't allow, which the lemmas find.

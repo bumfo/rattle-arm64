@@ -74,6 +74,10 @@ CHANGES = {
     "main gives anything": ("Executable", "(f.result ≡ Ty.int u8)", "(f.result ≡ f.result)"),
     "what main ensures is left out": ("Claim", "  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁\n", ""),
     "every status is main's": ("Claim", "(code : ℕ) → seen.status ≡ exited code → ∥", "(code : ℕ) → ∥"),
+    "a message's address has no size": ("Observe", "address_in (input bytes) = [ 1, length bytes ]", "address_in (input bytes) = [ 1, 0 ]"),
+    "a call without a name is a write": ("Observe", "        | none ↦ \"\"\n", "        | none ↦ \"write\"\n"),
+    "a barrier uses all memory": ("Rights", "  NeedsByte (barrier _) _ = ⊥", "  NeedsByte (barrier _) _ = Unit"),
+    "a refused map asks for nothing": ("Observe", "asked_bytes (map_refused size) = bytes_for size\n", ""),
     "a claim about unloaded starts": ("Claim", "      → Loaded (layout_of form.plain) file launch start\n", ""),
 }
 
