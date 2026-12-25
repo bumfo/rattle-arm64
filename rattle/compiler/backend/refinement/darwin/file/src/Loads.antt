@@ -1,0 +1,313 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a process has of the linker's file at its first instruction: which bytes lie where, and with which
+-- rights. For Linux, `Rattle.link.specs.Internal.Elf` has the counterpart, `MapsBody`.
+
+from MacOS.Bytes use bytes_at, bytes_of
+use MacOS.File.Plain as model
+from MacOS.File.Plain use Shape, end_of, layout_of, only_reading, read_execute
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Page, Rights, file, page_of, read_write
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use Process
+from MacOS.Numbers use address_end
+from MacOS.Proofs.Loading use above_in, can_be_loaded, to_in
+from MacOS.Start use IsLaunch, Launch, Loaded, file_page
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.macho.specs.File as spec
+from Rattle.macho.specs.File use IsWritten
+from Rattle.macho.specs.Layout use AreInOrder, Layout
+from RattleDarwinFile.Plain use
+    Sizes, body-is-there, count-same, plain, plain-is, sizes-of, written-is-bytes, written-is-plain
+from native.List use get_elem?, get_or, get_or-eq_default, length
+from native.Nat use add_assoc
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What is said
+
+-- The parts of `body` and what comes after it, which is zeros.
+pub data Region : Type 0 where
+  constants : Region
+  code : Region
+  variables : Region
+
+abbrev pub starts_at : Layout → Region → ℕ
+starts_at places constants = 32768
+starts_at places code = places.code
+starts_at places variables = places.variables
+
+abbrev pub ends_at : Layout → Region → ℕ
+ends_at places constants = places.code
+ends_at places code = places.variables
+ends_at places variables = places.end
+
+abbrev pub rights_in : Region → Rights
+rights_in constants = only_reading
+rights_in code = read_execute
+rights_in variables = read_write
+
+abbrev pub file_page_with : Rights → Page
+file_page_with rights = record { owner = file; rights = rights; opened_by = none }
+
+mod _ {M : MemoryModel} (byte : ℕ → ℕ) (now : Process M) where
+  -- `byte` is what memory holds. The bytes from `address` on are these, on pages of the file with these rights.
+  pub record HasBytes (address : ℕ) (rights : Rights) (bytes : List ℕ) : Type 0 where
+    pub byte_at : (index : ℕ) → index < length bytes → byte (address + index) ≡ get_or bytes index 0
+    pub page_at : (index : ℕ)
+        → index < length bytes
+        → now.environment.pages (page_of (address + index)) ≡ some (file_page_with rights)
+
+  -- `body` lies from 32,768 bytes after the file's start on, and the slots of the functions 16,384 bytes after it.
+  pub record MapsBody (places : Layout) (functions : List Function) (body : List ℕ) (pc : ℕ)
+      : Type 0 where
+    pub base : ℕ
+    pub is_aligned : base % 16384 ≡ 0
+    pub is_above_null : 2 ^ 32 ≤ base
+    pub in_user_space : base + places.end ≤ address_end
+    pub has_part : (region : Region) (start : ℕ) (part : List ℕ)
+        → starts_at places region ≤ start
+        → start + length part ≤ ends_at places region
+        → ((index : ℕ)
+            → index < length part
+            → get_or body (start - 32768 + index) 0 ≡ get_or part index 0)
+        → HasBytes (base + start) (rights_in region) part
+    pub function_at : (index : ℕ) → ℕ
+    pub has_slots : (index : ℕ) (function : Function)
+        → get_elem? functions index ≡ some function
+        → (bytes_at byte (base + 16384 + 8 * index) 8 ≡ bytes_of 8 (function_at index))
+          × (now.environment.entries (function_at index) ≡ some function)
+    pub slots_page :
+        now.environment.pages (page_of (base + 16384)) ≡ some (file_page_with read_write)
+    pub starts : pc ≡ base + places.entry
+
+-- ## That it holds
+
+-- What the model says of the linker's file, with the sizes of the segments worked out.
+abbrev shapes : Layout → List Shape
+shapes places = [
+  record { size = 16384; rights = read_write },
+  record { size = places.code - 32768; rights = only_reading },
+  record { size = places.variables - places.code; rights = read_execute },
+  record { size = places.zeros - places.variables; rights = read_write },
+]
+
+abbrev layout : Layout → List Function → model.Layout
+layout places functions = record {
+  head_size = 16384;
+  segments = shapes places;
+  zero_pages = (places.end - places.zeros) / 16384;
+  imports = functions;
+  slots_in = 0;
+  entry = places.entry;
+}
+
+layout-same : (places : Layout) (functions : List Function) (stack : ℕ) (body identifier : List ℕ)
+    → Sizes places body
+    → layout_of (plain places functions stack body identifier) ≡ layout places functions
+layout-same places functions stack body identifier sizes = λ i. record {
+  head_size = 16384;
+  segments = [
+    record { size = sizes.zeros i; rights = read_write },
+    record { size = sizes.constants i; rights = only_reading },
+    record { size = sizes.code i; rights = read_execute },
+    record { size = sizes.variables i; rights = read_write },
+  ];
+  zero_pages = (places.end - places.zeros) / 16384;
+  imports = functions;
+  slots_in = 0;
+  entry = places.entry;
+}
+
+-- The page of each byte.
+mod _ (places : Layout) (order : AreInOrder places) (functions : List Function) (base : ℕ)
+    (aligned : base % 16384 ≡ 0) where
+  head-page :
+      file_page (layout places functions) base (page_of base) ≡ some (file_page_with read_execute)
+  head-page = rw (to_in (page_of base) 1 (page_of base) omega omega) refl
+
+  slots-page :
+      file_page (layout places functions) base (page_of (base + 16384))
+      ≡ some (file_page_with read_write)
+  slots-page =
+      rw (above_in (page_of base) 1 (page_of (base + 16384)) (omega aligned),
+          to_in (page_of base + 1) 1 (page_of (base + 16384)) (omega aligned) (omega aligned))
+        refl
+
+  region-page : (region : Region) (offset : ℕ)
+      → starts_at places region ≤ offset
+      → offset < ends_at places region
+      → file_page (layout places functions) base (page_of (base + offset))
+        ≡ some (file_page_with (rights_in region))
+  region-page constants offset low high =
+      let page = page_of (base + offset) in
+      let start = page_of base in
+      let count = (places.code - 32768) / 16384 + 0 in
+      rw (above_in start 1 page (omega (aligned, low)),
+          above_in (start + 1) 1 page (omega (aligned, low)),
+          to_in (start + 1 + 1) count page (omega (aligned, low))
+            (omega (aligned, high, order.code_on_page, order.constants_first)))
+        refl
+  region-page code offset low high =
+      let page = page_of (base + offset) in
+      let start = page_of base in
+      let one = (places.code - 32768) / 16384 + 0 in
+      let two = (places.variables - places.code) / 16384 + 0 in
+      rw (above_in start 1 page (omega (aligned, low, order.constants_first)),
+          above_in (start + 1) 1 page (omega (aligned, low, order.constants_first)),
+          above_in (start + 1 + 1) one page
+            (omega (aligned, low, order.constants_first, order.code_on_page)),
+          to_in (start + 1 + 1 + one) two page
+            (omega (aligned, low, order.constants_first, order.code_on_page))
+            (omega (aligned, high, order.constants_first, order.code_first, order.code_on_page,
+              order.variables_on_page)))
+        refl
+  region-page variables offset low high =
+      let page = page_of (base + offset) in
+      let start = page_of base in
+      let one = (places.code - 32768) / 16384 + 0 in
+      let two = (places.variables - places.code) / 16384 + 0 in
+      let three = (places.zeros - places.variables) / 16384 + (places.end - places.zeros) / 16384 in
+      rw (above_in start 1 page (omega (aligned, low, order.constants_first, order.code_first)),
+          above_in (start + 1) 1 page
+            (omega (aligned, low, order.constants_first, order.code_first)),
+          above_in (start + 1 + 1) one page
+            (omega (aligned, low, order.constants_first, order.code_first, order.code_on_page)),
+          above_in (start + 1 + 1 + one) two page (
+            omega (aligned, low, order.constants_first, order.code_first, order.code_on_page,
+              order.variables_on_page)),
+          to_in (start + 1 + 1 + one + two) three page
+            (omega (aligned, low, order.constants_first, order.code_first, order.code_on_page,
+              order.variables_on_page))
+            (omega (aligned, high, order.constants_first, order.code_first, order.variables_first,
+              order.zeros_first, order.code_on_page, order.variables_on_page, order.zeros_on_page,
+              order.end_on_page)))
+        refl
+
+which-side : (offset limit : ℕ) → (offset < limit) ⊎ (limit ≤ offset)
+which-side offset limit = omega
+
+mod _ (places : Layout) (functions : List Function) (stack : ℕ) (names : List (List ℕ))
+    (body bytes : List ℕ) (it : IsWritten places names stack body bytes)
+    (same : map spec.symbol names ≡ model.symbols functions) {M : MemoryModel} {launch : Launch}
+    {now : Process M} where
+  mod _ (loaded : Loaded (layout places functions) bytes launch now) where
+    order : AreInOrder places
+    order = it.in_order
+
+    ending : end_of (layout places functions) ≡ places.zeros
+    ending = omega (order.constants_first, order.code_first, order.variables_first)
+
+    zeros-end : (places.end - places.zeros) / 16384 * 16384 ≡ places.end - places.zeros
+    zeros-end = omega (order.zeros_first, order.zeros_on_page, order.end_on_page)
+
+    byte-is : (offset : ℕ)
+        → 32768 ≤ offset
+        → offset < places.end
+        → loaded.byte (loaded.at + offset) ≡ get_or body (offset - 32768) 0
+    byte-is offset low high = elim (which-side offset places.zeros) [
+      | inl inside ↦
+          let few : 8 * length functions ≤ 16384 =
+            omega (it.few_names, count-same places functions stack names body bytes it same) in
+          let there : 32768 + (offset - 32768) ≡ offset = omega low in
+          loaded.has_file.has_bytes offset (omega (inside, ending))
+            (above_in 16384 (8 * length functions) offset (omega (few, low)))
+          ∙ ap (λ at. get_or bytes at 0) (sym there)
+          ∙ body-is-there places functions stack names body bytes it same (offset - 32768)
+              (omega (inside, low, it.body_fits))
+      | inr past ↦
+          let there : loaded.at + offset
+              ≡ loaded.at + end_of (layout places functions) + (offset - places.zeros) =
+            omega (past, ending) in
+          ap loaded.byte there
+          ∙ loaded.has_file.has_zeros (offset - places.zeros) (omega (past, high, zeros-end))
+          ∙ sym (get_or-eq_default body 0 (omega (past, it.body_fits)))
+    ]
+
+    within : (region : Region) (offset : ℕ)
+        → starts_at places region ≤ offset
+        → offset < ends_at places region
+        → (32768 ≤ offset) × (offset < places.end)
+    within constants offset low high =
+        omega (low, high, order.code_first, order.variables_first, order.zeros_first)
+    within code offset low high =
+        omega (low, high, order.constants_first, order.variables_first, order.zeros_first)
+    within variables offset low high = omega (low, high, order.constants_first, order.code_first)
+
+    maps-body : MapsBody loaded.byte now places functions body loaded.has_first_thread.registers.pc
+    maps-body =
+        let has = loaded.has_file in
+        let base = loaded.at in
+        let head = head-page places order functions base has.is_aligned in
+        let on-page = region-page places order functions base has.is_aligned in
+        let slots = slots-page places order functions base has.is_aligned in
+        record {
+          base = base;
+          is_aligned = has.is_aligned;
+          is_above_null =
+              omega (loaded.are_high (page_of base) _ (has.has_pages _ _ head), has.is_aligned);
+          in_user_space = omega (has.is_low, ending, zeros-end, order.zeros_first);
+          has_part = λ region start part low high each.
+              let inside : (index : ℕ)
+                  → index < length part
+                  → (starts_at places region ≤ start + index)
+                    × (start + index < ends_at places region) =
+                λ index small. omega (low, high, small) in
+              record {
+                byte_at = λ index small.
+                    let (above, below) =
+                      within region (start + index) (inside index small).0 (inside index small).1 in
+                    let first : 32768 ≤ start = (within region start omega omega).0 in
+                    ap loaded.byte (add_assoc base start index)
+                    ∙ byte-is (start + index) above below
+                    ∙ ap (λ at. get_or body at 0) (omega first)
+                    ∙ each index small;
+                page_at = λ index small.
+                    ap (λ at. now.environment.pages (page_of at)) (add_assoc base start index)
+                    ∙ has.has_pages _ _ (
+                        on-page region (start + index) (inside index small).0
+                          (inside index small).1);
+              };
+          function_at = has.function_at;
+          has_slots = λ index function listed.
+              let (bytes, entry) = has.has_slots index function listed in (bytes, entry);
+          slots_page = has.has_pages _ _ slots;
+          starts = loaded.has_first_thread.at_entry;
+        }
+
+  -- `names` are the symbols without their first `_`.
+  pub written-maps-body :
+      (loaded : Loaded
+        (layout_of (written-is-plain places functions stack names body bytes it same).plain)
+        bytes launch now)
+      → MapsBody loaded.byte now places functions body loaded.has_first_thread.registers.pc
+  written-maps-body =
+      let is = plain-is places functions stack names body bytes it same in
+      subst
+        (λ layout.
+          (loaded : Loaded layout bytes launch now)
+          → MapsBody loaded.byte now places functions body loaded.has_first_thread.registers.pc)
+        (sym (
+          ap layout_of is
+          ∙ layout-same places functions stack body it.identifier
+              (sizes-of places names stack body bytes it)))
+        maps-body
+
+-- So it says something of each file and each launch.
+pub written-can-be-loaded :
+    (places : Layout) (functions : List Function) (stack : ℕ) (names : List (List ℕ))
+    (body bytes : List ℕ) (it : IsWritten places names stack body bytes)
+    (same : map spec.symbol names ≡ model.symbols functions) (M : MemoryModel) (launch : Launch)
+    → IsLaunch launch
+    → (start : Process M) × Loaded
+        (layout_of (written-is-plain places functions stack names body bytes it same).plain)
+        bytes launch start
+written-can-be-loaded places functions stack names body bytes it same M launch fine =
+    let plain = written-is-plain places functions stack names body bytes it same in
+    (_,
+      can_be_loaded M plain.plain bytes launch plain.is_valid
+        (written-is-bytes places functions stack names body bytes it same) fine)
