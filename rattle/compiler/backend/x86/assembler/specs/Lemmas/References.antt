@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-25
+
+-- Running an instruction that refers to a symbol. This is about x86-64's code, and a build for another processor has
+-- its own version of the file.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement, RefersToAddress
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Instructions use
+    Call, Condition, Jump, JumpIf, LoadAddress, Rax, Register, RelativeOp, Rsp
+from Rattle.assembler.specs.Lemmas.Stepping use
+    after_an_instruction, allows_call, end_is_low, forget_instruction, run, run_branch, run_counted,
+    run_jump, same_address, same_core, set_register-own, set_register-same, set_register-twice
+from Rattle.assembler.specs.Loaded use IsUserAddress, displace, rotate_right
+from Rattle.assembler.specs.Machine use Core, is_known, leave_return, set_register, test
+from Rattle.assembler.specs.References use JumpsFar, LoadsFar, from_far, from_near
+from Rattle.assembler.specs.Running use From, Goal, Runner, World, may_read
+from RattleFunction.Operations use is_writable
+from RattleLanguage.Bytes use range
+from std.Bool use false, true
+from std.Path use ap, fun_ext, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub update_register : Register → (ℕ → ℕ) → Core → Core
+update_register r f s = set_register r (f (s.register r)) s
+
+update_after_set : (r : Register) (f : ℕ → ℕ) (word : ℕ) (s : Core)
+    → update_register r f (set_register r word s) ≡ set_register r (f word) s
+update_after_set r f word s =
+    ap (λ it. set_register r (f it) (set_register r word s)) (set_register-same r word s)
+    ∙ set_register-twice r word (f word) s
+
+-- What the four instructions do together.
+pub loads_target :
+    {r : Register} {target : ℕ} {at : Placement} {from to : ℕ} (far : LoadsFar r target at from to)
+    (s : Core)
+    → set_register r target s
+      ≡ update_register r
+          (λ it. rotate_right it 33)
+          (update_register r
+            (λ it. displace it far.high)
+            (update_register r
+              (λ it. rotate_right it 31)
+              (set_register r (displace far.code.middle far.low) s)))
+loads_target {r} far s =
+    let turn = λ (it : ℕ). rotate_right it 31 in
+    let add = λ (it : ℕ). displace it far.high in
+    let turn_back = λ (it : ℕ). rotate_right it 33 in
+    let nearby = displace far.code.middle far.low in
+    sym (
+      ap (λ t. update_register r turn_back (update_register r add t))
+        (update_after_set r turn nearby s)
+      ∙ ap (update_register r turn_back) (update_after_set r add (turn nearby) s)
+      ∙ update_after_set r turn_back (add (turn nearby)) s
+      ∙ ap (λ word. set_register r word s) far.lands)
+
+pub ends_low : (op : RelativeOp) {target : ℕ} {at : Placement} {from to : ℕ}
+    → RefersToAddress op target at from to
+    → IsUserAddress to
+ends_low _ (from_near near) = end_is_low near.1
+ends_low (LoadAddress _) (from_far far) = far.is_low
+ends_low _ (from_far far) = end_is_low far.leaves.1
+
+pub starts_low : {r : Register} {target : ℕ} {at : Placement} {from to : ℕ}
+    → LoadsFar r target at from to
+    → IsUserAddress from
+starts_low far = omega only far.code.first.has_text.in_user_space
+
+pub leaves_first : (back word : ℕ) (s : Core)
+    → leave_return back (set_register Rax word s) ≡ set_register Rax word (leave_return back s)
+leaves_first back word s =
+    ap (λ all. record (leave_return back s) { register = all }) (fun_ext λ other. grind_qf)
+
+pub call_ends_low : {target : ℕ} {at : Placement} {from to : ℕ}
+    → RefersToAddress Call target at from to
+    → IsUserAddress to
+call_ends_low = ends_low Call
+
+mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {target : ℕ} where
+  run_load_far : {r : Register} {from to : ℕ} {s : Core}
+      → LoadsFar r target at from to
+      → From goal w to (set_register r target s)
+      → From goal w from s
+  run_load_far {s} far rest = run far.code.first tt tt refl (
+      run far.code.rest.first tt tt refl (
+        run far.code.rest.rest.first tt tt refl
+          (run far.code.rest.rest.rest tt tt refl (same_core (loads_target far s) rest))))
+
+  run_jump_far : {from to : ℕ} {s : Core}
+      → JumpsFar target at from to
+      → IsUserAddress target
+      → From (after_an_instruction goal) w target (set_register Rax target s)
+      → From goal w from s
+  run_jump_far far is_low rest = run_load_far far.first (run_counted far.rest is_low tt λ _ _. rest)
+
+  mod _ {from to : ℕ} {s : Core} where
+    pub run_load_address : {r : Register}
+        → RefersToAddress (LoadAddress r) target at from to
+        → From goal w to (set_register r target s)
+        → From goal w from s
+    run_load_address {r} (from_near (offset, code, lands)) rest =
+        run code tt tt refl (subst⁻¹ (λ word. From goal w to (set_register r word s)) lands rest)
+    run_load_address (from_far far) rest =
+        let load = far.comes_back.first in
+        run_jump far.leaves (starts_low load) (
+          forget_instruction
+            (run_load_far load (run_jump far.comes_back.rest far.is_low (forget_instruction rest))))
+
+    pub run_jump_out :
+        RefersToAddress Jump target at from to
+        → IsUserAddress target
+        → ((junk : ℕ) → From (after_an_instruction goal) w target (set_register Rax junk s))
+        → From goal w from s
+    run_jump_out (from_near near) is_low rest =
+        run_jump near is_low (same_core (set_register-own Rax s) (rest _))
+    run_jump_out (from_far far) is_low rest =
+        run_jump far.leaves (starts_low far.goes_on.first)
+          (forget_instruction (run_jump_far far.goes_on is_low (rest target)))
+
+    pub run_branch_out : {c : Condition}
+        → RefersToAddress (JumpIf c) target at from to
+        → IsUserAddress target
+        → is_known c s.flags ≡ true
+        → (test c s.flags ≡ true → (junk : ℕ) → From goal w target (set_register Rax junk s))
+        → (test c s.flags ≡ false → From goal w to s)
+        → From goal w from s
+    run_branch_out (from_near near) is_low known taken not_taken =
+        run_branch near is_low known (λ holds. same_core (set_register-own Rax s) (taken holds _))
+          not_taken
+    run_branch_out (from_far far) is_low known taken not_taken =
+        run_branch far.leaves (starts_low far.goes_on.first) known
+          (λ holds. run_jump_far far.goes_on is_low (forget_instruction (taken holds target)))
+          not_taken
+
+    pub run_call :
+        RefersToAddress Call target at from to
+        → IsUserAddress target
+        → 8 ≤ s.register Rsp
+        → AllPass (is_writable runner.setting w.memory w.touched) (range (s.register Rsp - 8) 8)
+        → ((junk : ℕ)
+            → From (after_an_instruction goal) w target (leave_return to (set_register Rax junk s)))
+        → From goal w from s
+    run_call (from_near (offset, code, lands)) is_low has_room is_allowed rest =
+        run_counted code (subst⁻¹ IsUserAddress lands is_low, has_room)
+          (allows_call (may_read w) (is_writable runner.setting w.memory w.touched) s is_allowed)
+          λ _ _.
+            same_address (sym lands)
+              (same_core (ap (leave_return to) (set_register-own Rax s)) (rest _))
+    run_call (from_far far) is_low has_room is_allowed rest =
+        let (_, code, lands) = far.leaves in
+        run_counted code (subst⁻¹ IsUserAddress lands (starts_low far.goes_on.first), has_room)
+          (allows_call (may_read w) (is_writable runner.setting w.memory w.touched) s is_allowed)
+          λ _ _. same_address (sym lands) (
+            forget_instruction (
+              run_jump_far far.goes_on is_low (same_core (leaves_first to target s) (rest target))))

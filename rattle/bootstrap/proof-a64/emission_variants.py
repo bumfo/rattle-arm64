@@ -2,10 +2,10 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""emission_variants.py OUT [words] [BATCH..]: checks that the contracts of the emission functions refuse wrong code. OUT is
+"""emission_variants.py OUT [words | linker] [BATCH..]: checks that the contracts of the emission functions refuse wrong code. OUT is
 a folder that tree.sh made, and RATTLE and ANTT are set as for prove.py. A batch changes each of several functions of
 a64.rt in one place, and exactly those must be refused. `words` changes the crate aarch64 instead: all its functions at
-once, each in the same way."""
+once, each in the same way, and `linker` the crate object."""
 
 import os
 import re
@@ -77,6 +77,30 @@ VARIANTS = [
      ('alu_with', '        alu_words(out, op, Spot::Spare(X16), m);\n        to_sp(out, X16);', '        to_sp(out, X16);\n        alu_words(out, op, Spot::Spare(X16), m);'),
      ('operand', 'Mem(at) => access(out, true, Bits64, scratch, at)', 'Mem(at) => access(out, true, Bits32, scratch, at)'),
      ('return_to_caller', 'word(out, a::ret(X17))', 'word(out, a::br(X17))'),
+     ('to_symbol', 'a::b_cond(opposite(condition), 16)', 'a::b_cond(opposite(condition), 12)'),
+     ('to_label', 'object::Field::Branch(true)', 'object::Field::Branch(false)'),
+     ('room', '{\n    word(out, a::NOP);\n    word(out, a::NOP);\n    word(out, a::NOP);\n}', '{\n    word(out, a::NOP);\n    word(out, a::NOP);\n}'),
+    ],
+    [('to_symbol', 'object::Field::Page(plain(r) as u8), 0)', 'object::Field::Page(reg(r) as u8), 0)'),
+     ('to_label', '            word(out, a::NOP);\n            object::Field::Branch19', '            object::Field::Branch19'),
+    ],
+    [('to_symbol', '(object::Field::Jump, 4)', '(object::Field::Jump, 0)'),
+     ('to_label', 'object::Field::Branch19(condition_code(condition)', 'object::Field::Branch19(opposite(condition)'),
+    ],
+]
+
+# The same for the crate object, which fills in the words when it links.
+LINKER = [
+    [('gets_there', 'distance(place, target) % 4 == 0 && ', ''),
+     ('fill_far', 'overwrite(bytes, offset + 8, branch(calls, last, target))', 'overwrite(bytes, offset + 8, branch(calls, place, target))'),
+     ('fill_a64', 'aarch64::b_cond(aarch64::opposite(condition), 8)', 'aarch64::b_cond(condition, 8)'),
+     ('pages', '(target / 4096).wrapping_sub(place / 4096)', '(target.wrapping_sub(place) / 4096)'),
+     ('add_low', '(target % 4096) as u32', '(target % 2048) as u32'),
+     ('branch', 'if calls { aarch64::bl(distance) } else { aarch64::b(distance) }', 'if calls { aarch64::b(distance) } else { aarch64::bl(distance) }'),
+    ],
+    [('gets_there', 'reaches(place, target, 1 << 27)', 'reaches(place, target, 1 << 28)'),
+     ('fill_far', 'if calls { aarch64::blr(16) } else { aarch64::br(16) }', 'aarch64::br(16)'),
+     ('fill_a64', 'if reaches(place, target, 1 << 20)', 'if reaches(place, target, 1 << 21)'),
     ],
 ]
 
@@ -93,7 +117,7 @@ def refused(crate, answers):
     path = BACKEND + crate + "/proofs/" + answers
     lines = open(path).read().split("\n")
     for number in re.findall(re.escape(answers) + r":(\d+):", text):
-        above = [m for m in (re.match(r"pub ((?:a64-)?\w+)-", it) for it in lines[: int(number)]) if m]
+        above = [m for m in (re.match(r"pub ((?:a64-|relocation-)?\w+)-", it) for it in lines[: int(number)]) if m]
         names.add(above[-1].group(1))
     return names
 
@@ -109,18 +133,18 @@ def report(what, changed, names):
     return not wrong and not others
 
 
-def batch(number):
-    path = BACKEND + "x86/assembler/src/a64.rt"
+def batch(number, variants, crate, file, answers, prefix):
+    path = BACKEND + crate + file
     right = text = open(path).read()
-    for name, old, new in VARIANTS[number]:
+    for name, old, new in variants:
         assert text.count(old) == 1, (name, old)
         text = text.replace(old, new)
     try:
         open(path, "w").write(text)
-        names = {it[4:] for it in refused("x86/assembler", "Answers/Emission.antt") if it.startswith("a64-")}
+        names = {it[len(prefix):] for it in refused(crate, answers) if it.startswith(prefix)}
     finally:
         open(path, "w").write(right)
-    return report("batch %d" % number, {name for name, _, _ in VARIANTS[number]}, names)
+    return report("batch %d" % number, {name for name, _, _ in variants}, names)
 
 
 def flip(bit):
@@ -170,6 +194,10 @@ rest = sys.argv[2:]
 if rest == ["words"]:
     results = [words("bit 23 of the opcode", flip(23)), words("bit 29 of the opcode", flip(29)),
                words("a field one bit too high", shift), words("the first two registers exchanged", exchange)]
+elif rest == ["linker"]:
+    results = [batch(number, it, "object", "/src/relocation.rt", "Answers/Relocation.antt", "relocation-")
+               for number, it in enumerate(LINKER)]
 else:
-    results = [batch(int(it)) for it in rest or range(len(VARIANTS))]
+    results = [batch(int(it), VARIANTS[int(it)], "x86/assembler", "/src/a64.rt", "Answers/Emission.antt", "a64-")
+               for it in rest or range(len(VARIANTS))]
 sys.exit(not all(results))

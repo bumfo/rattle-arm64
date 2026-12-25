@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """variants.py: checks that the proof refuses wrong code. Each variant changes a sequence or a statement in one place,
-and `a64_performs` must be refused then. Run check.sh first: this uses its build/mounts-a64.
+and the proof that rests on it must be refused then. Run check.sh first: this uses its build/mounts-a64.
 
 A refusal shows that the proof as it is written depends on that place, and not that no other proof exists.
 src/Refused.antt proves of some wrong code that it doesn't do what the statement asks."""
@@ -17,8 +17,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MOUNT = os.path.join(HERE, "../../build/mounts-a64/assembler/src/specs")
 ANTT = os.environ.get("ANTT", os.path.join(HERE, "../../build/cargo/release/antt"))
 CODE, OWN = "Aarch64/Sequences.antt", "Own.antt"
+SYMBOLS, PROCESSOR = "Aarch64/Symbols.antt", "Processor.antt"
+DISTANCES, FIELDS = "../../../object/src/specs/Distances.antt", "../../../object/src/specs/Fields.antt"
+# The files with the proofs.
+PERFORMS, LABELS, LINKED = "Lemmas/Aarch64/Performs.antt", "Lemmas/Jumps.antt", "Lemmas/Symbols.antt"
 
-# What is wrong, the file, the text there, and what stands in its place.
+# What is wrong, the file, the text there, what stands in its place, and the proof that must be refused, if it is
+# another than that of `a64_performs`.
 VARIANTS = [
     ("a division keeps the divisor in x24, which the caller owns", CODE,
      "copy (reg 9) r\n", "copy (reg 24) r\n"),
@@ -53,21 +58,50 @@ VARIANTS = [
      "memory (release (lane w) (x r) (at_spot_or_sp it.base))",
      "memory (scaled (Rattle.assembler.specs.Aarch64.Sequences.stores w) (x r) (at_spot_or_sp it.base) 0)"),
     ("the instructions with vectors have no words, but are in range", CODE, "InRange _ = ⊥", "InRange _ = Unit"),
+    ("a far call leaves no return address", SYMBOLS, "(cond links blr br)", "(cond links br br)"),
+    ("a call to a symbol is measured from its first word", SYMBOLS,
+     "branch_to links (place + 8) target", "branch_to links place target"),
+    ("an address lacks its bit 11", SYMBOLS, "(target % 4096)", "(target % 2048)"),
+    ("an address is as far from its page as from the next one", SYMBOLS,
+     "2 ^ 64 - place / 4096) %", "2 ^ 64 - (place + 4) / 4096) %"),
+    ("a jump with a condition to a symbol goes to the last of its words", SYMBOLS,
+     "= jump_if (opposite c) 16 ∷ go_words", "= jump_if (opposite c) 12 ∷ go_words"),
+    ("a jump with a condition to a symbol keeps it", SYMBOLS,
+     "= jump_if (opposite c) 16 ∷ go_words",
+     "= jump_if (Rattle.assembler.specs.Aarch64.Sequences.condition c) 16 ∷ go_words"),
+    ("a symbol may be 8 GiB away", SYMBOLS, "(target ≤ place + 2 ^ 31)", "(target ≤ place + 2 ^ 33)"),
+    ("a reference may stand elsewhere", OWN, "= (place ≡ from) × CanRefer", "= Unit × CanRefer"),
+    ("a direct branch gets 256 MiB far", DISTANCES, "reaches (2 ^ 27) place target", "reaches (2 ^ 28) place target"),
+    ("a direct branch goes between two words", DISTANCES,
+     "eqb (distance place target % 4) 0 && reaches (2 ^ 27)", "reaches (2 ^ 27)"),
+    ("the linker writes the page's low bits in the wrong order", FIELDS,
+     "distance % 4 * 2 ^ 29 + distance / 4 % 2 ^ 19 * 2 ^ 5", "distance / 2 ^ 19 % 4 * 2 ^ 29 + distance % 2 ^ 19 * 2 ^ 5",
+     LINKED),
+    ("the linker writes the far jump into x17", FIELDS, "address_word 0x9000_0000 16", "address_word 0x9000_0000 17", LINKED),
+    ("an image may have 8 GiB", PROCESSOR, "end ≤ start + 2 ^ 31", "end ≤ start + 2 ^ 33", LINKED),
+    ("the linker finds the field of a jump with a condition at its start", SYMBOLS,
+     "lead_of (JumpIf _) = 4", "lead_of (JumpIf _) = 0", LINKED),
+    ("an ADR gets 2 MiB far", PROCESSOR, "reach (Adr _) = 2 ^ 20", "reach (Adr _) = 2 ^ 21", LABELS),
+    ("the second word of a jump with a condition isn't thought of", PROCESSOR,
+     "lead (Branch19 _) = 4", "lead (Branch19 _) = 0", LABELS),
+    ("a label may be between two words", PROCESSOR,
+     "eqb (distance place target % 4) 0 && reaches", "reaches", LABELS),
 ]
 
 
-def is_refused():
+def is_refused(proof=PERFORMS):
     checked = subprocess.run(
-        [ANTT, "check", "-j", os.environ.get("JOBS", "6"), "Lemmas/Aarch64/Performs.antt"],
+        [ANTT, "check", "-j", os.environ.get("JOBS", "6"), proof],
         cwd=MOUNT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     return checked.returncode == 1, checked.stdout
 
 
 def main():
-    if is_refused()[0]:
-        sys.exit("variants.py: the proof is refused as it is")
+    for proof in (PERFORMS, LABELS, LINKED):
+        if is_refused(proof)[0]:
+            sys.exit(f"variants.py: {proof} is refused as it is")
     wrong = 0
-    for what, file, old, new in VARIANTS:
+    for what, file, old, new, *proof in VARIANTS:
         path = os.path.join(MOUNT, file)
         source = os.path.realpath(path)
         with open(source) as f:
@@ -80,7 +114,7 @@ def main():
         try:
             with open(path, "w") as f:
                 f.write(text.replace(old, new))
-            refused, output = is_refused()
+            refused, output = is_refused(*proof)
         finally:
             os.remove(path)
             os.symlink(source, path)
