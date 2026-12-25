@@ -1,0 +1,128 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps on Arm one after the other, from any state. Each comes with what a run without an end needs of it:
+-- which piece it belongs to, and how late it loads.
+from MacOSOrder.Runs.Constant use Chain
+from A64Order.Arm use Arm, ArmReaches, ArmStep, Runner, executes, promises, then_step
+from A64Order.Statement use GoesAlone, executes_next, no_more, promises_own
+from ByteOrder.Language use set
+from ByteOrder.Promising use Memory, execute, with_message
+from ByteOrder.Statement use LoadsFrom
+from MacOS.Machine.Interface use ThreadId
+from MacOSOrder.Runs.Changing use Changed, is_set
+from MacOSOrder.Runs.OnArm use LoadsAt, Rises, begun_by, number_of
+from MacOSOrder.Runs.Script use Tables, code
+from Prim.Native.Nat use ℕ, ◌<◌
+from std.Bool use Bool, true
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub data Steps {X : Type 0} (R : X → X → Type 0) : X → X → Type 0 where
+  ends_here : {x : X} → Steps R x x
+  goes_first : {x y z : X} → R x y → Steps R y z → Steps R x z
+
+pub joined : {X : Type 0} {R : X → X → Type 0} {x y z : X} → Steps R x y → Steps R y z → Steps R x z
+joined ends_here rest = rest
+joined (goes_first step first) rest = goes_first step (joined first rest)
+
+pub weakened : {X : Type 0} {R S : X → X → Type 0} {x y : X}
+    → ((x y : X) → R x y → S x y)
+    → Steps R x y
+    → Steps S x y
+weakened _ ends_here = ends_here
+weakened follows (goes_first step rest) = goes_first (follows _ _ step) (weakened follows rest)
+
+mod _ (T : Tables) (late : (u : ThreadId) (time : ℕ) → Bool) where
+  -- The step belongs to a piece that its thread has begun after it.
+  abbrev pub Rise : {one two : Arm} → ArmStep (code T) one two → Type 0
+  Rise (promises _) = Unit
+  Rise {one} {two} (executes who _ _ _) =
+      number_of (one.threads who).phase < begun_by (two.threads who).phase
+
+  -- It takes all that it loads as of the store at `time` or later, if `late` holds of it.
+  abbrev pub LoadsLate : (time : ℕ) {one two : Arm} → ArmStep (code T) one two → Type 0
+  LoadsLate _ (promises _) = Unit
+  LoadsLate time {one} (executes who {instruction} choice _ _) =
+      late who time ≡ true → LoadsFrom time (one.threads who).views.own instruction choice
+
+  pub record Linked (one two : Arm) : Type 0 where
+    pub step : ArmStep (code T) one two
+    pub rises : Rise step
+    pub loads : (time : ℕ) → LoadsLate time step
+
+  pub reaches_on :
+      {one two : Arm} → ArmReaches (code T) one → Steps Linked one two → ArmReaches (code T) two
+  reaches_on reached ends_here = reached
+  reaches_on reached (goes_first it rest) = reaches_on (then_step reached it.step) rest
+
+  pub record Goes_to (arm : Arm) (u : ThreadId) (last : Memory) (end : Runner) : Type 0 where
+    pub after : Arm
+    pub chain : Steps Linked arm after
+    pub same_memory : after.memory ≡ last
+    pub threads : Changed arm.threads u end after.threads
+
+  -- One thread's steps are steps of the whole.
+  pub arm_goes : {u : ThreadId} {memory last : Memory} {it end : Runner} (arm : Arm)
+      → arm.memory ≡ memory
+      → arm.threads u ≡ it
+      → (steps : GoesAlone (code T) u memory it last end) → Rises T u steps
+      → ((time : ℕ) → late u time ≡ true → LoadsAt T u time steps)
+      → Goes_to arm u last end
+  unfolding Rises LoadsAt
+  arm_goes arm same_memory is_it no_more _ _ = record {
+    after = arm;
+    chain = ends_here;
+    same_memory = same_memory;
+    threads = record { here = is_it; others = λ _ _. refl };
+  }
+  arm_goes arm same_memory is_it (promises_own new _ rest) rises loads =
+      let next : Arm = record arm { memory = with_message arm.memory new } in
+      let done =
+        arm_goes next (ap (λ memory. with_message memory new) same_memory) is_it rest rises loads in
+      record {
+        after = done.after;
+        chain = goes_first (record { step = promises new; rises = tt; loads = λ _. tt }) done.chain;
+        same_memory = done.same_memory;
+        threads = done.threads;
+      }
+  arm_goes {u} arm same_memory is_it
+        (executes_next {it = it} {instruction = instruction} choice {after} here step rest)
+        (rise, rises) loads =
+      let next : Arm = record arm {
+        threads = set arm.threads u (A64Order.Arm.goes_on (code T) u (arm.threads u) after);
+      } in
+      let at_next : next.threads u ≡ A64Order.Arm.goes_on (code T) u it after =
+        (is_set {before = arm.threads} {u = u}).here
+        ∙ ap (λ runner. A64Order.Arm.goes_on (code T) u runner after) is_it in
+      let done =
+        arm_goes next same_memory at_next rest rises λ time is_late. (loads time is_late).1 in
+      record {
+        after = done.after;
+        chain =
+            goes_first
+              (record {
+                step =
+                    executes u choice
+                      (ap (λ (runner : Runner). A64Order.Arm.next (code T) u runner.phase) is_it
+                        ∙ here)
+                      (ap₂
+                          (λ memory (runner : Runner).
+                            execute memory u runner.views instruction choice)
+                          same_memory is_it
+                        ∙ step);
+                rises =
+                    subst₂ (λ (one two : Runner). number_of one.phase < begun_by two.phase)
+                      (sym is_it) (sym at_next) rise;
+                loads = λ time is_late.
+                    subst (λ (runner : Runner). LoadsFrom time runner.views.own instruction choice)
+                      (sym is_it) (loads time is_late).0;
+              })
+              done.chain;
+        same_memory = done.same_memory;
+        threads = record {
+          here = done.threads.here;
+          others = λ id other.
+              done.threads.others id other
+              ∙ (is_set {before = arm.threads} {u = u}).others id other;
+        };
+      }
