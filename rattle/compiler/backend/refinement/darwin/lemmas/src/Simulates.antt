@@ -1,0 +1,586 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is enough for `RunsAs`: states of MIR beside those of the process, which take their steps
+-- together. Every step of a thread has to lower a number, so this is for programs of which each run ends
+-- or waits for ever. It holds for every model of memory.
+
+from A64.Machine.State use change as set_register
+from MacOS.Machine.Environment use is_some
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Interface use Event, Request, ThreadId, killed
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use
+    IsDefined, Next as NextStep, Process, absent, calling, ended, next_at, ready
+from MacOS.Machine.Run use
+    IsFair, IsNext, IsStepOf, Reachable, Run, at_start, later, may_wait, waits_in
+use MacOS.Machine.Step.{RawStep}
+from MacOS.Machine.Step use Label, RawStep, Step, add_event, ends_with, progress, takes
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+use RattleBehavior.Behavior.{Status}
+from RattleBehavior.Behavior use
+    Explains, Explanation, HangingCalls, MayAsk, Shows, Snapshot, Source, StartsIn, Status, at_most,
+    deadlocked, has_aborted, has_exited, has_returned, is_deadlocked, is_running, refusals_in,
+    running, takes_at_most
+from RattleBehavior.Budget use Usage, usage, usage_after
+from RattleDarwin.Executable use
+    IsNeverKilled, MayShow, RunsAs, may_wait as may_wait_for, without_start
+from RattleDarwin.Observe use
+    all_stuck, snapshot, status_of, trace_of as trace_of_events, was_killed
+from RattleDarwin.Rights use HasRights, IsOurs, KeepsToSubset, WaitsForReturn
+from RattleDarwinLemmas.Bools use no_way
+from RattleDarwinLemmas.Services use same_status, same_with_event
+from RattleDenotation.Platform use Event as MirEvent
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use user_abort
+from RattleLinuxDescriptors.Table use IsRunFrom
+use RattleMachine.Fairness as Mir
+from RattleMachine.Fairness use in_calls, is_runnable, missed_writes, mover
+use RattleMachine.Machine.{State}
+from RattleMachine.Machine use State, Step as MirStep, pauses, trace_of
+from RattleThreads.Proofs.Endless.Flatten use Flat, Route, flatten, forwards
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (source : Source) where
+  -- A state of MIR, with what its run has used so far.
+  abbrev pub Point : Type 0
+  Point = State × Usage
+
+  -- A step of MIR that passes over no write.
+  pub record Edge (from to : Point) : Type 0 where
+    pub step : MirStep source.program from.0 to.0
+    pub misses_nothing : missed_writes step ≡ []
+    pub is_used : usage_after source.config (mover step) from.1 ≡ to.1
+
+  pub data Moves : Point → Point → Type 0 where
+    stays : {here : Point} → Moves here here
+    moves : {from between to : Point} → Edge from between → Moves between to → Moves from to
+
+  -- `Explains` for a state.
+  abbrev pub ExplainsAt : Point → Snapshot → Type 0
+  ExplainsAt (state, used) seen =
+      Shows state seen.status seen.trace
+      × MayAsk source.config state used seen.ledger.asked
+      × ((has_size : ℕ → Bool)
+          → refusals_in has_size (λ _. false) (trace_of state) ≤ seen.ledger.refused_maps has_size)
+      × ((most : ℕ)
+          → refusals_in (at_most most) (takes_at_most source.config most) (trace_of state)
+            ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
+
+  -- A process whose start asks for nothing fits too.
+  pub not_even_at_start : {point : Point} {seen : Snapshot}
+      → ExplainsAt point seen
+      → ExplainsAt point (without_start source.config seen)
+  not_even_at_start {point = (state, used)} {seen} (shows, asks, maps, threads) =
+      (shows, by_state state asks, maps, threads)
+    where
+      by_state : (state : State)
+          → MayAsk source.config state used seen.ledger.asked
+          → MayAsk source.config state used (without_start source.config seen).ledger.asked
+      by_state (State.running _ _) asks = λ resource. omega (asks resource)
+      by_state (State.halted _ _) _ = tt
+
+  pub then_moves : {from between to : Point} → Moves from between → Moves between to → Moves from to
+  then_moves stays rest = rest
+  then_moves (moves edge more) rest = moves edge (then_moves more rest)
+
+-- No thread of MIR has to move.
+abbrev pub Rests : HangingCalls → State → Type 0
+Rests may_hang state = (id : ℕ) → is_runnable (in_calls may_hang) state id ≡ false
+
+-- ## Runs of MIR from steps laid end to end
+
+mod _ (source : Source) (may_hang : HangingCalls) where
+  mod _ (first : State) (starts : StartsIn source first) (point_at : ℕ → Point source)
+      (is_first : point_at 0 ≡ (first, λ _. 0))
+      (moved : (time : ℕ) → Moves source (point_at time) (point_at (suc time))) where
+    abbrev EdgeAt : ℕ → Point source → Unit {0} → Point source → Type 0
+    EdgeAt _ from _ to = Edge source from to
+
+    abbrev marks : {from to : Point source} → Moves source from to → List (Unit {0})
+    marks stays = []
+    marks (moves _ rest) = tt ∷ marks rest
+
+    route : {from to : Point source} (moved : Moves source from to)
+        → Route (λ from (_ : Unit {0}) to. Edge source from to) from (marks moved) to
+    route stays = refl
+    route (moves edge rest) = (_, edge, route rest)
+
+    abbrev flat : Flat EdgeAt point_at λ time. marks (moved time)
+    flat =
+        flatten EdgeAt point_at (λ time. marks (moved time)) (λ time. route (moved time)) tt
+          λ _ _. record { step = pauses _; misses_nothing = refl; is_used = refl }
+
+    abbrev mir_run : Mir.Run source.program
+    mir_run = record { state = λ time. (flat.point time).0; step = λ time. (flat.edge time).step }
+
+    mir_starts : StartsIn source (mir_run.state 0)
+    mir_starts =
+        subst (λ (p : Point source). StartsIn source p.0) (sym (flat.at_start ∙ is_first)) starts
+
+    same_usage : (time : ℕ) → usage source.config mir_run time ≡ (flat.point time).1
+    same_usage zero = ap (λ (p : Point source). p.1) (sym (flat.at_start ∙ is_first))
+    same_usage (suc time) =
+        ap (usage_after source.config (mover (mir_run.step time))) (same_usage time)
+        ∙ (flat.edge time).is_used
+
+    explains_at : (time : ℕ) (seen : Snapshot)
+        → ExplainsAt source (point_at time) seen
+        → Explains source mir_run (flat.clock time) seen
+    explains_at time seen looks =
+        subst (λ used. ExplainsAt source (mir_run.state (flat.clock time), used) seen)
+          (sym (same_usage (flat.clock time)))
+          (subst (λ (p : Point source). ExplainsAt source p seen) (sym (flat.at_clock time)) looks)
+
+    -- If again and again no thread of MIR has to move, the run is fair.
+    is_fair_run :
+        ((now : ℕ) → (time : ℕ) × (now ≤ time) × Rests may_hang (point_at time).0)
+        → Mir.IsFair (in_calls may_hang) mir_run
+    is_fair_run rests = record {
+      to_threads = λ id now.
+          let (time, late, still) = rests now in
+          (flat.clock time, omega (late, flat.clock_is_late time),
+            λ can. no_way (
+              sym (
+                ap (λ (p : Point source). is_runnable (in_calls may_hang) p.0 id)
+                  (flat.at_clock time)
+                ∙ still id)
+              ∙ can));
+      to_writes = λ now. (0, λ time _. ap (all _) (flat.edge time).misses_nothing);
+    }
+
+mod _ {M : MemoryModel} (source : Source) (may_hang : HangingCalls) where
+  abbrev pub is_progress : Label → Bool
+  is_progress it = elim it.activity [ progress _ ↦ true | _ ↦ false ]
+
+  pub record Next (Related : ℕ → Process M → Point source → Type 0) (left : ℕ) (advances : Bool)
+      (after : Process M) (mir : Point source) : Type 0 where
+    pub fewer : ℕ
+    pub point : Point source
+    pub moved : Moves source mir point
+    pub related : Related fewer after point
+    pub is_less : fewer ≤ left
+    pub gets_on : advances ≡ true → fewer < left
+
+  pub record Simulates (start : Process M) : Type 1 where
+    pub Related : (left : ℕ) → Process M → Point source → Type 0
+    pub most : ℕ
+    pub first : State
+    pub starts : StartsIn source first
+    pub begins : Related most start (first, λ _. 0)
+    pub goes_on :
+        {left : ℕ} {now : Process M} {mir : Point source} {label : Label} {after : Process M}
+        → Related left now mir
+        → Step now label after
+        → was_killed after ≡ false
+        → Next Related left (is_progress label) after mir
+    pub is_defined :
+        {left : ℕ} {now : Process M} {mir : Point source} → Related left now mir → IsDefined now
+    pub keeps : {left : ℕ} {now : Process M} {mir : Point source}
+        → Related left now mir
+        → KeepsToSubset now × HasRights now × WaitsForReturn now
+    pub looks : {left : ℕ} {now : Process M} {mir : Point source}
+        → Related left now mir
+        → ExplainsAt source mir (without_start source.config (snapshot now))
+    -- Some thread goes on, or MIR needn't.
+    pub gets_on : {left : ℕ} {now : Process M} {mir : Point source}
+        → Related left now mir
+        → Rests may_hang mir.0
+          ⊎ ((now.status ≡ none) × (id : ℕ) × (may_wait (may_wait_for may_hang) now id ≡ false))
+
+  -- ## A killed process
+
+  still_running : {state : State} {status : Status} {trace : List MirEvent}
+      → Shows state status trace
+      → status ≡ deadlocked
+      → Shows state running trace
+  still_running is_running _ = is_running
+  still_running {state = State.running _ _} (is_deadlocked _) _ = is_running
+  still_running {state = State.halted _ _} (is_deadlocked never) _ = absurd never
+  still_running (has_aborted {kind = user_abort}) never = grind_qf only never
+  still_running (has_aborted {kind}) never = grind_qf only never
+  still_running has_returned never = grind_qf only never
+  still_running (has_exited _ _ _ _) never = grind_qf only never
+
+  looks_killed : {before : Process M} {mir : Point source} (signal : ℕ)
+      → before.status ≡ none
+      → ExplainsAt source mir (without_start source.config (snapshot before))
+      → ExplainsAt source mir
+          (without_start source.config (snapshot (ends_with before (killed signal))))
+  looks_killed {before} {mir} signal was_running (shows, asks, maps, threads) =
+      (by_test (all_stuck before before.thread_count) (
+          subst (λ status. Shows mir.0 (status_of before status) (trace_of_events before.trace))
+            was_running shows),
+        asks, maps, threads)
+    where
+      by_test : (test : Bool)
+          → Shows mir.0 (cond test deadlocked running) (trace_of_events before.trace)
+          → Shows mir.0 running (trace_of_events before.trace)
+      by_test true it = still_running it refl
+      by_test false it = it
+
+  abbrev is_kill : Option Mac.Status → Bool
+  is_kill status = elim status [ some (Mac.Status.killed _) ↦ true | _ ↦ false ]
+
+  alive : {after : Process M} (event : Option Event) {status : Option Mac.Status}
+      → after.status ≡ status
+      → is_kill status ≡ false
+      → was_killed (add_event event after) ≡ false
+  alive event same is = ap is_kill (same_with_event event ∙ same) ∙ is
+
+  -- A step kills the process, or leaves it alive.
+  by_kind : {now : Process M} {label : Label} {after : Process M}
+      → now.status ≡ none
+      → RawStep now label after
+      → (was_killed (add_event label.event after) ≡ false)
+        ⊎ ((signal : ℕ) × (add_event label.event after ≡ ends_with now (killed signal))
+            × (is_progress label ≡ false))
+  by_kind _ (RawStep.kill {signal} _) = inr (signal, refl, refl)
+  by_kind was_running (RawStep.serve {event} _ serves) =
+      inl (alive event (same_status serves ∙ was_running) refl)
+  by_kind _ (RawStep.fault _ _ _) = inl refl
+  by_kind _ (RawStep.fault_at_code _ _ _) = inl refl
+  by_kind _ (RawStep.trap _) = inl refl
+  by_kind _ (RawStep.illegal _) = inl refl
+  by_kind _ (RawStep.exit _) = inl refl
+  by_kind was_running _ = inl (ap is_kill was_running)
+
+  by_step : {now : Process M} {label : Label} {after : Process M}
+      → Step now label after
+      → (was_killed after ≡ false)
+        ⊎ ((signal : ℕ) × (after ≡ ends_with now (killed signal)) × (is_progress label ≡ false))
+  by_step (takes was_running raw _) = by_kind was_running raw
+
+  was_running : {now : Process M} {label : Label} {after : Process M}
+      → Step now label after
+      → now.status ≡ none
+  was_running (takes runs _ _) = runs
+
+  -- A step that is no thread's changes nothing for a thread that needn't wait, or kills the process.
+  mod _ (hangs : Request → Bool) (id : ThreadId) where
+    stays_awake : {now : Process M} {label : Label} {after : Process M}
+        → RawStep now label after
+        → is_progress label ≡ false
+        → may_wait hangs now id ≡ false
+        → may_wait hangs (add_event label.event after) id ≡ false
+    stays_awake {now} (RawStep.lose_x18 {id = other} {s} {value} _ _) _ awake =
+        by_test (eqb id other)
+      where
+        by_test : (test : Bool)
+            → elim (cond test
+                (ready (record s { x = set_register s.x 18 value }))
+                (now.threads id)) [
+                  | absent ↦ true
+                  | ended ↦ true
+                  | calling _ _ _ rest ↦ waits_in now id hangs rest
+                  | _ ↦ false
+                ]
+              ≡ false
+        by_test true = refl
+        by_test false = awake
+    stays_awake (RawStep.memory _) _ awake = awake
+    stays_awake (RawStep.kill _) _ awake = awake
+    stays_awake _ never _ = no_way (sym never)
+
+    still_awake : {now : Process M} {label : Label} {after : Process M}
+        → Step now label after
+        → is_progress label ≡ false
+        → may_wait hangs now id ≡ false
+        → may_wait hangs after id ≡ false
+    still_awake (takes _ raw _) = stays_awake raw
+
+    still_runs : {now : Process M} {label : Label} {after : Process M}
+        → RawStep now label after
+        → is_progress label ≡ false
+        → now.status ≡ none
+        → was_killed (add_event label.event after) ≡ false
+        → (add_event label.event after).status ≡ none
+    still_runs (RawStep.lose_x18 _ _) _ runs _ = runs
+    still_runs (RawStep.memory _) _ runs _ = runs
+    still_runs (RawStep.kill _) _ _ never = no_way (sym never)
+    still_runs _ never _ _ = no_way (sym never)
+
+    is_still_running : {now : Process M} {label : Label} {after : Process M}
+        → Step now label after
+        → is_progress label ≡ false
+        → was_killed after ≡ false
+        → after.status ≡ none
+    is_still_running (takes runs raw _) quiet lives = still_runs raw quiet runs lives
+
+  mod _ {start : Process M} (it : Simulates start) where
+    data Meets : (left : ℕ) → Process M → Point source → Type 0 where
+      is_related : {left : ℕ} {now : Process M} {mir : Point source}
+          → it.Related left now mir
+          → Meets left now mir
+      is_killed : {left : ℕ} {before : Process M} {mir : Point source} {signal : ℕ}
+          → before.status ≡ none
+          → it.Related left before mir
+          → Meets left (ends_with before (killed signal)) mir
+
+    abbrev advances : Option Label → Bool
+    advances none = false
+    advances (some label) = is_progress label
+
+    after_label :
+        {left : ℕ} {now : Process M} {mir : Point source} (label : Option Label) {after : Process M}
+        → Meets left now mir
+        → IsNext now label after
+        → Next Meets left (advances label) after mir
+    after_label {left} {mir} none meets same = record {
+      fewer = left;
+      point = mir;
+      moved = stays;
+      related = subst (λ now. Meets left now mir) (sym same) meets;
+      is_less = omega;
+      gets_on = λ never. no_way never;
+    }
+    after_label (some _) (is_killed _ _) (takes never _ _) = absurd (none-ne-some _ (sym never))
+    after_label {left} {now} {mir} (some label) {after} (is_related related) step =
+        by_kill step (by_step step)
+      where
+        by_kill :
+            Step now label after
+            → (was_killed after ≡ false)
+              ⊎ ((signal : ℕ) × (after ≡ ends_with now (killed signal))
+                  × (is_progress label ≡ false))
+            → Next Meets left (is_progress label) after mir
+        by_kill step (inl lives) =
+            let next = it.goes_on related step lives in
+            record {
+              fewer = next.fewer;
+              point = next.point;
+              moved = next.moved;
+              related = is_related next.related;
+              is_less = next.is_less;
+              gets_on = next.gets_on;
+            }
+        by_kill step (inr (signal, same, is)) = record {
+          fewer = left;
+          point = mir;
+          moved = stays;
+          related =
+              subst (λ now. Meets left now mir) (sym same) (is_killed (was_running step) related);
+          is_less = omega;
+          gets_on = λ never. no_way (sym is ∙ never);
+        }
+
+    looks_like : {left : ℕ} {now : Process M} {mir : Point source}
+        → Meets left now mir
+        → ExplainsAt source mir (without_start source.config (snapshot now))
+    looks_like (is_related related) = it.looks related
+    looks_like (is_killed {before} {signal} was_running related) =
+        looks_killed {before = before} signal was_running (it.looks related)
+
+    -- ## Up to a state
+
+    record Reaches (now : Process M) : Type 0 where
+      left : ℕ
+      point : Point source
+      meets : Meets left now point
+      path : Moves source (it.first, λ _. 0) point
+
+    reaches : {now : Process M} → Reachable start now → Reaches now
+    reaches at_start = record { left = _; point = _; path = stays; meets = is_related it.begins }
+    reaches (later before step) =
+        let so_far = reaches before in
+        let next = after_label (some _) so_far.meets step in
+        record {
+          left = _;
+          point = _;
+          meets = next.related;
+          path = then_moves source so_far.path next.moved;
+        }
+
+    pub is_explained :
+        (now : Process M) → Reachable start now → MayShow {M = M} source (snapshot now)
+    is_explained now before =
+        let here = reaches before in
+        let point_at : ℕ → Point source = elim [ zero ↦ (it.first, λ _. 0) | suc _ ↦ here.point ] in
+        let moved : (time : ℕ) → Moves source (point_at time) (point_at (suc time)) = elim [
+          | zero ↦ here.path
+          | suc _ ↦ stays
+        ] in
+        ∣ (mir_run source may_hang it.first it.starts point_at refl moved, _,
+          mir_starts source may_hang it.first it.starts point_at refl moved,
+          explains_at source may_hang it.first it.starts point_at refl moved 1
+            (without_start source.config (snapshot now)) (looks_like here.meets)) ∣₁
+
+    -- ## Along a run
+
+    mod _ (run : Run start) where
+      abbrev Ghost : (time : ℕ) → Type 0
+      Ghost time = (left : ℕ) × (mir : Point source) × Meets left (run.state time) mir
+
+      abbrev ghost : (time : ℕ) → Ghost time
+      ghost zero = (it.most, (it.first, λ _. 0),
+          subst (λ now. Meets it.most now (it.first, λ _. 0)) (sym run.first)
+            (is_related it.begins))
+      ghost (suc time) =
+          let next = after_label (run.label time) (ghost time).2 (run.steps time) in
+          (next.fewer, next.point, next.related)
+
+      abbrev left_at : (time : ℕ) → ℕ
+      left_at time = (ghost time).0
+
+      abbrev point_at : (time : ℕ) → Point source
+      point_at time = (ghost time).1
+
+      abbrev link : (time : ℕ)
+          → Next Meets
+              (left_at time)
+              (advances (run.label time))
+              (run.state (suc time))
+              (point_at time)
+      link time = after_label (run.label time) (ghost time).2 (run.steps time)
+
+      mod _ (fair : IsFair (may_wait_for may_hang) run)
+          (never_killed : IsNeverKilled run.state) where
+        abbrev waits : (time : ℕ) → ThreadId → Bool
+        waits time id = may_wait (may_wait_for may_hang) (run.state time) id
+
+        unkilled : {left : ℕ} {now : Process M} {mir : Point source}
+            → Meets left now mir
+            → was_killed now ≡ false
+            → it.Related left now mir
+        unkilled (is_related related) _ = related
+        unkilled (is_killed _ _) never = no_way (sym never)
+
+        -- Until a thread takes a step.
+        abbrev Quiet : (since : ℕ) → ThreadId → (time : ℕ) → Type 0
+        Quiet since id time =
+            (left_at time < left_at since)
+            ⊎ ((left_at time ≤ left_at since)
+                × (waits time id ≡ false)
+                × ((run.state time).status ≡ none))
+
+        goes_quiet :
+            (since : ℕ) (id : ThreadId) (time : ℕ) → Quiet since id time → Quiet since id (suc time)
+        goes_quiet since id time (inl less) = inl (omega (less, (link time).is_less))
+        goes_quiet since id time (inr (few, awake, runs)) =
+            by_label (run.label time) refl (run.steps time)
+          where
+            by_label : (label : Option Label)
+                → run.label time ≡ label
+                → IsNext (run.state time) label (run.state (suc time))
+                → Quiet since id (suc time)
+            by_label none _ same = inr (omega (few, (link time).is_less),
+                ap (λ now. may_wait (may_wait_for may_hang) now id) same ∙ awake,
+                ap (λ (now : Process M). now.status) same ∙ runs)
+            by_label (some label) named step = by_progress (is_progress label) refl
+              where
+                by_progress : (test : Bool) → is_progress label ≡ test → Quiet since id (suc time)
+                by_progress true gets =
+                    inl (omega (few, (link time).gets_on (ap advances named ∙ gets)))
+                by_progress false gets = inr (omega (few, (link time).is_less),
+                    still_awake (may_wait_for may_hang) id step gets awake,
+                    is_still_running (may_wait_for may_hang) id step gets (never_killed (suc time)))
+
+        from_here : (time : ℕ)
+            → ((at : ℕ)
+                → time ≤ at
+                → left_at at < left_at time
+                → (later : ℕ) × (time ≤ later) × Rests may_hang (point_at later).0)
+            → (later : ℕ) × (time ≤ later) × Rests may_hang (point_at later).0
+        from_here time then = by_need (it.gets_on (unkilled (ghost time).2 (never_killed time)))
+          where
+            by_need :
+                Rests may_hang (point_at time).0
+                  ⊎ (((run.state time).status ≡ none) × (id : ThreadId) × (waits time id ≡ false))
+                → (later : ℕ) × (time ≤ later) × Rests may_hang (point_at later).0
+            by_need (inl rests) = (time, omega, rests)
+            by_need (inr (runs, id, awake)) =
+                let (at, late, what) = fair.threads_go_on id time in
+                by_time at late
+                  (forwards (Quiet time id) time (inr (omega, awake, runs))
+                    (λ now _. goes_quiet time id now) at late)
+                  what
+              where
+                by_time : (at : ℕ)
+                    → time ≤ at
+                    → Quiet time id at
+                    → IsStepOf {M = M} id (run.label at)
+                      ⊎ (waits at id ≡ true)
+                      ⊎ (is_some (run.state at).status ≡ true)
+                    → (later : ℕ) × (time ≤ later) × Rests may_hang (point_at later).0
+                by_time at late (inl less) _ = then at late less
+                by_time at late (inr (less, _, _)) (inl (_, steps)) =
+                    then (suc at) (omega late) (omega (less, (link at).gets_on (ap advances steps)))
+                by_time at _ (inr (_, awake, _)) (inr (inl still)) = no_way (sym awake ∙ still)
+                by_time at _ (inr (_, _, runs)) (inr (inr stops)) =
+                    no_way (sym (ap is_some runs) ∙ stops)
+
+        rests_from : (fuel time : ℕ)
+            → left_at time ≤ fuel
+            → (later : ℕ) × (time ≤ later) × Rests may_hang (point_at later).0
+        rests_from zero time few = from_here time λ _ _ less. absurd (omega (few, less))
+        rests_from (suc fuel) time few = from_here time λ at late less.
+            let (last, order, rests) = rests_from fuel at (omega (few, less)) in
+            (last, omega (late, order), rests)
+
+        pub is_allowed :
+            Explanation source may_hang
+              λ time. without_start source.config (snapshot (run.state time))
+        is_allowed =
+            let moved = λ (time : ℕ). (link time).moved in
+            let mir = flat source may_hang it.first it.starts point_at refl moved in
+            record {
+              run = mir_run source may_hang it.first it.starts point_at refl moved;
+              starts = mir_starts source may_hang it.first it.starts point_at refl moved;
+              is_fair =
+                  is_fair_run source may_hang it.first it.starts point_at refl moved
+                    λ now. rests_from (left_at now) now omega;
+              clock = mir.clock;
+              never_goes_back = mir.clock_rises;
+              never_stops = λ target. (target, mir.clock_is_late target);
+              explains = λ time.
+                  explains_at source may_hang it.first it.starts point_at refl moved time
+                    (without_start source.config (snapshot (run.state time)))
+                    (looks_like (ghost time).2);
+            }
+
+  -- The whole claim of a run, where the calls act on descriptors as the table says.
+  pub runs_as : {start : Process M}
+      → Simulates start
+      → ((now : Process M)
+          → Reachable start now
+          → IsRunFrom start.environment.is_open (snapshot now).trace)
+      → RunsAs {M = M} source may_hang start
+  runs_as {start} it follows = record {
+    is_defined = λ now before. defined (reaches it before).meets;
+    keeps_to_subset = λ now before. (kept (reaches it before).meets).0;
+    has_rights = λ now before. (kept (reaches it before).meets).1;
+    waits_for_return = λ now before. (kept (reaches it before).meets).2;
+    follows_table = follows;
+    is_explained = is_explained it;
+    is_allowed = λ run fair never_killed. ∣ is_allowed it run fair never_killed ∣₁;
+  }
+    where
+      defined :
+          {left : ℕ} {now : Process M} {mir : Point source} → Meets it left now mir → IsDefined now
+      defined (is_related related) = it.is_defined related
+      defined (is_killed _ _) = λ never. no_way (sym never)
+
+      same_ours : {before : Process M} {signal : ℕ} (next : NextStep)
+          → IsOurs before next
+          → IsOurs (ends_with before (killed signal)) next
+      same_ours (NextStep.instruction _) ours = ours
+      same_ours (NextStep.call _) ours = ours
+      same_ours NextStep.finish ours = ours
+      same_ours NextStep.no_code ours = ours
+      same_ours NextStep.unknown ours = ours
+
+      kept : {left : ℕ} {now : Process M} {mir : Point source}
+          → Meets it left now mir
+          → KeepsToSubset now × HasRights now × WaitsForReturn now
+      kept (is_related related) = it.keeps related
+      kept (is_killed {before} {signal} _ related) =
+          let (ours, rights, waits) = it.keeps related in
+          (λ id s found.
+              same_ours {before = before} {signal = signal} (next_at before.environment id s.pc)
+                (ours id s found),
+            rights, waits)

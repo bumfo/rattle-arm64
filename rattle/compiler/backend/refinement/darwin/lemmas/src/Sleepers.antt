@@ -1,0 +1,401 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread is among the sleepers at most once, in every state that any program can reach. So a wake of one
+-- thread leaves it nowhere asleep, as in the kernel of `RattleThreads.Machine`.
+
+from A64.Machine.State use State
+from MacOS.Bytes use number_of
+from MacOS.File.Plain use Layout
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Sleeper, any_sleeper, change, change_sleepers, gone, is_asleep_at, is_sleeper, woken
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use Pin, Process, Thread, absent, calling, ended, ready, running
+use MacOS.Machine.Run.{Reachable}
+from MacOS.Machine.Run use Reachable
+use MacOS.Machine.Service.{Ask, Service}
+from MacOS.Machine.Service use Ask, Gives, Service
+use MacOS.Machine.Step.{RawStep, Serves}
+from MacOS.Machine.Step use Label, RawStep, Serves, Step, add_event, pins_after, set_thread, takes
+from MacOS.Start use Launch, Loaded
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleDarwinLemmas.Bools use either_false, no_way
+from RattleDarwinLemmas.Contracts use all_good
+from RattleDarwinLemmas.Orderly use Orderly, after_step, own_call
+from RattleDarwinLemmas.Replies use starts_orderly
+from RattleDarwinLemmas.Services use Naps, Sound, Suits
+from RattleDarwinLemmas.Tables use is_self, mirrored
+from RattleLinuxDescriptors.Proofs.Steps use either_way
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub and_false : (test : Bool) → (test && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+-- ## Counting
+
+abbrev pub times_asleep : ThreadId → List Sleeper → ℕ
+times_asleep _ [] = 0
+times_asleep id (first ∷ rest) = cond (is_sleeper id first) 1 0 + times_asleep id rest
+
+wakes_change_none : (id : ThreadId) (test : Sleeper → Bool) (sleepers : List Sleeper)
+    → times_asleep id (change_sleepers test woken sleepers) ≡ times_asleep id sleepers
+wakes_change_none _ _ [] = refl
+wakes_change_none id test (first ∷ rest) =
+    let later = wakes_change_none id test rest in
+    either_way (test first) (λ is. rw is (omega later)) λ is_not. rw is_not (omega later)
+
+leaves_none : (id : ThreadId) (sleepers : List Sleeper)
+    → times_asleep id (change_sleepers (is_sleeper id) gone sleepers) ≡ 0
+leaves_none _ [] = refl
+leaves_none id (first ∷ rest) =
+    either_way (is_sleeper id first) (λ is. rw is (leaves_none id rest))
+      λ is_not. rw (is_not, is_not) (omega (leaves_none id rest))
+
+leaves_others : (id other : ThreadId) (sleepers : List Sleeper)
+    → eqb other id ≡ false
+    → times_asleep other (change_sleepers (is_sleeper id) gone sleepers)
+      ≡ times_asleep other sleepers
+leaves_others _ _ [] _ = refl
+leaves_others id other (first ∷ rest) differs =
+    let later = leaves_others id other rest differs in
+    either_way (is_sleeper id first)
+      (λ is.
+        let is_not : is_sleeper other first ≡ false = grind only (is, differs) in
+        rw (is, is_not) (omega later))
+      λ is_not. rw is_not (omega later)
+
+-- ## One thread
+
+-- How often a thread is among the sleepers.
+abbrev IsCalm : (times : ℕ) → Thread → Type 0
+IsCalm times (calling _ _ _ rest) = (sleeps : Bool) × (times ≡ cond sleeps 1 0) × Naps sleeps rest
+IsCalm times _ = times ≡ 0
+
+-- Neither falls asleep nor wakes up.
+abbrev is_other : Ask → Bool
+is_other (Ask.sleep _ _) = false
+is_other (Ask.wait _) = false
+is_other _ = true
+
+naps_on : (sleeps : Bool) (asked : Ask) {rest : Gives asked → Service}
+    → is_other asked ≡ true
+    → Naps sleeps (Service.ask asked rest)
+    → (given : Gives asked) → Suits asked given
+    → Naps sleeps (rest given)
+naps_on _ (Ask.sleep _ _) never _ = no_way never
+naps_on _ (Ask.wait _) never _ = no_way never
+naps_on _ _ _ naps = naps
+
+-- ## All of them
+
+abbrev AreCalm : (threads : ThreadId → Thread) → List Sleeper → Type 0
+AreCalm threads sleepers = (id : ThreadId) → IsCalm (times_asleep id sleepers) (threads id)
+
+goes_on :
+    {threads : ThreadId → Thread} {sleepers : List Sleeper} (id : ThreadId) (new : Thread)
+    (later : List Sleeper)
+    → AreCalm threads sleepers
+    → IsCalm (times_asleep id later) new
+    → ((other : ThreadId)
+        → eqb other id ≡ false
+        → times_asleep other later ≡ times_asleep other sleepers)
+    → AreCalm (change threads id new) later
+goes_on {threads} id new later calm own others other =
+    either_way (eqb other id)
+      (λ is.
+        let same : other ≡ id = grind only is in
+        rw is (subst (λ it. IsCalm (times_asleep it later) new) (sym same) own))
+      λ differs.
+        rw differs
+          (subst (λ times. IsCalm times (threads other)) (sym (others other differs)) (calm other))
+
+mod _ {M : MemoryModel} where
+  abbrev Calm : Process M → Type 0
+  Calm now = AreCalm now.threads now.environment.sleepers
+
+  mod _ (now : Process M) (before : Calm now) where
+    own_part : (id : ThreadId) {thread : Thread}
+        → now.threads id ≡ thread
+        → IsCalm (times_asleep id now.environment.sleepers) thread
+    own_part id calls = subst (IsCalm (times_asleep id now.environment.sleepers)) calls (before id)
+
+    -- The thread goes on, and so do the sleepers.
+    alone : (id : ThreadId) (new : Thread)
+        → IsCalm (times_asleep id now.environment.sleepers) new
+        → AreCalm (change now.threads id new) now.environment.sleepers
+    alone id new own = goes_on id new now.environment.sleepers before own λ _ _. refl
+
+  -- A step that neither falls asleep nor waits.
+  keeps_on :
+      (now : Process M) {id : ThreadId} {function : Function} {s : State} {pins more : List Pin}
+      {asked : Ask} {rest : Gives asked → Service} (given : Gives asked)
+      → is_other asked ≡ true
+      → Calm now
+      → now.threads id ≡ calling function s pins (Service.ask asked rest)
+      → Suits asked given
+      → AreCalm
+          (change now.threads id (calling function s more (rest given)))
+          now.environment.sleepers
+  keeps_on now {id} {asked} given is before calls suits_ =
+      let (sleeps, times, naps) = own_part now before id calls in
+      alone now before id _ (sleeps, times, naps_on sleeps asked is naps given suits_)
+
+  -- A wake changes no one's number.
+  wakes_calmly :
+      (now : Process M) {id : ThreadId} {function : Function} {s : State} {pins : List Pin}
+      {address : ℕ} {all : Bool} {rest : Bool → Service} (test : Sleeper → Bool) (given : Bool)
+      → Calm now
+      → now.threads id ≡ calling function s pins (Service.ask (Ask.wake address all) rest)
+      → AreCalm
+          (change now.threads id (calling function s pins (rest given)))
+          (change_sleepers test woken now.environment.sleepers)
+  wakes_calmly now {id} test given before calls =
+      let sleepers = now.environment.sleepers in
+      let (sleeps, times, naps) = own_part now before id calls in
+      goes_on id _ (change_sleepers test woken sleepers) before
+        (sleeps, wakes_change_none id test sleepers ∙ times, naps given tt)
+        λ other _. wakes_change_none other test sleepers
+
+  serves_calmly :
+      {now : Process M} {id : ThreadId} {function : Function} {s : State} {pins : List Pin}
+      {asked : Ask} {rest : Gives asked → Service} {given : Gives asked} {event : Option Event}
+      {after : Process M}
+      → Calm now
+      → now.threads now.thread_count ≡ absent
+      → Sound asked
+      → now.threads id ≡ calling function s pins (Service.ask asked rest)
+      → Serves now id asked given event after
+      → Calm (set_thread after id (calling function s (pins_after asked given pins) (rest given)))
+  serves_calmly {now} before _ _ calls (Serves.read size _) = keeps_on now _ refl before calls size
+  serves_calmly {now} before _ _ calls (Serves.read_string is_string _) =
+      keeps_on now _ refl before calls (_, is_string)
+  serves_calmly {now} before _ _ calls Serves.lend = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls (Serves.fill _) = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls Serves.request = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls (Serves.answer may) =
+      keeps_on now _ refl before calls
+        (record { row = may.row; is_its_row = may.is_its_row; is_allowed = may.is_allowed })
+  serves_calmly {now} before _ _ calls Serves.show = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls (Serves.choose holds) =
+      keeps_on now _ refl before calls holds
+  serves_calmly {now} before _ _ calls Serves.look = keeps_on now _ refl before calls tt
+  serves_calmly {now} {id} {function} {s} {pins} {rest} before _ sound calls Serves.change =
+      subst (AreCalm (change now.threads id (calling function s pins (rest tt))))
+        (sym (sound now.environment).2) (keeps_on now _ refl before calls tt)
+  serves_calmly {now} before _ _ calls Serves.notify = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls Serves.unmap = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls Serves.forbid = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls (Serves.map _ _) = keeps_on now _ refl before calls tt
+  serves_calmly {now} before _ _ calls Serves.refuse_map = keeps_on now _ refl before calls tt
+  serves_calmly {now} {id} before is_new _ calls (Serves.spawn birth _ _ _) =
+      let (sleeps, times, naps) = own_part now before id calls in
+      goes_on id _ now.environment.sleepers
+        (alone now before now.thread_count (ready birth.registers)
+          (own_part now before now.thread_count is_new))
+        (sleeps, times, naps true tt) λ _ _. refl
+  serves_calmly {now} before _ _ calls Serves.refuse_spawn = keeps_on now _ refl before calls tt
+  serves_calmly {now} {id} {function} {s} {pins} {rest} before _ _ calls
+        (Serves.sleep {address} {value} {bytes} _ _) =
+      let sleepers = now.environment.sleepers in
+      let (sleeps, times, was_awake_and) = own_part now before id calls in
+      let (was_awake, naps) = was_awake_and in
+      let none_yet : times_asleep id sleepers ≡ 0 =
+        times ∙ ap (λ (it : Bool). cond it 1 0) was_awake in
+      either_way (eqb (number_of bytes) value)
+        (λ is. rw is (
+          goes_on id (calling function s pins (rest true))
+            (record { thread = id; address = address; is_woken = false } ∷ sleepers) before
+            (true, rw (is_self id) (omega none_yet), naps true)
+            λ other differs. rw (mirrored id other, differs) omega))
+        λ is_not.
+          rw is_not (
+            alone now before id (calling function s pins (rest false))
+              (false, none_yet, naps false))
+  serves_calmly {now} {id} before _ _ calls (Serves.wait {was_woken} _) =
+      let sleepers = now.environment.sleepers in
+      let (_, _, naps) = own_part now before id calls in
+      goes_on id _ (change_sleepers (is_sleeper id) gone sleepers) before
+        (false, leaves_none id sleepers, naps was_woken)
+        λ other differs. leaves_others id other sleepers differs
+  serves_calmly {now} before _ _ calls (Serves.wake_all _) = wakes_calmly now _ _ before calls
+  serves_calmly {now} before _ _ calls (Serves.wake_one _ _ _) = wakes_calmly now _ _ before calls
+  serves_calmly {now} before _ _ calls (Serves.wake_nobody _ _) =
+      keeps_on now _ refl before calls tt
+
+  steps_calmly : {inherited : ℕ → Bool} {now : Process M} {label : Label} {after : Process M}
+      → Orderly inherited now
+      → Calm now
+      → RawStep now label after
+      → Calm after
+  steps_calmly {now} _ before (RawStep.start {id} calls _) =
+      alone now before id _ (own_part now before id calls)
+  steps_calmly {now} _ before (RawStep.access {id} calls _ _) =
+      alone now before id _ (own_part now before id calls)
+  steps_calmly {now} _ before (RawStep.commit {id} calls) =
+      alone now before id _ (own_part now before id calls)
+  steps_calmly _ before (RawStep.fault _ _ _) = before
+  steps_calmly _ before (RawStep.fault_at_code _ _ _) = before
+  steps_calmly _ before (RawStep.trap _) = before
+  steps_calmly _ before (RawStep.illegal _) = before
+  steps_calmly {now} _ before (RawStep.enter {id} {s} {function} calls _) =
+      alone now before id _ (false, own_part now before id calls, (all_good function id s).naps)
+  steps_calmly {now} orderly before (RawStep.serve {id} calls serves) =
+      serves_calmly before (orderly.later_absent now.thread_count omega)
+        (own_call orderly id calls).1.0 calls serves
+  steps_calmly {now} _ before (RawStep.leave {id} calls _ _ _ _) =
+      let (_, times, is_awake) = own_part now before id calls in
+      alone now before id _ (times ∙ ap (λ (it : Bool). cond it 1 0) is_awake)
+  steps_calmly {now} _ before (RawStep.finish {id} calls _) =
+      alone now before id _ (own_part now before id calls)
+  steps_calmly _ before (RawStep.exit _) = before
+  steps_calmly {now} _ before (RawStep.lose_x18 {id} calls _) =
+      alone now before id _ (own_part now before id calls)
+  steps_calmly _ before (RawStep.memory _) = before
+  steps_calmly _ before (RawStep.kill _) = before
+
+  with_event :
+      {after : Process M} (event : Option Event) → Calm after → Calm (add_event event after)
+  with_event (some _) calm = calm
+  with_event none calm = calm
+
+  one_step : {inherited : ℕ → Bool} {now : Process M} {label : Label} {after : Process M}
+      → Orderly inherited now
+      → Calm now
+      → Step now label after
+      → Calm after
+  one_step {label} orderly calm (takes _ raw _) =
+      with_event label.event (steps_calmly orderly calm raw)
+
+-- ## Every state
+
+mod _ {M : MemoryModel} {layout : Layout} {file : List ℕ} {launch : Launch} {start : Process M}
+    (loaded : Loaded layout file launch start) where
+  at_first : Calm start
+  at_first id =
+      rw (loaded.has_first_thread.others_are_absent, loaded.no_sleepers)
+        (either_way (eqb id 0) (λ is. rw is refl) λ is_not. rw is_not refl)
+
+  both_hold :
+      {now : Process M} → Reachable start now → Orderly start.environment.is_open now × Calm now
+  both_hold Reachable.at_start = (starts_orderly loaded, at_first)
+  both_hold (Reachable.later before step) =
+      let (orderly, calm) = both_hold before in
+      (after_step orderly step, one_step orderly calm step)
+
+  pub sleeps_once : {now : Process M}
+      → Reachable start now
+      → (id : ThreadId) → times_asleep id now.environment.sleepers ≤ 1
+  sleeps_once {now} reached id = most (now.threads id) ((both_hold reached).1 id)
+    where
+      most : {times : ℕ} (thread : Thread) → IsCalm times thread → times ≤ 1
+      most (calling _ _ _ _) (true, times, _) = omega times
+      most (calling _ _ _ _) (false, times, _) = omega times
+      most absent times = omega times
+      most ended times = omega times
+      most (ready _) times = omega times
+      most (running _ _) times = omega times
+
+  -- One that is about to fall asleep isn't among them.
+  pub is_still_awake :
+      {now : Process M} {id : ThreadId} {function : Function} {s : State} {pins : List Pin}
+      {address value : ℕ} {rest : Bool → Service}
+      → Reachable start now
+      → now.threads id ≡ calling function s pins (Service.ask (Ask.sleep address value) rest)
+      → times_asleep id now.environment.sleepers ≡ 0
+  is_still_awake {now} {id} reached calls =
+      let (sleeps, times, naps) = own_part now (both_hold reached).1 id calls in
+      times ∙ ap (λ (it : Bool). cond it 1 0) naps.0
+
+-- ## What a wake leaves
+
+abbrev pub is_there : (address : ℕ) → ThreadId → Sleeper → Bool
+is_there address id it = is_asleep_at address it && is_sleeper id it
+
+not_first : {others : ℕ} (test : Bool) → cond test 1 0 + others ≡ 0 → (test ≡ false) × (others ≡ 0)
+not_first true never = absurd (omega never)
+not_first false same = (refl, omega same)
+
+pub nobody : (test : Sleeper → Bool) (id : ThreadId) (sleepers : List Sleeper)
+    → times_asleep id sleepers ≡ 0
+    → any_sleeper (λ it. test it && is_sleeper id it) sleepers ≡ false
+nobody _ _ [] _ = refl
+nobody test id (first ∷ rest) none_ =
+    let (is_not, later) = not_first (is_sleeper id first) none_ in
+    rw (is_not, and_false (test first)) (nobody test id rest later)
+
+-- A thread that is woken sleeps nowhere then, since it was there once.
+pub is_up : (test : Sleeper → Bool) (anywhere : ℕ) (id : ThreadId) (sleepers : List Sleeper)
+    → times_asleep id sleepers ≤ 1
+    → any_sleeper (λ it. test it && is_sleeper id it) sleepers ≡ true
+    → any_sleeper (is_there anywhere id) (change_sleepers test woken sleepers) ≡ false
+is_up _ _ _ [] _ never = no_way never
+is_up test anywhere id (first ∷ rest) once was_there =
+    let Once : Bool → Type 0 = λ it. cond it 1 0 + times_asleep id rest ≤ 1 in
+    let WasThere : Bool → Bool → Type 0 =
+      λ wakes is. (wakes && is) || any_sleeper (λ it. test it && is_sleeper id it) rest ≡ true in
+    either_way (is_sleeper id first)
+      (λ is.
+        let others : times_asleep id rest ≡ 0 = omega (subst Once is once) in
+        either_way (test first)
+          (λ wakes.
+            let later = wakes_change_none id test rest ∙ others in
+            rw (wakes, and_false (eqb first.address anywhere))
+              (nobody (is_asleep_at anywhere) id (change_sleepers test woken rest) later))
+          λ stays. no_way (
+            sym (nobody test id rest others)
+            ∙ subst (λ it. WasThere it (is_sleeper id first)) stays was_there))
+      λ is_not.
+        let there : any_sleeper (λ it. test it && is_sleeper id it) rest ≡ true =
+          subst (λ it. it || any_sleeper (λ it. test it && is_sleeper id it) rest ≡ true)
+            (ap (λ it. test first && it) is_not ∙ and_false (test first)) was_there in
+        let later = is_up test anywhere id rest (omega (subst Once is_not once)) there in
+        either_way (test first)
+          (λ wakes. rw (wakes, is_not, and_false (eqb first.address anywhere && false)) later)
+          λ stays. rw (stays, is_not, and_false (is_asleep_at anywhere first)) later
+
+-- One that isn't woken sleeps on.
+pub sleeps_on : (test : Sleeper → Bool) (anywhere : ℕ) (id : ThreadId) (sleepers : List Sleeper)
+    → any_sleeper (λ it. test it && is_sleeper id it) sleepers ≡ false
+    → any_sleeper (is_there anywhere id) (change_sleepers test woken sleepers)
+      ≡ any_sleeper (is_there anywhere id) sleepers
+sleeps_on _ _ _ [] _ = refl
+sleeps_on test anywhere id (first ∷ rest) none_ =
+    let (own, others) =
+      either_false (test first && is_sleeper id first)
+        (any_sleeper (λ it. test it && is_sleeper id it) rest) none_ in
+    let later = sleeps_on test anywhere id rest others in
+    either_way (test first)
+      (λ wakes.
+        let is_not : is_sleeper id first ≡ false =
+          subst (λ it. (it && is_sleeper id first) ≡ false) wakes own in
+        rw (wakes, is_not, and_false (is_asleep_at anywhere first),
+            and_false (eqb first.address anywhere && false))
+          later)
+      λ stays. rw stays (ap (λ it. is_there anywhere id first || it) later)
+
+-- After its wait it is no longer among them, and all others are as before.
+pub is_gone : (anywhere : ℕ) (id : ThreadId) (sleepers : List Sleeper)
+    → any_sleeper (is_there anywhere id) (change_sleepers (is_sleeper id) gone sleepers) ≡ false
+is_gone anywhere id sleepers =
+    nobody (is_asleep_at anywhere) id (change_sleepers (is_sleeper id) gone sleepers)
+      (leaves_none id sleepers)
+
+pub others_stay : (anywhere : ℕ) (id other : ThreadId) (sleepers : List Sleeper)
+    → eqb other id ≡ false
+    → any_sleeper (is_there anywhere other) (change_sleepers (is_sleeper id) gone sleepers)
+      ≡ any_sleeper (is_there anywhere other) sleepers
+others_stay _ _ _ [] _ = refl
+others_stay anywhere id other (first ∷ rest) differs =
+    let later = others_stay anywhere id other rest differs in
+    either_way (is_sleeper id first)
+      (λ is.
+        let is_not : is_sleeper other first ≡ false = grind only (is, differs) in
+        rw (is, is_not, and_false (is_asleep_at anywhere first)) later)
+      λ stays. rw stays (ap (λ it. is_there anywhere other first || it) later)

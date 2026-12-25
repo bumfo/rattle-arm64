@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Checks the statement about programs for macOS, and the examples in tests, with plain antt.
+"""Checks the statement about programs for macOS, the lemmas about it and the examples in tests, with
+plain antt.
 
 usage: check.py [arguments of `antt check`]
        check.py --calls FILE [COUNT]
@@ -10,8 +11,10 @@ usage: check.py [arguments of `antt check`]
                                 replies to each
 
 It writes folders below rattle/build for antt to load: call-table, as bootstrap/steps.sh does,
-behavior-darwin, which is refinement/behavior with the target of behavior/TheTarget.antt, and
-behavior-tests-darwin, which has one file of its tests for that target. ANTT names another antt than
+behavior-darwin, which is refinement/behavior with the target of behavior/TheTarget.antt,
+instances-darwin, function-darwin and threads-darwin, which are those libraries on top of it,
+behavior-tests-darwin, which has one file of its tests for that target, and traces-darwin, which has
+one file of refinement/linux/specs. ANTT names another antt than
 ../antt/target/release/antt.
 """
 import hashlib
@@ -70,22 +73,25 @@ def write_call_table():
             write(out + parent + "/Lib.antt", "".join(children))
 
 
-def write_behavior():
-    source, out = os.path.join(HERE, "../behavior"), os.path.join(BUILD, "behavior-darwin")
-    wanted = {}
+def write_library(name, changed={}):
+    """A library beside this folder, for the Mac's target. `changed` has other texts for some of its files."""
+    source, out = os.path.join(HERE, "..", name), os.path.join(BUILD, name + "-darwin")
+    wanted = dict(changed)
     for folder, _, names in os.walk(os.path.join(source, "src")):
-        for name in names:
-            path = os.path.join(folder, name)
-            wanted[os.path.relpath(path, source)] = open(path).read()
-    wanted["src/TheTarget.antt"] = open(os.path.join(HERE, "behavior/TheTarget.antt")).read()
-    project = open(os.path.join(source, "antt-project.json")).read()
-    # That folder is three levels nearer to the top than this one's.
-    wanted["antt-project.json"] = project.replace("../../../../", "../../")
+        for file in names:
+            path = os.path.join(folder, file)
+            wanted.setdefault(os.path.relpath(path, source), open(path).read())
+    project = json.load(open(os.path.join(source, "antt-project.json")))
+    for library, path in project["mounts"].items():
+        # That folder is three levels nearer to the top than this one's.
+        up = "../../../../"
+        project["mounts"][library] = "../../" + path[len(up):] if path.startswith(up) else path + "-darwin"
+    wanted["antt-project.json"] = json.dumps(project, indent=2)
     for path, text in wanted.items():
         write(os.path.join(out, path), text)
     for folder, _, names in os.walk(out):
-        for name in names:
-            path = os.path.join(folder, name)
+        for file in names:
+            path = os.path.join(folder, file)
             if os.path.relpath(path, out) not in wanted:
                 os.remove(path)
 
@@ -102,6 +108,17 @@ def write_starting():
     for name, path in project["mounts"].items():
         project["mounts"][name] = path.replace("../../../../../", "../../")
     project["mounts"]["RattleBehavior"] = "../behavior-darwin"
+    write(os.path.join(out, "antt-project.json"), json.dumps(project))
+
+
+def write_traces():
+    """Upstream's proof of how a trace grows, which names nothing of Linux but lies in its folder."""
+    out = os.path.join(BUILD, "traces-darwin")
+    write(os.path.join(out, "src/Traces.antt"), open(os.path.join(HERE, "../linux/specs/Lemmas/Traces.antt")).read())
+    write(os.path.join(out, "src/Lib.antt"), "pub mod Traces\n")
+    project = json.load(open(os.path.join(BUILD, "threads-darwin/antt-project.json")))
+    project["name"] = "RattleTraces"
+    project["mounts"]["RattleGuarantees"] = "../../logic/guarantees"
     write(os.path.join(out, "antt-project.json"), json.dumps(project))
 
 
@@ -180,14 +197,17 @@ def compare_calls(antt, file, count):
 
 
 write_call_table()
-write_behavior()
+write_library("behavior", {"src/TheTarget.antt": open(os.path.join(HERE, "behavior/TheTarget.antt")).read()})
+for library in ("instances", "function", "threads"):
+    write_library(library)
+write_traces()
 write_starting()
 if sys.argv[1:] == ["--only-write"]:
     sys.exit()
 antt = os.environ.get("ANTT", os.path.join(RATTLE, "../antt/target/release/antt"))
 if sys.argv[1:2] == ["--calls"]:
     sys.exit(compare_calls(antt, sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0))
-for folder in (HERE, os.path.join(HERE, "tests")):
+for folder in (HERE, os.path.join(HERE, "lemmas"), os.path.join(HERE, "tests")):
     result = subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=folder)
     if result.returncode:
         sys.exit(result.returncode)

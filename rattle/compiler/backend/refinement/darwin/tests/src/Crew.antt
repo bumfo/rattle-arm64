@@ -1,0 +1,314 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What to show of each of two threads by itself, so that a file with both runs as its MIR says. A thread's
+-- part is shown for every state that the other may have left, so no two parts have to be looked at together.
+
+use A64.Machine.Program as Code
+from A64.Machine.State use State
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, Page, free_thread, may_read, may_write, page_of
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Interface use noticed, thread_ended, thread_started
+from MacOS.Machine.Process use
+    IsKept, Next, Pin, Process, Thread, call, calling, disturbs_any, finish, instruction, next_at,
+    overlaps, pins_of, ready, running
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Service
+from MacOS.Machine.Step use Birth, with_thread
+from MacOS.Numbers use SIGILL, SIGTRAP, room, tagged_from
+from MacOS.Proofs.Placed use base, shape
+from MacOS.Proofs.Simple use Bytes, simple
+from MacOS.Start use Launch, Loaded
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use RattleBehavior.Behavior as Mir
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDarwinLemmas.Simulates use ExplainsAt, Moves, Point
+from RattleDarwinTests.Fine use lose, seen_with
+from RattleDarwinTests.Pair use
+    Born, Fits, Mine, Other, Progress, Share, alive, asleep, early, events_of, filled, fresh, idle,
+    made, over, refused, unborn, word_at
+from RattleDarwinTests.Room use AreAll, IsRoom
+from RattleDarwinTests.Threads use After, Shared
+use RattleDarwinTests.Waiting
+from RattleDarwinTests.Waiting use
+    EndsAs, at_begin, looks_first, looks_over, looks_refused, looks_started, refused_at, started_at,
+    this
+from RattleMemory.Memory use Memory
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+either : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+either a b = omega
+
+-- ## Which bytes a thread uses
+
+abbrev pub Within : (ℕ → Type 0) → (address size : ℕ) → Type 0
+Within P address size = (a : ℕ) → address ≤ a → a < address + size → P a
+
+-- Calls that use only bytes that the instruction or call at hand may not touch don't disturb it.
+abbrev pub ArePinned : (ℕ → Type 0) → List Pin → Type 0
+ArePinned P = AreAll λ pin. (0 < pin.size) × Within P pin.address pin.size
+
+pub undisturbed_by :
+    {P Q : ℕ → Type 0} (apart : (a : ℕ) → P a → Q a → ⊥) (writes : Bool) (address size : ℕ)
+    (pins : List Pin)
+    → 0 < size
+    → Within P address size
+    → ArePinned Q pins
+    → disturbs_any writes address size pins ≡ false
+undisturbed_by _ _ _ _ [] _ _ _ = refl
+undisturbed_by apart writes address size (pin ∷ rest) some_size own ((some_pin, pinned), others) =
+    let more = undisturbed_by apart writes address size rest some_size own others in
+    let clear = by_test (overlaps address size pin.address pin.size) refl in rw (clear, more) refl
+  where
+    by_test : (test : Bool)
+        → overlaps address size pin.address pin.size ≡ test
+        → overlaps address size pin.address pin.size ≡ false
+    by_test false same = same
+    by_test true meets =
+        let low : address < pin.address + pin.size = grind_qf only meets in
+        let high : pin.address < address + size = grind_qf only meets in
+        by_order low high (either address pin.address)
+      where
+        by_order :
+            address < pin.address + pin.size
+            → pin.address < address + size
+            → (address < pin.address) ⊎ (pin.address ≤ address)
+            → overlaps address size pin.address pin.size ≡ false
+        by_order low high (inl before) =
+            absurd (apart pin.address (own pin.address omega high) (pinned pin.address omega omega))
+        by_order low high (inr after) =
+            absurd (apart address (own address omega omega) (pinned address after low))
+
+-- ## The two threads
+
+pub data Role : Type 0 where
+  first : Mine → Role
+  second : Born → Progress → Role
+
+abbrev pub id_of : Role → ℕ
+id_of (first _) = 0
+id_of (second _ _) = 1
+
+-- Both, as this thread sees them.
+pub data Fills : Role → Other → Mine → Type 0 where
+  as_first : {other : Other} {mine : Mine} → Fills (first mine) other mine
+  as_second : {born : Born} {progress : Progress} {mine : Mine}
+      → Fills (second born progress) (alive born progress) mine
+
+-- What a step of the thread's may change.
+abbrev pub Change : Role → Type 0
+Change (first _) = Mine
+Change (second _ _) = Progress
+
+abbrev pub next_role : (role : Role) → Change role → Role
+next_role (first _) mine = first mine
+next_role (second born _) progress = second born progress
+
+abbrev pub next_other : (role : Role) → Change role → Other → Other
+next_other (first _) _ other = other
+next_other (second born _) progress _ = alive born progress
+
+abbrev pub next_mine : (role : Role) → Change role → Mine → Mine
+next_mine (first _) mine _ = mine
+next_mine (second _ _) _ mine = mine
+
+-- One step less, if there are any.
+abbrev pub less_one : ℕ → ℕ
+less_one zero = zero
+less_one (suc left) = left
+
+mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launch}
+    {initial : Process simple}
+    (loaded : Loaded {M = simple} (shape imports entry) bytes launch initial) (before : Memory)
+    (address : ℕ) (room_there : IsRoom 4 before address) (config : RuntimeConfig)
+    (may_hang : HangingCalls) where
+  abbrev there : Environment
+  there = initial.environment
+
+  abbrev Here : Other → Mine → Shared → Type 0
+  Here = Share loaded
+
+  -- ## Where MIR is
+
+  abbrev mir : Source
+  mir = this before address room_there config may_hang
+
+  abbrev pub point_of : Other → Mine → Point mir
+  point_of unborn refused = refused_at before address room_there config may_hang
+  point_of unborn _ = at_begin before address room_there config may_hang
+  point_of _ _ = started_at before address room_there config may_hang
+
+  pub looks_at : (other : Other) (mine : Mine)
+      → Fits other mine
+      → ExplainsAt mir
+          (point_of other mine)
+          (seen_with mir may_hang Mir.running (events_of other mine))
+  looks_at unborn fresh _ = looks_first before address room_there config may_hang
+  looks_at unborn (filled _) _ = looks_first before address room_there config may_hang
+  looks_at unborn (made _ _) _ = looks_first before address room_there config may_hang
+  looks_at unborn refused _ = looks_refused before address room_there config may_hang
+  looks_at unborn idle never = absurd never
+  looks_at unborn asleep never = absurd never
+  looks_at (alive _ _) _ _ = looks_started before address room_there config may_hang
+  looks_at over _ _ = looks_over before address room_there config may_hang
+
+  -- ## Which bytes each may use
+
+  abbrev pub IsThere : ℕ → Type 0
+  IsThere a = (page : Page) × (there.pages (page_of a) ≡ some page)
+
+  abbrev pub IsNew : ℕ → Type 0
+  IsNew a = there.pages (page_of a) ≡ none
+
+  -- Code, slots and the word.
+  abbrev pub IsForBoth : ℕ → Type 0
+  IsForBoth a =
+      (offset : ℕ) × (a ≡ base loaded + offset)
+      × ((offset < 0x4800) ⊎ ((word_at ≤ offset) × (offset < word_at + 4)))
+
+  abbrev pub May : Role → ℕ → Type 0
+  May (first _) a = IsThere a
+  May (second _ _) a = IsNew a ⊎ (IsThere a × IsForBoth a)
+
+  -- What a call of the thread's may use until it returns.
+  abbrev pub Pinned : Role → ℕ → Type 0
+  Pinned (first _) a = IsThere a × ¬ IsForBoth a
+  Pinned (second _ _) a = IsNew a
+
+  pub apart_first : (a : ℕ) → IsThere a → IsNew a → ⊥
+  apart_first a (_, found) is_new = none-ne-some _ (sym is_new ∙ found)
+
+  pub apart_second : (a : ℕ) → IsNew a ⊎ (IsThere a × IsForBoth a) → IsThere a × ¬ IsForBoth a → ⊥
+  apart_second a (inl is_new) (is_there, _) = apart_first a is_there is_new
+  apart_second a (inr (_, is_for_both)) (_, never) = never is_for_both
+
+  -- ## What a thread's next step needs, besides the rights that `After` asks for
+
+  abbrev pub NextClear : Role → Environment → State → Next → Type 0
+  NextClear _ _ _ (instruction _) = Unit
+  NextClear role now s (call _) =
+      (s.sp % 16 ≡ 0)
+      × (room ≤ s.sp)
+      × (s.sp ≤ tagged_from)
+      × (may_write now (s.sp - room) room ≡ true)
+      × Within (May role) (s.sp - room) room
+  NextClear (second born _) _ s finish = IsKept born.registers s
+  NextClear _ _ _ _ = ⊥
+
+  abbrev pub IsOutsideRoom : (caller : State) (address size : ℕ) → Type 0
+  IsOutsideRoom caller address size = (address + size ≤ caller.sp - room) ⊎ (caller.sp ≤ address)
+
+  abbrev pub BufferClear : Role → (caller : State) (is_allowed : Bool) (address size : ℕ) → Type 0
+  BufferClear role caller is_allowed address size =
+      (0 < size)
+      × (address + size ≤ tagged_from)
+      × (is_allowed ≡ true)
+      × IsOutsideRoom caller address size
+      × Within (May role) address size
+
+  abbrev pub ServiceClear : Role → Environment → (caller : State) → Service → Type 0
+  ServiceClear role now caller (Service.ask (Service.read address size) _) =
+      BufferClear role caller (may_read now (id_of role) address size) address size
+  ServiceClear role now caller (Service.ask (Service.lend address size) _) =
+      BufferClear role caller (may_write now address size) address size
+  ServiceClear role now caller (Service.ask (Service.sleep address _) _) =
+      BufferClear role caller (may_read now (id_of role) address 4) address 4
+  ServiceClear (first asleep) _ _ (Service.ask (Service.wait _) _) = Unit
+  ServiceClear _ _ _ (Service.ask (Service.wait _) _) = ⊥
+  ServiceClear _ _ _ _ = Unit
+
+  abbrev pub Clear : Role → Environment → Thread → Type 0
+  Clear role now (ready s) = NextClear role now s (next_at now (id_of role) s.pc)
+  Clear role _ (running _ (Code.ask (Code.load _ address size) _)) =
+      (0 < size) × Within (May role) address size
+  Clear role _ (running _ (Code.ask (Code.store _ address size _) _)) =
+      (0 < size) × Within (May role) address size
+  Clear _ _ (running _ _) = Unit
+  Clear role now (calling _ caller _ service) = ServiceClear role now caller service
+  Clear _ _ _ = ⊥
+
+  -- ## What a thread's step leads to
+
+  abbrev pub shown_as : Mac.Status → Mir.Status
+  shown_as (Mac.Status.exited code) = Mir.exited code
+  shown_as (Mac.Status.crashed signal) =
+      cond (eqb signal SIGILL) Mir.panicked (cond (eqb signal SIGTRAP) Mir.overflowed Mir.crashed)
+  shown_as (Mac.Status.killed _) = Mir.running
+
+  mod _ (Newborn : Born → Thread → Type 0) (Later : Role → Thread → Type 0) (role : Role)
+      (other : Other) (mine : Mine) (here : Shared) where
+    pub record Onward (after : Shared) (thread : Thread) : Type 0 where
+      pub now_at : Change role
+      pub share : Here (next_other role now_at other) (next_mine role now_at mine) after
+      pub moved :
+          Moves mir
+            (point_of other mine)
+            (point_of (next_other role now_at other) (next_mine role now_at mine))
+      pub later : Later (next_role role now_at) thread
+
+    -- The first thread has made the second.
+    pub record Forked {start argument : ℕ} (birth : Birth here.environment start argument)
+        (memory : Bytes) (thread : Thread) : Type 0 where
+      pub born : Born
+      pub same_registers : born.registers ≡ birth.registers
+      pub share : Here (alive born early) idle (record {
+        environment = with_thread 1 birth;
+        memory = memory;
+        trace = here.trace ++ [ noticed 0 (thread_started 1) ];
+      })
+      pub moved : Moves mir (point_of other mine) (point_of (alive born early) idle)
+      pub later : Later (first idle) thread
+      pub newborn : Newborn born (ready birth.registers)
+
+    abbrev pub Forks :
+        (start argument : ℕ) → Birth here.environment start argument → Bytes → Thread → Type 0
+    Forks _ _ birth memory thread = elim role [
+      | first _ ↦ elim other [ unborn ↦ Forked birth memory thread | _ ↦ ⊥ ]
+      | second _ _ ↦ ⊥
+    ]
+
+    abbrev pub Leaves : Type 0
+    Leaves = elim role [
+      | first _ ↦ ⊥
+      | second _ _ ↦ Here over mine (record here {
+        environment = free_thread 1 here.environment;
+        trace = here.trace ++ [ noticed 1 thread_ended ];
+      })
+    ]
+
+    abbrev pub Ends : Mac.Status → Type 0
+    Ends status = EndsAs mir may_hang (events_of other mine) (point_of other mine) (shown_as status)
+
+    pub record Steps (thread : Thread) : Type 0 where
+      pub clear : Clear role here.environment thread
+      pub after : After here Onward Forks Leaves Ends (id_of role) thread
+
+  pub record Body (Newborn : Born → Thread → Type 0) (Later : Role → Thread → Type 0) (role : Role)
+      (thread : Thread) : Type 0 where
+    pub pins : ArePinned (Pinned role) (pins_of thread)
+    pub steps : {other : Other} {mine : Mine} (here : Shared)
+        → Fills role other mine
+        → Here other mine here
+        → Steps Newborn Later role other mine here thread
+
+  -- The thread runs well from here on, whatever the other does, and ends in fewer steps than this.
+  abbrev pub RunsWith : (Born → Thread → Type 0) → (left : ℕ) → Role → Thread → Type 0
+  RunsWith _ zero _ _ = ⊥
+  RunsWith Newborn (suc left) role thread =
+      (value : Option ℕ)
+      → Body Newborn (RunsWith Newborn left) role (lose mir may_hang value thread)
+
+  -- Only the first makes a thread.
+  abbrev pub SecondRuns : (left : ℕ) → Role → Thread → Type 0
+  SecondRuns = RunsWith λ _ _. ⊥
+
+  -- `most` is what the second may take in all.
+  abbrev pub FirstRuns : (most left : ℕ) → Role → Thread → Type 0
+  FirstRuns most = RunsWith λ born thread. SecondRuns most (second born early) thread

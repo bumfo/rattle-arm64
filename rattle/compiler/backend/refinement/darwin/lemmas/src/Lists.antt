@@ -1,0 +1,259 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The functions that take a list of buffers: `readv` and its like, and messages.
+
+from MacOS.Contracts.Allowed use
+    allows, closed_descriptors, given_from, has_used as uses_all, is_used, lengths, new_descriptors,
+    total
+use MacOS.Contracts.Param.{Param, Result}
+from MacOS.Contracts.Param use Param, filled_list, int, sent_list, used
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use Function, preadv, pwritev, readv, recvmsg, sendmsg, writev
+from MacOS.Machine.Interface use Arg, Reply, Request, null, value
+from Prim.Native.Nat use min, suc, ℕ, ◌-◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDarwin.Calls use darwin_calls, name_for
+from RattleDarwin.Observe use
+    address_in, is_report, number_in, request_named, result_of, sent_in, with_list
+from RattleDarwinLemmas.Bools use both, join, split
+from RattleDarwinLemmas.Descriptors use is_quiet, quiet_acts
+from RattleDarwinLemmas.Plain use IsFine, IsFineFor, IsRowFine, allowed_by, with_row
+from RattleDarwinLemmas.Requests use by_its_row, same_request, shown_as
+from RattleDarwinLemmas.Rows use
+    a_filled_list, a_long, a_sent_list, an_int, failed, is_word, next, no_more, parts
+from RattleDenotation.Platform use Event, SystemCall, SystemRequest
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleLinux.Vectored use at_cursor, has_used, sizes_in, vectored
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, length-append, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Sizes
+
+after_options : (options sizes : List ℕ) → drop (length options) (options ++ sizes) ≡ sizes
+after_options [] _ = refl
+after_options (_ ∷ options) sizes = after_options options sizes
+
+-- The sizes of the buffers are the last arguments that MIR shows.
+last_sizes : (descriptor : ℕ) (options sizes : List ℕ)
+    → sizes_in (descriptor ∷ length sizes ∷ options ++ sizes) ≡ sizes
+last_sizes descriptor options sizes =
+    let same : suc (suc (length (options ++ sizes))) - length sizes ≡ suc (suc (length options)) =
+      omega (length-append options sizes) in
+    ap (λ n. drop n (descriptor ∷ length sizes ∷ options ++ sizes)) same
+    ∙ after_options options sizes
+
+-- A call that sends a list can have used no more than all of it.
+sent_enough : (count : ℕ) (all also_sent : List (List ℕ))
+    → count ≤ total (lengths all)
+    → has_used count (lengths all) (all ++ also_sent) ≡ true
+sent_enough count [] _ few = grind only few
+sent_enough count (first ∷ rest) also_sent few =
+    let later = sent_enough (count - length first) rest also_sent (omega few) in
+    join (leb (min count (length first)) (length first)) _ grind later
+
+same_length : (all : List (List ℕ)) → length (lengths all) ≡ length all
+same_length [] = refl
+same_length (_ ∷ rest) = ap suc (same_length rest)
+
+-- ## A reply
+
+mod _ (name : String) (descriptor : ℕ) (options : List ℕ) (also_sent : List (List ℕ)) (row : Row)
+    (argument : ℕ) (its_result : row.result ≡ used argument) (args : List Arg) (reply : Reply)
+    (is_allowed : allows row args reply ≡ true) where
+  abbrev FineList : (fills : Bool) → Arg → ℤ → Type 0
+  FineList fills list result =
+      ((trace : List Event)
+        → (vectored fills at_cursor).allows trace (record {
+          request = with_list name descriptor list options also_sent;
+          received = reply.outputs;
+          result = result;
+        })
+          ≡ true)
+      × (fits i64 result ≡ true)
+
+  by_result : (fills : Bool) (list : Arg)
+      → is_used reply.result (get_or args argument null) (given_from argument args reply.outputs)
+        ≡ is_used reply.result list reply.outputs
+      → (is_used reply.result list reply.outputs ≡ true
+          → has_used reply.result
+              (sizes_in (with_list name descriptor list options also_sent).arguments)
+              (cond fills reply.outputs (with_list name descriptor list options also_sent).sent)
+            ≡ true)
+      → FineList fills list (result_of (used argument) reply)
+  by_result fills list same uses =
+      let own : Row = record { params = row.params; result = used argument } in
+      let it = parts own args reply (
+        ap (λ kind. allows (record { params = row.params; result = kind }) args reply)
+          (sym its_result)
+        ∙ is_allowed) in
+      split (FineList fills list) (eqb reply.result (2 ^ 64 - 1)) _ _
+        (λ is. let (small_, fits_) = failed reply.error (it.failure is) in (λ _. small_, fits_))
+        λ is_not.
+          let (is_small, is_used_) =
+            both (ltb reply.result (2 ^ 63))
+              (is_used reply.result (get_or args argument null)
+                (given_from argument args reply.outputs))
+              (it.success is_not).0 in
+          (λ _. uses (sym same ∙ is_used_), is_word reply.result (grind only is_small))
+
+  pub filled_list_reply : (sizes : List ℕ)
+      → is_used reply.result (get_or args argument null) (given_from argument args reply.outputs)
+        ≡ uses_all reply.result sizes reply.outputs
+      → FineList true (Arg.outputs sizes) (result_of (used argument) reply)
+  filled_list_reply sizes same = by_result true (Arg.outputs sizes) same λ is_used_.
+      ap (λ it. has_used reply.result it reply.outputs) (last_sizes descriptor options sizes)
+      ∙ is_used_
+
+  pub sent_list_reply : (all : List (List ℕ))
+      → is_used reply.result (get_or args argument null) (given_from argument args reply.outputs)
+        ≡ leb reply.result (total (lengths all))
+      → FineList false (Arg.inputs all) (result_of (used argument) reply)
+  sent_list_reply all same = by_result false (Arg.inputs all) same λ is_used_.
+      let sizes : length all ≡ length (lengths all) = sym (same_length all) in
+      ap
+        (λ n.
+          has_used reply.result (sizes_in (descriptor ∷ n ∷ options ++ lengths all))
+            (all ++ also_sent))
+        sizes
+      ∙ ap (λ it. has_used reply.result it (all ++ also_sent))
+          (last_sizes descriptor options (lengths all))
+      ∙ sent_enough reply.result all also_sent (grind only is_used_)
+
+-- A call that shows with its list.
+list_call :
+    (function : Function) (name : String) (call : SystemCall) (row : Row) (args : List Arg)
+    (mark : ℕ)
+    → let asked : Request = record { function = function; arguments = args; mark = mark } in
+      (row_of function ≡ some row)
+        × (name_for function (number_in (get_or args 1 null)) ≡ some name)
+        × (is_report asked ≡ false)
+        × ((request_named name args).name ≡ name)
+        × (darwin_calls name ≡ some call)
+        × (call.exits ≡ false)
+        × (is_quiet name ≡ true)
+        × ((reply : Reply) → new_descriptors function args reply ≡ [])
+        × (closed_descriptors function args ≡ [])
+      → ((reply : Reply)
+          → allows row args reply ≡ true
+          → ((trace : List Event) → call.allows trace (shown_as name row args reply) ≡ true)
+            × (fits i64 (result_of row.result reply) ≡ true))
+      → IsFine asked
+list_call function name call row args mark
+      (its_row, its_name, no_report, own_name, its_call, returns_, quiet, no_new, no_closed) replies
+      reply answers =
+    let asked : Request = record { function = function; arguments = args; mark = mark } in
+    let is_allowed = allowed_by args mark reply its_row answers in
+    let (allowed_, fits_) = replies reply is_allowed in
+    (by_its_row asked reply row name its_row its_name no_report call own_name its_call returns_
+        allowed_ fits_ is_allowed,
+      quiet_acts asked reply name
+        (ap (λ (it : SystemRequest). it.name)
+            (same_request asked reply row name its_row its_name no_report)
+          ∙ own_name)
+        quiet (no_new reply) no_closed)
+
+-- ## `readv` and its like
+
+readv_args : IsFineFor readv [ int, filled_list, int ]
+readv_args _ mark
+      (next
+        (an_int {n = descriptor})
+        (next (a_filled_list {sizes}) (next (an_int {n = count}) no_more))) =
+    let row : Row = record { params = [ int, filled_list, int ]; result = used 1 } in
+    let args = [ value descriptor, Arg.outputs sizes, value count ] in
+    list_call readv "readv" _ row args mark
+      (refl, refl, refl, refl, refl, refl, refl, λ _. refl, refl)
+      λ reply is_allowed.
+        filled_list_reply "readv" descriptor [] [] row 1 refl args reply is_allowed sizes refl
+
+pub readv_is_fine : IsRowFine readv
+readv_is_fine = with_row readv refl readv_args
+
+preadv_args : IsFineFor preadv [ int, filled_list, int, Param.long ]
+preadv_args _ mark
+      (next (an_int {n = descriptor}) (
+        next
+          (a_filled_list {sizes})
+          (next (an_int {n = count}) (next (a_long {n = offset}) no_more)))) =
+    let row : Row = record { params = [ int, filled_list, int, Param.long ]; result = used 1 } in
+    let args = [ value descriptor, Arg.outputs sizes, value count, value offset ] in
+    list_call preadv "preadv" _ row args mark
+      (refl, refl, refl, refl, refl, refl, refl, λ _. refl, refl)
+      λ reply is_allowed.
+        filled_list_reply "preadv" descriptor [ offset ] [] row 1 refl args reply is_allowed sizes
+          refl
+
+pub preadv_is_fine : IsRowFine preadv
+preadv_is_fine = with_row preadv refl preadv_args
+
+writev_args : IsFineFor writev [ int, sent_list, int ]
+writev_args _ mark
+      (next
+        (an_int {n = descriptor})
+        (next (a_sent_list {contents}) (next (an_int {n = count}) no_more))) =
+    let row : Row = record { params = [ int, sent_list, int ]; result = used 1 } in
+    let args = [ value descriptor, Arg.inputs contents, value count ] in
+    list_call writev "writev" _ row args mark
+      (refl, refl, refl, refl, refl, refl, refl, λ _. refl, refl)
+      λ reply is_allowed.
+        sent_list_reply "writev" descriptor [] [] row 1 refl args reply is_allowed contents refl
+
+pub writev_is_fine : IsRowFine writev
+writev_is_fine = with_row writev refl writev_args
+
+pwritev_args : IsFineFor pwritev [ int, sent_list, int, Param.long ]
+pwritev_args _ mark
+      (next (an_int {n = descriptor}) (
+        next
+          (a_sent_list {contents})
+          (next (an_int {n = count}) (next (a_long {n = offset}) no_more)))) =
+    let row : Row = record { params = [ int, sent_list, int, Param.long ]; result = used 1 } in
+    let args = [ value descriptor, Arg.inputs contents, value count, value offset ] in
+    list_call pwritev "pwritev" _ row args mark
+      (refl, refl, refl, refl, refl, refl, refl, λ _. refl, refl)
+      λ reply is_allowed.
+        sent_list_reply "pwritev" descriptor [ offset ] [] row 1 refl args reply is_allowed contents
+          refl
+
+pub pwritev_is_fine : IsRowFine pwritev
+pwritev_is_fine = with_row pwritev refl pwritev_args
+
+-- ## Messages
+
+-- The arguments of `sendmsg` in the model: its name is null or bytes.
+pub sendmsg_is_fine : (descriptor flags : ℕ) (contents : List (List ℕ)) (name : Arg) (mark : ℕ)
+    → IsFine (record {
+      function = sendmsg;
+      arguments = [ value descriptor, value flags, Arg.inputs contents, name ];
+      mark = mark;
+    })
+sendmsg_is_fine descriptor flags contents name mark =
+    let row : Row = record { params = []; result = used 2 } in
+    let args = [ value descriptor, value flags, Arg.inputs contents, name ] in
+    list_call sendmsg "sendmsg" _ row args mark
+      (refl, refl, refl, refl, refl, refl, refl, λ _. refl, refl)
+      λ reply is_allowed.
+        sent_list_reply "sendmsg" descriptor (flags ∷ address_in name) (sent_in [ name ]) row 2 refl
+          args reply is_allowed contents refl
+
+pub recvmsg_is_fine : (descriptor flags : ℕ) (sizes : List ℕ) (rest : List Arg) (mark : ℕ)
+    → IsFine (record {
+      function = recvmsg;
+      arguments = value descriptor ∷ value flags ∷ Arg.outputs sizes ∷ rest;
+      mark = mark;
+    })
+recvmsg_is_fine descriptor flags sizes rest mark =
+    let row : Row = record { params = []; result = used 2 } in
+    let args = value descriptor ∷ value flags ∷ Arg.outputs sizes ∷ rest in
+    list_call recvmsg "recvmsg" _ row args mark
+      (refl, refl, refl, refl, refl, refl, refl, λ _. refl, refl)
+      λ reply is_allowed.
+        filled_list_reply "recvmsg" descriptor (flags ∷ address_in (get_or rest 0 null))
+          (sent_in (take 1 rest)) row 2 refl args reply is_allowed sizes refl

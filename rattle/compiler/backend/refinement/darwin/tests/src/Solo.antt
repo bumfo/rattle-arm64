@@ -1,0 +1,433 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps of MIR's machine by its first thread. That never races with itself, and here no other moves.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Source
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
+from RattleBehavior.TheTarget use the_target
+from RattleDarwin.Calls use darwin_calls
+from RattleDarwinLemmas.Simulates use Moves, moves, stays, then_moves
+from RattleDarwinTests.Room use IsRoom
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Request, RequestAnswer, await_reply, call, for_frame, on_world, reserve,
+    system_call
+from RattleDenotation.Platform use Event, OpenCall
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store
+from RattleLanguage.Proofs.Bytes use overwrite_inside
+from RattleLanguage.Syntax use FunctionId, Ty, stack_overflow, u8
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, byte, no_provenance, uninit
+from RattleMachine.Fairness use missed_writes, mover, passed_over
+from RattleMachine.History use Access, History, collide, learn, record_access, sees_conflicts
+use RattleMachine.Machine
+from RattleMachine.Machine use
+    State, Step, aborted, calls_platform, exhausts, halted, halts, performs, returned, running,
+    schedules, stopped
+use RattleMachine.Thread
+from RattleMachine.Thread use Caller, Computation, Thread, at_node, new_thread, reserves
+from RattleMachine.World use RequestChoice, World, perform, perform_plain, start_call
+from RattleMemory.Memory use
+    Block, Memory, access, allocate, new_block, pages, pointer_into, stack, store_bytes, write_block
+from RattleMemory.Result use done, require, ◌>>=◌
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-append, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Its accesses
+
+-- The thread has seen all that happened.
+abbrev pub Alone : History → Type 0
+Alone history = (n : ℕ) → n < length history.accesses → history.views 0 n ≡ true
+
+abbrev pub recorded : Access → History → History
+recorded new history = learn 0 (eqb (length history.accesses)) (record history {
+  accesses = history.accesses ++ [ new ];
+  messages = λ other. cond (new.writes && collide other new.location) [] (history.messages other);
+})
+
+sees_all : (view : ℕ → Bool) (new : Access) (first : ℕ) (accesses : List Access)
+    → ((n : ℕ) → n < first + length accesses → view n ≡ true)
+    → sees_conflicts view new first accesses ≡ true
+sees_all _ _ _ [] _ = refl
+sees_all view new first (old ∷ rest) seen =
+    let own : view first ≡ true = seen first omega in
+    let others = sees_all view new (first + 1) rest λ n less. seen n omega in
+    grind_qf only (own, others)
+
+pub records : (new : Access) (history : History)
+    → Alone history
+    → record_access 0 new history ≡ done (recorded new history)
+records new history alone =
+    ap (λ test. require test >>= λ _. done (recorded new history))
+      (sees_all (history.views 0) new 0 history.accesses λ n less. alone n (omega less))
+
+pub stays_alone : (new : Access) (history : History) → Alone history → Alone (recorded new history)
+stays_alone new history alone n less =
+    let few : n < length history.accesses + 1 =
+      omega (less, length-append history.accesses [ new ]) in
+    by_test (eqb (length history.accesses) n) refl few
+  where
+    by_test : (test : Bool)
+        → eqb (length history.accesses) n ≡ test
+        → n < length history.accesses + 1
+        → test || history.views 0 n ≡ true
+    by_test true _ _ = refl
+    by_test false other few = alone n (grind_qf only (other, few))
+
+-- ## Its memory
+
+abbrev pub world_with : Memory → History → List Event → World
+world_with memory history trace = record {
+  memory = memory;
+  history = history;
+  sleepers = [];
+  trace = trace;
+}
+
+pub at_last :
+    (before : Memory) (block : Block) → get_elem? (before ++ [ block ]) (length before) ≡ some block
+at_last [] _ = refl
+at_last (_ ∷ before) block = at_last before block
+
+pub sets_last : (before : Memory) (block new : Block)
+    → set (before ++ [ block ]) (length before) new ≡ before ++ [ new ]
+sets_last [] _ _ = refl
+sets_last (first ∷ before) block new = ap (λ rest. first ∷ rest) (sets_last before block new)
+
+-- An access of the block after all of `before`.
+abbrev pub accessed : (before : Memory) (address size : ℕ) (writes : Bool) → Access
+accessed before address size writes = record {
+  location = record { block = length before; addresses = range address size };
+  writes = writes;
+  is_atomic = false;
+}
+
+-- For any earlier accesses of the thread's.
+mod _ (before : Memory) (history : History) (trace : List Event) (alone : Alone history) where
+  -- ## It gets a block at an address that is free
+
+  allocated : (new : Block) (align : ℕ)
+      → IsRoom new.addresses.size before new.addresses.start
+      → new.addresses.start % align ≡ 0
+      → allocate the_target new align before
+        ≡ done (pointer_into (length before) new.addresses.start, before ++ [ new ])
+  allocated new align (above, _, below, clear) aligned =
+      let a : (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0) ≡ true =
+        grind_qf only (above, aligned) in
+      let b : ltb (end_of new.addresses) (address_space the_target) ≡ true = grind_qf only below in
+      rw (a, b, clear) refl
+
+  pub maps : (address size : ℕ)
+      → IsRoom size before address
+      → perform_plain the_target 0 (map_pages size) (some address) (world_with before history trace)
+        ≡ done (some (pointer_into (length before) address),
+            world_with
+              (before ++ [ new_block pages (range address size) λ _. byte 0 no_provenance ])
+              (recorded (accessed before address size true) history)
+              trace)
+  maps address size room =
+      let new = new_block pages (range address size) λ _. byte 0 no_provenance in
+      let it = allocated new 16384 room room.1 in
+      rw (it, records (accessed before address size true) history alone) refl
+
+  pub allocates : (address size align : ℕ)
+      → IsRoom size before address
+      → address % align ≡ 0
+      → perform_plain the_target 0
+          (allocate_stack size align)
+          address
+          (world_with before history trace)
+        ≡ done (pointer_into (length before) address,
+            world_with
+              (before ++ [ new_block stack (range address size) λ _. uninit ])
+              (recorded (accessed before address size true) history)
+              trace)
+  allocates address size align room aligned =
+      let it = allocated (new_block stack (range address size) λ _. uninit) align room aligned in
+      rw (it, records (accessed before address size true) history alone) refl
+
+  -- ## In its last block
+
+  mod _ (block : Block) (is_live : block.live ≡ true) (is_whole : block.holes ≡ []) where
+    abbrev IsInside : (address size : ℕ) → Type 0
+    IsInside address size =
+        (0 < size) × (block.addresses.start ≤ address) × (address + size ≤ end_of block.addresses)
+
+    pub finds : (address size : ℕ)
+        → IsInside address size
+        → access (before ++ [ block ]) (pointer_into (length before) address) size
+          ≡ done (length before, block)
+    finds address size (_, low, high) =
+        let inside : (block.live && is_inside (range address size) block.addresses) ≡ true =
+          grind_qf only (is_live, low, high) in
+        rw (at_last before block, inside, is_whole) refl
+
+    pub loads : (address size : ℕ)
+        → IsInside address size
+        → perform_plain the_target 0
+            (load (pointer_into (length before) address) size 1)
+            tt
+            (world_with (before ++ [ block ]) history trace)
+          ≡ done (overwrite (range 0 size) (from_offset address block.contents) λ _. uninit,
+              world_with
+                (before ++ [ block ])
+                (recorded (accessed before address size false) history)
+                trace)
+    loads address size inside =
+        let some_size : eqb size 0 ≡ false = grind_qf only inside.0 in
+        let aligned : eqb (address % 1) 0 ≡ true = grind_qf in
+        rw (aligned, some_size, finds address size inside,
+            records (accessed before address size false) history alone)
+          refl
+
+    pub stores : (address size align : ℕ) (bytes : Bytes)
+        → address % align ≡ 0
+        → block.writable ≡ true
+        → IsInside address size
+        → perform_plain the_target 0
+            (store (pointer_into (length before) address) size align bytes)
+            tt
+            (world_with (before ++ [ block ]) history trace)
+          ≡ done (tt,
+              world_with
+                (before ++ [
+                  record block { contents = overwrite (range address size) bytes block.contents },
+                ])
+                (recorded (accessed before address size true) history)
+                trace)
+    stores address size align bytes is_multiple writable inside =
+        let some_size : eqb size 0 ≡ false = grind_qf only inside.0 in
+        let aligned : eqb (address % align) 0 ≡ true = grind_qf only is_multiple in
+        let memory = before ++ [ block ] in
+        let pointer = pointer_into (length before) address in
+        let new : Block = record block {
+          contents = overwrite (range address size) bytes block.contents;
+        } in
+        let written : store_bytes memory pointer size align bytes ≡ done (before ++ [ new ]) =
+          (λ i. require (aligned i) >>= λ _.
+          cond (some_size i) (done memory)
+            (finds address size inside i >>= write_block memory pointer size bytes))
+          ∙ λ i. require (writable i) >>= λ _. done (sets_last before block new i) in
+        rw (written, records (accessed before address size true) history alone) refl
+
+-- What is loaded where bytes were stored before.
+pub loads_stored : (address size : ℕ) (bytes old : Bytes) (n : ℕ)
+    → n < size
+    → overwrite
+        (range 0 size)
+        (from_offset address (overwrite (range address size) bytes old))
+        (λ _. uninit)
+        n
+      ≡ bytes n
+loads_stored address size bytes old n less =
+    ap
+      (overwrite (range 0 size) (from_offset address (overwrite (range address size) bytes old))
+        λ _. uninit)
+      (let e : n ≡ 0 + n = omega in e)
+    ∙ overwrite_inside (range 0 size)
+        (from_offset address (overwrite (range address size) bytes old)) (λ _. uninit) n less
+    ∙ overwrite_inside (range address size) bytes old n less
+
+-- ## Programs that are trees
+
+abbrev pub solo_main : Invocation
+solo_main = call (record { id = 0; generic_args = [] }) [] (scalar (Ty.int u8))
+
+-- The tree of each function, for its arguments. The first is `main`.
+abbrev pub Trees : Type 0
+Trees = FunctionId → List Value → Computation
+
+abbrev pub with_trees : Trees → Program
+with_trees trees = record {
+  declarations = record {
+    target = the_target;
+    limits = record { max_type_depth = 128 };
+    types = λ _. none;
+    impls = λ _. none;
+    thread_locals = λ _. none;
+    any_trait = 0;
+  };
+  functions = λ _. none;
+  statics = [];
+  system_calls = darwin_calls;
+  foreign = λ id arguments _. trees id arguments;
+}
+
+abbrev pub solo : Computation → Program
+solo tree = with_trees λ _ _. tree
+
+abbrev pub Top : Type 0
+Top = Node (Op ⊕ Call) Value Computation
+
+mod _ (source : Source) (used : Usage) where
+  abbrev pub used_by : Top → List Caller → Usage
+  used_by top callers = usage_after source.config (some (0, at_node top callers)) used
+
+  pub one : {before after : State} (step : Step source.program before after)
+      → missed_writes step ≡ []
+      → Moves source (before, used) (after, usage_after source.config (mover step) used)
+  one step nothing = moves (record { step = step; misses_nothing = nothing; is_used = refl }) stays
+
+  -- The first thread does something on the world, and goes on with `after`.
+  pub does :
+      {others : List Thread} {memory : Memory} {history : History} {trace : List Event}
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (answer : RequestAnswer request) (after : World) (top : Top)
+      → perform source.program.declarations.target 0 request choice
+          (world_with memory history trace)
+        ≡ done (answer, after)
+      → passed_over (world_with memory history trace) request choice ≡ []
+      → next answer ≡ node top
+      → Moves source
+          (running
+              (at_node (op (inl (on_world request)) next) callers ∷ others)
+              (world_with memory history trace),
+            used)
+          (running (at_node top callers ∷ others) after,
+            used_by (op (inl (on_world request)) next) callers)
+  does {others} request next callers choice answer after top done_ nothing same =
+      subst
+        (λ now.
+          Moves source
+            (running (at_node (op (inl (on_world request)) next) callers ∷ others) _, used)
+            (running (at_node now callers ∷ others) after,
+              used_by (op (inl (on_world request)) next) callers))
+        (ap root same ∙ root-node top)
+        (one (schedules _ _ 0 _ refl refl (performs request next callers choice answer after done_))
+          nothing)
+
+  pub asks_platform :
+      {memory : Memory} {history : History} {trace : List Event} (name : String)
+      (operands : List Value) (next : ℤ → Computation) (callers : List Caller) (junk : ℕ → ℕ)
+      (it : OpenCall) (after : World)
+      → start_call source.program.declarations.target 0
+          (source.program.system_calls name)
+          name operands junk
+          (world_with memory history trace)
+        ≡ done (it, after)
+      → it.row.exits ≡ false
+      → Moves source
+          (running
+              [ at_node (op (inl (system_call name operands)) next) callers ]
+              (world_with memory history trace),
+            used)
+          (running [ at_node (op (inl (on_world (await_reply it))) next) callers ] after,
+            used_by (op (inl (system_call name operands)) next) callers)
+  asks_platform {memory} {history} {trace} name operands next callers junk it after goes returns =
+      subst
+        (λ exits.
+          Moves source
+            (running [ at_node (op (inl (system_call name operands)) next) callers ]
+                (world_with memory history trace),
+              used)
+            (cond exits (halted stopped after.trace)
+                (running [ at_node (op (inl (on_world (await_reply it))) next) callers ] after),
+              used_by (op (inl (system_call name operands)) next) callers))
+        returns
+        (one
+          (schedules _ _ 0 _ refl refl
+            (calls_platform name operands next callers junk it after goes))
+          refl)
+
+  pub returns :
+      (value : Value) (caller : Caller) (callers : List Caller) {others : List Thread}
+      {memory : Memory} {history : History} {trace : List Event} (top : Top)
+      → caller value ≡ node top
+      → Moves source
+          (running
+              (at_node (ret value) (caller ∷ callers) ∷ others)
+              (world_with memory history trace),
+            used)
+          (running (at_node top callers ∷ others) (world_with memory history trace),
+            used_by (ret value) (caller ∷ callers))
+  returns value caller callers {others} {memory} {history} {trace} top same =
+      subst
+        (λ now.
+          Moves source
+            (running (at_node (ret value) (caller ∷ callers) ∷ others)
+                (world_with memory history trace),
+              used)
+            (running (at_node now callers ∷ others) (world_with memory history trace),
+              used_by (ret value) (caller ∷ callers)))
+        (ap root same ∙ root-node top)
+        (one (schedules _ _ 0 _ refl refl (Machine.moves (Thread.returns value caller callers)))
+          refl)
+
+  pub ends :
+      (value : Value) {others : List Thread} {memory : Memory} {history : History}
+      {trace : List Event}
+      → Moves source
+          (running (at_node (ret value) [] ∷ others) (world_with memory history trace), used)
+          (halted (returned value) trace, used_by (ret value) [])
+  ends value = one (schedules _ _ 0 _ refl refl (halts _ _ refl)) refl
+
+abbrev pub from_trees : RuntimeConfig → Trees → Source
+from_trees config trees = record { program = with_trees trees; main = solo_main; config = config }
+
+abbrev pub one_tree : RuntimeConfig → Computation → Source
+one_tree config tree = from_trees config λ _ _. tree
+
+mod _ (config : RuntimeConfig) (trees : Trees) where
+  abbrev source : Source
+  source = from_trees config trees
+
+  abbrev pub entering : Top
+  entering = op (inl (reserve for_frame)) λ _. trees 0 []
+
+  -- It calls `main`, which first needs stack for its frame.
+  pub calls_main : {memory : Memory} {history : History} {trace : List Event} (used : Usage)
+      → Moves source
+          (running [ new_thread solo_main ] (world_with memory history trace), used)
+          (running [ at_node entering [ pure ] ] (world_with memory history trace),
+            used_by source used (op (inr solo_main) pure) [])
+  calls_main {memory} {history} {trace} used =
+      let world = world_with memory history trace in
+      subst
+        (λ now.
+          Moves source (running [ new_thread solo_main ] world, used)
+            (running [ at_node now [ pure ] ] world,
+              used_by source used (op (inr solo_main) pure) []))
+        (root-node entering)
+        (one source used
+          (schedules _ _ 0 _ refl refl (Machine.moves (Thread.calls solo_main pure []))) refl)
+
+  -- There may be too little.
+  pub overflows : {memory : Memory} {history : History} {trace : List Event} (used : Usage)
+      → Moves source
+          (running [ at_node entering [ pure ] ] (world_with memory history trace), used)
+          (halted (aborted stack_overflow) trace, used_by source used entering [ pure ])
+  overflows used =
+      one source used (schedules _ _ 0 _ refl refl (exhausts {kind = stack_overflow} _ refl)) refl
+
+  -- It starts, and enters its tree.
+  pub enters : {memory : Memory} {history : History} {trace : List Event} (used : Usage) (top : Top)
+      → trees 0 [] ≡ node top
+      → Moves source
+          (running [ new_thread solo_main ] (world_with memory history trace), used)
+          (running [ at_node top [ pure ] ] (world_with memory history trace),
+            used_by source (used_by source used (op (inr solo_main) pure) []) entering [ pure ])
+  enters {memory} {history} {trace} used top same =
+      let world = world_with memory history trace in
+      let after_call = used_by source used (op (inr solo_main) pure) [] in
+      then_moves source (calls_main used) (
+        subst
+          (λ now.
+            Moves source (running [ at_node entering [ pure ] ] world, after_call)
+              (running [ at_node now [ pure ] ] world, used_by source after_call entering [ pure ]))
+          (ap root same ∙ root-node top)
+          (one source after_call
+            (schedules _ _ 0 _ refl refl (Machine.moves (reserves for_frame _ [ pure ]))) refl))

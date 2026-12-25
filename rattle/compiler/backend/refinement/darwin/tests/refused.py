@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Changes the statement in one place and expects that an example in src then fails.
+"""Changes the statement in one place and expects that an example in src then fails. Then it changes the
+statement or the model of macOS so that MIR would not allow all that the model does, and expects that a
+lemma in ../lemmas fails. And it changes the MIR of the examples that write or map memory, and expects that
+their files are no longer shown to be compiled from it.
 
     refused.py FOLDER [NAME]
 
-FOLDER gets a changed copy of ../specs and of src. Run ../check.py first, which writes what they need.
-ANTT names the `antt` program. With NAME only that change is tried."""
+FOLDER gets a changed copy of ../specs, ../lemmas and src, and of the model if the change is there. Run
+../check.py first, which writes what they need. ANTT names the `antt` program. With NAME only that change is
+tried."""
 
 import json
 import os
@@ -17,6 +21,7 @@ import sys
 from pathlib import Path
 
 DARWIN = Path(__file__).resolve().parent.parent
+MACOS = DARWIN.parents[4] / "a64-model/macos/antt"
 
 # The file in specs, what stands there once, and what to write instead.
 CHANGES = {
@@ -29,20 +34,21 @@ CHANGES = {
     "another target": ("Executable", "lp64 16384", "lp64 4096"),
     "any calls": ("Executable", " × (program.system_calls ≡ darwin_calls)", ""),
     "is_explained left out": ("Executable", "    pub is_explained : (now : Process M) → Reachable start now → MayShow source (snapshot now)\n", ""),
-    "is_allowed left out": ("Executable", "    pub is_allowed : (run : Run start)\n        → IsFair (may_wait may_hang) run\n        → IsNeverKilled run.state\n        → Allows source may_hang λ time. snapshot (run.state time)\n", ""),
+    "is_allowed left out": ("Executable", "    pub is_allowed : (run : Run start)\n        → IsFair (may_wait may_hang) run\n        → IsNeverKilled run.state\n        → Allows source may_hang λ time. without_start source.config (snapshot (run.state time))\n", ""),
     "is_defined left out": ("Executable", "    pub is_defined : IsAlwaysDefined start\n", ""),
-    "explained by nothing": ("Executable", "      × Explains source run time seen) ∥₁", "      ) ∥₁"),
+    "explained by nothing": ("Executable", "      × Explains source run time (without_start source.config seen)) ∥₁", "      ) ∥₁"),
     "MIR may start anywhere": ("Executable", " × StartsIn source (run.state 0)\n", "\n"),
     "exit code is dropped": ("Observe", "(some (Mac.Status.exited code)) = exited code", "(some (Mac.Status.exited code)) = exited 0"),
     "a kill looks like a crash": ("Observe", "status_of (some (Mac.Status.killed _)) = running", "status_of (some (Mac.Status.killed _)) = crashed"),
     "a panic looks like an overflow": ("Observe", "cond (eqb signal SIGILL) panicked (cond (eqb signal SIGTRAP) overflowed crashed)", "cond (eqb signal SIGILL) overflowed (cond (eqb signal SIGTRAP) panicked crashed)"),
     "deadlock looks like running": ("Observe", "cond (all_stuck now.thread_count) deadlocked running", "running"),
     "running looks like deadlock": ("Observe", "cond (all_stuck now.thread_count) deadlocked running", "deadlocked"),
+    "a thread that has ended still runs": ("Observe", "    | ended ↦ true\n", "    | ended ↦ false\n"),
     "a waiting thread is no deadlock": ("Observe", "  sleeps_in id (ask (wait false) _) =\n      not (any_sleeper (λ it. is_sleeper id it && it.is_woken) now.environment.sleepers)\n", ""),
     "mmap isn't counted": ("Observe", "asked_bytes (mapped size) = bytes_for size\n", ""),
     "threads aren't counted": ("Observe", "asks_for_thread (thread_started _) = 1\n", ""),
     "munmap isn't counted": ("Observe", "is_unmapping unmapped = 1\n", ""),
-    "a refused map isn't counted": ("Observe", "is_refused_map has_size (map_refused size) = cond (has_size (bytes_for size)) 1 0\n", ""),
+    "a refused map isn't counted": ("Observe", "is_refused_map has_size (map_refused size) =\n    cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0\n", ""),
     "a refused thread isn't counted": ("Observe", "is_refused_thread thread_refused = 1\n", ""),
     "replies aren't shown": ("Observe", "cond (sizes_pages it) [] [ replied id (exchange_of it reply) ]", "[]"),
     "requests aren't shown": ("Observe", "events_of (Mac.Event.requested id it) = cond (sizes_pages it) [] [ requested id (request_of it) ]", "events_of (Mac.Event.requested id it) = []"),
@@ -53,50 +59,127 @@ CHANGES = {
     "an access may fault": ("Rights", "      → verdict now.environment id asked ≡ allowed", "      → Unit"),
     "others' new pages may be used": ("Rights", "      → ¬ (page.opened_by ≡ some other)", "      → Unit"),
     "another environment": ("Settings", "environment = launch.environment", "environment = launch.arguments"),
+    "the start takes nothing": ("Executable", "seen.ledger.asked resource - start_takes config resource", "seen.ledger.asked resource"),
+    "the start may take 1 TiB": ("Settings", "first_stack = 2 ^ 32", "first_stack = 2 ^ 40"),
+    "the start may start a thread": ("Settings", "start_takes _ _ = 0", "start_takes _ _ = 1"),
+    "the strings take no room": ("Settings", "total_bytes all + 8 * (length all + 2)", "0"),
     "no thread locals": ("Settings", " + bytes_for locals_size", ""),
     "panic's text goes to 1": ("Observe", "eqb descriptor 2 && eqb mark 1", "eqb descriptor 1 && eqb mark 1"),
     "read has no bound": ("Calls", "kind_of (output extent) = Kind.output (extent_of extent) true", "kind_of (output extent) = Kind.output (extent_of extent) false"),
     "O_ASYNC may pass": ("Calls", "(has_bit flags O_CREAT || eqb mode 0) && not (has_bit flags O_ASYNC)", "(has_bit flags O_CREAT || eqb mode 0)"),
     "_exit isn't there": ("Calls", "  (\"_exit\", exit),\n", ""),
     "follows_table left out": ("Executable", "    pub follows_table : (now : Process M)\n        → Reachable start now\n        → IsRunFrom start.environment.is_open (snapshot now).trace\n", ""),
+    "an impossible size excuses a thread": ("Observe", "cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0", "cond (has_size (bytes_for size)) 1 0"),
+    "any flags of a message may pass": ("Messages", "only_if (may_pass flags && all ", "only_if (all "),
     "main gives anything": ("Executable", "(f.result ≡ Ty.int u8)", "(f.result ≡ f.result)"),
+    "what main ensures is left out": ("Claim", "  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁\n", ""),
+    "every status is main's": ("Claim", "(code : ℕ) → seen.status ≡ exited code → ∥", "(code : ℕ) → ∥"),
+    "a message's address has no size": ("Observe", "address_in (input bytes) = [ 1, length bytes ]", "address_in (input bytes) = [ 1, 0 ]"),
+    "a call without a name is a write": ("Observe", "        | none ↦ \"\"\n", "        | none ↦ \"write\"\n"),
+    "a barrier uses all memory": ("Rights", "  NeedsByte (barrier _) _ = ⊥", "  NeedsByte (barrier _) _ = Unit"),
+    "a refused map asks for nothing": ("Observe", "asked_bytes (map_refused size) = bytes_for size\n", ""),
+    "a claim about unloaded starts": ("Claim", "      → Loaded (layout_of form.plain) file launch start\n", ""),
+}
+
+# The same for ../lemmas. A path that starts with MacOS is a file of the model.
+FOR_LEMMAS = {
+    "a failure's number is one too high": ("Observe", "(negsuc (reply.error - 1))", "(negsuc reply.error)"),
+    "a report shows as another call": ("Observe", "  name = \"report\";", "  name = \"write\";"),
+    "a mapping may end at 2 ^ 47": ("MacOS/Numbers", "address_end = 0x7fff_fe00_0000", "address_end = 2 ^ 47"),
+    "an error may be 5000": ("MacOS/Numbers", "leb 1 number && leb number 4095", "leb 1 number && leb number 5000"),
+    "a new descriptor may be open": ("MacOS/Machine/Step", "are_all_new now.is_open (new_descriptors asked.function asked.arguments reply) ≡ true", "Unit {0}"),
+    "close frees no number": ("MacOS/Contracts/Allowed", "closed_descriptors close arguments = [ value_at arguments 0 ]\n", ""),
+    "pipe's numbers lie elsewhere": ("MacOS/Contracts/Allowed", "take 4 (drop 4 bytes)", "take 4 (drop 2 bytes)"),
+    "write may take more than it was given": ("MacOS/Contracts/Allowed", "is_used count (input bytes) _ = leb count (length bytes)", "is_used count (input bytes) _ = true"),
+    "more may come back than there is room for": ("MacOS/Contracts/Allowed", "leb (length bytes) room && are_bytes", "are_bytes"),
+    "fcntl knows F_DUPFD": ("MacOS/Contracts/Contract", "is_among [ F_GETFD, F_SETFD, F_GETFL,", "is_among [ 0, F_GETFD, F_SETFD, F_GETFL,"),
+    "SIGPIPE becomes deadly again": ("MacOS/Contracts/Contract", "changed now.is_deadly SIGPIPE false", "changed now.is_deadly SIGPIPE true"),
+    "mmap of nothing": ("MacOS/Contracts/Contract", "\n        && ltb 0 (s.x 1) in", " in"),
+    "a wait compares 8 bytes": ("MacOS/Contracts/Contract", "is_word && ltb (s.x 1) (2 ^ 32) && eqb", "is_word && eqb"),
+    "a thread stays among the sleepers": ("MacOS/Machine/Step", "sleepers = change_sleepers (is_sleeper id) gone now.environment.sleepers;", "sleepers = now.environment.sleepers;"),
+    "a sleeper returns without its wait": ("MacOS/Contracts/Contract", "(ask (wait has_limit) λ was_woken. cond was_woken done (", "(ask (choose λ _. true) λ number. cond (eqb number 0) done ("),
+    "a wake wakes nobody": ("MacOS/Machine/Environment", "woken it = [ record it { is_woken = true } ]", "woken it = [ it ]"),
+    "a wake of one thread wakes all": ("MacOS/Machine/Step", "                  (λ it. is_asleep_at address it && is_sleeper other it)\n                  woken", "                  (is_asleep_at address)\n                  woken"),
 }
 
 
-def failure(folder):
+# Other programs, which the files of MacOS.Proofs.Hello and MacOS.Proofs.Maps are no executables of. The file
+# is one of src.
+FOR_PROGRAMS = {
+    "it writes another text": ("src/Hello", "letters = [ 104, 105, 33, 10 ]", "letters = [ 104, 105, 63, 10 ]"),
+    "it writes to descriptor 2": ("src/Hello", "[ int u32 (pos 1), ptr buffer", "[ int u32 (pos 2), ptr buffer"),
+    "it writes three bytes": ("src/Hello", "int u64 (pos 4) ]", "int u64 (pos 3) ]"),
+    "it returns 254 if write fails": ("src/Hello", "code_of (negsuc _) = 255", "code_of (negsuc _) = 254"),
+    "it stores 43": ("src/Maps", "(cond (eqb n 0) 42 0)", "(cond (eqb n 0) 43 0)"),
+    "it returns 254 without a page": ("src/Maps", "with_page none = gives 255", "with_page none = gives 254"),
+    "it returns 43 after the wait": ("src/Waiting", "(wait word 0 false))) λ _. gives 42", "(wait word 0 false))) λ _. gives 43"),
+    "it returns 254 without a thread": ("src/Waiting", "if_started _ false = gives 255", "if_started _ false = gives 254"),
+    "it starts no thread": ("src/Waiting", "(small_number 0)))) λ _. node (spawning word)", "(small_number 0)))) λ _. node (waiting word)"),
+    "only the first thread may return": ("MacOS/Machine/Process", "finish = ¬ (id ≡ 0) ×", "finish = (id ≡ 0) ×"),
+    "a new thread starts at its second instruction": ("MacOS/Machine/Step", "pub at_start : registers.pc ≡ start\n", "pub at_start : registers.pc ≡ start + 4\n"),
+}
+
+
+def failure(folder, file):
     """Which declaration AnTT refuses, or nothing. A change that is no AnTT any more counts as nothing."""
     env = dict(os.environ)
     env.setdefault("ANTT_CACHE_DIR", str(folder.parent / "cache"))
-    result = subprocess.run([env.get("ANTT", "antt"), "check", "-j", "4", "."], cwd=folder, env=env, capture_output=True, text=True)
+    result = subprocess.run([env.get("ANTT", "antt"), "check", "-j", "4", file], cwd=folder, env=env, capture_output=True, text=True)
     shown = result.stdout + result.stderr
-    failed = [m for m in re.findall(r"(\w+)\.antt:\d+:\d+: (\w+)[^\n]*?in `([^`]+)`", shown) if m[1] not in ("note", "warning")]
-    if result.returncode and (not failed or re.search(r"\.antt:\d+:\d+: (Scope|Parse)", shown)):
+    failed = [m for m in re.findall(r"^(\S*?)(\w+)\.antt:\d+:\d+: (\w+)[^\n]*?in `([^`]+)`", shown, re.M) if m[2] not in ("note", "warning")]
+    # Where only lemmas are to fail, the changed model itself has to be right.
+    broken = file != "." and any("/model/" in path for path, *_ in failed)
+    if result.returncode and (not failed or broken or re.search(r"\.antt:\d+:\d+: (Scope|Parse)", shown)):
         sys.exit(shown[-3000:])
-    return f"{failed[0][2]} of {failed[0][0]} fails" if result.returncode else ""
+    # An example says more than a lemma whose proof merely has to change.
+    failed.sort(key=lambda it: "lemmas/" in it[0])
+    return f"{failed[0][3]} of {failed[0][1]} fails" if result.returncode else ""
+
+
+def copy_changed(copy, file, old, new, parts):
+    """Copies these parts of the statement, and the model if the change is there, with that change."""
+    shutil.rmtree(copy, ignore_errors=True)
+    in_model = file.startswith("MacOS/")
+    for part in parts:
+        project = json.loads((DARWIN / part / "antt-project.json").read_text())
+        for library, path in project["mounts"].items():
+            real = (DARWIN / part / path).resolve()
+            if real in (DARWIN, DARWIN / "lemmas"):
+                real = copy / real.relative_to(DARWIN)
+            elif in_model and real == MACOS:
+                real = copy / "model"
+            project["mounts"][library] = str(real)
+        source = Path(part, project["src"])
+        shutil.copytree(DARWIN / source, copy / source)
+        (copy / part / "antt-project.json").write_text(json.dumps(project))
+    if in_model:
+        shutil.copytree(MACOS, copy / "model")
+        project = json.loads((MACOS / "antt-project.json").read_text())
+        for library, path in project["mounts"].items():
+            project["mounts"][library] = str((MACOS / path).resolve())
+        (copy / "model/antt-project.json").write_text(json.dumps(project))
+    target = copy / ("model" if in_model else "tests" if file.startswith("src/") else "specs") / f"{file}.antt"
+    text = target.read_text()
+    if text.count(old) != 1:
+        sys.exit(f"{file} has {text.count(old)} times {old}")
+    target.write_text(text.replace(old, new))
 
 
 def main(folder, only):
     copy, accepted = folder.resolve() / "changed", 0
-    for name, (file, old, new) in CHANGES.items():
-        if only not in (None, name):
-            continue
-        shutil.rmtree(copy, ignore_errors=True)
-        for part in (".", "tests"):
-            project = json.loads((DARWIN / part / "antt-project.json").read_text())
-            for library, path in project["mounts"].items():
-                real = (DARWIN / part / path).resolve()
-                project["mounts"][library] = str(copy if real == DARWIN else real)
-            source = Path(part, project["src"])
-            shutil.copytree(DARWIN / source, copy / source)
-            (copy / part / "antt-project.json").write_text(json.dumps(project))
-        target = copy / "specs" / f"{file}.antt"
-        text = target.read_text()
-        if text.count(old) != 1:
-            sys.exit(f"{name}: {file} has {text.count(old)} times {old}")
-        target.write_text(text.replace(old, new))
-        how = failure(copy) or failure(copy / "tests")
-        accepted += not how
-        print(f"{'refused' if how else 'ACCEPTED'}: {name}: {how}", flush=True)
+    for changes, part in ((CHANGES, "tests"), (FOR_PROGRAMS, "tests"), (FOR_LEMMAS, "lemmas")):
+        for name, change in changes.items():
+            if only not in (None, name):
+                continue
+            copy_changed(copy, *change, (".", "lemmas", "tests"))
+            if part == "lemmas":
+                # These two use all others. A check of the folder would also try the model's own examples.
+                how = failure(copy / part, "src/Kernel.antt") or failure(copy / part, "src/Signals.antt")
+            else:
+                how = failure(copy, ".") or failure(copy / part, ".")
+            accepted += not how
+            print(f"{'refused' if how else 'ACCEPTED'}: {name}: {how}", flush=True)
+    shutil.rmtree(copy, ignore_errors=True)
     print(accepted, "changes accepted")
     return bool(accepted)
 

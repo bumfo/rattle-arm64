@@ -1,0 +1,407 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program of MIR whose `main` starts a thread, waits for it and returns 42, or returns 255 if it gets none.
+-- What `main` may do is shown here, while the other thread doesn't move.
+
+use MacOS.Machine.Interface as Mac
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+use RattleBehavior.Behavior as Mir
+from RattleBehavior.Behavior use HangingCalls, Shows, Source
+from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Observe use ledger_of
+from RattleDarwinLemmas.Simulates use ExplainsAt, Moves, Point, Rests, moves, then_moves
+from RattleDarwinTests.Fine use seen_with
+from RattleDarwinTests.Room use IsRoom
+from RattleDarwinTests.Solo use
+    Alone, Top, Trees, accessed, allocates, calls_main, does, ends, entering, enters, finds,
+    from_trees, loads_stored, one, overflows, recorded, records, returns, solo_main, stays_alone,
+    stores, used_by, world_with
+from RattleDenotation.Operations use
+    Invocation, atomic, atomic_store, call, on_memory, on_world, plain, spawn, wait, wake
+from RattleDenotation.Platform use Event, spawn_refused
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset, overwrite, range, read_number
+from RattleLanguage.MemoryOp use allocate_stack, store
+from RattleLanguage.Syntax use Ty, acquire_release, stack_overflow, u8
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Pointer, Value, byte, int, no_provenance, ptr, uninit
+from RattleMachine.History use Access, History, Location, Message, empty_history, learn
+from RattleMachine.Machine use
+    aborted, halted, returned, running, schedules, spawn_fails, spawns, wakes_up
+from RattleMachine.Thread use Computation, Thread, at_node, new_thread
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use Block, Memory, access, new_block, pointer_into, stack
+from RattleMemory.Result use done
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use refl, subst, ◌≡◌
+
+-- ## The program
+
+-- A u32.
+abbrev small_number : ℕ → Bytes
+small_number value n = byte (cond (eqb n 0) value 0) no_provenance
+
+abbrev status_is : ℕ → Top
+status_is status = ret (int u8 (pos status))
+
+abbrev gives : ℕ → Computation
+gives status = pure (int u8 (pos status))
+
+-- The other thread. It stores 1 and wakes all that wait there.
+abbrev waking : List Value → Computation
+waking [ ptr word ] = node (
+    op (inl (on_world (atomic acquire_release (atomic_store (small_number 1)) word 4)))
+      λ _. node (op (inl (on_world (wake word.address none))) λ _. gives 0))
+waking _ = node fault
+
+abbrev other_thread : Pointer → Invocation
+other_thread word = call (record { id = 1; generic_args = [] }) [ ptr word ] (scalar (Ty.int u8))
+
+abbrev waiting : Pointer → Top
+waiting word = op (inl (on_world (wait word 0 false))) λ _. gives 42
+
+abbrev if_started : Pointer → Bool → Computation
+if_started word true = node (waiting word)
+if_started _ false = gives 255
+
+abbrev spawning : Pointer → Top
+spawning word = op (inl (spawn (other_thread word) 0)) (if_started word)
+
+abbrev storing : Pointer → Top
+storing word = op (inl (on_memory (store word 4 4 (small_number 0)))) λ _. node (spawning word)
+
+abbrev allocating : Top
+allocating = op (inl (on_memory (allocate_stack 4 4))) λ word. node (storing word)
+
+abbrev pub trees : Trees
+trees zero _ = node allocating
+trees (suc _) arguments = waking arguments
+
+one_at_most : (test : Bool) → 0 + cond test 1 0 ≤ 1
+one_at_most true = omega
+one_at_most false = omega
+
+-- MIR can end so too, from this point.
+pub record EndsAs (source : Source) (may_hang : HangingCalls) (events : List Mac.Event)
+    (mir : Point source) (status : Mir.Status) : Type 0 where
+  pub point : Point source
+  pub moved : Moves source mir point
+  pub looks : ExplainsAt source point (seen_with source may_hang status events)
+  pub rests : Rests may_hang point.0
+
+-- ## What `main` does
+
+mod _ (before : Memory) (address : ℕ) (room : IsRoom 4 before address) (config : RuntimeConfig)
+    (may_hang : HangingCalls) where
+  abbrev pub this : Source
+  this = from_trees config trees
+
+  abbrev world_here : List Block → History → List Event → World
+  world_here own history trace = world_with (before ++ own) history trace
+
+  abbrev pub at_begin : Point this
+  at_begin = (running [ new_thread solo_main ] (world_with before empty_history []), λ _. 0)
+
+  abbrev word : Pointer
+  word = pointer_into (length before) address
+
+  abbrev blank : Block
+  blank = new_block stack (range address 4) λ _. uninit
+
+  abbrev zeroed : Block
+  zeroed = record blank { contents = overwrite (range address 4) (small_number 0) blank.contents }
+
+  abbrev one_access : History
+  one_access = recorded (accessed before address 4 true) empty_history
+
+  abbrev two_accesses : History
+  two_accesses = recorded (accessed before address 4 true) one_access
+
+  alone_first : Alone one_access
+  alone_first =
+      stays_alone (accessed before address 4 true) empty_history λ n never. absurd (omega never)
+
+  alone_second : Alone two_accesses
+  alone_second = stays_alone (accessed before address 4 true) one_access alone_first
+
+  aligned : address % 4 ≡ 0
+  aligned = omega room.1
+
+  -- What it has asked for by each operation.
+  abbrev spent_called : Usage
+  spent_called = used_by this (λ _. 0) (op (inr solo_main) pure) []
+
+  abbrev spent_entered : Usage
+  spent_entered = used_by this spent_called (entering config trees) [ pure ]
+
+  abbrev spent_allocated : Usage
+  spent_allocated = used_by this spent_entered allocating [ pure ]
+
+  abbrev spent_stored : Usage
+  spent_stored = used_by this spent_allocated (storing word) [ pure ]
+
+  abbrev spent_spawned : Usage
+  spent_spawned = used_by this spent_stored (spawning word) [ pure ]
+
+  to_spawning :
+      Moves this at_begin
+        (running
+            [ at_node (spawning word) [ pure ] ]
+            (world_with (before ++ [ zeroed ]) two_accesses []),
+          spent_stored)
+  to_spawning = then_moves this (enters config trees (λ _. 0) allocating refl) (
+      then_moves this
+        (does this spent_entered (plain (allocate_stack 4 4)) (λ word. node (storing word)) [ pure ]
+          address word _ (storing word)
+          (allocates before empty_history [] (λ n never. absurd (omega never)) address 4 4 room
+            aligned)
+          refl refl)
+        (does this spent_allocated (plain (store word 4 4 (small_number 0)))
+          (λ _. node (spawning word)) [ pure ] tt tt _ (spawning word)
+          (stores before one_access [] alone_first blank refl refl address 4 4 (small_number 0)
+            aligned refl (omega, omega, omega))
+          refl refl))
+
+  -- ## The thread starts
+
+  abbrev waker : Thread
+  waker = new_thread (other_thread word)
+
+  -- The new thread has seen what `main` has.
+  abbrev seen_by_both : History
+  seen_by_both = learn 1 (two_accesses.views 0) two_accesses
+
+  abbrev memory_here : Memory
+  memory_here = before ++ [ zeroed ]
+
+  abbrev pub started_at : Point this
+  started_at =
+      (running [ at_node (waiting word) [ pure ], waker ] (world_with memory_here seen_by_both []),
+        spent_spawned)
+
+  pub to_started : Moves this at_begin started_at
+  to_started = then_moves this to_spawning (
+      subst
+        (λ now.
+          Moves this
+            (running [ at_node (spawning word) [ pure ] ] (world_with memory_here two_accesses []),
+              spent_stored)
+            (running [ at_node now [ pure ], waker ] (world_with memory_here seen_by_both []),
+              spent_spawned))
+        (root-node (waiting word))
+        (one this spent_stored
+          (schedules _ _ 0 _ refl refl (spawns (other_thread word) (if_started word) [ pure ]))
+          refl))
+
+  -- ## It doesn't
+
+  abbrev pub refused_at : Point this
+  refused_at =
+      (running [ at_node (status_is 255) [ pure ] ]
+          (world_with memory_here two_accesses [ spawn_refused 0 ]),
+        spent_spawned)
+
+  pub to_refused : Moves this at_begin refused_at
+  to_refused = then_moves this to_spawning (
+      subst
+        (λ now.
+          Moves this
+            (running [ at_node (spawning word) [ pure ] ] (world_with memory_here two_accesses []),
+              spent_stored)
+            (running [ at_node now [ pure ] ]
+                (world_with memory_here two_accesses [ spawn_refused 0 ]),
+              spent_spawned))
+        (root-node (status_is 255))
+        (one this spent_stored
+          (schedules _ _ 0 _ refl refl (spawn_fails (other_thread word) (if_started word) [ pure ]))
+          refl))
+
+  -- ## Its ends
+
+  abbrev returned_from : (status : ℕ) (trace : List Event) → Usage → Point this
+  returned_from status trace spent = (halted (returned (int u8 (pos status))) trace,
+      used_by this (used_by this spent (status_is status) [ pure ]) (status_is status) [])
+
+  to_status :
+      (status : ℕ) {others : List Thread} {memory : Memory} {history : History} {trace : List Event}
+      (spent : Usage)
+      → Moves this
+          (running (at_node (status_is status) [ pure ] ∷ others) (world_with memory history trace),
+            spent)
+          (returned_from status trace spent)
+  to_status status spent =
+      let value = int u8 (pos status) in
+      then_moves this (returns this spent value pure [] (ret value) refl)
+        (ends this (used_by this spent (ret value) [ pure ]) value)
+
+  -- Whatever the other thread does, `main` may fall asleep and wake up for no reason.
+  abbrev waits_on_word : Access
+  waits_on_word = record {
+    location = record { block = length before; addresses = range address 4 };
+    writes = false;
+    is_atomic = true;
+  }
+
+  abbrev three_accesses : History
+  three_accesses = recorded waits_on_word seen_by_both
+
+  abbrev asleep_there : World
+  asleep_there = record (world_with memory_here three_accesses []) {
+    sleepers = [ record { thread = 0; address = address; has_timeout = false } ];
+  }
+
+  no_messages : (location : Location) → seen_by_both.messages location ≡ []
+  no_messages location = by_test _
+    where
+      by_test : (test : Bool) → cond {A = List Message} test [] (cond test [] []) ≡ []
+      by_test true = refl
+      by_test false = refl
+
+  abbrev held : Bytes
+  held = overwrite (range 0 4) (from_offset address zeroed.contents) λ _. uninit
+
+  holds_byte : (n : ℕ) → n < 4 → held n ≡ small_number 0 n
+  holds_byte n less = loads_stored address 4 (small_number 0) blank.contents n less
+
+  holds_zero : read_number little_endian 4 held ≡ some 0
+  holds_zero =
+      let a = holds_byte 0 omega in
+      let b = holds_byte 1 omega in
+      let c = holds_byte 2 omega in let d = holds_byte 3 omega in rw (a, b, c, d) refl
+
+  alone_seen : Alone seen_by_both
+  alone_seen = alone_second
+
+  found : access memory_here word 4 ≡ done (length before, zeroed)
+  found = finds before seen_by_both [] alone_seen zeroed refl refl address 4 (omega, omega, omega)
+
+  sleeps :
+      perform this.program.declarations.target 0
+        (wait word 0 false)
+        0
+        (world_with memory_here seen_by_both [])
+      ≡ done (tt, asleep_there)
+  sleeps =
+      let is_multiple : eqb (address % 4) 0 ≡ true = grind_qf only aligned in
+      let empty = no_messages waits_on_word.location in
+      let recorded_now = records waits_on_word seen_by_both alone_seen in
+      rw (is_multiple, found, empty, holds_zero, recorded_now) refl
+
+  abbrev spent_waited : Usage
+  spent_waited = used_by this spent_spawned (waiting word) [ pure ]
+
+  to_42 : Moves this started_at (returned_from 42 [] spent_waited)
+  to_42 =
+      then_moves this
+        (does this spent_spawned (wait word 0 false) (λ _. gives 42) [ pure ] 0 tt asleep_there
+          (status_is 42) sleeps refl refl)
+        (moves
+          (record {
+            step = wakes_up [ at_node (status_is 42) [ pure ], waker ] asleep_there 0 refl;
+            misses_nothing = refl;
+            is_used = refl;
+          })
+          (to_status 42 spent_waited))
+
+  abbrev overflowed_at : Point this
+  overflowed_at = (halted (aborted stack_overflow) [],
+      used_by this spent_called (entering config trees) [ pure ])
+
+  -- Before `main` has a frame its stack may run out.
+  to_overflow : Moves this at_begin overflowed_at
+  to_overflow =
+      then_moves this (calls_main config trees λ _. 0) (overflows config trees spent_called)
+
+  -- ## What is seen of it
+
+  abbrev pub started : List Mac.Event
+  started = [ Mac.noticed 0 (Mac.thread_started 1) ]
+
+  abbrev pub both : List Mac.Event
+  both = [ Mac.noticed 0 (Mac.thread_started 1), Mac.noticed 1 Mac.thread_ended ]
+
+  abbrev pub refused : List Mac.Event
+  refused = [ Mac.noticed 0 Mac.thread_refused ]
+
+  asked_nothing : (resource : Resource) → (ledger_of []).asked resource ≤ 0
+  asked_nothing mapped_bytes = omega
+  asked_nothing unmappings = omega
+  asked_nothing new_threads = omega
+
+  asked_start : (resource : Resource) → (ledger_of started).asked resource ≤ spent_spawned resource
+  asked_start mapped_bytes = omega
+  asked_start unmappings = omega
+  asked_start new_threads = omega
+
+  asked_refused :
+      (resource : Resource) → (ledger_of refused).asked resource ≤ spent_spawned resource
+  asked_refused mapped_bytes = omega
+  asked_refused unmappings = omega
+  asked_refused new_threads = omega
+
+  pub looks_first : ExplainsAt this at_begin (seen_with this may_hang Mir.running [])
+  looks_first =
+      (Shows.is_running, λ resource. omega (asked_nothing resource), λ _. omega, λ _. omega)
+
+  pub looks_started : ExplainsAt this started_at (seen_with this may_hang Mir.running started)
+  looks_started =
+      (Shows.is_running, λ resource. omega (asked_start resource), λ _. omega, λ _. omega)
+
+  -- The end of the other thread shows nowhere.
+  asked_both : (resource : Resource) → (ledger_of both).asked resource ≤ spent_spawned resource
+  asked_both mapped_bytes = omega
+  asked_both unmappings = omega
+  asked_both new_threads = omega
+
+  pub looks_over : ExplainsAt this started_at (seen_with this may_hang Mir.running both)
+  looks_over = (Shows.is_running, λ resource. omega (asked_both resource), λ _. omega, λ _. omega)
+
+  pub looks_refused : ExplainsAt this refused_at (seen_with this may_hang Mir.running refused)
+  looks_refused = (Shows.is_running, λ resource. omega (asked_refused resource), λ _. omega,
+      λ most. one_at_most (Mir.takes_at_most config most 0))
+
+  abbrev Ends : List Mac.Event → Point this → Mir.Status → Type 0
+  Ends = EndsAs this may_hang
+
+  pub ends_started : Ends started started_at (Mir.exited 42)
+  ends_started = record {
+    point = returned_from 42 [] spent_waited;
+    moved = to_42;
+    looks = (Shows.has_returned, tt, λ _. omega, λ _. omega);
+    rests = λ _. refl;
+  }
+
+  pub ends_over : Ends both started_at (Mir.exited 42)
+  ends_over = record {
+    point = returned_from 42 [] spent_waited;
+    moved = to_42;
+    looks = (Shows.has_returned, tt, λ _. omega, λ _. omega);
+    rests = λ _. refl;
+  }
+
+  pub ends_refused : Ends refused refused_at (Mir.exited 255)
+  ends_refused = record {
+    point = returned_from 255 [ spawn_refused 0 ] spent_spawned;
+    moved = to_status 255 spent_spawned;
+    looks =
+        (Shows.has_returned, tt, λ _. omega, λ most. one_at_most (Mir.takes_at_most config most 0));
+    rests = λ _. refl;
+  }
+
+  pub ends_trapped : Ends [] at_begin Mir.overflowed
+  ends_trapped = record {
+    point = overflowed_at;
+    moved = to_overflow;
+    looks = (Shows.has_aborted {kind = stack_overflow}, tt, λ _. omega, λ _. omega);
+    rests = λ _. refl;
+  }
