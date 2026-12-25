@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Writes a small program: one of ../antt/MacOS/Proofs/{Tiny,Hello,Maps}.antt.
+"""Writes a small program: one of ../antt/MacOS/Proofs/{Tiny,Hello,Maps,Threaded}.antt.
 
 It shares nothing with `File/Plain.antt`: it was written from Apple's headers, and takes SHA-256 from Python.
 usage: tiny.py OUT [NAME]
@@ -34,6 +34,17 @@ def call(slot):
     return [0xB0000010, 0xF9400210 | slot << 10, 0xD63F0200]
 
 
+# In "threaded", whose first instruction is at 0x3f58 of the file.
+def adr(register, index, to):
+    away = to - (0x3F58 + 4 * index)
+    return 0x10000000 | (away & 3) << 29 | (away >> 2 & 0x7FFFF) << 5 | register
+
+
+def cbnz(index, to):
+    """cbnz w0, to the instruction with that number"""
+    return 0x35000000 | (to - index) << 5
+
+
 # The functions that each imports, by their symbols, its instructions, and the data after them.
 PROGRAMS = {
     # mov x0, #42, and `_exit`
@@ -45,6 +56,25 @@ PROGRAMS = {
     "maps": ([b"_mmap", b"__exit"],
              [0xD2800000, 0xD2880001, 0xD2800062, 0xD2820043, 0x12800004, 0xD2800005] + call(0)
              + [0xB7F80080, 0xD2800548, 0xF9000008, 0xF9400000] + call(1), b""),
+    # A thread that wakes this one, which waits for it. The data page has the attribute at 0x800, the thread's
+    # name at 0x900 and the word to wait for at 0xa00.
+    # adr x0, ATTRIBUTE, and `pthread_attr_init`; cbnz w0 to the trap
+    # adr x0, ATTRIBUTE; mov x1, #2, and `pthread_attr_setdetachstate`
+    # adr x0, NAME; adr x1, ATTRIBUTE; adr x2, THREAD; mov x3, #0, and `pthread_create`; cbnz w0 to the second end
+    # adr x0, WORD; mov x1, #0; mov x2, #4; mov x3, #0, and `os_sync_wait_on_address`
+    # mov x0, #42, and `_exit`; mov x0, #255, and `_exit`; brk #1
+    # THREAD: adr x0, WORD; mov w8, #1; stlr w8, [x0]; mov x1, #4; mov x2, #0, and a jump, with no return
+    # address of its own, to `os_sync_wake_by_address_all`
+    "threaded": ([b"_pthread_attr_init", b"_pthread_attr_setdetachstate", b"_pthread_create",
+                  b"_os_sync_wait_on_address", b"_os_sync_wake_by_address_all", b"__exit"],
+                 [adr(0, 0, 0x4800)] + call(0) + [cbnz(4, 33)]
+                 + [adr(0, 5, 0x4800), 0xD2800041] + call(1)
+                 + [adr(0, 10, 0x4900), adr(1, 11, 0x4800), adr(2, 12, 0x3F58 + 4 * 34), 0xD2800003] + call(2)
+                 + [cbnz(17, 29)]
+                 + [adr(0, 18, 0x4A00), 0xD2800001, 0xD2800082, 0xD2800003] + call(3)
+                 + [0xD2800540] + call(5) + [0xD2801FE0] + call(5) + [0xD4200020]
+                 + [adr(0, 34, 0x4A00), 0x52800028, 0x889FFC08, 0xD2800081, 0xD2800002]
+                 + call(4)[:2] + [0xD61F0200], b""),
 }
 
 
