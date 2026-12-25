@@ -81,6 +81,35 @@ edit('bootstrap/darwin/prove.py', ("def folder_of(label, package):\n", "def fold
 P
 # The linker of a compiler that only writes for the Mac.
 python3 "$w/rattle/compiler/backend/link/a64/tree.py" "$PWD"
+python3 - <<'P'
+def edit(p, *pairs):
+    s = open(p).read()
+    for old, new in pairs:
+        assert s.count(old) == 1, (p, s.count(old), old)
+        s = s.replace(old, new)
+    open(p, 'w').write(s)
+# What the MIR's system calls are on the Mac.
+model = '        "//a64-model/macos": "MacOS",\n'
+edit('compiler/BUILD.bazel', (model, model + '        "//compiler/backend/refinement/darwin": "RattleDarwin",\n'))
+other = "    if label == '//a64-model/macos': return '../a64-model/macos/antt/MacOS'\n"
+edit('bootstrap/darwin/prove.py', (other, other + "    if label == '//compiler/backend/refinement/darwin': return label[2:] + '/specs'\n"))
+# What the theorem about compiled functions takes of the runtime's object. What its routines do isn't stated yet.
+p = 'compiler/backend/runtime/specs/Object.antt'
+s = open(p).read()
+start, end = s.index('pub record IsRuntime '), s.index('abbrev pub IsRuntimeWith')
+s = s[:start] + '''pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
+    (object : Object) : Type 0 where
+  pub tables : ℕ
+  pub has_page : 4096 ≤ tables
+  pub ids : List ℕ
+  pub holes : List Hole
+  pub settings : Any (IsSettings tables) object.definitions
+  pub reserve_fits : reserve < 2 ^ 31
+  pub counts_reserve : CountsReserve defaults reserve
+
+''' + s[end:]
+open(p, 'w').write(s)
+P
 mkdir -p "$out/rattle/build"
 # Only what changed, so that the times of the rest stay.
 rsync -rlpc --delete --exclude /build --exclude __pycache__ "$out/new/rattle/" "$out/rattle/"
