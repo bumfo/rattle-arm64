@@ -197,7 +197,7 @@ edit(L + 'src/lib.rt',
     // either way.
     if aarch64::is_chosen() {
         if layout.sizes().padded_total() > A64_REACH {
-            return Err(Error::TooLarge);
+            return Err(Error::TooLargeForMac);
         }
         return write(objects, &layout, pool);
     }
@@ -205,7 +205,7 @@ edit(L + 'src/lib.rt',
     let larger = stubs::added(objects, pool);
     write(&larger, &Layout::new_in(&larger, pool)?, pool)
 """, """    if layout.sizes().padded_total() > A64_REACH {
-        return Err(Error::TooLarge);
+        return Err(Error::TooLargeForMac);
     }
     write(objects, &layout, pool)
 """),
@@ -250,7 +250,7 @@ mac-write_for_mac-returns known =
     let names = rw known.in-Some.is at known.bound_names-names.ensures.value in
     let written =
       rw (known.start.ensures.value, known.start-2.ensures.value, known.start-3.ensures.value,
-          known.locals_end.ensures.value, known.address.ensures.value, known.align.ensures.value,
+          known.locals_end.ensures.value, known.address.ensures.value, known.align-align.ensures.value,
           known.deref.ensures.value, known.sizes-sizes.ensures.value)
         at known.write.ensures.value in
     starts-if-written sizes (address_in known.args.layout.now (Runtime Start))
