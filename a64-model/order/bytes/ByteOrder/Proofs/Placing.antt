@@ -1,0 +1,437 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call that orders nothing by itself has the place between its two barriers that a call has which is one.
+-- The run is made again with memory growing store by store. A thread takes steps only when the next store is
+-- its call: first all that comes before the call, which has taken nothing from later stores, and then the
+-- call, at the end of memory. When memory is whole, each thread does the rest.
+
+from ByteOrder.Language use
+    Event, Instruction, Program, ThreadId, call, called, choose, compute, fence, finish, full,
+    instruction_at, jump, load, loads, set, store, stores, update
+from ByteOrder.Loose use
+    EndReaches, EndStep, IsFenced, IsKept, Loose, LooseReaches, LooseStep, RunFenced, Thread, after_full,
+    after_loose, before_loose, execute_loosely, is_call, loose_start
+from ByteOrder.Promising use
+    Arm, Memory, Message, Views, arm_start, before_call, events, execute, first_views, goes_on, may_write,
+    with_message
+from ByteOrder.Proofs.Alone use Extends, adds_one, first_past, same_events, still_executes, still_writes
+from ByteOrder.Proofs.Doing use may_write_so
+from ByteOrder.Proofs.Growing use stays_made
+from ByteOrder.Proofs.Later use IsPast, grows, rests_of_past, still_past
+from ByteOrder.Proofs.Past use which_comes
+from ByteOrder.Proofs.Reading use
+    CanWrite, Executes, can_write, chooses, computes, does_call, does_full, does_load, does_loads, does_so, does_store, does_stores, fails, finishes, jumps, place, rests_of, updates,
+    write_of
+from ByteOrder.Proofs.Repeating use makes_stores, makes_what, parts_are
+from ByteOrder.Proofs.Shortening use knowing, makes_more, step_sooner, written_grows
+from ByteOrder.Proofs.Within use Within, stays_within, still_within
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A step, as propositions
+
+pub data Does (memory : Memory) (id : ThreadId) (t : Thread) : Instruction → Thread → Type 0 where
+  steps : {instruction : Instruction} {after : Views}
+      → Executes memory id t.views instruction after
+      → is_call instruction ≡ false
+      → Does memory id t instruction (record t { views = after })
+  fences : Does memory id t (fence full) (after_full t)
+  calls :
+      {into : ℕ} {asked : _} {is_drained : Bool} {allows : List Event → ℕ → ℕ → Bool}
+      (answer time : ℕ)
+      → CanWrite memory id t.views
+          (before_loose t is_drained (rests_of t.views asked))
+          (called (place t.views asked) answer)
+          time
+      → allows (events memory (time - 1)) (place t.views asked) answer ≡ true
+      → Does memory id t (call into asked is_drained allows) (after_loose t into answer time)
+
+mod _ {memory : Memory} {id : ThreadId} {t : Thread} where
+  opened : {instruction : Instruction} (choice : ℕ → ℕ) {after : Thread}
+      → is_call instruction ≡ false
+      → elim (execute memory id t.views instruction choice) [
+          | some it ↦ some (record t { views = it })
+          | none ↦ none
+        ]
+        ≡ some after
+      → Does memory id t instruction after
+  opened {instruction} choice {after} no_call goes =
+      go (execute memory id t.views instruction choice) refl goes
+    where
+      go : (it : Option Views)
+          → execute memory id t.views instruction choice ≡ it
+          → elim it [ some it ↦ some (record t { views = it }) | none ↦ none ] ≡ some after
+          → Does memory id t instruction after
+      go none _ never = absurd grind_qf
+      go (some it) does same =
+          subst (Does memory id t instruction) grind_qf
+            (steps (does_so memory id t.views instruction choice it does).step no_call)
+
+  pub does_loosely : (instruction : Instruction) (choice : ℕ → ℕ) {after : Thread}
+      → execute_loosely memory id t instruction choice ≡ some after
+      → Does memory id t instruction after
+  does_loosely (load _ _ _ _) choice goes = opened choice refl goes
+  does_loosely (store _ _ _ _) choice goes = opened choice refl goes
+  does_loosely (update _ _ _ _ _) choice goes = opened choice refl goes
+  does_loosely (fence loads) choice goes = opened choice refl goes
+  does_loosely (fence stores) choice goes = opened choice refl goes
+  does_loosely (compute _ _) choice goes = opened choice refl goes
+  does_loosely (choose _ _ _) choice goes = opened choice refl goes
+  does_loosely (jump _) choice goes = opened choice refl goes
+  does_loosely (finish _ _ _) choice goes = opened choice refl goes
+  does_loosely (fence full) _ goes = subst (Does memory id t (fence full)) grind_qf fences
+  does_loosely (call into asked is_drained allows) choice {after} goes = go may refl goes
+    where
+      time : ℕ
+      time = choice 0
+
+      answer : ℕ
+      answer = (memory.message time).write.at
+
+      before : ℕ
+      before = before_loose t is_drained (rests_of t.views asked)
+
+      may : Bool
+      may =
+          may_write memory id t.views before (called (place t.views asked) answer) time
+          && allows (events memory (time - 1)) (place t.views asked) answer
+
+      go : (it : Bool)
+          → may ≡ it
+          → cond it (some (after_loose t into answer time)) none ≡ some after
+          → Does memory id t (call into asked is_drained allows) after
+      go true can same =
+          subst (Does memory id t (call into asked is_drained allows)) grind_qf (
+            calls answer time
+              (can_write memory id t.views before (called (place t.views asked) answer) time grind_qf)
+              grind_qf)
+      go false _ never = absurd grind_qf
+
+-- ## What a step keeps
+
+pub record Bounded (length : ℕ) (t : Thread) : Type 0 where
+  pub past : IsPast length t.views
+  pub called_at : t.called_at ≤ length
+
+pub does_bounded :
+    {memory : Memory} {id : ThreadId} {t after : Thread} {instruction : Instruction}
+    → Does memory id t instruction after
+    → Bounded memory.length t
+    → Bounded memory.length after
+does_bounded (steps step _) it =
+    record { past = still_past step it.past; called_at = it.called_at }
+does_bounded fences it =
+    record {
+      past = record {
+        known = it.past.known;
+        rests = it.past.rests;
+        read = it.past.read;
+        written = it.past.written;
+        control = it.past.control;
+        acquired = omega (it.called_at, it.past.acquired, it.past.read, it.past.written);
+        released = it.past.released;
+        forward_time = it.past.forward_time;
+        forward_view = it.past.forward_view;
+        forward_rests = it.past.forward_rests;
+      };
+      called_at = it.called_at;
+    }
+does_bounded (calls answer time can _) it =
+    record {
+      past = record {
+        known = λ register. grind_qf (can.is_past, it.past.known register);
+        rests = λ register. grind_qf (can.is_past, it.past.rests register);
+        read = it.past.read;
+        written = it.past.written;
+        control = it.past.control;
+        acquired = it.past.acquired;
+        released = it.past.released;
+        forward_time = it.past.forward_time;
+        forward_view = it.past.forward_view;
+        forward_rests = it.past.forward_rests;
+      };
+      called_at = can.is_past;
+    }
+
+pub still_does :
+    {memory bigger : Memory} {id : ThreadId} {t after : Thread} {instruction : Instruction}
+    (more : Extends memory bigger)
+    → Bounded memory.length t
+    → Does memory id t instruction after
+    → Does bigger id t instruction after
+still_does {id = id} more it (steps step no_call) = steps (still_executes more id it.past step) no_call
+still_does more it fences = fences
+still_does {id = id} {t} more it (calls {asked} {allows = allows} answer time can allowed) =
+    calls answer time (still_writes more id can) (
+      ap (λ events. allows events (place t.views asked) answer)
+        (same_events more (time - 1) (omega can.is_past))
+      ∙ allowed)
+
+pub does_keep :
+    {memory : Memory} {id : ThreadId} {t after : Thread} {instruction : Instruction} (time : ℕ)
+    → Does memory id t instruction after
+    → t.views.made time ≡ true
+    → after.views.made time ≡ true
+does_keep time (steps step _) made = stays_made time step made
+does_keep _ fences made = made
+does_keep _ (calls _ _ _ _) made = grind_qf
+
+-- Only a call makes the promise of a call.
+no_call_made :
+    {memory : Memory} {id : ThreadId} {s after : Views} {instruction : Instruction} (time : ℕ)
+    → Executes memory id s instruction after
+    → is_call instruction ≡ false
+    → (memory.message time).write.is_call ≡ true
+    → s.made time ≡ false
+    → after.made time ≡ false
+no_call_made {memory} {id} {s} {after} {instruction} time step no_call is_there not_made =
+    go (after.made time) refl
+  where
+    by_store : {instruction : Instruction} {after : Views}
+        → Executes memory id s instruction after
+        → is_call instruction ≡ false
+        → after.made time ≡ true
+        → (s.made time ≡ true) ⊎ ((memory.message time).write.is_call ≡ false)
+    by_store (does_store {kind} {bytes} {at} {value} makes) _ made =
+        makes_stores time makes (parts_are kind (write_of s bytes at (place s value)) refl) made
+    by_store (updates _ _ stored_at _ _ changes) _ made = here (eqb time stored_at) refl made
+      where
+        here : (same : Bool)
+            → eqb time stored_at ≡ same
+            → cond same true (s.made time) ≡ true
+            → (s.made time ≡ true) ⊎ ((memory.message time).write.is_call ≡ false)
+        here true same _ = inr (
+            ap (λ time. (memory.message time).write.is_call) {x = time} {y = stored_at} grind_qf
+            ∙ ap (λ it. it.is_call) changes.writes.is_same)
+        here false _ made = inl made
+    by_store (does_call _ _ _ _) never _ = absurd (true≢false never)
+    by_store (does_load _ _ _) _ made = inl made
+    by_store (fails _ _ _ _) _ made = inl made
+    by_store does_full _ made = inl made
+    by_store does_loads _ made = inl made
+    by_store does_stores _ made = inl made
+    by_store computes _ made = inl made
+    by_store chooses _ made = inl made
+    by_store jumps _ made = inl made
+    by_store finishes _ made = inl made
+
+    go : (made : Bool) → after.made time ≡ made → after.made time ≡ false
+    go false same = same
+    go true same = elim (by_store step no_call same) [
+      | inl made ↦ absurd (true≢false (sym made ∙ not_made))
+      | inr is_store ↦ absurd (true≢false (sym is_there ∙ is_store))
+    ]
+
+-- ## What a thread does in a run, against the memory of its end
+
+mod _ (program : Program) (memory : Memory) (id : ThreadId) where
+  pub data Goes : Thread → Thread → Type 0 where
+    done : {t : Thread} → Goes t t
+    next : {t middle last : Thread} {instruction : Instruction}
+        → instruction_at program id t.views.own.pc ≡ some instruction
+        → IsFenced t instruction
+        → Does memory id t instruction middle
+        → Goes middle last
+        → Goes t last
+
+  and_then : {t middle last : Thread} {instruction : Instruction}
+      → Goes t middle
+      → instruction_at program id middle.views.own.pc ≡ some instruction
+      → IsFenced middle instruction
+      → Does memory id middle instruction last
+      → Goes t last
+  and_then done here fenced step = next here fenced step done
+  and_then (next first fenced step rest) here fenced_too last =
+      next first fenced step (and_then rest here fenced_too last)
+
+still_goes :
+    {program : Program} {memory bigger : Memory} {id : ThreadId} (more : Extends memory bigger)
+    {t last : Thread}
+    → Bounded memory.length t
+    → Goes program memory id t last
+    → Goes program bigger id t last
+still_goes _ _ done = done
+still_goes more it (next here fenced step rest) =
+    next here fenced (still_does more it step) (still_goes more (does_bounded step it) rest)
+
+abbrev first : Program → ThreadId → Thread
+first program id = record { views = first_views program id; called_at = 0 }
+
+first_bounded : (program : Program) (id length : ℕ) → Bounded length (first program id)
+first_bounded program id length = record { past = first_past program id length; called_at = omega }
+
+all_go : {program : Program} {now : Loose} (reached : LooseReaches program now)
+    → RunFenced reached
+    → (id : ThreadId) → Goes program now.memory id (first program id) (now.threads id)
+unfolding RunFenced
+all_go LooseReaches.starts _ id = done
+all_go {program} (LooseReaches.then_step {before} reached (LooseStep.promises new)) fenced id =
+    still_goes (adds_one before.memory new) (first_bounded program id before.memory.length)
+      (all_go reached fenced.0 id)
+all_go {program} (LooseReaches.then_step {before} reached (LooseStep.executes who {instruction} choice {after} here step))
+      fenced id =
+    go (eqb id who) refl (all_go reached fenced.0 id)
+  where
+    go : (own : Bool)
+        → eqb id who ≡ own
+        → Goes program before.memory id (first program id) (before.threads id)
+        → Goes program before.memory id (first program id) (set before.threads who after id)
+    go true own its =
+        let same : id ≡ who = grind_qf own in
+        subst (Goes program before.memory id (first program id)) {x = after} grind_qf (
+          and_then program before.memory id its
+            (ap (λ id. instruction_at program id (before.threads id).views.own.pc) same ∙ here)
+            (subst (λ id. IsFenced (before.threads id) instruction) (sym same) fenced.1)
+            (subst (λ id. Does before.memory id (before.threads id) instruction after) (sym same)
+              (does_loosely instruction choice step)))
+    go false theirs its = subst (Goes program before.memory id (first program id)) grind_qf its
+
+-- Only so many threads take steps.
+pub record Quiet (program : Program) (now : Loose) : Type 0 where
+  pub bound : ℕ
+  pub rests : (id : ThreadId) → bound ≤ id → now.threads id ≡ first program id
+
+pub quiet : {program : Program} {now : Loose} → LooseReaches program now → Quiet program now
+quiet LooseReaches.starts = record { bound = 0; rests = λ _ _. refl }
+quiet (LooseReaches.then_step before (LooseStep.promises _)) =
+    let it = quiet before in record { bound = it.bound; rests = it.rests }
+quiet (LooseReaches.then_step before (LooseStep.executes who _ _ _)) =
+    let it = quiet before in
+    record {
+      bound = max (suc who) it.bound;
+      rests = λ id far. let later : who < id = omega far in grind_qf (it.rests id (omega far), later);
+    }
+
+-- ## A call is made after all that comes before it
+
+mod _ {program : Program} {memory : Memory} {id : ThreadId} (time : ℕ)
+    (is_there : (memory.message time).write.is_call ≡ true) where
+  pub before_it : {t last : Thread}
+      → Goes program memory id t last
+      → t.views.made time ≡ false
+      → last.views.made time ≡ true
+      → max t.called_at (max t.views.read t.views.written) < time
+  before_it done not_yet made = absurd (true≢false (sym made ∙ not_yet))
+  before_it (next _ _ (steps step no_call) rest) not_yet made =
+      omega (before_it rest (no_call_made time step no_call is_there not_yet) made, (grows step).read,
+        written_grows step)
+  before_it (next _ _ fences rest) not_yet made = omega (before_it rest not_yet made)
+  before_it {t} {last} (next _ fenced (calls answer at can _) rest) not_yet made =
+      go (eqb time at) refl λ still. before_it rest still made
+    where
+      go : {read : ℕ} (same : Bool)
+          → eqb time at ≡ same
+          → (cond (eqb time at) true (t.views.made time) ≡ false → max at read < time)
+          → max t.called_at (max t.views.read t.views.written) < time
+      go true same _ = let equal : time ≡ at = grind_qf in omega (equal, can.after_needs, fenced)
+      go false other later =
+          omega (later (ap (λ same. cond same true (t.views.made time)) other ∙ not_yet), can.after_needs)
+
+-- ## Memory up to a time
+
+abbrev pub nothing : Message
+nothing = record { by = 0; write = called 0 0 }
+
+abbrev pub cut : Memory → (length : ℕ) → Memory
+cut memory length = record {
+  length = length;
+  message = λ time. cond (leb time length) (memory.message time) nothing;
+  start = memory.start;
+}
+
+cut_extends : (memory : Memory) (length : ℕ) → length ≤ memory.length → Extends (cut memory length) memory
+cut_extends memory length past = record {
+  longer = past;
+  same_message = λ time early. grind_qf;
+  same_start = refl;
+}
+
+next_message : (memory : Memory) (length : ℕ)
+    → with_message (cut memory length) (memory.message (suc length)) ≡ cut memory (suc length)
+next_message memory length i = record {
+  length = suc length;
+  message = fun_ext same i;
+  start = memory.start;
+}
+  where
+    same : (time : ℕ)
+        → set (cut memory length).message (suc length) (memory.message (suc length)) time
+          ≡ (cut memory (suc length)).message time
+    same time = go (eqb time (suc length)) refl
+      where
+        go : (last : Bool)
+            → eqb time (suc length) ≡ last
+            → set (cut memory length).message (suc length) (memory.message (suc length)) time
+              ≡ (cut memory (suc length)).message time
+        go true last = grind_qf
+        go false other = grind_qf
+
+-- ## One step more of a thread
+
+mod _ {program : Program} {memory : Memory} where
+  abbrev pub at_time : (length : ℕ) → (ThreadId → Views) → Arm
+  at_time length threads = record { memory = cut memory length; threads = threads }
+
+  mod _ {length : ℕ} (past : length ≤ memory.length) {id : ThreadId} where
+    record Went (threads : ThreadId → Views) (after : Thread) : Type 0 where
+      reached : EndReaches program
+          (at_time length (set threads id (knowing after.views after.called_at)))
+      within : Within length (knowing after.views after.called_at)
+
+    one_more_step : {threads : ThreadId → Views} {t after : Thread} {instruction : Instruction}
+        → EndReaches program (at_time length threads)
+        → threads id ≡ knowing t.views t.called_at
+        → Within length (knowing t.views t.called_at)
+        → instruction_at program id t.views.own.pc ≡ some instruction
+        → IsFenced t instruction
+        → is_call instruction ≡ false
+        → Does memory id t instruction after
+        → max after.views.read after.views.written ≤ length
+        → Went threads after
+    one_more_step {threads} {t} {after} {instruction} reached is_it within here fenced no_call step
+          bounded =
+        go (does step fenced bounded no_call)
+      where
+        does : {after : Thread} {instruction : Instruction}
+            → Does memory id t instruction after
+            → IsFenced t instruction
+            → max after.views.read after.views.written ≤ length
+            → is_call instruction ≡ false
+            → (choice : ℕ → ℕ)
+              × (execute (cut memory length) id (knowing t.views t.called_at) instruction choice
+                  ≡ some (knowing after.views after.called_at))
+        does (steps step no_call) fenced bounded _ =
+            step_sooner (cut_extends memory length past) t.called_at within step no_call fenced
+              bounded
+        does fences _ _ _ = (λ _. 0, ap some λ i. goes_on (record t.views { acquired = same i }))
+          where
+            same :
+                max (max t.called_at t.views.acquired) (max t.views.read t.views.written)
+                ≡ max t.called_at
+                    (max t.called_at (max t.views.acquired (max t.views.read t.views.written)))
+            same = omega
+        does (calls _ _ _ _) _ _ never = absurd (true≢false never)
+
+        go :
+            (choice : ℕ → ℕ)
+            × (execute (cut memory length) id (knowing t.views t.called_at) instruction choice
+                ≡ some (knowing after.views after.called_at))
+            → Went threads after
+        go (choice, goes) = record {
+          reached =
+              EndReaches.then_step reached (
+                EndStep.executes id choice
+                  (ap (λ (s : Views). instruction_at program id s.own.pc) is_it ∙ here) no_call
+                  (ap (λ s. execute (cut memory length) id s instruction choice) is_it ∙ goes));
+          within =
+              stays_within
+                (does_so (cut memory length) id (knowing t.views t.called_at) instruction choice
+                  (knowing after.views after.called_at) goes).step
+                within;
+        }
