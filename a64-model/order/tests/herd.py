@@ -344,7 +344,7 @@ class Comparison:
         self.judge(what, paths, answer)
 
     def made(self, name, settings):
-        folder = os.path.join(self.work, name)
+        folder = os.path.join(self.work, "made_" + name)
         os.makedirs(folder)
         subprocess.run([self.diy, "-arch", "AArch64", "-variant", "fullmixed", "-metadata", "false",
                         "-oneloc", "-mode", "free"] + settings, cwd=folder, check=True,
