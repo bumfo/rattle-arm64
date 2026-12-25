@@ -50,6 +50,7 @@ What a snapshot shows differs in these points ([`specs/Observe.antt`](specs/Obse
 
 - `MeetsClaim` says what `main`'s contract means for the process: it hasn't crashed, a status it ends with is one that `ensures` allows, it panics only if it may, its trace keeps `always` and the limit, and a fair run ends if the claim says so. It differs from upstream's as `RunsAs` does, and has no `loads`.
 - `IsBuiltForMac` is what a build is to ensure: the file meets each claim that is verified of the program for `lp64 16384` and `darwin_calls`, and is compiled from the program if that is closed. `IsClosed` is a parameter, since upstream's lies in the generator's library. Whoever uses it has to name upstream's. With one that no program meets the second part would say nothing.
+- [`verdicts`](verdicts/src/Lib.antt) proves that what `rattle verdict --target aarch64-darwin` states of a program is the premise of the first part. A verdict names the table of [`logic/darwin/calls`](../../../../logic/darwin/calls), which is written a second time since the compiler's logic doesn't have the machine, and `same_calls` says that the two tables are equal. So a change to one has to be made to the other.
 - `lemmas/src/Claim.antt` proves, as upstream does, that the executable of a correct program meets its claim (`correct_meets_claim`). By `is_built` the proof of a generator has two things to show: a verified program is closed, and the file of a closed program is one that `IsCompiledForMac` allows.
 - The program's inputs are statics as on Linux, so the loader is upstream's `linux_loader`.
 
@@ -179,8 +180,11 @@ Faults that these proofs found in the statement or in the model, all repaired:
 ANTT=.../antt python3 check.py
 ANTT=.../antt python3 check.py --calls CALLS 30
 ANTT=.../antt python3 tests/refused.py FOLDER
+ANTT=.../antt python3 verdicts/check.py
 ```
 
 The first checks the definitions, the lemmas and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call, and MIR allows all those that the model does. This tests the definitions that `Replies` is about.
 
 The third makes mistakes, one after another, and expects a proof to fail for each: 57 in the statement or the model, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 17 in the statement or the model that would let the model give a reply, a step, a sleeper or a descriptor that MIR doesn't allow, which the lemmas find.
+
+The fourth checks `verdicts`, and that its lemmas fail with eight wrong tables, targets and loaders.
