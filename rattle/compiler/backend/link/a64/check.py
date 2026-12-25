@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """check.py OUT [variants [WORD]]: proves the linker of a compiler that only writes A64 code for macOS: the crates
-link/sha256, link/macho and link, in the tree OUT/tree that bootstrap/proof-a64/tree.sh and tree.py make. The proofs go
+link/sha256, link/macho and link, in the tree OUT/tree that bootstrap/proof-a64/tree.sh makes. The proofs go
 to OUT/proofs. RATTLE and ANTT are as prove.py wants them, which PROVE may name if it is another.
 
 With `variants`, each wrong statement or wrong line of code below is put into the tree, one at a time, and the proof
@@ -54,7 +54,7 @@ VARIANTS = [
     ("the file ends in the middle", MAC, "end: sizes.locals_end()", "end: sizes.locals_end() / 2"),
     ("the program starts with its settings", MAC,
      "entry: layout.address(Symbol::Runtime(Runtime::Start))", "entry: layout.address(Symbol::Runtime(Runtime::Settings))"),
-    ("the file is said to need half its alignment", MAC, "align: sizes.align()", "align: sizes.align() / 2"),
+    ("the file is said to need half its alignment", MAC, "        align,\n", "        align: align / 2,\n"),
     ("the code takes the names of the other runtime", MAC, "aarch64::BOUND_NAMES", "aarch64::IMPORTED_NAMES"),
     ("variables have 4 KiB pages in the code", SECTION,
      "let bss = variables + in_pages(self.variables);",
@@ -74,7 +74,6 @@ def main():
     out, word = os.path.realpath(sys.argv[1]), (sys.argv[3:] + [""])[0]
     subprocess.run(["bash", os.path.join(RATTLE, "bootstrap/proof-a64/tree.sh"), os.path.join(out, "tree")],
                    check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([sys.executable, os.path.join(HERE, "tree.py"), os.path.join(out, "tree/rattle")], check=True)
     result = prove(out)
     print(result.stdout.rstrip().splitlines()[-1])
     if result.returncode:

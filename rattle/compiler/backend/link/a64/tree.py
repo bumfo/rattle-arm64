@@ -113,7 +113,10 @@ between(L + 'src/section.rt', '    /// The same for AArch64 code for macOS, whos
 between(L + 'src/section.rt', '\n    fn padded_image(&self)', '}\n\n/// A section\'s size')
 between(L + 'src/section.rt', 'fn in_image_pages(size', 'impl std::marker::Model for Widest')
 edit(L + 'specs/Placement.antt',
-    (1, "The runtime's proof puts the two exceptions on Linux's stack.", "The two exceptions aren't in the file."),
+    (1, "    -- The runtime's proof puts the two exceptions on Linux's stack.\n", ''),
+    (1, '    pub last :\n        (symbol : Symbol) → is_from_linux symbol ≡ false → offset symbol ≤', '    pub last : (symbol : Symbol) → offset symbol ≤'),
+    (1, 'use Bool, false\n', 'use Bool\n'),
+    (1, 'use is_code, is_from_linux\n', 'use is_code\n'),
     (1, '--   LoadAddress      a page of headers', '--   LoadAddress      a page of headers, and a page of slots'),
     (1, '(base % 4096 ≡ 0)', '(base % 16384 ≡ 0)'),
     (1, '(offset (Marker LocalsStart) % 4096 ≡ 0)', '(offset (Marker LocalsStart) % 16384 ≡ 0)'),
@@ -194,7 +197,7 @@ edit(L + 'src/lib.rt',
     // either way.
     if aarch64::is_chosen() {
         if layout.sizes().padded_total() > A64_REACH {
-            return Err(Error::TooLarge);
+            return Err(Error::TooLargeForMac);
         }
         return write(objects, &layout, pool);
     }
@@ -202,7 +205,7 @@ edit(L + 'src/lib.rt',
     let larger = stubs::added(objects, pool);
     write(&larger, &Layout::new_in(&larger, pool)?, pool)
 """, """    if layout.sizes().padded_total() > A64_REACH {
-        return Err(Error::TooLarge);
+        return Err(Error::TooLargeForMac);
     }
     write(objects, &layout, pool)
 """),
@@ -247,7 +250,7 @@ mac-write_for_mac-returns known =
     let names = rw known.in-Some.is at known.bound_names-names.ensures.value in
     let written =
       rw (known.start.ensures.value, known.start-2.ensures.value, known.start-3.ensures.value,
-          known.locals_end.ensures.value, known.address.ensures.value, known.align.ensures.value,
+          known.locals_end.ensures.value, known.address.ensures.value, known.align-align.ensures.value,
           known.deref.ensures.value, known.sizes-sizes.ensures.value)
         at known.write.ensures.value in
     starts-if-written sizes (address_in known.args.layout.now (Runtime Start))
@@ -275,5 +278,6 @@ edit(L + 'lemmas/Program.antt',
           functions process
       → HasProgram objects functions process
 """),
+    (1, 'last = λ symbol _. address_in-last', 'last = λ symbol. address_in-last'),
     (1, '    is_small = omega only layout.sizes.fits;\n', '    is_small = omega only layout.sizes.fits;\n    is_close = maps.is_close;\n    fits = omega only is_layout.sizes_of.in_total;\n'),
     (1, '    starts = maps.starts;\n', '    has_slots = maps.has_slots;\n    is_code = maps.is_code;\n    starts = maps.starts;\n'))

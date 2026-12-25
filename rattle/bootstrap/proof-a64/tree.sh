@@ -7,11 +7,14 @@
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
 # The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt and
-# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. These crates are
-# proved in full there: aarch64, object and assembler; abi/layout, abi/tables/{recipes,linking},
-# abi/ffi/{foreign,adapters}, codegen/baseline/refinement and codegen/baseline; and bootstrap/proof-a64/functions, which
-# exists only there and has the theorem about the functions that the baseline compiles. These aren't: the rest of
-# abi/tables, abi/ffi/hosted, runtime, and the crates of codegen/common, which need O3's crates for x86-64.
+# a64/floats.rt are those that Mac builds use. The answers about x86-64's encoder are left out. link/a64/tree.py gives
+# the tree the Mac's linker, and runtime.py the contracts of the Mac's runtime. These crates are proved in full there:
+# aarch64, object, assembler, limits and runtime; link and the crates below it; abi/layout, abi/tables and the crates
+# below it, abi/ffi/{foreign,adapters,hosted}; codegen/baseline/refinement and codegen/baseline; codegen/common/{linking,
+# interface,graph}; codegen, whose theorem is about a linked program; and passes/prune, the baseline's only pass.
+# bootstrap/proof-a64/{functions,program} exist only there: the theorem about a function on its own, and the baseline's
+# build of a whole program with an example. These aren't: codegen/quick, codegen/optimizing and the crates of
+# codegen/common that only they need, the other passes, and build, whose theorems are about Linux and about O3.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -27,8 +30,8 @@ a = 'compiler/backend/x86/assembler'
 def put(o, a):
     for folder, _, files in os.walk(o):
         for f in files:
-            if f.endswith(('.antt', '.rt')):
-                src = os.path.join(folder, f); to = a + src[len(o):]
+            if f.endswith(('.antt', '.rt', '.a64')):
+                src = os.path.join(folder, f); to = (a + src[len(o):]).replace('BUILD.a64', 'BUILD.bazel')
                 os.makedirs(os.path.dirname(to), exist_ok=True)
                 shutil.copyfile(src, to)
 def edit(p, *pairs):
@@ -42,29 +45,53 @@ put('bootstrap/proof-a64/object', 'compiler/backend/object')
 put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
-# The crate with the theorem about compiled functions, and a program that uses it.
-for folder in ('', '/example'):
-    folder = 'bootstrap/proof-a64/functions' + folder
+# These crates are also about Linux, x86-64's features or O3. Only these files of theirs stay, beside those in `tree`.
+def only(crate, *kept):
+    crate = 'compiler/backend/' + crate
+    kept = {os.path.join(crate, it + '.antt') for it in kept} | {crate + '/proofs/Lib.antt'}
+    for folder, _, files in os.walk(crate):
+        for f in files:
+            it = os.path.join(folder, f)
+            if f.endswith('.antt') and it not in kept and not os.path.exists('bootstrap/proof-a64/tree/' + it): os.remove(it)
+only('runtime/theory', 'lemmas/Initial', *('lemmas/Memory/' + it for it in ('Lists', 'Pointers', 'Statics', 'Locals')))
+only('codegen/common/interface', *('specs/' + it for it in ('Lib', 'Direct', 'Compiled', 'Names', 'Held', 'Frame', 'Boundary', 'Emitted', 'Lowered', 'Instance')))
+edit('compiler/backend/codegen/common/interface/specs/Compiled.antt', ('use IsVersion3, X86, host_of', 'use X86, host_of'))
+only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills', 'Lemmas/Foreign')),
+    *('lemmas/' + it for it in ('Optimized', 'Optimized/Compiling', 'Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions', 'Holes', 'Values', 'CompiledStatics')))
+# What Linux's executable does is left out of these, and the names of the lemmas' files stay.
+pruned = 'passes/prune/executable'
+only(pruned, 'specs/Hollowed', 'specs/Pruned', 'specs/Vacated', 'lemmas/Closed', 'lemmas/Crates')
+def cut(p, start, end=None):
+    s = open(p).read()
+    first = s.index(start)
+    open(p, 'w').write((s[:first] + (s[s.index(end, first):] if end else '')).rstrip('\n') + '\n')
+unused = [(it, '') for it in ('from Rattle.beside.specs.Beside use BuildsBeside\n', 'from Rattle.object.specs.Object use Definition\n', 'from RattleBehavior.Budget use RuntimeConfig\n')]
+pruned = 'compiler/backend/' + pruned
+for it in 'Hollowed', 'Vacated':
+    edit('%s/specs/%s.antt' % (pruned, it), *unused)
+    cut('%s/specs/%s.antt' % (pruned, it), '-- It can stand before any other pass')
+edit(pruned + '/specs/Pruned.antt', ('IsBuiltFrom, code_of', 'code_of'), unused[2])
+cut(pruned + '/specs/Pruned.antt', 'abbrev pub PruningBuilds', '-- ## The same')
+cut(pruned + '/specs/Pruned.antt', '-- Before or after the other passes.')
+edit(pruned + '/lemmas/Crates.antt', ('from Rattle.pruned.specs.Lemmas.Theorem use pruned_build\n', ''), ('PruningBuilds, ', ''))
+cut(pruned + '/lemmas/Crates.antt', 'pub pruning_builds')
+# The crate with the theorem about compiled functions, a program that uses it, and the build of a whole program.
+for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random'):
+    folder = 'bootstrap/proof-a64/' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
-# The files about the tables name x86-64's target, whose pages have 4 KiB, and all other files `the_target`, which
-# has 16 KiB in this tree. With both, no program could meet the premises of the theorem in functions, since it
-# would need two targets.
-tables = 'compiler/backend/abi/tables'
-edit(tables + '/model/src/Lib.antt', ('pub mod Format\n', 'pub mod TheTarget\npub mod Format\n'))
-target = 'from RattleTables.TheTarget use the_target\n'
-for folder, _, files in os.walk(tables):
-    for f in files:
-        p = os.path.join(folder, f)
-        if not f.endswith('.antt') or p.endswith('/model/src/TheTarget.antt'): continue
-        s = open(p).read()
-        # Its page is used only as the least size of the cache.
-        new = s.replace('x86_64.page_size', '4096')
-        new = re.sub(r'^(from RattleLanguage\.Target use )x86_64\n', target, new, flags=re.M)
-        new = re.sub(r'^(from RattleLanguage\.Target use .*), x86_64\n', r'\1\n' + target, new, flags=re.M)
-        new = re.sub(r'\bx86_64\b', 'the_target', new)
-        if new != s: open(p, 'w').write(new)
 # The words of A64 may be refused, and then the compiler doesn't end.
-edit(a + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
+for it in (a, 'compiler/backend/abi/tables', 'compiler/backend/abi/ffi/hosted'):
+    edit(it + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
+# This crate links ELF files, for x86-64. Its theorem says that its functions don't panic, also where the code is longer.
+hosted = 'compiler/backend/abi/ffi/hosted/'
+for folder, _, files in os.walk(hosted + 'src'):
+    for it in files:
+        s = open(folder + '/' + it).read()
+        s = re.sub(r'(SettlesWithin asm\.old asm\.new )(\d+)', lambda it: it[1] + str(5 * int(it[2])), s)
+        open(folder + '/' + it, 'w').write(s)
+for it, old, new in ('Routines', r'\(15 \*', '(72 *'), ('Symbols', r'\n  loop-section(-\d)?-measure = .*;', ''):
+    s = open(hosted + 'proofs/Invariants/%s.antt' % it).read()
+    open(hosted + 'proofs/Invariants/%s.antt' % it, 'w').write(re.sub(old, new, s))
 # Lemmas about x86-64's bytes.
 os.remove(a + '/specs/OneStep.antt')
 edit(a + '/specs/Lib.antt', ('pub mod OneStep\n', ''), ('pub mod Encoding\n', 'pub mod Encoding\npub mod Aarch64\n'), ('pub mod TheConstants\n', ''))
@@ -82,6 +109,59 @@ edit('compiler/BUILD.bazel', ('        "//compiler/lemmas": "RattleLemmas",\n', 
     + model % ('source:x86', 'X86') + model % ('words', 'RattleX86Words') + model % ('arithmetic', 'RattleX86Arithmetic') + model % ('floats', 'RattleX86Floats') + '        "//a64-model": "A64",\n'))
 edit('bootstrap/darwin/prove.py', ("def folder_of(label, package):\n", "def folder_of(label, package):\n    if label == '//a64-model': return '../a64-model/a64/antt/A64'\n"))
 P
+# The linker of a compiler that only writes for the Mac.
+python3 "$w/rattle/compiler/backend/link/a64/tree.py" "$PWD"
+python3 - <<'P'
+import os
+def edit(p, *pairs):
+    s = open(p).read()
+    for old, new in pairs:
+        assert old in s, (p, old)
+        s = s.replace(old, new)
+    open(p, 'w').write(s)
+# What the MIR's system calls are on the Mac.
+model = '        "//a64-model/macos": "MacOS",\n'
+more = model + '        "//compiler/backend/refinement/darwin": "RattleDarwin",\n'
+edit('compiler/BUILD.bazel', (model, more))
+# The passes' logic.
+s = open('compiler/BUILD.bazel').read()
+last = '        "//compiler/backend/refinement/model/process": "RattleX86Process",\n'
+at = s.index(last, s.index('    name = "logic",\n')) + len(last)
+open('compiler/BUILD.bazel', 'w').write(s[:at] + '        "//a64-model": "A64",\n' + more + s[at:])
+other = "    if label == '//a64-model/macos': return '../a64-model/macos/antt/MacOS'\n"
+edit('bootstrap/darwin/prove.py', (other, other + "    if label == '//compiler/backend/refinement/darwin': return label[2:] + '/specs'\n"))
+# What the theorem about compiled functions takes of the runtime's object. What its routines do isn't stated yet.
+p = 'compiler/backend/runtime/specs/Object.antt'
+s = open(p).read()
+start, end = s.index('pub record IsRuntime '), s.index('abbrev pub IsRuntimeWith')
+s = s[:start].replace('from Rattle.runtime.specs.Launch use StartCode\n', 'from Rattle.runtime.specs.Launch use StartCode\nfrom Rattle.runtime.specs.Library use AreListed, list_name\nfrom Rattle.runtime.specs.Names use IsList\n') + '''pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
+    (object : Object) : Type 0 where
+  pub tables : ℕ
+  pub has_page : 4096 ≤ tables
+  pub ids : List ℕ
+  pub holes : List Hole
+  pub settings : Any (IsSettings tables) object.definitions
+  pub reserve_fits : reserve < 2 ^ 31
+  pub counts_reserve : CountsReserve defaults reserve
+  -- dyld binds a slot for each of these.
+  pub names : List Text
+  pub lists_names : Any (IsList list_name names) object.definitions
+  pub are_listed : AreListed names
+
+''' + s[end:]
+open(p, 'w').write(s)
+# The driver. A64 code uses no AVX-512, and the Mac's linker has no fact of its own about the file's form.
+p = 'compiler/backend/codegen/'
+edit(p + 'lemmas/Theorem.antt', ('HoldsForeign config.uses_avx512', 'HoldsForeign false'))
+edit(p + 'src/linked.rt', ('HoldsForeign config.uses_avx512', 'HoldsForeign false'))
+for it in ('Linked', 'Linked/LinkPieces'): edit(p + 'proofs/Answers/' + it + '.antt', ('linked.succeeds.0 (search rules), linked.format, ', 'linked.succeeds refl, '))
+edit(p + 'proofs/Answers/Linked/LinkPieces.antt', ('from std.Logic use inl, inr\n', 'from std.Logic use inl, inr\nfrom std.Path use refl\n'))
+edit(p + 'src/program.rt', ('#[total]\nfn hosted_reserve', '#[never_panics]\nfn hosted_reserve'))
+edit(p + 'specs/Lemmas.antt', ('pub mod AnyClaim\n', ''))
+os.remove(p + 'specs/Lemmas/AnyClaim.antt')
+edit(p + 'BUILD.bazel', ('        "//compiler/backend/refinement/linux",\n', ''))
+P
+python3 "$w/rattle/bootstrap/proof-a64/runtime.py" "$PWD"
 mkdir -p "$out/rattle/build"
 # Only what changed, so that the times of the rest stay.
 rsync -rlpc --delete --exclude /build --exclude __pycache__ "$out/new/rattle/" "$out/rattle/"

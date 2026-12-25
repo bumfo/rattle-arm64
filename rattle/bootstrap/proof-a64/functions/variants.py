@@ -4,9 +4,10 @@
 
 """variants.py OUT WORK [NUMBER..]: checks that the contracts of this crate refuse wrong code, and that its proofs refuse
 wrong statements. OUT is a folder that tree.sh made, WORK a folder of prove.py in which the crate is proved, and RATTLE
-and ANTT are set as for prove.py. Each of VARIANTS changes src/lib.rt in one place, and the step `theorem` must then
-fail at the function that it names. Each of STATEMENTS changes a statement, or the state that shows that a premise can
-be met, and the step `contracts` must then fail with the given words in an error."""
+and ANTT are set as for prove.py, which PROVE may name if it is another. Each of VARIANTS changes src/lib.rt in one
+place, and the step `theorem` must then fail at the function that it names. Each of STATEMENTS changes a statement, or
+the state that shows that a premise can be met, and the step `contracts` must then fail with the given words in an
+error."""
 
 import os
 import re
@@ -46,8 +47,8 @@ STATEMENTS = [
      "address_in (Symbol.Runtime Runtime.Copy) = 0x300000", "`IsLoaded image_of (`"),
     ("a stack pointer that isn't a multiple of 16", MET, "sp = 0x1080000;", "sp = 0x1080008;",
      "expected type `◌≡◌ {A = ℕ} 0 8`"),
-    ("another limit of the stack in x23", MET, "(0x1000000 + 4112) 0)", "(0x1000000 + 4111) 0)",
-     "expected type `◌≡◌ {A = ℕ} 16781327 16781328`"),
+    ("another limit of the stack in x23", MET, "(0x1000000 + stack_reserve) 0)", "(0x1000000 + 147455) 0)",
+     "expected type `◌≡◌ {A = ℕ} 16924671 16924672`"),
 ]
 
 
@@ -57,7 +58,7 @@ def run(path, log, text, right):
         os.remove(log)
     try:
         open(path, "w").write(text)
-        prove = [sys.executable, OUT + "/rattle/bootstrap/darwin/prove.py", "--work", WORK]
+        prove = [sys.executable, os.environ.get("PROVE", OUT + "/rattle/bootstrap/darwin/prove.py"), "--work", WORK]
         subprocess.run([*prove, "//%s:a64_functions" % CRATE], stdout=subprocess.DEVNULL, cwd=OUT + "/rattle")
     finally:
         open(path, "w").write(right)
