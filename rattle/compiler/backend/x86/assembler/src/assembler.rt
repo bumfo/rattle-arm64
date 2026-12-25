@@ -10,7 +10,8 @@ ghost {
   from Rattle.assembler.specs.Assembler use Draft, IsValid, draft, field_for, label_offset, shifted
 };
 ghost { from Rattle.assembler.specs.Labels use AreAimed, IsBoundIn };
-ghost { from Rattle.object.specs.Code use AreInside, relocate };
+ghost { from Rattle.assembler.specs.Processor use Reaches, lands };
+ghost { from Rattle.object.specs.Code use AreInside, WritesA64, relocate };
 ghost { from RattleLemmas.Quantifiers use All };
 ghost { from native.List use get_elem? as slice_get };
 ghost { from std.List use map };
@@ -88,7 +89,6 @@ impl Model for Assembler {
 }
 
 impl Assembler {
-    ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
     ghost { from RattleLemmas.Results use IfOk, IsOk };
     ghost {
       from Rattle.assembler.specs.Assembler use
@@ -98,8 +98,12 @@ impl Assembler {
     ghost {
       from Rattle.assembler.specs.Labels use Closes, IsComplete, IsMade, IsOpen, Opens, Settles
     };
-    ghost { from Rattle.assembler.specs.Own use AddBorrow, AfterEntry, BeforeJump, Ordered, most_bytes };
-    ghost { from Rattle.assembler.specs.Processor use code_alignment };
+    ghost {
+      from Rattle.assembler.specs.Own use
+        AddBorrow, AfterEntry, BeforeJump, FitTogether, Fits, Ordered, most_bytes
+    };
+    ghost { from Rattle.assembler.specs.Processor use Reaches, code_alignment };
+    ghost { from Rattle.object.specs.Code use WritesA64 };
 
     pub fn new() -> Assembler
         ensures value { result ≡ empty }
@@ -303,7 +307,7 @@ impl Assembler {
         }
         ensures size { IfOk result λ code. length code.bytes ≡ length self.now.code.bytes }
         ensures is_valid { IfOk result λ _. IsValid self.now }
-        ensures fits { IsOk result ↔ (length self.now.code.bytes ≤ MAX_OFFSET) }
+        ensures fits { IsOk result ↔ Fits self.now }
     {
         if !is_short(self.bytes.len()) {
             return Err(TooLarge {});
@@ -325,7 +329,11 @@ impl Assembler {
     }
 
     fn jump_a64(&mut self, op: RelativeOp, label: Label)
-        requires { ⊥ }
+        requires writes { WritesA64 }
+        requires made { IsMade self.old label }
+        ensures appends { Appends self.old self.new (RefersToLabel op label) }
+        ensures labels { Settles self.old self.new }
+        ensures size { AddsAtMost self.old self.new most_bytes }
     {
         let start = self.bytes.len();
         let field = a64::to_label(&mut self.bytes, op);
@@ -340,7 +348,7 @@ impl Assembler {
         l >= 1,
         logic l
         requires complete { IsComplete self.now }
-        requires short { length self.now.code.bytes ≤ MAX_OFFSET }
+        requires fits { Fits self.now }
         ensures meets {
             (fragment : Fragment) → Appends empty self.now fragment → Meets result fragment
         }
@@ -358,6 +366,7 @@ impl Assembler {
         logic l
         requires bound { All (λ jump. IsBoundIn self.now.labels jump.target) self.now.jumps }
         requires short { length self.now.code.bytes < 2 ^ 31 }
+        requires reaches { Reaches self.now.jumps (label_offset self.now.labels) }
         ensures meets {
             (fragment : Fragment) → Appends empty self.now fragment → Meets result fragment
         }
@@ -386,9 +395,7 @@ impl Assembler {
             IfOk result
               λ code. length code.bytes ≡ length self.old.code.bytes + length rest.now.code.bytes
         }
-        ensures fits {
-            IsOk result ↔ (length self.old.code.bytes + length rest.now.code.bytes ≤ MAX_OFFSET)
-        }
+        ensures fits { IsOk result ↔ FitTogether self.old rest.now }
     {
         self.append(&rest.finish()?);
         self.finish()
@@ -401,6 +408,9 @@ impl Assembler {
         ensures size {
             length self.new.code.bytes ≡ length self.old.code.bytes + length code.now.bytes
         }
+        ensures jumps {
+            (self.new.jumps ≡ self.old.jumps) × (self.new.labels ≡ self.old.labels)
+        }
     {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(code.bytes());
@@ -411,24 +421,33 @@ impl Assembler {
     }
 }
 
-/// Whether each label is within reach: 1 MiB either way for an `adr`, and 128 MiB for a branch.
+/// Whether each jump gets to its label.
 fn labels_reach(jumps: &[Relocation<Label>], labels: &[Option<u32>]) -> bool
-    requires { ⊥ }
+    requires writes { WritesA64 }
+    requires bound { All (λ jump. IsBoundIn labels.now jump.target) jumps.now }
+    ensures { (result ≡ true) ↔ Reaches jumps.now (label_offset labels.now) }
 {
     for jump in jumps {
-        let (start, reach) = match jump.field() {
-            Field::Adr => (0, 1u64 << 20),
-            // The `b` that it needs where a `b.cond` doesn't reach comes second.
-            Field::Branch19 => (4, 1 << 27),
-            _ => (0, 1 << 27),
-        };
-        let target = bound_offset(labels, jump.target()) as u64;
-        let distance = target.wrapping_sub(jump.offset() as u64 + start);
-        if distance.wrapping_add(reach) >= 2 * reach {
+        if !lands(jump.field(), jump.offset(), bound_offset(labels, jump.target())) {
             return false;
         }
     }
     true
+}
+
+/// Whether a jump in this field at `place` gets to `target`: 1 MiB either way for an `adr`, and 128 MiB for a branch.
+fn lands(field: Field, place: u32, target: u32) -> bool
+    requires { WritesA64 }
+    ensures { result ≡ lands field place target }
+{
+    let (lead, reach) = match field {
+        Field::Adr(_) => (0, 1u64 << 20),
+        // The `b` that it needs where a `b.cond` doesn't reach comes second.
+        Field::Branch19(_) => (4, 1 << 27),
+        _ => (0, 1 << 27),
+    };
+    let distance = (target as u64).wrapping_sub(place as u64);
+    distance % 4 == 0 && distance.wrapping_sub(lead).wrapping_add(reach) < 2 * reach
 }
 
 fn with_jumps(mut bytes: Vec<u8>, jumps: &[Relocation<Label>], labels: &[Option<u32>]) -> Vec<u8>

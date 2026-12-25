@@ -7,9 +7,9 @@
 #
 #   RATTLE=.. ANTT=.. python3 OUT/rattle/bootstrap/darwin/prove.py --work OUT/proofs //compiler/backend/x86/assembler
 #
-# The files in assembler and tree take the place of those with the same path, and the assembler's a64.rt is the one
-# that Mac builds use. The answers about x86-64's encoder are left out. The crate isn't proved in full yet: `refer`,
-# `jump`, `finish` and `field_for` in assembler.rt still have goals, about the fields that hold A64's distances.
+# The files in assembler, object and tree take the place of those with the same path, and the assembler's a64.rt is the one
+# that Mac builds use. The answers about x86-64's encoder are left out. The crate isn't proved in full yet: `refer`
+# and `field_for` in assembler.rt still have goals, about references to symbols.
 
 set -euo pipefail
 w=$(cd "$(dirname "$0")/../../.." && pwd) out=$1
@@ -35,6 +35,7 @@ def edit(p, *pairs):
         s = s.replace(old, new, 1)
     open(p, 'w').write(s)
 put('bootstrap/proof-a64/assembler', a)
+put('bootstrap/proof-a64/object', 'compiler/backend/object')
 shutil.copyfile('bootstrap/darwin/overlay/' + a + '/src/a64.rt', a + '/src/a64.rt')
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')

@@ -1,0 +1,113 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the linker writes in the code of this processor, A64. The words are sums, as the contracts of
+-- compiler/backend/aarch64 give them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Distances use distance, is_close, long_distance, overwrite, reaches
+from Rattle.object.types use
+    Address, AddressOrStub, Adr, Branch, Branch19, Call, FarHigh, FarLow, Jump, Near, NearOrStub,
+    Page, WordHigh, WordLow, relocation-Field as Field
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+-- Whether the compiler writes A64's fields.
+abbrev pub WritesA64 : Type 0
+WritesA64 = Unit
+
+-- Code stays the same if it is loaded this much further on, or a multiple of it: `adrp` counts pages.
+abbrev pub base_alignment : ℕ
+base_alignment = 4096
+
+-- How many bytes the linker may change.
+abbrev pub width : Field → ℕ
+width (Address _) = 7
+width (AddressOrStub _) = 7
+width (Page _) = 8
+width Call = 12
+width Jump = 12
+width (Branch19 _) = 8
+width _ = 4
+
+-- What the last four bytes of the field at `place` hold, for a field that x86-64's code has too.
+abbrev pub field_value : Field → (place target : ℕ) → ℕ
+field_value FarLow place target = distance (place + 4) target % 2 ^ 31
+field_value FarHigh place target = long_distance place (target + 10) / 2 ^ 31 % 2 ^ 32
+field_value WordLow place target = distance place target
+field_value WordHigh place target = long_distance place (target + 4) / 2 ^ 32
+field_value (Address _) place target = distance (place + 7) target
+field_value (AddressOrStub _) place target = distance (place + 7) target
+field_value _ place target = distance (place + 4) target
+
+abbrev pub is_near : Field → Bool
+is_near Near = true
+is_near (Address _) = true
+is_near _ = false
+
+-- ## A64's fields
+
+abbrev pub no_operation : ℕ
+no_operation = 0xD503_201F
+
+abbrev pub branch_word : (calls : Bool) (distance : ℕ) → ℕ
+branch_word calls distance = cond calls 0x9400_0000 0x1400_0000 + distance / 4 % 2 ^ 26
+
+-- Conditions come in pairs, and the last bit tells them apart.
+abbrev pub other_condition : (condition : ℕ) → ℕ
+other_condition condition = condition / 2 * 2 + (1 - condition % 2)
+
+abbrev pub branch_if_word : (condition distance : ℕ) → ℕ
+branch_if_word condition distance = 0x5400_0000 + distance / 4 % 2 ^ 19 * 2 ^ 5 + condition
+
+-- An `adr`, or an `adrp`, whose distance is in pages.
+abbrev pub address_word : (opcode d distance : ℕ) → ℕ
+address_word opcode d distance = opcode + distance % 4 * 2 ^ 29 + distance / 4 % 2 ^ 19 * 2 ^ 5 + d
+
+abbrev pub pages : (place target : ℕ) → ℕ
+pages place target = (target / 4096 + 2 ^ 64 - place / 4096 % 2 ^ 64) % 2 ^ 32
+
+-- The `add` of the last 12 bits of the address after it.
+abbrev pub low_word : (d target : ℕ) → ℕ
+low_word d target = 0x9100_0000 + target % 4096 * 2 ^ 10 + d * 2 ^ 5 + d
+
+-- An `adrp` and an `add`, which leave the address in the register.
+abbrev pub page_words : (d place target : ℕ) → List ℕ
+page_words d place target = [ address_word 0x9000_0000 d (pages place target), low_word d target ]
+
+abbrev pub far_words : (calls : Bool) (place target : ℕ) → List ℕ
+far_words calls place target =
+    cond (reaches (2 ^ 27) (place + 8) target)
+      [ no_operation, no_operation, branch_word calls (distance (place + 8) target) ]
+      [ address_word 0x9000_0000 16 (pages place target), low_word 16 target,
+        cond calls 0xD63F_0000 0xD61F_0000 + 16 * 2 ^ 5 ]
+
+abbrev pub words_at : Field → (place target : ℕ) → List ℕ
+words_at (Page r) place target = page_words (r % 32) place target
+words_at Call place target = far_words true place target
+words_at Jump place target = far_words false place target
+words_at (Branch calls) place target = [ branch_word calls (distance place target) ]
+words_at (Branch19 c) place target =
+    cond (reaches (2 ^ 20) place target)
+      [ branch_if_word (c % 16) (distance place target), no_operation ]
+      [ branch_if_word (other_condition (c % 16)) 8,
+        branch_word false (distance (place + 4) target) ]
+words_at (Adr r) place target = [ address_word 0x1000_0000 (r % 32) (distance place target) ]
+words_at field place target = [ field_value field place target ]
+
+-- Puts words one after another.
+abbrev pub put : (offset : ℕ) → List ℕ → Bytes → Bytes
+put offset [] bytes = bytes
+put offset (word ∷ rest) bytes = put (offset + 4) rest (overwrite offset word bytes)
+
+-- Fills in the field at this offset, which is loaded at `place`.
+abbrev pub fill : Field → (offset place target : ℕ) → Bytes → Bytes
+fill (Address _) offset place target bytes =
+    overwrite (offset + 3) (distance (place + 7) target) bytes
+fill (NearOrStub gap) offset place target bytes =
+    overwrite offset (cond (is_close (place + 4) target) (distance (place + 4) target) gap) bytes
+fill (AddressOrStub gap) offset place target bytes =
+    cond (is_close (place + 7) target) (overwrite (offset + 3) (distance (place + 7) target) bytes)
+      (overwrite (offset + 1) gap (overwrite offset 0xE9 bytes))
+fill field offset place target bytes = put offset (words_at field place target) bytes
