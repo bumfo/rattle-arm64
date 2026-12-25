@@ -1,0 +1,104 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What has to hold of a process on the machine with store buffers, in each state that a run of it reaches.
+-- It is `IsCalm` of `A64Order.Statement` for a whole process: a thread that runs instructions loads what
+-- the next one asks for, and in a function of libSystem it loads what the function reads next.
+
+from A64.Machine.Program use
+    Answer, LoadKind, Program, Request, acquires, acquires_pc, ask, load, plain, update
+from A64.Machine.State use State
+from A64Order.Buffers use Buffered, changes, loads_from
+from ByteOrder.Buffers use MayLand, Store, changed, holds, holds_unordered, through
+from ByteOrder.Language use in_part, written
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, allowed, calling, running, verdict
+from MacOS.Machine.Run use Reachable
+use MacOS.Machine.Service as Service
+from MacOS.Machine.Service use Service
+from MacOS.Numbers use path_bytes
+from MacOSOrder.Buffers use Ram, buffers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- ## What a thread may load next
+
+abbrev pub is_plain : Request → Bool
+is_plain (load plain _ _) = true
+is_plain _ = false
+
+mod _ (now : Process buffers) where
+  abbrev pub seen_by : ThreadId → (address : ℕ) → ℕ
+  seen_by id = through (now.views id) now.memory
+
+  -- `is_plain` is false for a load that acquires, for an atomic operation, and for the comparison
+  -- before a thread sleeps.
+  pub data LoadsNext (id : ThreadId) (address : ℕ) : (is_plain : Bool) → Type 0 where
+    by_request : {s : State} {asked : Request} {rest : Answer asked → Program State}
+        → now.threads id ≡ running s (ask asked rest)
+        → loads_from asked address ≡ true
+        → LoadsNext id address (is_plain asked)
+    by_read :
+        {function : Function} {s : State} {pins : List Pin} {start size : ℕ}
+        {rest : List ℕ → Service}
+        → now.threads id ≡ calling function s pins (Service.ask (Service.read start size) rest)
+        → in_part start size address ≡ true
+        → LoadsNext id address true
+    -- A function reads a string up to its first zero, as it is now, and no more than `path_bytes` bytes.
+    by_string :
+        {function : Function} {s : State} {pins : List Pin} {start : ℕ} {rest : List ℕ → Service}
+        (offset : ℕ)
+        → now.threads id ≡ calling function s pins (Service.ask (Service.read_string start) rest)
+        → address ≡ start + offset
+        → offset < path_bytes
+        → ((before : ℕ) → before < offset → ¬ (seen_by id (start + before) ≡ 0))
+        → LoadsNext id address true
+    by_sleep :
+        {function : Function} {s : State} {pins : List Pin} {start value : ℕ}
+        {rest : Bool → Service}
+        → now.threads id ≡ calling function s pins (Service.ask (Service.sleep start value) rest)
+        → in_part start 4 address ≡ true
+        → LoadsNext id address false
+
+  -- How a thread's next step can change memory: a store leaves its buffer, or it is at an atomic operation.
+  pub data Changes (id : ThreadId) : Ram → Type 0 where
+    lands : (older : List Store) (it : Store) (newer : List Store)
+        → now.views id ≡ older ++ it ∷ newer
+        → MayLand older it
+        → Changes id (written it.write now.memory)
+    exchanges : {s : State} {asked : Request} {rest : Answer asked → Program State}
+        → now.threads id ≡ running s (ask asked rest)
+        → Changes id (changed (changes asked (seen_by id)) now.memory)
+
+  -- ## No races
+
+  pub record IsCalm : Type 0 where
+    -- While a plain store waits in a buffer, no other thread has a store to one of its bytes in its own.
+    pub stores_alone : (id other : ThreadId) (address : ℕ)
+        → eqb other id ≡ false
+        → holds_unordered address (now.views id) ≡ true
+        → holds address (now.views other) ≡ false
+    -- And none may load one next.
+    pub unseen : (id other : ThreadId) (address : ℕ) (is_plain : Bool)
+        → eqb other id ≡ false
+        → holds_unordered address (now.views id) ≡ true
+        → ¬ LoadsNext other address is_plain
+    -- No other thread's next step changes a byte that a thread may load plainly next.
+    pub loads_alone : (id other : ThreadId) (address : ℕ) (after : Ram)
+        → eqb other id ≡ false
+        → LoadsNext id address true
+        → Changes other after
+        → after address ≡ now.memory address
+    -- Each instruction may use the memory that it uses.
+    pub has_rights :
+        (id : ThreadId) (s : State) (asked : Request) (rest : Answer asked → Program State)
+        → now.threads id ≡ running s (ask asked rest)
+        → verdict now.environment id asked ≡ allowed
+
+abbrev pub IsRaceFree : Process buffers → Type 0
+IsRaceFree start = (now : Process buffers) → Reachable start now → now.status ≡ none → IsCalm now
