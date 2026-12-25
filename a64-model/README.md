@@ -122,7 +122,7 @@ The proof turns each step into one of the small language, for which `ByteOrder` 
 | the end of BR, BLR and RET | what the target rests on. A conditional branch on the register is enough, as in `cbz x30, next; next: ret` |
 | the end of an instruction that writes `sp` or leaves a flag alone | what the value of `sp` or of the flag rests on |
 
-The theorem is false without the first (`without_waiting` in `Examples/Exchanging.antt`) and without the second (`jumping_shows_more` in `Examples/Jumping.antt`).
+The theorem is false without any one of them: `without_waiting` in `Examples/Exchanging.antt`, `jumping_shows_more` in `Examples/Jumping.antt` and `shows_more_through_sp` in `Examples/Leaving.antt` are programs without races that show more on Arm.
 
 [`Proofs/Waiting.antt`](order/instructions/A64Order/Proofs/Waiting.antt) has two tests that can be computed, for each item of the code and each way from one to the next. They need a table of what is known at each address, such as that x3 rests on nothing that x9 doesn't. Code that passes them meets `RunWaits` in all its runs (`always_waits`). Nothing computes that table for the compiler's code yet.
 
