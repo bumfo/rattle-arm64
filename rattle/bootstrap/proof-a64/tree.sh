@@ -113,7 +113,7 @@ P
 # The linker of a compiler that only writes for the Mac.
 python3 "$w/rattle/compiler/backend/link/a64/tree.py" "$PWD"
 python3 - <<'P'
-import os
+import os, re
 def edit(p, *pairs):
     s = open(p).read()
     for old, new in pairs:
@@ -131,26 +131,41 @@ at = s.index(last, s.index('    name = "logic",\n')) + len(last)
 open('compiler/BUILD.bazel', 'w').write(s[:at] + '        "//a64-model": "A64",\n' + more + s[at:])
 other = "    if label == '//a64-model/macos': return '../a64-model/macos/antt/MacOS'\n"
 edit('bootstrap/darwin/prove.py', (other, other + "    if label == '//compiler/backend/refinement/darwin': return label[2:] + '/specs'\n"))
-# What the theorem about compiled functions takes of the runtime's object. What its routines do isn't stated yet.
-p = 'compiler/backend/runtime/specs/Object.antt'
-s = open(p).read()
+# The runtime's object is the Mac's (specs/MacObject.antt). That file needs the definitions of Object.antt, so they go
+# into a file of their own, Defined.antt, and Object.antt has their names too.
+p = 'compiler/backend/runtime/specs/'
+s = open(p + 'Object.antt').read()
 start, end = s.index('pub record IsRuntime '), s.index('abbrev pub IsRuntimeWith')
-s = s[:start].replace('from Rattle.runtime.specs.Launch use StartCode\n', 'from Rattle.runtime.specs.Launch use StartCode\nfrom Rattle.runtime.specs.Library use AreListed, list_name\nfrom Rattle.runtime.specs.Names use IsList\n') + '''pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
+open(p + 'Defined.antt', 'w').write(s[:start])
+edit(p + 'Lib.antt', ('pub mod Inputs\n', 'pub mod Defined\npub mod Inputs\n'))
+edit(p + 'MacObject.antt', ('from Rattle.runtime.specs.Object use', 'from Rattle.runtime.specs.Defined use'))
+names = sorted(re.findall(r'^(?:abbrev pub|pub record) (\w+)', s[:start], re.M))
+open(p + 'Object.antt', 'w').write(s[:s.index('from ')] + '''from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use symbol-Symbol as Symbol
+pub from Rattle.runtime.specs.Defined use
+    ''' + ', '.join(names) + '''
+from Rattle.runtime.specs.Library use AreListed, list_name
+from Rattle.runtime.specs.MacObject use IsMacRuntime, runtime_names
+from Rattle.runtime.specs.Routines use Hole
+from RattleBehavior.Budget use RuntimeConfig
+from RattleIntegers.Integer use pos
+from std.Bool use Bool
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
     (object : Object) : Type 0 where
-  pub tables : ℕ
-  pub has_page : 4096 ≤ tables
   pub ids : List ℕ
   pub holes : List Hole
-  pub settings : Any (IsSettings tables) object.definitions
+  pub is_mac :
+      IsMacRuntime wanted list_name main defaults.stack_size (pos reserve) ids holes object
   pub reserve_fits : reserve < 2 ^ 31
   pub counts_reserve : CountsReserve defaults reserve
   -- dyld binds a slot for each of these.
-  pub names : List Text
-  pub lists_names : Any (IsList list_name names) object.definitions
-  pub are_listed : AreListed names
+  pub are_listed : AreListed (runtime_names ++ is_mac.others)
 
-''' + s[end:]
-open(p, 'w').write(s)
+''' + s[end:])
 # The driver. A64 code uses no AVX-512, and the Mac's linker has no fact of its own about the file's form.
 p = 'compiler/backend/codegen/'
 edit(p + 'lemmas/Theorem.antt', ('HoldsForeign config.uses_avx512', 'HoldsForeign false'))
