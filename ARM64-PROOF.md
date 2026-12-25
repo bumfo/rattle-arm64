@@ -26,7 +26,7 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 |---|---|
 | The processor | [`a64-model`](a64-model/README.md): the instructions that our compiler emits, their words, and what they do. Tested against real processors |
 | Memory between threads | x86-64 keeps the order of stores, and Arm doesn't. Upstream's proof about threads is kept, and one theorem says that a program without races shows nothing on Arm's order that it doesn't show on upstream's machine |
-| The system | macOS has no stable system calls, so programs call libSystem. Each of about 59 functions gets a contract, which is assumed. The model starts where macOS calls the program |
+| The system | macOS has no stable system calls, so programs call libSystem. Each of the 58 functions that a program may call has a contract, which is assumed. The model starts where macOS calls the program |
 | The baseline | It writes a fixed sequence of A64 instructions for each abstract instruction. Each sequence gets a lemma |
 | Statements that upstream made for x86-64 | They get parameters whose value for x86-64 is what stood there: page size, return address, meaning of the carry flag, comparison of NaNs, several steps for one instruction |
 | The file, its start, memory and threads | Written in Rattle and proved, in place of `start.c`, clang, Apple's linker and `codesign` |
@@ -35,10 +35,10 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 
 | Milestone | What may be said when it is done | State, 2026-12-25 |
 |---|---|---|
-| The claim | "The claim is written down." | Not yet |
-| Model of the processor | "There is a formal model of the A64 instructions that our compiler emits. It agreed with two Apple processors on N cases." | Integers, branches, memory and atomics are done: it agreed with an M1 Max and an M5 Max on 241,368 random cases each, and gave no answer in 8,532. Arithmetic on vectors and floats has words, but no meaning yet |
+| The claim | "The claim is written down." | **Done:** [`IsCompiledForMac`](rattle/compiler/backend/refinement/darwin/README.md), with a table that names the line for each assumption, and lists those that no line states. It speaks of any code generator. The model of memory is still a parameter of it. AnTT accepts that a tiny file, written by hand, meets the claim for `fn main() -> u8 { 42 }`, with a simple model of memory that isn't Arm's |
+| Model of the processor | "There is a formal model of the A64 instructions that our compiler emits. It agreed with two Apple processors on N cases." | **Done:** [`a64-model`](a64-model/README.md) agreed with an M1 Max and an M5 Max on 411,066 cases, and says nothing on 6,484 more. In no case did it say something else than the processors |
 | Memory order | (part of the row on threads) | [A theorem for a tiny language](a64-model/order/antt/A64Order/Statement.antt) with one size of word. Nothing yet for real instructions |
-| Model of macOS | "What we assume of macOS is written down and tested on these builds." | Not yet |
+| Model of macOS | "What we assume of macOS is written down and tested on these builds." | **Done:** [`a64-model/macos`](a64-model/macos/README.md), 58 functions of libSystem, the start of a process and the form of its file. Tested on one build, macOS 27.2.1 (26B131), on an M1 Max and an M5 Max |
 | Programs without clang, `ld` and `codesign` | "Tested, not proved." | Not yet |
 | The baseline | "For each function that the baseline compiles, a theorem relates its A64 code to its source, for one thread and in the model." | The parameters are in, and the proofs of the x86-64 compiler pass with them. A trial ([`rattle/bootstrap/proof-a64`](rattle/bootstrap/proof-a64)) takes three tiny functions to A64 words, on a small model of its own |
 | Whole programs without threads | "The claim is proved for programs that start no thread and can't fault, under the listed assumptions." | Not yet |
@@ -49,7 +49,7 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 
 - **AnTT,** as for x86-64 Linux, and that the front end reads the source correctly.
 - **The model of the processor.** It is compared with real processors, and with Arm's machine-readable list of encodings. The order between threads is compared with Arm's published axioms, since real chips don't show all that Arm allows.
-- **More of the system than on Linux.** Upstream models the Linux kernel. For macOS we assume a contract for each function of libSystem that a program calls, and that macOS loads the file as described. Tests compare the contracts with real systems, but Apple publishes no source for the newest release.
+- **More of the system than on Linux.** Upstream models the Linux kernel. For macOS we assume a contract for each function of libSystem that a program calls, and that macOS loads the file as described ([the full list](rattle/compiler/backend/refinement/darwin/README.md)). Tests compare the contracts with real systems, but Apple publishes no source for the newest release.
 - **That nothing else acts on the process:** no debugger, no inserted library, nobody who writes to its memory or its file.
 
 ## Checking it
@@ -59,6 +59,8 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 ```
 (cd a64-model/a64/antt && antt check --no-cache .)        # the model of the processor, a second
 (cd a64-model/order/antt && antt check --no-cache .)      # the theorem about memory order, a second
+(cd a64-model/macos/antt && antt check --no-cache .)      # the model of macOS, some seconds
+(cd rattle/compiler/backend/refinement/darwin && ANTT=antt python3 check.py)   # the claim, half a minute
 ```
 
 [`a64-model/README.md`](a64-model/README.md) names the tests on hardware. The proofs of the x86-64 compiler are checked by [`prove.py`](ARM64-BOOTSTRAP.md#the-recheck-on-a-mac), and `rattle/bootstrap/proof`, which `prove.py` leaves out, by `antt check`.

@@ -31,7 +31,7 @@ Since 2026-12-24:
 
 ### Not included
 
-- **Theorems.** No arm64 executable gets a theorem. The models of AArch64 and macOS that one needs are being written ([ARM64-PROOF.md](ARM64-PROOF.md)). `--unproved` is required, and a proved build for this target is refused.
+- **Theorems.** No arm64 executable gets a theorem. The models of AArch64 and macOS that one needs exist since 2026-12-25, and the proofs are being worked on ([ARM64-PROOF.md](ARM64-PROOF.md)). `--unproved` is required, and a proved build for this target is refused.
 - **Vector operations, 16-byte atomics and the other operations that upstream's bootstrap backend already leaves out.** A function that uses one traps when called, as upstream does.
 - Calls from C to Rattle code (D4), and signals and sockets in `std` (D2).
 - `rattle build --incremental`.
@@ -622,7 +622,7 @@ Rattle is under the Apache License 2.0, and the fork follows its section 4:
 ```
 ARM64-BOOTSTRAP.md                         this document
 ARM64-PROOF.md                             what is done toward proofs for programs on a Mac
-a64-model/                                 the model of the processor, for those proofs
+a64-model/                                 the models of the processor and of macOS, for those proofs
 rattle/bootstrap/proof-a64/                a trial of the baseline's proof for A64
 rattle/bootstrap-darwin.sh                 D1
 rattle/bootstrap/darwin/sys.c              D2 (Linux system calls on macOS, for stage 1)
