@@ -1,20 +1,31 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by the rattle-arm64 authors, 2026-12-25
 
 # Writes src/os/linux.rt and its proofs from the table of signatures. It needs antt on the PATH.
+#
+# generate-linux.sh darwin: writes os/macos/calls.rt and its proofs in the tree that library/darwin/make-std.sh
+# makes, from the signatures of macOS's functions. make-std.sh --save keeps them.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-signatures=$(realpath ../../logic/linux/signatures) project=$(mktemp -d)
+platform=${1:-linux}
+case $platform in
+linux) library=RattleLinuxSignatures module=os-linux text=src/os/linux.rt wrote=proofs/System/Linux/Wrappers.antt ;;
+darwin) library=RattleDarwinSignatures module=os-macos-calls text=src/os/macos/calls.rt wrote=proofs/System/Macos/Wrappers.antt ;;
+esac
+signatures=$(realpath ../../logic/$platform/signatures) project=$(mktemp -d)
+[ $platform = linux ] || cd ../../build/library/darwin/std
 trap 'rm -r "$project"' EXIT
 mkdir "$project/src"
-sed "s|: \"\.|: \"$signatures/.|; s|RattleLinuxSignatures|Calls|; s|\"mounts\": {|& \"RattleLinuxSignatures\": \"$signatures\",|" \
+sed "s|: \"\.|: \"$signatures/.|; s|\"$library\"|\"Calls\"|; s|\"mounts\": {|& \"$library\": \"$signatures\",|" \
   "$signatures/antt-project.json" > "$project/antt-project.json"
 cat > "$project/src/Lib.antt" << END
 from Prim.Native.String use String
-from RattleLinuxSignatures.Shapes use Test, shapes
-from RattleLinuxSignatures.Signatures use starts, test_of
+from RattleLinuxSignatures.Shapes use Test
+from $library.Shapes use shapes
+from $library.Signatures use starts, test_of
 from RattleSpecs.SystemCalls use CallSignature
 from std.List use List, [], map, ◌∷◌
 abbrev calls : List (String × CallSignature)
@@ -30,6 +41,8 @@ calls=$(antt nf --whole "$project/src/Lib.antt" calls | sed 's/("/\n&/g' |
   echo "$head $(sed -E 's/[()]//g; s/ ∷ ?/,/g; s/ /:/g; s/,/ /g' <<< "$rest")"
 done)
 with_starts=$(antt nf --whole "$project/src/Lib.antt" with_starts)
+# What the function for a call is named.
+function_for() { case $1 in _NSGetExecutablePath) echo executable_path ;; *) echo ${1#__} ;; esac; }
 has_start() { [[ $with_starts = *\"$call\"* ]]; }
 
 joined() { local all=$(printf "%s$1" "${@:2}"); echo "${all%"$1"}"; }
@@ -166,7 +179,7 @@ add_size() {
 }
 
 # Only these take an empty slice. Given one, getxattr would answer with a size that it didn't fill.
-if_empty() { case $call in read | write | pread64 | pwrite64 | sendto | recvfrom*) echo empty ;; esac; }
+if_empty() { case $call in read | write | pread | pwrite | pread64 | pwrite64 | sendto | recvfrom*) echo empty ;; esac; }
 
 # add_items ROLE ARGUMENT SIZE BYTES [NULLABLE]: a slice of a fixed size, or of a number of items.
 add_items() {
@@ -391,7 +404,7 @@ prove_case() {
     past_copies refl
     returning refl
     leaving [ \"permit\", \"ends\" ] refl ($post)"
-  for name in $(grep -oP 'let asked-\K\w+' <<< "$carried"); do text=${text//asked.$name/asked-$name}; done
+  for name in $(grep -o 'let asked-[A-Za-z0-9_]*' <<< "$carried" | sed 's/let asked-//'); do text=${text//asked.$name/asked-$name}; done
   echo "$carried$text"
 }
 
@@ -408,7 +421,7 @@ prove_cases() {
 
 # prove SUFFIX: the proof of the plain contract, or of the one named io.
 prove() {
-  local suffix=$1 f=os-linux-$call asked=z.1.0 seen='asked_possible _'
+  local suffix=$1 f=$module-$function asked=z.1.0 seen='asked_possible _'
   local pre='have [ "pre" ] [ "arguments", "requires" ] itself
     have [] [ "permit" ] itself'
   if [ -n "$1" ]; then
@@ -454,12 +467,12 @@ wrap() {
   declarations+="
 
     #[system_call = \"$call\"]
-    pub unsafe fn $call($(joined ', ' "${operands[@]}" "${last_operands[@]}")) -> isize;"
+    pub unsafe fn $function($(joined ', ' "${operands[@]}" "${last_operands[@]}")) -> isize;"
   wrappers+="
 
 #[partial]
 #[unconfined]
-pub$(if_private '(crate)') $(unsafety)fn $call($(joined ', ' "${inputs[@]}")) -> isize$requires
+pub$(if_private '(crate)') $(unsafety)fn $function($(joined ', ' "${inputs[@]}")) -> isize$requires
     ensures { specs.linux.Made $request $changed result }
     panics_only_if { ⊥ }
     spec { λ run. limited_to ($limit) this-clauses run }
@@ -470,7 +483,7 @@ pub$(if_private '(crate)') $(unsafety)fn $call($(joined ', ' "${inputs[@]}")) ->
         × specs.linux.Gave it.call $changed result
     }
 {$body
-    unsafe { raw::$call($(joined ', ' "${passed[@]}" "${last_passed[@]}")) }
+    unsafe { raw::$function($(joined ', ' "${passed[@]}" "${last_passed[@]}")) }
 }"
 
   local names=("${inputs[@]%%:*}") types=("${inputs[@]#*: }") splits=("${options[@]}") clauses=$requires
@@ -484,11 +497,12 @@ known="takes_u32|takes_usize|(sends|fills)_bytes|sends_string|(fills|updates)_st
 known+="|(sends|fills)_queued|sends_items:$sized|fills_items:$sized:(true|false)"
 wrappers= declarations= proofs= skipped=()
 while read -r call kind takes rest; do
-  if ! [[ "$call $kind $takes" =~ ^[a-z0-9_]+\ [a-z_]+\ (any|some)$ ]]; then
+  if ! [[ "$call $kind $takes" =~ ^[A-Za-z0-9_]+\ [a-z_]+\ (any|some)$ ]]; then
     echo "can't read the signature of $call" >&2
     exit 1
   fi
 
+  function=$(function_for $call)
   if [[ $kind = returns_* && $rest =~ ^(($known)( |$))*$ ]]; then
     # The table's tests refuse a null buffer whose size is passed by pointer.
     rest=$(sed -E 's/sends_items|fills_items\S*false|updates_struct/maybe_&/g; s/maybe_(\S* updates_size)/\1/' <<< "$rest")
@@ -507,19 +521,21 @@ replace() {
   printf '%s\n' "$head$2" > "$1"
 }
 
-replace src/os/linux.rt "$wrappers
+replace $text "$wrappers
 
 mod raw {${declarations#?}
 }${skipped:+
 
 $(fmt -w 110 -p // <<< "// These take a kind of parameter that has no wrapper here: $(joined ', ' "${skipped[@]}").")}"
-replace proofs/System/Linux/Wrappers.antt "
+replace $wrote "
 mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where$proofs"
-names=$(grep -oP '^ *pub \K[\w-]+-by_hand' proofs/System/Linux/Wrappers.antt)
-sed -zi "s/\(Linux.Wrappers {𝓁} use\)[^\n]*\(\n [^\n]*\)*/\1 $(joined ', ' $names)/" proofs/Lib.antt
+names=$(sed -nE 's/^ *pub ([A-Za-z0-9_-]+-by_hand).*/\1/p' $wrote)
+sed -zi "s/\(\(Linux\|Macos\).Wrappers {𝓁} use\)[^\n]*\(\n [^\n]*\)*/\1 $(joined ', ' $names)/" proofs/Lib.antt
+if [ $platform = linux ]; then
 table=../../tests/programs/linux/unclaimed/proofs/Table.antt
 replace $table "
 is_current : map (λ (it : String × _). it.0) shapes ≡
 $(fmt -w 100 <<< "    $(list $(each '"%s"' $(cut -d ' ' -f 1 <<< "$calls")))")
 is_current = refl"
+fi
 antt fmt proofs/Lib.antt

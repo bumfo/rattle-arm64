@@ -14,7 +14,7 @@ here=library/darwin tree=build/library/darwin/std
 
 # What macOS has no use for, or what has no version for macOS yet.
 left_out=(src/{fs/extended.rt,net/{dns,encoding,lookup,socket,tcp,udp}{,.rt},os/linux{,.rt},os/unix/net{,.rt},signal.rt}
-  proofs/System/Linux{,.antt})
+  proofs/System/Linux/{Attributes,Header,Signals,Sockets,Wrappers}.antt)
 
 # copy FOLDER: upstream's std less those, with a file in place of each link.
 copy() {
