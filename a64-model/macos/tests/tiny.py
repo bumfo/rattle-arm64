@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Writes a small program: one of ../antt/MacOS/Proofs/{Tiny,Hello}.antt.
+"""Writes a small program: one of ../antt/MacOS/Proofs/{Tiny,Hello,Maps}.antt.
 
 It shares nothing with `File/Plain.antt`: it was written from Apple's headers, and takes SHA-256 from Python.
 usage: tiny.py OUT [NAME]
@@ -40,6 +40,11 @@ PROGRAMS = {
     "tiny": ([b"__exit"], [0xD2800540] + call(0), b""),
     # mov x0, #1; adr x1, TEXT; mov x2, #4, and `write`; then `_exit` with its result
     "hello": ([b"_write", b"__exit"], [0xD2800020, 0x10000101, 0xD2800082] + call(0) + call(1), b"hi!\n"),
+    # `mmap` of a page: mov x0, #0; mov x1, #0x4000; mov x2, #3; mov x3, #0x1002; mov w4, #-1; mov x5, #0
+    # tbnz x0, #63 to the last call; mov x8, #42; str x8, [x0]; ldr x0, [x0]; and `_exit` with that
+    "maps": ([b"_mmap", b"__exit"],
+             [0xD2800000, 0xD2880001, 0xD2800062, 0xD2820043, 0x12800004, 0xD2800005] + call(0)
+             + [0xB7F80080, 0xD2800548, 0xF9000008, 0xF9400000] + call(1), b""),
 }
 
 
