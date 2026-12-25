@@ -362,6 +362,16 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - The encoders of `a64_lower`, dev and O3 now panic if a number doesn't fit in its field. That costs 0.08% more instructions at dev and 0.07% at O3 to compile the compiler. No other test here has made one panic.
 - The x86-64 code didn't change: for all 212 crates and each of the three generators, this compiler writes the same x86-64 files as the one built from `ad0ae757b`, before dev and O3 were ported.
 
+**Executables without clang, `ld` and `codesign`, 2026-12-25,** at `f6a721951`, on the M5 Max:
+
+- The bootstrap passes with stages 4 and 5 equal (1,178 s). The compiler itself still goes through an image, since it links AnTT.
+- `programs.py` passes 983, 983 and 985 program tests at the baseline, dev and O3, passes over 119, 119 and 117, and none fails. In `foreign-calls.py` 9,600 functions at each level are right, and in `large.py`, `checked.py`, `aarch64-encodings.py` and `files.py` nothing fails. The checks of zlib, the ray tracer and exprc at dev and O3 show no difference.
+- `files.py` puts failing programs in the place of clang, `ld` and `codesign`, so no build of a program without foreign code uses them.
+- Two programs built at three levels have the same bytes from both Macs, and run on both. One with 384 MiB of initialized statics builds in 1 s and runs.
+- Starting a process takes 1.0 ms, starting and joining a thread 14 µs, and handing a turn from one thread to another 1.2 µs, all as with `start.c`.
+- The proofs for x86-64 still pass with `prove.py`: 301 crates, of which two are new, and the verdict of `//compiler/cli/verified`. The compiler for x86-64 Linux writes the same objects as before with each of the three generators.
+- `large.py` never ended if it ran all cases: the loops of its new case `bits` didn't end with the numbers that it drew. That is repaired.
+
 ## Tests
 
 None of these checks a proof, and a pass isn't one. Run them in `rattle/` after `./bootstrap-darwin.sh`, with the GNU tools first on `PATH`. `RATTLE` names another compiler than `build/rattle`, and `LIBRARY` another folder than `build/stage2`. `T` stands for `bootstrap/darwin/tests`.
