@@ -16,7 +16,7 @@ BOTTOM = '\n    requires { ⊥ }'
 
 # How many instructions each function adds, counting each as `most_bytes`, 72. Those that call others count theirs too.
 INSTRUCTIONS = {
-    ('darwin.rt', 'call_host'): 3,
+    ('darwin.rt', 'call_host'): 4,
 }
 # The same for functions that x86-64's runtime shares, in the place of the count of x86-64's bytes.
 SHARED = {
