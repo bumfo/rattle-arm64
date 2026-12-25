@@ -1,0 +1,324 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread of the Mac that is in an instruction has its rights: what the instruction asks for next is `allowed`.
+-- So it neither faults nor leaves what the model of macOS describes. This is `HasRights` for `in_instruction`.
+
+from A64.Machine.Program use
+    Answer, Program, Request, acquires, acquires_pc, ask, barrier, load as load_request, plain,
+    releases, ret, store as store_request, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from MacOS.Machine.Environment use
+    Environment, Page, Rights as PageRights, allows_byte, allows_first, allows_or_inputs, has_byte,
+    is_own_errno, is_some as is_there, may_read, page_of, read_write
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process, allowed, running, verdict
+from MacOS.Numbers use address_end, page_bytes, tagged_from
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Grants, Permits, Registers
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+use RattleFunction.Processor as P
+from RattleFunction.Processor use Rights, updates
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Log, lets_read, lets_write, replayed
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use executing
+from RattleThreads.Runs use MayRead, MayWrite, is_update, stays
+use RattleWhole.Alike.{Takes}
+from RattleWhole.Alike use HasBytes, Takes, Twins, both_ask
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Instructions.Beside use permitted
+from RattleWhole.Libsystem use Ghost, mac_chip
+from RattleWhole.Memory use is_visible
+from RattleWhole.Positions use InInstruction
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.World use world_of
+from native.Bool use leb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Every byte of the access.
+abbrev pub AllOf : (test : ℕ → Bool) (address size : ℕ) → Type 0
+AllOf test address size = (offset : ℕ) → offset < size → test (address + offset) ≡ true
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) where
+  abbrev environment : Environment
+  environment = now.environment
+
+  abbrev can_read : ℕ → Bool
+  can_read address =
+      allows_byte environment (λ it. it.readable) address || environment.is_input address
+
+  abbrev can_write : ℕ → Bool
+  can_write = allows_byte environment λ it. it.writable
+
+  abbrev allows : (wanted : PageRights → Bool) (address : ℕ) → Option Page → Bool
+  allows wanted address found = elim found [
+    | some it ↦
+        wanted it.rights && has_byte environment it.owner address && not (is_there it.opened_by)
+    | none ↦ false
+  ]
+
+  either : (one : Bool) {other : Bool} {A : Type 0}
+      → one || other ≡ true
+      → (one ≡ true → A)
+      → (other ≡ true → A)
+      → A
+  either true is first _ = first is
+  either false is _ second = second is
+
+  or_left : (one : Bool) {other : Bool} → one ≡ true → one || other ≡ true
+  or_left true _ = refl
+  or_left false never = absurd (false≢true never)
+
+  or_right : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
+  or_right true _ = refl
+  or_right false is = is
+
+  mapped_allows : (wanted : PageRights → Bool)
+      → wanted read_write ≡ true
+      → (address : ℕ) → beside.mapped address ≡ true
+      → allows_byte environment wanted address ≡ true
+  mapped_allows wanted has address is =
+      ap (allows wanted address) (old.pages.mapped_too address is) ∙ rw has refl
+
+  pub reads : (address : ℕ)
+      → loading.is_loaded address || beside.mapped address ≡ true
+      → can_read address ≡ true
+  reads address is = either (loading.is_loaded address) is (old.pages.loaded address) λ mapped.
+      or_left (allows_byte environment (λ it. it.readable) address)
+        (mapped_allows (λ it. it.readable) refl address mapped)
+
+  pub writes : (address : ℕ)
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+      → can_write address ≡ true
+  writes address is =
+      either (loading.is_loaded_writable address) is (old.pages.writable address)
+        (mapped_allows (λ it. it.writable) refl address)
+
+  -- ## No page lies high
+
+  is_low : (address : ℕ) (it : Page)
+      → environment.pages (page_of address) ≡ some it
+      → address < tagged_from
+  is_low address it is =
+      let low : page_of address * page_bytes < address_end =
+        old.pages.are_low (page_of address) it is in
+      grind only low
+
+  by_page : (wanted : PageRights → Bool) (address : ℕ) (found : Option Page)
+      → environment.pages (page_of address) ≡ found
+      → allows wanted address found ≡ true
+      → address < tagged_from
+  by_page _ address (some it) is _ = is_low address it is
+  by_page _ _ none _ never = absurd (false≢true never)
+
+  write_low : (address : ℕ) → can_write address ≡ true → address < tagged_from
+  write_low address = by_page (λ it. it.writable) address (environment.pages (page_of address)) refl
+
+  read_low : (address : ℕ) → can_read address ≡ true → address < tagged_from
+  read_low address is =
+      either (allows_byte environment (λ it. it.readable) address) is
+        (by_page (λ it. it.readable) address (environment.pages (page_of address)) refl)
+        λ input. is_low address _ (old.pages.inputs address input)
+
+  -- An input lies in a page that also may be written, though not at that byte.
+  both_ways : (address : ℕ)
+      → can_read address ≡ true
+      → can_write address ≡ true
+      → allows_byte environment (λ it. it.readable) address ≡ true
+  both_ways address read write =
+      either (allows_byte environment (λ it. it.readable) address) read (λ is. is)
+        λ input.
+          let page = old.pages.inputs address input in
+          ap (allows (λ it. it.readable) address) page
+          ∙ sym (ap (allows (λ it. it.writable) address) page)
+          ∙ write
+
+  -- ## A whole access
+
+  all_first : (wanted : PageRights → Bool) (address size : ℕ)
+      → AllOf (allows_byte environment wanted) address size
+      → allows_first environment wanted address size ≡ true
+  all_first _ _ zero _ = refl
+  all_first wanted address (suc size) all =
+      rw (all size omega) (all_first wanted address size λ offset early. all offset omega)
+
+  all_or_inputs : (address size : ℕ)
+      → AllOf can_read address size
+      → allows_or_inputs environment address size ≡ true
+  all_or_inputs _ zero _ = refl
+  all_or_inputs address (suc size) all =
+      rw (all size omega) (all_or_inputs address size λ offset early. all offset omega)
+
+  low_end : (test : ℕ → Bool)
+      → ((address : ℕ) → test address ≡ true → address < tagged_from)
+      → (address size : ℕ) → AllOf test address (suc size)
+      → leb (address + suc size) tagged_from ≡ true
+  low_end test low address size all =
+      let last = low (address + size) (all size omega) in grind only last
+
+  may_read_it : (id : ThreadId) (address size : ℕ)
+      → allows_or_inputs environment address size ≡ true
+      → may_read environment id address size ≡ true
+  may_read_it id address size is =
+      by_test (allows_first environment (λ it. it.readable) address size)
+        (is_own_errno environment id address size) is
+    where
+      by_test : (one two : Bool) {three : Bool} → three ≡ true → one || two || three ≡ true
+      by_test true _ _ = refl
+      by_test false true _ = refl
+      by_test false false is = is
+
+  -- What the rights beside give of a request that uses a byte.
+  pub data Uses : Request → Type 0 where
+    loads : {order : _} {address size : ℕ}
+        → AllOf can_read address (suc size)
+        → Uses (load_request order address (suc size))
+    stores : {order : _} {address size value : ℕ}
+        → AllOf can_write address (suc size)
+        → Uses (store_request order address (suc size) value)
+    updates_it : {address size : ℕ} {new : _}
+        → AllOf can_read address (suc size)
+        → AllOf can_write address (suc size)
+        → Uses (update address (suc size) new)
+    waits : {kind : _} → Uses (barrier kind)
+
+  pub is_allowed :
+      (id : ThreadId) {asked : Request} → Uses asked → verdict environment id asked ≡ allowed
+  is_allowed id (loads {address} {size} all) =
+      rw (low_end can_read read_low address size all)
+        (rw (may_read_it id address (suc size) (all_or_inputs address (suc size) all)) refl)
+  is_allowed id (stores {address} {size} all) =
+      rw (low_end can_write write_low address size all,
+          all_first (λ it. it.writable) address (suc size) all)
+        refl
+  is_allowed id (updates_it {address} {size} read write) =
+      rw (low_end can_write write_low address size write,
+          all_first (λ it. it.writable) address (suc size) write,
+          all_first (λ it. it.readable) address (suc size)
+            λ offset early. both_ways (address + offset) (read offset early) (write offset early))
+        refl
+  is_allowed _ waits = refl
+
+  -- ## An instruction that is under way
+
+  granted :
+      {asked : Request} {rest : Answer asked → Program State} (rights : Rights) (memory : ℕ → ℕ)
+      → Permits rights memory (ask asked rest)
+      → Grants rights asked
+  unfolding Permits
+  granted (P.plain _ _) _ permits = permits.0
+  granted (P.atomic _) _ permits = permits.0
+
+  uses_by :
+      {left : ℕ} {asked : Request} {rest : Answer asked → Program State} {tree : Program State}
+      (rights : Rights) (memory : ℕ → ℕ)
+      → Takes left (ask asked rest)
+      → Twins (ask asked rest) tree
+      → Permits rights memory tree
+      → ((address : ℕ) → lets_read rights address ≡ true → can_read address ≡ true)
+      → ((address : ℕ) → lets_write rights address ≡ true → can_write address ≡ true)
+      → Uses asked
+  uses_by {asked} rights memory (Takes.asks has_bytes _) (both_ask _) permits read write =
+      by_request asked rights has_bytes (granted rights memory permits) read write
+    where
+      whole : {test granted : ℕ → Bool} (address bytes : ℕ)
+          → ((at : ℕ) → in_range (range address bytes) at ≡ true → granted at ≡ true)
+          → ((at : ℕ) → granted at ≡ true → test at ≡ true)
+          → AllOf test address bytes
+      whole address bytes has turns offset early =
+          turns (address + offset) (has (address + offset) (grind only early))
+
+      passes : {granted : ℕ → Bool} {address bytes : ℕ}
+          → AllPass granted (range address bytes)
+          → (at : ℕ) → in_range (range address bytes) at ≡ true
+          → granted at ≡ true
+      passes all at inside = all.each at (grind only inside) (grind only inside)
+
+      by_request : (asked : Request) (rights : Rights)
+          → HasBytes asked
+          → Grants rights asked
+          → ((address : ℕ) → lets_read rights address ≡ true → can_read address ≡ true)
+          → ((address : ℕ) → lets_write rights address ≡ true → can_write address ≡ true)
+          → Uses asked
+      by_request (load_request _ _ zero) _ never _ _ _ = absurd (omega only never)
+      by_request (store_request _ _ zero _) _ never _ _ _ = absurd (omega only never)
+      by_request (update _ zero _) _ never _ _ _ = absurd (omega only never)
+      by_request (barrier _) _ _ _ _ _ = waits
+      by_request (load_request _ address (suc size)) (P.plain _ _) _ all read _ =
+          loads (whole address (suc size) (passes all) read)
+      by_request (load_request acquires address (suc size)) (P.atomic _) _ only read _ = loads (
+          whole address (suc size)
+            (λ at inside. ap (λ it. lets_read (P.atomic it) at) only ∙ inside) read)
+      by_request (load_request acquires_pc address (suc size)) (P.atomic _) _ only read _ = loads (
+          whole address (suc size)
+            (λ at inside. ap (λ it. lets_read (P.atomic it) at) only ∙ inside) read)
+      by_request (load_request plain _ (suc _)) (P.atomic _) _ never _ _ = absurd never
+      by_request (store_request plain address (suc size) _) (P.plain _ _) _ all _ write =
+          stores (whole address (suc size) (passes all) write)
+      by_request (store_request releases address (suc size) _) (P.plain _ _) _ all _ write =
+          stores (whole address (suc size) (passes all) write)
+      by_request (store_request releases address (suc size) _) (P.atomic _) _ only _ write =
+          stores (
+            whole address (suc size)
+              (λ at inside. ap (λ it. lets_write (P.atomic it) at) only ∙ inside) write)
+      by_request (store_request plain _ (suc _) _) (P.atomic _) _ never _ _ = absurd never
+      by_request (update _ (suc _) _) (P.plain _ _) _ never _ _ = absurd never
+      by_request (update address (suc size) _) (P.atomic _) _ only read write =
+          updates_it
+            (whole address (suc size)
+              (λ at inside. ap (λ it. lets_read (P.atomic it) at) only ∙ inside) read)
+            (whole address (suc size)
+              (λ at inside. ap (λ it. lets_write (P.atomic it) at) only ∙ inside) write)
+
+  mod _ (id : ThreadId) {registers : Registers} {ghost : Ghost} {log : Log} {left : ℕ} {s : State}
+      {asked : Request} {rest : Answer asked → Program State} where
+    pub has_rights :
+        beside.tasks id ≡ executing (registers, ghost) log
+        → InInstruction loading.fixed place.start id
+            (world_of loading.fixed.attribute_at is_chosen now id)
+            left
+            (ask asked rest)
+            registers ghost log
+        → Keeps (mac_host loading abi place) beside
+        → verdict environment id asked ≡ allowed
+    has_rights is_beside at keeps =
+        let (rights, bytes, alone, read, write, _, _) =
+          (keeps.stays_sound [] beside stays old.runs id).instruction (registers, ghost) log
+            is_beside in
+        is_allowed id (
+          uses_by rights (replayed log bytes) at.has_left at.twins
+            (permitted loading abi place {now = beside} {id = id} at.is_there at.has_made
+              (beside.stable id) rights bytes alone)
+            (λ address may. reads address (read address may).is_mapped)
+            λ address may. writes address (by_test (is_update rights) refl address may alone write))
+      where
+        by_test : {rights : Rights} {bytes : ℕ → ℕ} (test : Bool)
+            → is_update rights ≡ test
+            → (address : ℕ) → lets_write rights address ≡ true
+            → Middle.MayBeAlone
+                (mac_host loading abi place)
+                (beside.stable id)
+                (registers, ghost)
+                log rights bytes
+            → ((address : ℕ)
+                → lets_write rights address ≡ true
+                → is_update rights ≡ false
+                → MayWrite (mac_host loading abi place) beside id address)
+            → loading.is_loaded_writable address || beside.mapped address ≡ true
+        by_test false isnt address may _ write = (write address may isnt).is_mapped
+        by_test true _ address may alone _ =
+            either (loading.is_loaded_writable address) (alone.can_write address may)
+              (λ is. or_left (loading.is_loaded_writable address) is)
+              λ is. or_right (loading.is_loaded_writable address) (old.stable id address is)
