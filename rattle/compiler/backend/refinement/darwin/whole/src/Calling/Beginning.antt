@@ -1,0 +1,298 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first step of a call that the outside answers: the thread on the Mac comes into the function, and beside the
+-- kernel takes the call and finds the same buffers.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use Function, mmap, recvmsg, sendmsg
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, arguments, call, calling, next_at, ready
+from MacOS.Machine.Service use Service as MacService
+from MacOS.Machine.Step use progress, set_all
+from MacOS.Numbers use attribute_bytes, room
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage
+from RattleDarwin.Observe use request_of
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use all, bind
+from RattleThreads.Buffers use assigned, seen_by
+from RattleThreads.Kernel use Service, Transfer, finds_transfer, found_in, in_ranges, kernel_reads, kernel_writes, transfers
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use entered, in_kernel
+from RattleThreads.Runs use IsSound, ProcessSteps, is_pinned, stays, then_steps
+from RattleWhole.Asking use asked_so, if_asked, left_of, right_of
+use RattleWhole.Calling.Entering
+from RattleWhole.Calling.Entering use enters_served, in_function, room_pin
+from RattleWhole.Calling.Outside use MayHold, among_later, writes_alike
+from RattleWhole.Calling.Rows use finds_so, is_message
+from RattleWhole.Calling.Taking use AllOf, Comes, MayLend, MayTake, and_all, is_easy, none_left, shows_its_buffers, takes_its_arguments
+from RattleWhole.Calls use IsServed, PinFits, PinsFit
+from RattleWhole.Finding use Found, contents, found_at, is_possible, transfer_at, transfer_from
+from RattleWhole.Frames use or_left, or_right
+from RattleWhole.Host use Loading, PlaceOf, call_service, is_mmap, later_service, mac_host, service_at
+from RattleWhole.Libsystem use Ghost, is_outside, mac_chip, may_call, room_of
+from RattleWhole.Memory use is_visible, sees_same
+from RattleWhole.Positions use InCode, IsAsked, Position
+from RattleWhole.Services use answers_by, to_request
+from RattleWhole.Sides use Keeps, Next
+from RattleWhole.Stage use Stage, mac_relation
+from RattleWhole.Tables use at_own
+from RattleWhole.World use World, world_of
+from native.List use length
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, get_or, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+answers_easily : (function : Function) {row : Row}
+    → is_easy function ≡ true
+    → row_of function ≡ some row
+    → answers_by function ≡ some row
+answers_easily sendmsg never _ = absurd (false≢true never)
+answers_easily recvmsg never _ = absurd (false≢true never)
+answers_easily _ _ is = is
+
+-- All these buffers lie where the kernel looks, and outside of the room.
+all_held : (Holds : Range → Type 0) (used : ℕ → Bool) (s : State)
+    → ((part : Range)
+        → ((address : ℕ) → in_range part address ≡ true → used address ≡ true)
+        → is_outside s part ≡ true
+        → Holds part)
+    → (parts : List Range)
+    → ((address : ℕ) → in_ranges parts address ≡ true → used address ≡ true)
+    → all (is_outside s) parts ≡ true
+    → AllOf Holds parts
+all_held _ _ _ _ [] _ _ = none_left
+all_held Holds used s holds (part ∷ rest) inside outside =
+    and_all
+      (holds part (λ address is. inside address (or_left (in_range part address) is))
+        (left_of (is_outside s part) outside))
+      (all_held Holds used s holds rest (λ address is. inside address (or_right (in_range part address) is))
+        (right_of (is_outside s part) outside))
+
+in_first : (one other : List Range) (address : ℕ)
+    → in_ranges one address ≡ true
+    → in_ranges (one ++ other) address ≡ true
+in_first [] _ _ never = absurd (false≢true never)
+in_first (part ∷ rest) other address is = by_test (in_range part address) is (in_first rest other address)
+  where
+    by_test : (test : Bool)
+        → test || in_ranges rest address ≡ true
+        → (in_ranges rest address ≡ true → in_ranges (rest ++ other) address ≡ true)
+        → test || in_ranges (rest ++ other) address ≡ true
+    by_test true _ _ = refl
+    by_test false is later = later is
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage} {is_chosen : Bool}
+    {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) {s : State}
+    {registers : Registers} {ghost : Ghost} {function : Function} (is_ready : now.threads id ≡ ready s)
+    (is_beside : beside.tasks id ≡ Middle.ready (registers, ghost))
+    (there :
+      InCode loading.fixed place.start id
+        (world_of loading.fixed.attribute_at is_chosen now id) (old.left id) s registers ghost)
+    (fetched : next_at now.environment id s.pc ≡ call function) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  mod _ {row : Row} (easy : is_easy function ≡ true) (is_row : row_of function ≡ some row) (asked : Service)
+      (asks : call_service loading.fixed place.start registers.state ghost function ≡ some asked)
+      (may : may_call registers.state ≡ true)
+      (serves : service_at loading.fixed place.start registers.state ghost ≡ some asked)
+      (keeps : Keeps (mac_host loading abi place) beside) where
+    abbrev find : (bytes : ℕ → ℕ) → Option Transfer
+    find bytes = bind (row_of function) λ row. transfer_at function registers.state row bytes
+
+    is_asked : finds_transfer find ≡ asked
+    is_asked = elim (asked_so loading.fixed place.start registers.state ghost function asks) [
+      | inl (_, is_map, _) ↦ absurd (never_maps function is_map is_row)
+      | inr (_, later) ↦
+          finds_so loading.fixed place.start registers.state ghost function (answers_easily function easy is_row) later
+    ]
+      where
+        never_maps : (function : Function) → is_mmap function ≡ true → row_of function ≡ some row → ⊥
+        never_maps mmap _ never = none-ne-some _ never
+        never_maps _ never _ = false≢true never
+
+    -- What the kernel takes, by the memory of the machine beside.
+    abbrev taken : Transfer
+    taken =
+        get_or (find (seen_by beside.memory id))
+          (record { name = ""; arguments = []; sent = []; unshown = 0; filled = []; lent = none })
+
+    takes_it : found_in (seen_by beside.memory id) asked ≡ transfers taken
+    takes_it = ap (found_in (seen_by beside.memory id)) (sym is_asked)
+
+    abbrev after : Middle.Process (processor_of (mac_chip loading.fixed) abi)
+    after = record beside {
+      tasks = assigned beside.tasks id (in_kernel (registers, ghost) (transfers taken) entered);
+    }
+
+    steps : ProcessSteps (mac_host loading abi place) beside [ Middle.advancing id ] after
+    steps =
+        subst
+          (λ service. ProcessSteps (mac_host loading abi place) beside [ Middle.advancing id ] (record beside {
+            tasks = assigned beside.tasks id (in_kernel (registers, ghost) service entered);
+          }))
+          takes_it
+          (then_steps id old.runs (Middle.by_user is_beside (Middle.enters serves)) stays)
+
+    sound : IsSound (mac_host loading abi place) after id
+    sound = keeps.stays_sound _ after steps old.runs id
+
+    is_there : after.tasks id ≡ in_kernel (registers, ghost) (transfers taken) entered
+    is_there = at_own beside.tasks id _
+
+    is_shown : (address : ℕ)
+        → in_ranges taken.sent address ≡ true
+        → is_visible loading.fixed.attribute_at (mac_host loading abi place) beside address ≡ true
+    is_shown address inside =
+        (sound.pins address
+            (subst⁻¹ (λ task. is_pinned task address ≡ true) is_there
+              (or_left (in_ranges taken.sent address) inside))).is_mapped
+
+    -- The Mac's thread sees the same bytes there, so by them the chip finds the same.
+    finds_it : transfer_at function registers.state row w.sees ≡ some taken
+    finds_it =
+        subst (λ (found : Option Row). (bind found λ row. transfer_at function registers.state row w.sees) ≡ some taken)
+          is_row
+          (sound.is_found (registers, ghost) taken find is_there (serves ∙ ap some (sym is_asked)) w.sees
+            λ address inside.
+              sym (sees_same loading.fixed.attribute_at (mac_host loading abi place) old.memory id address
+                (is_shown address inside)))
+
+    abbrev it : Found
+    it = found_at w.sees function registers.state row
+
+    possible : (is_possible registers.state it ≡ true) × (transfer_from it ≡ taken)
+    possible = if_asked (is_possible registers.state it) finds_it
+
+    abbrev reads : ℕ → Bool
+    reads = kernel_reads (transfers (transfer_from it))
+
+    abbrev writes : ℕ → Bool
+    writes = kernel_writes (transfers (transfer_from it))
+
+    abbrev Holds : Pin → Type 0
+    Holds = MayHold loading.fixed registers.state it
+
+    -- Every thread has these.
+    abbrev always : ℕ → Bool
+    always address =
+        in_range (room_of registers.state) address
+        || in_range (range loading.fixed.attribute_at attribute_bytes) address
+
+    may_take : (part : Range)
+        → ((address : ℕ) → in_range part address ≡ true → reads address ≡ true)
+        → is_outside registers.state part ≡ true
+        → Holds (record { address = part.start; size = part.size; is_lent = false })
+    may_take part inside outside =
+        (λ address is.
+            or_right (always address || writes address) (inside address is),
+          outside)
+
+    may_lend : (part : Range)
+        → ((address : ℕ) → in_range part address ≡ true → writes address ≡ true)
+        → is_outside registers.state part ≡ true
+        → Holds (record { address = part.start; size = part.size; is_lent = true })
+    may_lend part inside outside =
+        (λ address is.
+            or_left (always address || writes address) (or_right (always address) (inside address is)),
+          outside)
+
+    answers : answers_by function ≡ some row
+    answers = answers_easily function easy is_row
+
+    all_but_filled : it.is_valid && all (is_outside registers.state) it.hidden
+          && all (is_outside registers.state) it.shown
+        ≡ true
+    all_but_filled =
+        left_of
+          (it.is_valid && all (is_outside registers.state) it.hidden && all (is_outside registers.state) it.shown)
+          possible.0
+
+    valid_and_hidden : it.is_valid && all (is_outside registers.state) it.hidden ≡ true
+    valid_and_hidden = left_of (it.is_valid && all (is_outside registers.state) it.hidden) all_but_filled
+
+    valid : it.is_valid ≡ true
+    valid = left_of it.is_valid valid_and_hidden
+
+    abbrev goal : MacService
+    goal = to_request function row s it
+
+    comes : Comes w.sees Holds goal (contract function id (arguments s))
+    comes =
+        takes_its_arguments w.sees Holds function id s registers.state row easy is_row there.alike it refl valid
+          (all_held (MayTake w.sees Holds goal) reads registers.state may_take it.hidden (in_first it.hidden it.shown)
+            (right_of it.is_valid valid_and_hidden))
+          (all_held (MayTake w.sees Holds goal) reads registers.state may_take it.shown
+            (among_later it.hidden it.shown)
+            (right_of (it.is_valid && all (is_outside registers.state) it.hidden) all_but_filled))
+          (all_held (MayLend w.sees Holds goal) writes registers.state may_lend it.filled (λ _ is. is)
+            (right_of
+              (it.is_valid && all (is_outside registers.state) it.hidden && all (is_outside registers.state) it.shown)
+              possible.0))
+
+    room_fits : PinFits loading.fixed registers.state reads writes
+        (room_pin loading abi old id is_ready is_beside there fetched)
+    room_fits address is =
+        or_left (always address || writes address)
+          (or_left (always address)
+            (or_left (in_range (room_of registers.state) address)
+              (subst (λ sp. in_range (range (sp - room) room) address ≡ true) (ap (λ (s : State). s.sp) there.alike.1)
+                is)))
+
+    its_place : loading.fixed.entries registers.state.pc ≡ some function
+    its_place = Entering.is_there loading abi old id is_ready is_beside there fetched
+
+    position : Position loading.fixed abi place.start id w (comes.0 + length it.places + 10)
+        (in_function loading abi old id is_ready is_beside there fetched)
+        (in_kernel (registers, ghost) (transfers (transfer_from it)) entered)
+    position = Position.in_call (record {
+      in_function = record { alike = there.alike; is_there = its_place; may_call = may };
+      runs = there.runs;
+      asked = asked;
+      asks = asks;
+      is_asked = subst (λ asked. IsAsked asked (transfers (transfer_from it))) is_asked tt;
+      pins_fit = (
+        subst⁻¹
+          (λ writes. PinFits loading.fixed registers.state reads writes
+            (room_pin loading abi old id is_ready is_beside there fetched))
+          (writes_alike loading.fixed registers.state (transfers (transfer_from it)) function answers)
+          room_fits,
+        tt);
+      has_place = false;
+      asleep = [];
+      is_served =
+          IsServed.takes it answers (record { bytes = w.sees; is_it = refl }) possible.0
+            (shows_its_buffers w.sees function registers.state row easy is_row valid) comes.1 omega;
+      owns = there.usual.owns;
+      attribute = there.usual.attribute;
+    })
+
+    pub begins : (some_place : PlaceOf loading)
+        (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+        (may_hang : HangingCalls)
+        → Next (mac_relation loading abi start_takes some_place first) may_hang old
+            (record { activity = progress id; event = none })
+            (set_all now id
+              (in_function loading abi old id is_ready is_beside there fetched)
+              now.memory (now.views id))
+            none
+    begins some_place first may_hang =
+        enters_served loading abi old id is_ready is_beside there fetched some_place first may_hang asked serves
+          (subst
+            (λ service.
+              Position loading.fixed abi place.start id w (comes.0 + length it.places + 10)
+                (in_function loading abi old id is_ready is_beside there fetched)
+                (in_kernel (registers, ghost) service entered))
+            (ap transfers possible.1 ∙ sym takes_it) position)
