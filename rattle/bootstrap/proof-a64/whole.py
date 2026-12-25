@@ -14,10 +14,22 @@ import os, re, sys
 
 os.chdir(sys.argv[1])
 R = 'compiler/backend/refinement/'
-CRATES = {  # the project's name: its folder, the crate, and the crates that it names
-    'RattleRacesA64': (R + 'races/a64/src', 'races_a64', ['//compiler/backend/x86/assembler']),
-    'RattleRacesOrder': (R + 'races/a64/order/src', 'races_order', ['//compiler/backend/x86/assembler', 'races_a64']),
-    'RattleWhole': (R + 'darwin/whole/src', 'whole', ['//compiler/backend/x86/assembler', 'races_a64', 'races_order']),
+CRATES = {  # the project's name: its folder, and the crate
+    'RattleRacesA64': (R + 'races/a64/src', 'races_a64'),
+    'RattleRacesOrder': (R + 'races/a64/order/src', 'races_order'),
+    'RattleWhole': (R + 'darwin/whole/src', 'whole'),
+}
+BACKEND = '//compiler/backend/'
+LABELS = {  # of the crates that they name
+    'assembler': BACKEND + 'x86/assembler',
+    'base': '//compiler/base',
+    'layout': BACKEND + 'abi/layout',
+    'limits': '//compiler/limits',
+    'link': BACKEND + 'link',
+    'object': BACKEND + 'object',
+    'runtime': BACKEND + 'runtime',
+    'x64_refinement': BACKEND + 'codegen/baseline/refinement:x64_refinement',
+    **{crate: '//bootstrap/proof-a64/' + crate for _, crate in CRATES.values()},
 }
 LIBRARIES = {
     '//a64-model/order/bytes': 'ByteOrder',
@@ -35,21 +47,23 @@ def write(path, text):
     open(path, 'w').write(text)
 
 def renamed(text):
-    for project, (_, crate, _) in CRATES.items():
+    for project, (_, crate) in CRATES.items():
         text = re.sub(r'\b%s\.(?=[A-Z])' % project, 'Rattle.%s.specs.' % crate, text)
     return text
 
-for project, (folder, crate, deps) in CRATES.items():
-    at = 'bootstrap/proof-a64/' + crate
+for folder, crate in CRATES.values():
+    at, named = 'bootstrap/proof-a64/' + crate, set()
     for below, _, files in os.walk(folder):
         for file in files:
             if file.endswith('.antt'):
                 path = os.path.join(below, file)
-                write(at + '/specs/' + os.path.relpath(path, folder), renamed(open(path).read()))
+                text = renamed(open(path).read())
+                named.update(re.findall(r'\bRattle\.([a-z0-9_]+)\.(?:specs|types)\b', text))
+                write(at + '/specs/' + os.path.relpath(path, folder), text)
     slashes = HEAD.replace('#', '//')
     write(at + '/src/lib.rt', slashes + '//! The proofs of %s as a crate, which bootstrap/proof-a64/whole.py makes. It has no Rattle code.\n' % folder)
     write(at + '/proofs/Lib.antt', HEAD.replace('#', '--') + 'pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n')
-    deps = ''.join('        "%s",\n' % (it if it[0] == '/' else '//bootstrap/proof-a64/' + it) for it in [*deps, '//library/std'])
+    deps = ''.join('        "%s",\n' % it for it in sorted(LABELS[name] for name in named - {crate}) + ['//library/std'])
     write(at + '/BUILD.bazel', HEAD + '''load("//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
