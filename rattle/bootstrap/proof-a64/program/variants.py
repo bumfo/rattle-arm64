@@ -16,7 +16,8 @@ import sys
 OUT, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 B = "compiler/backend/"
 TABLES, GENERATOR = B + "abi/tables:tables", B + "codegen/baseline:x64_backend"
-LINKING, RUNTIME, EXAMPLE = B + "codegen/common/linking:x64_linking", B + "runtime:runtime", "bootstrap/proof-a64/program:a64_program"
+LINKING, RUNTIME = B + "codegen/common/linking:x64_linking", B + "runtime:runtime"
+EXAMPLE = "bootstrap/proof-a64/program:a64_program"
 PROGRAM = B + "codegen/common/linking/specs/Program.antt"
 GENERIC, EXAMPLE_CODE = B + "codegen/baseline/src/generic.rt", "bootstrap/proof-a64/program/src/example.rt"
 
@@ -25,41 +26,56 @@ VARIANTS = [
     # The word of a table that says "ready" is written last, with a compare-and-exchange, and is read with a load that
     # keeps the order of what comes after it.
     ("a routine reads the word that says ready with a plain load", TABLES, B + "abi/tables/src/line.rt",
-     "asm.emit_ordered(instruction)", "asm.emit(instruction)", ""),
+     "asm.emit_ordered(instruction)", "asm.emit(instruction)",
+     "`grind` found no proof"),
     ("a listing has a plain load of the word that says ready", TABLES, B + "abi/tables/specs/Listings.antt",
-     "[ EmitOrdered (Mov", "[ Emit (Mov", ""),
+     "[ EmitOrdered (Mov", "[ Emit (Mov",
+     "`Ordered` (expected)"),
     ("a function reads the word that says ready with a plain load", GENERATOR, GENERIC,
-     "asm.emit_ordered(Mov(Rsi, Mem(ready)));", "asm.emit(Mov(Rsi, Mem(ready)));", ""),
+     "asm.emit_ordered(Mov(Rsi, Mem(ready)));", "asm.emit(Mov(Rsi, Mem(ready)));",
+     "`generic-start_unless_ready` has goals"),
     ("a function reads a part of a vtable with a plain load", GENERATOR, GENERIC,
      "self.asm.emit_ordered(Mov(Rax, Mem(part)));", "self.asm.emit(Mov(Rax, Mem(part)));", ""),
     ("the word that says ready is written with a plain store", TABLES, B + "abi/tables/specs/Listings.antt",
      "Emit (Locked LockedOp.CompareSwap Bits64 (address_at base offset) (physical from))",
-     "Emit (Store Bits64 (address_at base offset) (physical from))", ""),
+     "Emit (Store Bits64 (address_at base offset) (physical from))",
+     "`Ordered` (expected)"),
     ("a table says ready before it is filled", TABLES, B + "abi/tables/runtime/src/Routines.antt",
      "    ⨾ at := piece recipe (# steps_unit)\n    ⨾ repeat turn (\n        call at force",
      "    ⨾ at := piece recipe (# steps_unit)\n"
      "    ⨾ call value put [ # function_frame, # 4 * # ready_slot + # slot_operand, # 1 ]\n"
      "    ⨾ repeat turn (\n        call at force", ""),
-    ("a stack of 2^48 bytes", LINKING, PROGRAM, "stack_size ≤ 2 ^ 46", "stack_size ≤ 2 ^ 48", ""),
-    ("the tables start with ones", LINKING, PROGRAM, "growth.first address ≡ 0", "growth.first address ≡ 1", ""),
+    ("a stack of 2^48 bytes", LINKING, PROGRAM, "stack_size ≤ 2 ^ 46", "stack_size ≤ 2 ^ 48",
+     "expected type `stack_size ≤ 2 ^ 46`"),
+    ("the tables start with ones", LINKING, PROGRAM, "growth.first address ≡ 0", "growth.first address ≡ 1",
+     "`1` (expected)"),
     ("the statics have their values before the start code runs", LINKING, PROGRAM,
-     "HasStatics source mapped (λ _. ⊥) [] ⊥", "HasStatics source mapped (λ _. ⊥) [] Unit", ""),
+     "HasStatics source mapped (λ _. ⊥) [] ⊥", "HasStatics source mapped (λ _. ⊥) [] Unit",
+     "expected type `HasStatics source mapped_of (λ x. ⊥) [] (Unit {0})`"),
     ("the objects needn't have the program's code", LINKING, PROGRAM,
-     "pub code : HoldsCode source.program choices (definitions_of objects)", "pub code : Unit", ""),
+     "pub code : HoldsCode source.program choices (definitions_of objects)", "pub code : Unit {0}", ""),
     ("the objects needn't have the program's statics as they are", LINKING, PROGRAM,
      "pub statics : HoldsStatics source.program (definitions_of objects)",
-     "pub statics : HoldsStatics source.program []", ""),
+     "pub statics : HoldsStatics source.program []",
+     "this has type `HoldsStatics source.program []`"),
     ("code of the start that a jump doesn't reach", RUNTIME, B + "runtime/src/fills.rt",
-     "MOST_FOR_A64: usize = 1000", "MOST_FOR_A64: usize = 1001", ""),
+     "MOST_FOR_A64: usize = 1000", "MOST_FOR_A64: usize = 1001",
+     "`fills-impl-Fills-is_short` has goals"),
     ("a runtime without settings", RUNTIME, B + "runtime/src/macos.rt",
-     "        crate::settings(tables),\n", "", ""),
+     "        crate::settings(tables),\n", "",
+     "no field `vec!settings`"),
+    ("the runtime lists a function that the model of macOS lacks", RUNTIME, B + "runtime/src/system_library.rt",
+     'of("fsync", Answer::Int)', 'of("fork", Answer::Int)', ""),
     ("the example returns another number", EXAMPLE, EXAMPLE_CODE,
-     "Operand::Constant(BYTE, 42)", "Operand::Constant(BYTE, 43)", ""),
+     "Operand::Constant(BYTE, 42)", "Operand::Constant(BYTE, 43)",
+     "`example-main_function` has goals"),
     ("the example's functions change places", EXAMPLE, EXAMPLE_CODE,
      "    functions.push(main_function());\n    functions.push(generic_function());\n",
-     "    functions.push(generic_function());\n    functions.push(main_function());\n", ""),
+     "    functions.push(generic_function());\n    functions.push(main_function());\n",
+     "`example-example` has goals"),
     ("the example's file is another program's", EXAMPLE, "bootstrap/proof-a64/program/specs/Example.antt",
-     "(example_program limits) main_number bytes", "(example_program limits) generic_number bytes", ""),
+     "(example_program limits) main_number bytes", "(example_program limits) generic_number bytes",
+     "`build_example` has goals"),
 ]
 
 
@@ -73,6 +89,7 @@ def main():
         right = open(path).read()
         assert right.count(old) == 1, (what, right.count(old))
         logs = [os.path.join(WORK, crate.replace(":", "/") + "." + it + ".log") for it in ("contracts", "theorem")]
+        logs.append(os.path.join(WORK, "compiler/front_logic.checked.log"))
         for log in logs:
             if os.path.exists(log):
                 os.remove(log)
@@ -81,7 +98,7 @@ def main():
             status = subprocess.run([*prove, "//" + crate], stdout=subprocess.DEVNULL, cwd=OUT + "/rattle").returncode
         finally:
             open(path, "w").write(right)
-        # Without a failed step of this crate itself, something else is wrong.
+        # Without a failed step of this crate itself or of the logic below it, something else is wrong.
         text = "".join(open(log).read() for log in logs if os.path.exists(log))
         errors = [line for line in text.splitlines() if line.startswith("error")]
         refused = status != 0 and bool(errors) and words in text
