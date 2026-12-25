@@ -1,0 +1,255 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The premises of `start_runs_safely` can be met together. The process has one instruction, `brk #1`, by which
+-- the runtime says that a stack is full, and the program is one that MIR lets overflow at once. No compiler
+-- generates this code.
+
+from A64.Machine.Program use Program, ask, exit, trap
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use integer_step
+from A64.Syntax.Instruction use Instruction, integer
+from A64.Syntax.Integer use breakpoint
+from MacOS.Machine.Environment use Environment
+from MacOS.Machine.Interface use ThreadId, crashed
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use IsDefined, Next, Process, Thread, absent, instruction, next_at, ready, running
+from MacOS.Machine.Run use IsStepOf, may_wait
+use MacOS.Machine.Step.{RawStep}
+from MacOS.Machine.Step use Label, RawStep, Step, takes
+from MacOS.Numbers use SIGTRAP
+from MacOS.Start use Launch
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Running use Abi
+from RattleBehavior.Behavior use HangingCalls, Source, overflowed
+from RattleBehavior.Budget use Resource, bytes_for
+from RattleBehavior.TheTarget use page_bytes, the_target
+from RattleDarwin.Calls use darwin_calls
+from RattleDarwin.Settings use launched
+from RattleDarwinTests.Programs use gives_42, is_safe, source
+from RattleFunction.Cache use Cache
+from RattleFunction.Function use Implements
+from RattleDenotation.Operations use Builtin, Invocation, call
+from RattleDenotation.Program use tree_for
+from RattleFunction.Operations use resumed, IsRoutine, calls_system, maps, spawns, unmaps, waits, wakes
+from RattleFunction.Processor use Cpu, Image, Processor, Rights, Routine
+use RattleFunction.Simulation as Simulation
+from RattleFunction.Simulation use aborts
+from RattleInstances.Behavior use IsSafe
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Proofs.ToMir use was_safe
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Function, stack_overflow
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Provenance, Value, to_function
+from RattleMachine.Machine use runs_out
+from RattleMachine.Statics use Placement
+from RattleMachine.Thread use Caller, at_node
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.SameCode use has_same_code
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use ends_process
+use RattleThreads.Machine as Middle
+from RattleThreads.Start use IsStart, Layouts, gives_up, with_cache, with_pages
+from RattleThreads.Theorem use IsLinked
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrial.Rows use rows_ignore_trace
+from RattleTrial.Sides use IsSafeState, KeepsCalm, Relation, Sides
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where the instruction lies.
+abbrev place : ℕ
+place = 2 ^ 32
+
+-- ## The machine of the thread library
+
+abbrev entry : Routine → Option ℕ
+entry (Routine.function _ _ _) = some place
+entry Routine.overflow = some place
+entry _ = none
+
+-- The address of a service is no code of this image, though the file has the instruction there.
+abbrev image : Image
+image = record {
+  bytes = λ _. none;
+  code = range 0 0;
+  entry = entry;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+abbrev PointsToCode : Image → Provenance → Type 0
+PointsToCode image (to_function origin callee) =
+    (result : Concrete) → image.entry (Routine.function callee result 0) ≡ some origin
+PointsToCode _ _ = ⊥
+
+abbrev no_cache : Image → Cache (Unit {0})
+no_cache image = record {
+  empty = tt;
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  Describes = λ _. PointsToCode image;
+  stays_fixed = λ _ _ _ _ never. absurd never;
+  stays_described = λ _ _ _ _ never. absurd never;
+}
+
+abbrev abi : Abi a64_chip
+abi = record {
+  Tables = Unit {0};
+  cache = λ _. no_cache;
+  Passes = λ _ _ _ _ _ _ _. Unit;
+  Returns = λ _ _ _ _ _ _ _. ⊥;
+  frame_top = λ setting _ _ _. end_of setting.stack;
+  is_lent = λ _ _ _ _ _. false;
+}
+
+abbrev host : Middle.Host (a64 abi)
+host = record {
+  kernel = record {
+    service_at = λ registers. cond (eqb registers.state.pc place) (some (ends_process overflowed)) none;
+    Resumes = λ _ _ _. ⊥;
+    Forks = λ _ _. ⊥;
+  };
+  image = image;
+  system_calls = darwin_calls;
+  is_loaded = λ _. false;
+  is_loaded_writable = λ _. false;
+  stack_limit = 0;
+  stack_room = range 0 0;
+}
+
+abbrev first_with : Registers → Middle.Process (a64 abi)
+first_with registers = record {
+  tasks = elim [ zero ↦ Middle.ready registers | _ ↦ Middle.absent ];
+  task_count = 1;
+  memory = record { ram = λ _. 0; buffers = λ _. [] };
+  mapped = λ _. false;
+  leaving = λ _. false;
+  stable = λ _ _. false;
+  trace = [];
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+  is_set_up = false;
+  has_stack = false;
+  main_stack = range 0 0;
+  ended = none;
+}
+
+-- ## The linker's premises
+
+abbrev pages : Range
+pages = range (2 ^ 33) (2 ^ 20)
+
+abbrev processor : Processor
+processor = with_cache (a64 abi) (no_cache image)
+
+abbrev locals : ℕ
+locals = 2 ^ 22 + 2 ^ 14
+
+mod _ (launch : Launch) (size : ℕ) where
+  abbrev here : Source
+  here = launched launch size (source 42)
+
+  abbrev build : Build processor
+  build = record {
+    source = here;
+    host = with_pages host (no_cache image) image pages;
+    region_size = λ asked. cond (eqb (bytes_for asked) 0) (2 ^ 47) page_bytes;
+    least_region_size = page_bytes;
+    locals_size = page_bytes;
+    locals_align = page_bytes;
+    thread_pointer_offset = 0;
+    slots = 2 ^ 33;
+  }
+
+  abbrev main_region : Region
+  main_region = record { stack = range locals 0; locals = locals; first_local = locals }
+
+  abbrev layouts : Layouts host (plain_source here)
+  layouts = record {
+    Place = Unit {0};
+    pages = λ _. pages;
+    cache = λ _. no_cache image;
+    build = λ _. build;
+    main_region = λ _. main_region;
+    has_source = λ _. refl;
+    has_host = λ _. refl;
+    has_same_code = λ _. has_same_code {old = image} {new = image} refl abi;
+  }
+
+  -- Each function may run out of stack before it does anything.
+  may_run_out : (function : Option Function) (invocation : Invocation) (callers : List Caller)
+      → runs_out (resumed (tree_for (source 42).program function invocation) callers) ≡ some stack_overflow
+  may_run_out none (call _ _ _) callers = ap (λ top. runs_out (at_node top callers)) (root-node _)
+  may_run_out (some _) (call _ _ _) callers = ap (λ top. runs_out (at_node top callers)) (root-node _)
+
+  no_code : {rights : Rights} {cpu : Cpu Registers} → ¬ ((a64 abi).MayRun image rights cpu)
+  no_code may = grind_qf only (may.is_code 0 omega)
+
+  ends_there : (now : Registers)
+      → now.state.pc ≡ place
+      → host.kernel.service_at now ≡ some (ends_process overflowed)
+  ends_there _ same = grind_qf only same
+
+  no_entry : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → none ≡ entry routine
+  no_entry maps = refl
+  no_entry unmaps = refl
+  no_entry IsRoutine.remaps = refl
+  no_entry spawns = refl
+  no_entry waits = refl
+  no_entry wakes = refl
+  no_entry calls_system = refl
+  no_entry IsRoutine.calls_system_with_six = refl
+
+  implements : (region : Region) (f : ℕ) → Implements processor (setting_of build region) f
+  implements _ f site start _ entered = record {
+    Invariant = λ now. start ≡ now;
+    at_start = refl;
+    is_kept = λ now same.
+        aborts
+          (subst (λ (it : Simulation.State processor). some place ≡ some it.cpu.registers.state.pc)
+            same entered.is_call.is_at)
+          (inr (inl (
+              ap (λ (it : Simulation.State processor). runs_out it.thread) (sym same)
+              ∙ ap runs_out entered.has_entered ∙ may_run_out _ _ site.callers)));
+  }
+
+  is_linked : IsLinked build
+  is_linked = record {
+    implements = λ region _. implements region;
+    stubs = record {
+      are_not_run = λ _ _ may. absurd (no_code may);
+      do_overflow = λ now found. ends_there now (sym (some-injective _ _ found));
+      do_panic = λ _ never. absurd (none-ne-some _ never);
+      do_routines =
+          λ _ _ _ _ _ _ _ is_routine called. absurd (none-ne-some _ (no_entry is_routine ∙ called.0));
+    };
+    is_laid_out = record {
+      has_locals = omega;
+      has_align = omega;
+      locals_fit = λ _ _ _ _ never. absurd (none-ne-some _ never);
+      locals_are_apart = λ _ _ _ _ _ _ _ _ never. absurd (none-ne-some _ never);
+      is_in_user_space = λ a h. grind_qf only h;
+      writable_is_loaded = λ a h. grind_qf only h;
+      image_is_loaded = λ a h. grind_qf only h;
+      cache_is_loaded = λ a h. grind_qf only h;
+      slots_are_loaded = λ a h. grind_qf only h;
+    };
+    region_fits = λ _. (grind_qf, grind_qf, λ is_huge. grind_qf only is_huge);
+    is_x86 = refl;
+    same_calls = λ _. refl;
+    ignores_refusals = λ name row trace it found. rows_ignore_trace name row trace _ it found;
+  }
