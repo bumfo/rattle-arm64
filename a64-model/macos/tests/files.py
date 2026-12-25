@@ -27,7 +27,7 @@ CODE_AT = 0x1000
 
 
 def listed():
-    text = (HERE / "../antt/MacOS/Function.antt").read_text()
+    text = (HERE / "../table/src/Function.antt").read_text()
     return re.findall(r"\w+", text.split("\nlisted = [", 1)[1].split("]", 1)[0])
 
 

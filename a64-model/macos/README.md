@@ -6,10 +6,10 @@ What we assume of macOS is written down and tested on the builds 26B131 (macOS 2
 
 ## Contents
 
-| Files in `antt/MacOS` | |
+| Files in `antt/MacOS`, or in `table/src` | |
 |---|---|
-| [`Function`](antt/MacOS/Function.antt) | The listed functions and their symbols |
-| [`Contracts/Table`](antt/MacOS/Contracts/Table.antt) | For the 44 functions that only ask the outside: their arguments, their buffers and the kind of result, with the manual page that each row follows |
+| [`Function`](table/src/Function.antt) | The listed functions and their symbols |
+| [`Contracts/Table`](table/src/Contracts/Table.antt) | For the 44 functions that only ask the outside: their arguments, their buffers and the kind of result, with the manual page that each row follows |
 | [`Contracts/Allowed`](antt/MacOS/Contracts/Allowed.antt) | Which answers a row allows |
 | [`Contracts/Contract`](antt/MacOS/Contracts/Contract.antt) | The steps of every function. Those for memory, threads, waiting and signals have their own |
 | [`Machine/Memory`](antt/MacOS/Machine/Memory.antt), [`Laws`](antt/MacOS/Machine/Laws.antt) | What a model of memory must give |
@@ -19,6 +19,8 @@ What we assume of macOS is written down and tested on the builds 26B131 (macOS 2
 | [`File/Plain`](antt/MacOS/File/Plain.antt), [`Sha256`](antt/MacOS/File/Sha256.antt) | The plain Mach-O file: `encode`, `is_valid`, `IsPlainMachO` |
 | [`Start`](antt/MacOS/Start.antt), [`Host`](antt/MacOS/Host.antt) | The state that dyld leaves (`Loaded`), and the Macs of which the model speaks (`IsMacHost`) |
 | `Proofs` | What shows that the definitions aren't empty, see below. Nothing here has to be trusted |
+
+`table` is a library of its own, `MacOSTable`, with the names, numbers and rows of the functions. The contracts of Rattle programs for the Mac are stated with it, and `rattle/logic/darwin/model` is a link to it. `MacOS` passes its modules on, so `MacOS.Function` and `MacOSTable.Function` are one module.
 
 The statement about programs that uses all this is in [`refinement/darwin`](../../rattle/compiler/backend/refinement/darwin/README.md), with a table that says where each assumption stands.
 

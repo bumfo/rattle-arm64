@@ -247,7 +247,7 @@ answer = (is_valid plain, are_same (encode plain) file)
 # definitions that the proofs are about.
 def ask_model(name, data):
     it, names = read(data), {}
-    with open(MODEL + '/MacOS/Function.antt') as f:
+    with open(MODEL + '/../table/src/Function.antt') as f:
         for own, symbol in re.findall(r'^symbol (\w+) = "(\w+)"', f.read(), re.M):
             names[symbol.encode()] = own
     imports = [names[symbol] for symbol in it.imports]

@@ -39,12 +39,12 @@ def run(folder):
 # ---- Terms
 
 def names():
-    text = (HERE / "../antt/MacOS/Function.antt").read_text()
+    text = (HERE / "../table/src/Function.antt").read_text()
     return {symbol[1:]: name for name, symbol in re.findall(r'^symbol (\w+) = "(\w+)"', text, re.M)}
 
 
 def rows():
-    text = (HERE / "../antt/MacOS/Contracts/Table.antt").read_text()
+    text = (HERE / "../table/src/Contracts/Table.antt").read_text()
     return dict(re.findall(r"^row_of (\w+) = row (?:Result\.)?(\w+|\(\w+ \d\))", text, re.M))
 
 

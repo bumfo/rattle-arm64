@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MODEL = HERE / "../antt/MacOS"
 
 # The file, what stands there once, and what to write instead.
 CONTRACTS = {
@@ -148,11 +147,13 @@ def main(file, folder, only):
             continue
         copy = folder / "changed/a64-model"
         shutil.rmtree(folder / "changed", ignore_errors=True)
-        for part in ("macos/antt", "macos/tests", "a64/antt"):
+        for part in ("macos/antt", "macos/table", "macos/tests", "a64/antt"):
             shutil.copytree(HERE / "../.." / part, copy / part, ignore=shutil.ignore_patterns("__pycache__"))
         for other in ("antt", "x86-model"):
             (folder / "changed" / other).symlink_to((HERE / "../../.." / other).resolve())
         target = copy / "macos/antt/MacOS" / path
+        if not target.exists():
+            target = copy / "macos/table/src" / path
         text = target.read_text()
         if text.count(old) != 1:
             sys.exit(f"{name}: {path} has {text.count(old)} times {old}")
