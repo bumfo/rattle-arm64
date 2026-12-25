@@ -66,6 +66,8 @@ edit('compiler/BUILD.bazel', ('        "//compiler/lemmas": "RattleLemmas",\n', 
     + model % ('source:x86', 'X86') + model % ('words', 'RattleX86Words') + model % ('arithmetic', 'RattleX86Arithmetic') + model % ('floats', 'RattleX86Floats') + '        "//a64-model": "A64",\n'))
 edit('bootstrap/darwin/prove.py', ("def folder_of(label, package):\n", "def folder_of(label, package):\n    if label == '//a64-model': return '../a64-model/a64/antt/A64'\n"))
 P
+# The linker of a compiler that only writes for the Mac.
+python3 "$w/rattle/compiler/backend/link/a64/tree.py" "$PWD"
 mkdir -p "$out/rattle/build"
 # Only what changed, so that the times of the rest stay.
 rsync -rlpc --delete --exclude /build --exclude __pycache__ "$out/new/rattle/" "$out/rattle/"
