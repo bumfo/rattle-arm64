@@ -58,6 +58,23 @@ only('codegen/common/interface', *('specs/' + it for it in ('Lib', 'Direct', 'Co
 edit('compiler/backend/codegen/common/interface/specs/Compiled.antt', ('use IsVersion3, X86, host_of', 'use X86, host_of'))
 only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills', 'Lemmas/Foreign')),
     *('lemmas/' + it for it in ('Optimized', 'Optimized/Compiling', 'Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions', 'Holes', 'Values', 'CompiledStatics')))
+# What Linux's executable does is left out of these, and the names of the lemmas' files stay.
+pruned = 'passes/prune/executable'
+only(pruned, 'specs/Hollowed', 'specs/Pruned', 'specs/Vacated', 'lemmas/Closed', 'lemmas/Crates')
+def cut(p, start, end=None):
+    s = open(p).read()
+    first = s.index(start)
+    open(p, 'w').write((s[:first] + (s[s.index(end, first):] if end else '')).rstrip('\n') + '\n')
+unused = [(it, '') for it in ('from Rattle.beside.specs.Beside use BuildsBeside\n', 'from Rattle.object.specs.Object use Definition\n', 'from RattleBehavior.Budget use RuntimeConfig\n')]
+pruned = 'compiler/backend/' + pruned
+for it in 'Hollowed', 'Vacated':
+    edit('%s/specs/%s.antt' % (pruned, it), *unused)
+    cut('%s/specs/%s.antt' % (pruned, it), '-- It can stand before any other pass')
+edit(pruned + '/specs/Pruned.antt', ('IsBuiltFrom, code_of', 'code_of'), unused[2])
+cut(pruned + '/specs/Pruned.antt', 'abbrev pub PruningBuilds', '-- ## The same')
+cut(pruned + '/specs/Pruned.antt', '-- Before or after the other passes.')
+edit(pruned + '/lemmas/Crates.antt', ('from Rattle.pruned.specs.Lemmas.Theorem use pruned_build\n', ''), ('PruningBuilds, ', ''))
+cut(pruned + '/lemmas/Crates.antt', 'pub pruning_builds')
 # The crate with the theorem about compiled functions, a program that uses it, and the example of a linked program.
 for folder in ('functions', 'functions/example', 'program', 'program/run'):
     folder = 'bootstrap/proof-a64/' + folder
@@ -104,7 +121,13 @@ def edit(p, *pairs):
     open(p, 'w').write(s)
 # What the MIR's system calls are on the Mac.
 model = '        "//a64-model/macos": "MacOS",\n'
-edit('compiler/BUILD.bazel', (model, model + '        "//compiler/backend/refinement/darwin": "RattleDarwin",\n'))
+more = model + '        "//compiler/backend/refinement/darwin": "RattleDarwin",\n'
+edit('compiler/BUILD.bazel', (model, more))
+# The passes' logic.
+s = open('compiler/BUILD.bazel').read()
+last = '        "//compiler/backend/refinement/model/process": "RattleX86Process",\n'
+at = s.index(last, s.index('    name = "logic",\n')) + len(last)
+open('compiler/BUILD.bazel', 'w').write(s[:at] + '        "//a64-model": "A64",\n' + more + s[at:])
 other = "    if label == '//a64-model/macos': return '../a64-model/macos/antt/MacOS'\n"
 edit('bootstrap/darwin/prove.py', (other, other + "    if label == '//compiler/backend/refinement/darwin': return label[2:] + '/specs'\n"))
 # What the theorem about compiled functions takes of the runtime's object. What its routines do isn't stated yet.
