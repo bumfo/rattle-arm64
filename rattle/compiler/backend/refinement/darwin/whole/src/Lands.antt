@@ -1,0 +1,357 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A store that reaches memory, from the machine with store buffers that the memory theorem uses to the thread
+-- library's. On the first, a plain store that lands early leaves its buffer. On the second it leaves an empty store
+-- there. So the second has empty stores that the first doesn't have, each behind a store that both have. Whenever such
+-- a store lands, the empty ones behind it land too, and a buffer that is empty on the first is empty on the second.
+
+use ByteOrder.Buffers as Small
+from ByteOrder.Buffers use MayLand, holds
+from ByteOrder.Language use Write, byte, covers, written
+from MacOS.Machine.Environment use change
+from MacOS.Machine.Interface use ThreadId
+from MacOSOrder.Buffers use Buffer, Moves, Ram, lands
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Buffers use Buffered, IsWithin, Patch, Store, assigned, no_patch, patched
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Label
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Tables use at_own, elsewhere
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## One store on both sides
+
+abbrev pub patch_of : Write → Patch
+patch_of it address = cond (covers it address) (some (byte it address)) none
+
+abbrev pub store_of : Small.Store → Store
+store_of it = record { patch = patch_of it.write; is_unordered = it.is_unordered }
+
+abbrev pub nothing_left : Store
+nothing_left = record { patch = no_patch; is_unordered = true }
+
+same_store : (it : Write) (address : ℕ) {one other : ℕ → ℕ}
+    → one address ≡ other address
+    → patched (patch_of it) one address ≡ written it other address
+same_store it address {one} {other} same = by_test (covers it address)
+  where
+    by_test : (test : Bool)
+        → elim (cond test (some (byte it address)) none) [ some n ↦ n | none ↦ one address ]
+          ≡ cond test (byte it address) (other address)
+    by_test true = refl
+    by_test false = same
+
+-- ## Two buffers
+
+-- The buffer of a thread on the Mac, and that of the thread library. `own` has the bytes of pages that only the Mac
+-- has. An empty store stands only behind one of both sides.
+pub data Mirrors (own : ℕ → Bool) : (is_behind : Bool) → Buffer → List Store → Type 0 where
+  nothing : {is_behind : Bool} → Mirrors own is_behind [] []
+  both : {is_behind : Bool} (it : Small.Store) {there : Buffer} {here : List Store}
+      → Mirrors own true there here
+      → Mirrors own is_behind (it ∷ there) (store_of it ∷ here)
+  only_there : {is_behind : Bool} {it : Small.Store} {there : Buffer} {here : List Store}
+      → IsWithin (patch_of it.write) own
+      → Mirrors own is_behind there here
+      → Mirrors own is_behind (it ∷ there) here
+  only_here : {there : Buffer} {here : List Store}
+      → Mirrors own true there here
+      → Mirrors own true there (nothing_left ∷ here)
+
+abbrev blanks : ℕ → List Store → List Store
+blanks zero rest = rest
+blanks (suc count) rest = nothing_left ∷ blanks count rest
+
+first_is :
+    {one other : Small.Store} {these those : Buffer} → one ∷ these ≡ other ∷ those → one ≡ other
+first_is {one} same = ap (λ (all : Buffer). elim all [ [] ↦ one | first ∷ _ ↦ first ]) same
+
+rest_is :
+    {one other : Small.Store} {these those : Buffer} → one ∷ these ≡ other ∷ those → these ≡ those
+rest_is same = ap (λ (all : Buffer). elim all [ [] ↦ [] | _ ∷ rest ↦ rest ]) same
+
+abbrev is_empty : {A : Type 0} → List A → Bool
+is_empty [] = true
+is_empty _ = false
+
+both_false : (one : Bool) {other : Bool} → (one || other) ≡ false → (one ≡ false) × (other ≡ false)
+both_false true never = absurd (false≢true (sym never))
+both_false false is = (refl, is)
+
+is_covered : (test : Bool) {value : ℕ} → is_some (cond test (some value) none) ≡ true → test ≡ true
+is_covered true _ = refl
+is_covered false never = absurd (false≢true never)
+
+mod _ (own : ℕ → Bool) where
+  pub none_here : {here : List Store} → Mirrors own false [] here → here ≡ []
+  none_here nothing = refl
+
+  pub through_same :
+      {is_behind : Bool} {there : Buffer} {here : List Store} {one other : ℕ → ℕ} (address : ℕ)
+      → Mirrors own is_behind there here
+      → own address ≡ false
+      → one address ≡ other address
+      → RattleThreads.Buffers.through here one address ≡ Small.through there other address
+  unfolding Small.through
+  through_same _ nothing _ same = same
+  through_same {one} {other} address (both it rest) isnt_own same =
+      through_same address rest isnt_own
+        (same_store it.write address {one = one} {other = other} same)
+  through_same {one} {other} address (only_there {it} within rest) isnt_own same =
+      through_same address rest isnt_own (same ∙ untouched (covers it.write address) refl)
+    where
+      picked : Bool → Option ℕ
+      picked test = cond test (some (byte it.write address)) none
+
+      untouched : (test : Bool)
+          → covers it.write address ≡ test
+          → other address ≡ cond test (byte it.write address) (other address)
+      untouched false _ = refl
+      untouched true is = absurd (false≢true
+            (sym isnt_own ∙ within address (ap (λ test. is_some (picked test)) is)))
+  through_same address (only_here rest) isnt_own same = through_same address rest isnt_own same
+
+  -- ### The store that lands
+
+  data Stands (is_behind : Bool) (older : Buffer) (it : Small.Store) (newer : Buffer)
+      (here : List Store) : Type 0 where
+    hidden :
+        IsWithin (patch_of it.write) own
+        → Mirrors own is_behind (older ++ newer) here
+        → Stands is_behind older it newer here
+    stands : (before after : List Store)
+        → here ≡ before ++ store_of it ∷ after
+        → Mirrors own is_behind older before
+        → Mirrors own true newer after
+        → Stands is_behind older it newer here
+
+  finds :
+      {is_behind : Bool} (older : Buffer) {it : Small.Store} {newer whole : Buffer}
+      {here : List Store}
+      → Mirrors own is_behind whole here
+      → whole ≡ older ++ it ∷ newer
+      → Stands is_behind older it newer here
+  finds older (only_here rest) is = elim (finds older rest is) [
+    | hidden within same ↦ hidden within (only_here same)
+    | stands before after so one other ↦
+        stands (nothing_left ∷ before) after (ap (λ all. nothing_left ∷ all) so) (only_here one)
+          other
+  ]
+  finds [] nothing is = absurd (false≢true (sym (ap is_empty is)))
+  finds (_ ∷ _) nothing is = absurd (false≢true (sym (ap is_empty is)))
+  finds [] (both first {here = here} rest) is =
+      stands [] here (ap (λ it. store_of it ∷ here) (first_is is)) nothing
+        (subst (λ there. Mirrors own true there here) (rest_is is) rest)
+  finds {is_behind} [] {it} {here} (only_there within rest) is =
+      hidden (subst (λ (it : Small.Store). IsWithin (patch_of it.write) own) (first_is is) within)
+        (subst (λ there. Mirrors own is_behind there here) (rest_is is) rest)
+  finds (old ∷ older) {newer} (both first {here = here} rest) is =
+      elim (finds older rest (rest_is is)) [
+        | hidden within same ↦ hidden within (
+            subst (λ it. Mirrors own _ (it ∷ older ++ newer) (store_of first ∷ here)) (first_is is)
+              (both first same))
+        | stands before after so one other ↦
+            stands (store_of first ∷ before) after (ap (λ all. store_of first ∷ all) so)
+              (subst (λ it. Mirrors own _ (it ∷ older) (store_of first ∷ before)) (first_is is)
+                (both first one))
+              other
+      ]
+  finds (old ∷ older) (only_there {it = first} inside rest) is =
+      let within_old : IsWithin (patch_of old.write) own =
+        subst (λ (it : Small.Store). IsWithin (patch_of it.write) own) (first_is is) inside in
+      elim (finds older rest (rest_is is)) [
+        | hidden within same ↦ hidden within (only_there within_old same)
+        | stands before after so one other ↦
+            stands before after so (only_there within_old one) other
+      ]
+
+  -- It was the first here.
+  at_front : {is_behind : Bool} {older newer : Buffer} {after : List Store}
+      → Mirrors own is_behind older []
+      → Mirrors own true newer after
+      → Mirrors own true (older ++ newer) after
+  at_front nothing rest = rest
+  at_front (only_there within one) rest = only_there within (at_front one rest)
+
+  -- It was not, and leaves an empty one.
+  further : {older newer : Buffer} {before after : List Store}
+      → Mirrors own true older before
+      → Mirrors own true newer after
+      → Mirrors own true (older ++ newer) (before ++ nothing_left ∷ after)
+  further nothing rest = only_here rest
+  further (both first one) rest = both first (further one rest)
+  further (only_there within one) rest = only_there within (further one rest)
+  further (only_here one) rest = only_here (further one rest)
+
+  behind_first : {older newer : Buffer} {first : Store} {before after : List Store}
+      → Mirrors own false older (first ∷ before)
+      → Mirrors own true newer after
+      → Mirrors own false (older ++ newer) (first ∷ before ++ nothing_left ∷ after)
+  behind_first (both first one) rest = both first (further one rest)
+  behind_first (only_there within one) rest = only_there within (behind_first one rest)
+
+  -- No older store here has a byte of it.
+  none_over : {is_behind : Bool} {older : Buffer} {before : List Store} (address : ℕ)
+      → Mirrors own is_behind older before
+      → holds address older ≡ false
+      → any (λ (it : Store). is_some (it.patch address)) before ≡ false
+  unfolding holds
+  none_over _ nothing _ = refl
+  none_over address (both it rest) none_ =
+      let (first, others) = both_false (covers it.write address) none_ in
+      rw (first, none_over address rest others) refl
+  none_over address (only_there {it} _ rest) none_ =
+      none_over address rest (both_false (covers it.write address) none_).1
+  none_over address (only_here rest) none_ = none_over address rest none_
+
+  -- The empty stores in front.
+  in_front : {there : Buffer} {here : List Store}
+      → Mirrors own true there here
+      → (count : ℕ) × (rest : List Store) × (here ≡ blanks count rest)
+        × Mirrors own false there rest
+  in_front nothing = (0, _, refl, nothing)
+  in_front (both it rest) = (0, _, refl, both it rest)
+  in_front (only_there within rest) =
+      let (count, last, is, same) = in_front rest in (count, last, is, only_there within same)
+  in_front (only_here rest) =
+      let (count, last, is, same) = in_front rest in
+      (suc count, last, ap (λ it. nothing_left ∷ it) is, same)
+
+-- ## The steps
+
+mod _ {P : Processor} (host : Middle.Host P) where
+  abbrev at_memory : Middle.Process P → (ram : ℕ → ℕ) → (ThreadId → List Store) → Middle.Process P
+  at_memory beside ram buffers = record beside { memory = record { ram = ram; buffers = buffers } }
+
+  -- Empty stores land and change nothing.
+  clears :
+      (beside : Middle.Process P) (id : ThreadId) (count : ℕ) {rest : List Store} {ram : ℕ → ℕ}
+      {buffers : ThreadId → List Store}
+      → beside.ended ≡ none
+      → buffers id ≡ blanks count rest
+      → (labels : List Label) × (last : ThreadId → List Store) × ProcessSteps host
+          (at_memory beside ram buffers)
+          labels
+          (at_memory beside ram last)
+        × (last id ≡ rest)
+        × ((other : ThreadId) → ¬ (other ≡ id) → last other ≡ buffers other)
+  clears _ _ zero {buffers} _ is = ([], buffers, stays, is, λ _ _. refl)
+  clears beside id (suc count) {rest} {buffers} runs is =
+      let (labels, last, steps, ends, others) =
+        clears beside id count {buffers = assigned buffers id (blanks count rest)} runs
+          (at_own buffers id _) in
+      (_, last, then_steps id runs (Middle.flushes _ _ is) steps, ends,
+        λ other differs. others other differs ∙ elsewhere buffers id _ differs)
+
+  -- One landing on the Mac is one or more here.
+  pub lands_beside :
+      {ram after : Ram} {views later : ThreadId → Buffer} (own : ThreadId → ℕ → Bool)
+      (is_visible : ℕ → Bool) (beside : Middle.Process P)
+      → Moves ram views after later
+      → beside.ended ≡ none
+      → ((address : ℕ) → is_visible address ≡ true → beside.memory.ram address ≡ ram address)
+      → ((id : ThreadId) → Mirrors (own id) false (views id) (beside.memory.buffers id))
+      → ((id : ThreadId) (address : ℕ) → is_visible address ≡ true → own id address ≡ false)
+      → (labels : List Label) × (memory : Buffered) × ProcessSteps host beside labels
+          (record beside { memory = memory })
+        × ((address : ℕ) → is_visible address ≡ true → memory.ram address ≡ after address)
+        × ((id : ThreadId) → Mirrors (own id) false (later id) (memory.buffers id))
+  lands_beside {ram} {views} own is_visible beside (lands id older it newer is may) runs same
+        mirrors apart =
+      elim (finds (own id) older (mirrors id) is) [
+        | hidden within rest ↦ ([], beside.memory, stays,
+            λ address shown.
+              same address shown ∙ unseen address shown within (covers it.write address) refl,
+            each beside.memory.buffers rest λ _ _. refl)
+        | stands [] here is_here one other ↦
+            let (count, rest, is_rest, mirrored) =
+              in_front (own id) (at_front (own id) one other) in
+            let (labels, last, steps, ends, others) =
+              clears beside id count {ram = patched (patch_of it.write) beside.memory.ram}
+                {buffers = assigned beside.memory.buffers id here} runs
+                (at_own beside.memory.buffers id here ∙ is_rest) in
+            (_, _, then_steps id runs (Middle.flushes _ _ is_here) steps,
+              λ address shown.
+                same_store it.write address {one = beside.memory.ram} {other = ram}
+                  (same address shown),
+              each last
+                (subst⁻¹ (λ buffer. Mirrors (own id) false (older ++ newer) buffer) ends mirrored)
+                λ other differs.
+                  others other differs ∙ elsewhere beside.memory.buffers id here differs)
+        | stands (first ∷ before) here is_here one other ↦
+            let (is_loose, no_overlap) = may_pass one may in
+            ([ Middle.other_step ], _,
+              then_steps id runs
+                (Middle.flushes_early (first ∷ before) (patch_of it.write) here false
+                  (is_here
+                    ∙ ap
+                        (λ is_unordered.
+                          (first ∷ before)
+                          ++ record { patch = patch_of it.write; is_unordered = is_unordered }
+                            ∷ here)
+                        is_loose)
+                  λ address written_. ap not (
+                    none_over (own id) address one
+                      (no_overlap address (is_covered (covers it.write address) written_))))
+                stays,
+              λ address shown.
+                same_store it.write address {one = beside.memory.ram} {other = ram}
+                  (same address shown),
+              each (assigned beside.memory.buffers id ((first ∷ before) ++ nothing_left ∷ here))
+                (subst⁻¹ (λ buffer. Mirrors (own id) false (older ++ newer) buffer)
+                  (at_own beside.memory.buffers id _) (behind_first (own id) one other))
+                λ other differs. elsewhere beside.memory.buffers id _ differs)
+      ]
+    where
+      -- Something older is here, so the store passes it.
+      may_pass : {first : Store} {before : List Store}
+          → Mirrors (own id) false older (first ∷ before)
+          → MayLand older it
+          → (it.is_unordered ≡ true)
+            × ((address : ℕ) → covers it.write address ≡ true → holds address older ≡ false)
+      may_pass {first} {before} one (inl is_first) =
+          let none_ : first ∷ before ≡ [] =
+            none_here (own id)
+              (subst (λ older. Mirrors (own id) false older (first ∷ before)) is_first one) in
+          absurd (false≢true (ap is_empty none_))
+      may_pass _ (inr may) = may
+
+      picked : (address : ℕ) → Bool → Option ℕ
+      picked address test = cond test (some (byte it.write address)) none
+
+      -- A store to a page that only the Mac has.
+      unseen : (address : ℕ)
+          → is_visible address ≡ true
+          → IsWithin (patch_of it.write) (own id)
+          → (test : Bool) → covers it.write address ≡ test
+          → ram address ≡ cond test (byte it.write address) (ram address)
+      unseen _ _ _ false _ = refl
+      unseen address shown within true is_there = absurd (false≢true (
+            sym (apart id address shown)
+            ∙ within address (ap (λ test. is_some (picked address test)) is_there)))
+
+      each : (buffers : ThreadId → List Store)
+          → Mirrors (own id) false (older ++ newer) (buffers id)
+          → ((other : ThreadId) → ¬ (other ≡ id) → buffers other ≡ beside.memory.buffers other)
+          → (other : ThreadId)
+          → Mirrors (own other) false (change views id (older ++ newer) other) (buffers other)
+      each buffers own_ others other = elim (ℕ_discrete other id) [
+        | yes is ↦
+            subst⁻¹
+              (λ it. Mirrors (own it) false (change views id (older ++ newer) it) (buffers it)) is
+              (subst⁻¹ (λ view. Mirrors (own id) false view (buffers id))
+                (at_own views id (older ++ newer)) own_)
+        | no differs ↦
+            subst⁻¹ (λ view. Mirrors (own other) false view (buffers other))
+              (elsewhere views id (older ++ newer) differs)
+              (subst⁻¹ (λ buffer. Mirrors (own other) false (views other) buffer)
+                (others other differs) (mirrors other))
+      ]
