@@ -12,8 +12,9 @@ usage: check.py [arguments of `antt check`]
 
 It writes folders below rattle/build for antt to load: call-table, as bootstrap/steps.sh does,
 behavior-darwin, which is refinement/behavior with the target of behavior/TheTarget.antt,
-instances-darwin, function-darwin and threads-darwin, which are those libraries on top of it, and
-behavior-tests-darwin, which has one file of its tests for that target. ANTT names another antt than
+instances-darwin, function-darwin and threads-darwin, which are those libraries on top of it,
+behavior-tests-darwin, which has one file of its tests for that target, and traces-darwin, which has
+one file of refinement/linux/specs. ANTT names another antt than
 ../antt/target/release/antt.
 """
 import hashlib
@@ -110,6 +111,17 @@ def write_starting():
     write(os.path.join(out, "antt-project.json"), json.dumps(project))
 
 
+def write_traces():
+    """Upstream's proof of how a trace grows, which names nothing of Linux but lies in its folder."""
+    out = os.path.join(BUILD, "traces-darwin")
+    write(os.path.join(out, "src/Traces.antt"), open(os.path.join(HERE, "../linux/specs/Lemmas/Traces.antt")).read())
+    write(os.path.join(out, "src/Lib.antt"), "pub mod Traces\n")
+    project = json.load(open(os.path.join(BUILD, "threads-darwin/antt-project.json")))
+    project["name"] = "RattleTraces"
+    project["mounts"]["RattleGuarantees"] = "../../logic/guarantees"
+    write(os.path.join(out, "antt-project.json"), json.dumps(project))
+
+
 def random_reply(call, random):
     """A reply that often is one that the function may give. `random` gives the same ones in each run."""
     rooms, sizes = [], [0, 1]
@@ -188,6 +200,7 @@ write_call_table()
 write_library("behavior", {"src/TheTarget.antt": open(os.path.join(HERE, "behavior/TheTarget.antt")).read()})
 for library in ("instances", "function", "threads"):
     write_library(library)
+write_traces()
 write_starting()
 if sys.argv[1:] == ["--only-write"]:
     sys.exit()
