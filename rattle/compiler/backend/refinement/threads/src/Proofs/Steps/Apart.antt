@@ -1,0 +1,166 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant implies that no thread stores to the bytes of another's unordered store, or loads them.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use wait
+from RattleFunction.Operations use IsAtomic
+from RattleFunction.Processor use Processor, in_cache
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use IsPlain, Log, lets_read, replayed
+from RattleThreads.Build use Region, in_slots, setting_of
+from RattleThreads.Kernel use waits
+from RattleThreads.Machine use Process, Task, entered, executing, in_kernel
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Landing.Unordered use waits_in_buffer
+from RattleThreads.Proofs.Protocol use
+    CodeMove, Sequel, Serves, Spare, atomically, clears, for_wait, offers, on_cache, plainly, takes
+from RattleThreads.Proofs.SharingLaws use NoOtherUnordered, Whole, rights_of
+from RattleThreads.Proofs.Steps.Alone use atomic_request, cache_word, own_rights, runs_alone
+from RattleThreads.Proofs.Steps.Invariant use
+    Core, Delay, Ghost, IsIn, Premises, leaving, leaving_rights, living, local_of, rights_for,
+    scene_of, sequel_of, slice_of, unborn, whole_of, with_bytes
+from RattleThreads.Proofs.Steps.Moves use Inside, IsAwake, defined_of, inside_of, sync_of
+from RattleThreads.Proofs.Steps.Outcomes use or_left
+from RattleThreads.Proofs.Steps.Serving use behaves_as, has_entered
+from RattleThreads.Proofs.Steps.User use bare_image, leaves_alone, may_be_alone
+from RattleThreads.Races use KeepsApart, Loads
+from RattleThreads.Runs use is_waiting_on
+from std.Bool use false≢true, true, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use refl, subst, sym, ◌≡◌
+
+mod _ {processor : Processor} (given : Premises processor) {now : Process processor} {tags : Tags}
+    {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  abbrev whole : Whole processor
+  whole = whole_of (scene_of now tags) ghost
+
+  mod _ (id : ThreadId) where
+    abbrev HasNone : (address : ℕ) → Type 0
+    HasNone = NoOtherUnordered given.build whole id
+
+    outside_has_none : (address : ℕ)
+        → is_some (given.build.host.image.bytes address)
+            || in_cache given.build.host.image address
+            || in_slots given.build address
+          ≡ true
+        → HasNone address
+    outside_has_none address outside other waiting = absurd (
+        given.laws.outside_has_no_stores whole other address core.shared outside
+          (waits_in_buffer now.memory other address waiting))
+
+    mod _ {region : Region} {spare : Spare} (code mir : given.protocol.Rank)
+        (state : State processor) (awake : IsAwake given id ghost) where
+      plain_is_unseen : (bytes : ℕ → ℕ)
+          → Inside given id (scene_of now tags) ghost region spare (with_bytes state bytes)
+          → (address : ℕ)
+          → lets_read (rights_of given.build id (local_of region spare state)) address ≡ true
+          → HasNone address
+      plain_is_unseen _ inside address may other waiting = sym (
+          (given.laws.has_buffer whole other address core.shared
+              (waits_in_buffer now.memory other address waiting)).1
+            id _ inside.is_in.own may)
+
+      move_is_unseen :
+          (move : CodeMove given.build id region (sequel_of given id region code mir) spare state)
+          → Inside given id (scene_of now tags) ghost region spare state
+          → (address : ℕ) → lets_read (rights_for given id region spare _ state move) address ≡ true
+          → HasNone address
+      move_is_unseen (plainly _) inside address may =
+          plain_is_unseen state.cpu.bytes inside address may
+      move_is_unseen (on_cache access _ _ _ is_word _ _) _ address may =
+          let cached =
+            (cache_word given.build.host.image access is_word).0 address (or_left _ may) in
+          outside_has_none address (grind_qf only cached)
+      move_is_unseen (atomically access atomic_step in_sync _) inside address may =
+          let (request, next, callers, is_at, _, _, _) = atomic_request atomic_step in
+          (sync_of given id inside in_sync).atomic_is_unseen request next callers access
+            (subst (λ it. IsAtomic (setting_of given.build region) state.memory it access) is_at
+              atomic_step)
+            (defined_of given id inside awake request next callers is_at) address may
+      move_is_unseen (takes index _ below _ _) _ address may =
+          outside_has_none address (grind_qf only (below, may))
+      move_is_unseen (clears _ _ _ _ _) _ _ never = absurd (false≢true never)
+      move_is_unseen (offers index _ below _ _ _ _ _ _ _) _ address may =
+          outside_has_none address (grind_qf only (below, may))
+
+      any_is_unseen :
+          (log : Log)
+          (move : CodeMove given.build id region (sequel_of given id region code mir) spare state)
+          → IsPlain (rights_for given id region spare _ state move) ⊎ (log ≡ [])
+          → Inside given id
+              (scene_of now tags)
+              ghost region spare
+              (with_bytes state (replayed log state.cpu.bytes))
+          → (address : ℕ) → lets_read (rights_for given id region spare _ state move) address ≡ true
+          → HasNone address
+      any_is_unseen _ (plainly _) _ inside = plain_is_unseen _ inside
+      any_is_unseen _ _ (inl never) _ = absurd never
+      any_is_unseen _ move (inr is_empty) inside = move_is_unseen move (
+          subst
+            (λ it.
+              Inside given id (scene_of now tags) ghost region spare
+                (with_bytes state (replayed it state.cpu.bytes)))
+            is_empty inside)
+
+    instruction_is_unseen : (start : processor.Registers) (log : Log)
+        → now.tasks id ≡ executing start log
+        → (address : ℕ) → Loads given.build.host (now.stable id) start log address
+        → HasNone address
+    instruction_is_unseen start log is_task address loads =
+        elim (behaves_as given id core is_task) [
+          | living it ↦
+              let alone =
+                runs_alone given id it (scene_of now tags) ghost core.books core.shared refl in
+              any_is_unseen it.code it.mir it.now it.awake log it.move it.has_log
+                (inside_of given id core it.is_in) address
+                (loads (own_rights given id it) alone.bytes
+                  (may_be_alone given id alone (now.stable id) it.is_stable))
+          | leaving _ _ _ _ it ↦
+              let has =
+                loads (leaving_rights given) (bare_image given id)
+                  (leaves_alone given id whole core.shared (now.stable id) start log it).0 in
+              outside_has_none address (grind_qf only has)
+          | unborn _ _ _ _ is_absent _ ↦ absurd (cc only is_absent)
+        ]
+
+    wait_is_unseen : (task : Task processor)
+        → now.tasks id ≡ task
+        → (address : ℕ) → is_waiting_on task address ≡ true
+        → HasNone address
+    wait_is_unseen (in_kernel registers (waits start _ _) entered) is_task address in_word =
+        let it = has_entered given id core is_task tt in served it.serves it.is_in it.awake
+      where
+        served :
+            {region : Region} {spare : Spare} {state : State processor}
+            {sequel : Sequel given.build} {expected : ℕ} {timeout : Option Range}
+            → Serves given.build id region sequel spare state (waits start expected timeout)
+            → IsIn (slice_of ghost id) region spare state
+            → IsAwake given id ghost
+            → HasNone address
+        served (for_wait pointer expected timeout next callers is_at in_sync _ is_shared _ _) is_in
+              awake =
+            let inside = inside_of given id core is_in in
+            (sync_of given id inside in_sync).wait_is_unseen pointer expected (is_some timeout)
+              is_shared
+              (defined_of given id inside awake (wait pointer expected (is_some timeout)) next
+                callers is_at)
+              address in_word
+    wait_is_unseen _ _ _ never = absurd (false≢true never)
+
+  pub core_keeps_apart : KeepsApart given.build.host now
+  core_keeps_apart = record {
+    stores_alone = λ id other address waiting theirs.
+        given.laws.unordered_is_alone whole id other address core.shared waiting theirs;
+    unseen = λ id other address start log waiting is_task loads.
+        sym (instruction_is_unseen other start log is_task address loads id waiting);
+    unseen_by_waits = λ id other address waiting in_word.
+        sym (wait_is_unseen other (now.tasks other) refl address in_word id waiting);
+  }
