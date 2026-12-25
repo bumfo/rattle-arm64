@@ -417,6 +417,9 @@ def verdict_of(at, name, rule, short, below, theorem, links):
     caches = [path + '.cache' for crate in below for path in dict.fromkeys([crate.contracts, os.path.splitext(crate.linked)[0] + '.theorem', crate.linked])]
     with open(output + '.caches', 'w') as f:
         f.write(''.join(path + '\n' for path in [*checked, *caches, theorem + '.cache', output + '.cache']))
+    # bootstrap/darwin/tests/platforms.py runs these again with changes.
+    with open(output + '.words', 'w') as f:
+        f.write(''.join(word + '\n' for word in words))
     return step
 
 # The crates whose theorems TARGET checks.
