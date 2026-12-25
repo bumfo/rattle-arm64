@@ -46,8 +46,8 @@ STATEMENTS = [
      "address_in (Symbol.Runtime Runtime.Copy) = 0x300000", "`IsLoaded image_of (`"),
     ("a stack pointer that isn't a multiple of 16", MET, "sp = 0x1080000;", "sp = 0x1080008;",
      "expected type `◌≡◌ {A = ℕ} 0 8`"),
-    ("another limit of the stack in x23", MET, "(0x1000000 + 4112) 0)", "(0x1000000 + 4111) 0)",
-     "expected type `◌≡◌ {A = ℕ} 16781327 16781328`"),
+    ("another limit of the stack in x23", MET, "(0x1000000 + stack_reserve) 0)", "(0x1000000 + 147455) 0)",
+     "expected type `◌≡◌ {A = ℕ} 16924671 16924672`"),
 ]
 
 
