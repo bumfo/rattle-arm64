@@ -1,0 +1,173 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first premise of the theorem about A64's order of memory, for the states of that theorem's machine: if
+-- such a state is beside one that a linked program reaches here, no store and no request in it races.
+-- One step there may be several here, all of the same thread.
+
+from A64.Machine.Program use Answer, Program, Request, ask, load, plain
+from A64.Machine.State use State
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Running use Abi
+from RattleInstances.Behavior use IsSafe, Source
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Proofs.Landing use Cleans, StepsBy, any_so, stays, then_step
+from RattleRaces.Proofs.Theorem use programs_are_race_free
+from RattleRaces.Races use IsRaceFree
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Loads use Asks, RequestsAreCalm, asks, by_test, loads_from, requests_are_calm
+from RattleRacesA64.Requests use IsAt, is_inside
+from RattleThreads.Buffers use Store
+from RattleThreads.Machine use Host, Label, Process, ProcessStep
+from RattleThreads.Races use holds_unordered
+from RattleThreads.Runs use ProcessSteps, then_steps
+from RattleThreads.Start use IsStart, Layouts
+from RattleThreads.Theorem use IsLinked
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Some store to this byte waits, or some unordered one.
+abbrev pub holds : (address : ℕ) → List Store → Bool
+holds address = any λ (it : Store). is_some (it.patch address)
+
+abbrev pub holds_loose : (address : ℕ) → List Store → Bool
+holds_loose address = any λ (it : Store). it.is_unordered && is_some (it.patch address)
+
+one_more :
+    {abi : Abi a64_chip} {host : Host (a64 abi)} {first now next : Process (a64 abi)}
+    {id : ThreadId} {before : List Label} {label : Label}
+    → ProcessSteps host first before now
+    → now.ended ≡ none
+    → ProcessStep host now id label next
+    → ProcessSteps host first (before ++ [ label ]) next
+one_more {id} ProcessSteps.stays runs step = then_steps id runs step ProcessSteps.stays
+one_more (then_steps id runs step rest) ends last =
+    then_steps id runs step (one_more rest ends last)
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
+  pub asks_for :
+      {now : Process (a64 abi)} {id : ThreadId} {start : Registers} {q : Request} {rest : _}
+      → IsAt host now id start (ask q rest)
+      → Asks host now id q
+  asks_for {start} {rest} (is_inside log inside) = asks start log inside.is_task (record {
+    instruction = inside.instruction;
+    decodes = inside.is_there;
+    rest = rest;
+    leaves = inside.leaves;
+  })
+
+  -- No other thread changes a byte that a thread is about to load plainly, however many steps it takes.
+  stays_as_is :
+      {id other : ThreadId} {at bytes : ℕ} (address : ℕ) {first now next : Process (a64 abi)}
+      {before labels : List Label}
+      → IsRaceFree host first
+      → ProcessSteps host first before now
+      → ¬ (other ≡ id)
+      → Asks host now id (load plain at bytes)
+      → in_range (range at bytes) address ≡ true
+      → StepsBy host other now labels next
+      → next.memory.ram address ≡ now.memory.ram address
+  stays_as_is _ _ _ _ _ _ stays = refl
+  stays_as_is {id} {other} {at} {bytes} address {now} {before} free reached differs
+        (asks start log is_task it) inside
+        (then_step {next = middle} {label = label} runs step others rest) =
+      let calm = requests_are_calm host now (free before now reached runs) in
+      let one =
+        calm.loads_alone id other address at bytes label middle differs (asks start log is_task it)
+          inside step in
+      stays_as_is address free (one_more reached runs step) differs
+        (asks start log (others id (λ same. differs (sym same)) ∙ is_task) it) inside rest
+      ∙ one
+
+  -- A state of the other machine: its memory, its buffers, and what is left of the instruction that each
+  -- thread is in, if it is in one.
+  pub record AreBeside (now : Process (a64 abi)) (ram : ℕ → ℕ) (buffers : ThreadId → List Store)
+      (trees : ThreadId → Option (Program State)) : Type 0 where
+    pub same_ram : now.memory.ram ≡ ram
+    pub same_buffers : (id : ThreadId) → Cleans (now.memory.buffers id) (buffers id)
+    pub same_places : (id : ThreadId) (rest : Program State)
+        → trees id ≡ some rest
+        → (start : Registers) × IsAt host now id start rest
+
+  -- `StoresAlone`, `Unseen` and `LoadsAlone` of that theorem. `StepsBy` are the steps here for one there.
+  pub record HasNoRace (now : Process (a64 abi)) (ram : ℕ → ℕ) (buffers : ThreadId → List Store)
+      (trees : ThreadId → Option (Program State)) : Type 0 where
+    pub stores_alone : (id other : ThreadId) (address : ℕ)
+        → ¬ (other ≡ id)
+        → holds_loose address (buffers id) ≡ true
+        → holds address (buffers other) ≡ false
+    pub unseen : (id other : ThreadId) (address : ℕ) (q : Request) (rest : Answer q → Program State)
+        → ¬ (other ≡ id)
+        → holds_loose address (buffers id) ≡ true
+        → trees other ≡ some (ask q rest)
+        → loads_from q address ≡ false
+    pub loads_alone :
+        (id other : ThreadId) (address at bytes : ℕ) (rest : ℕ → Program State)
+        (labels : List Label) (next : Process (a64 abi))
+        → ¬ (other ≡ id)
+        → trees id ≡ some (ask (load plain at bytes) rest)
+        → in_range (range at bytes) address ≡ true
+        → StepsBy host other now labels next
+        → next.memory.ram address ≡ ram address
+
+  pub has_no_race :
+      {first now : Process (a64 abi)} {before : List Label} (ram : ℕ → ℕ)
+      (buffers : ThreadId → List Store) (trees : ThreadId → Option (Program State))
+      → IsRaceFree host first
+      → ProcessSteps host first before now
+      → now.ended ≡ none
+      → AreBeside now ram buffers trees
+      → HasNoRace now ram buffers trees
+  has_no_race {now} {before} ram buffers trees free reached runs beside = record {
+    stores_alone = λ id other address differs waits.
+        by_test (holds address (buffers other)) λ is_held. differs (
+          calm.stores_alone id other address (is_loose id address waits)
+            (as_clean address (beside.same_buffers other) ∙ is_held));
+    unseen = λ id other address q rest differs waits is_tree.
+        calm.unseen id other address q differs (is_loose id address waits)
+          (asks_for (beside.same_places other (ask q rest) is_tree).1);
+    loads_alone = λ id other address at bytes rest labels next differs is_tree inside steps.
+        stays_as_is address free reached differs
+          (asks_for (beside.same_places id (ask (load plain at bytes) rest) is_tree).1) inside steps
+        ∙ ap (λ (ram : ℕ → ℕ). ram address) beside.same_ram;
+  }
+    where
+      calm : RequestsAreCalm host now
+      calm = requests_are_calm host now (free before now reached runs)
+
+      as_clean : {real clean : List Store} (address : ℕ)
+          → Cleans real clean
+          → holds address real ≡ holds address clean
+      as_clean address =
+          any_so (λ it. is_some (it.patch address)) λ it is_empty. ap is_some (is_empty address)
+
+      is_loose : (id : ThreadId) (address : ℕ)
+          → holds_loose address (buffers id) ≡ true
+          → holds_unordered now.memory id address ≡ true
+      is_loose id address waits =
+          any_so (λ it. it.is_unordered && is_some (it.patch address))
+            (λ it is_empty. grind_qf only (is_empty address)) (beside.same_buffers id)
+          ∙ waits
+
+-- With the premises of `ThreadsAreCorrect`.
+pub programs_have_no_race :
+    (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : Layouts host source)
+    (first : Process (a64 abi))
+    → ((place : layouts.Place) → IsLinked (layouts.build place))
+    → IsStart host layouts first
+    → IsSafe source
+    → (labels : List Label) (now : Process (a64 abi)) → ProcessSteps host first labels now
+    → now.ended ≡ none
+    → (ram : ℕ → ℕ) (buffers : ThreadId → List Store) (trees : ThreadId → Option (Program State))
+    → AreBeside host now ram buffers trees
+    → HasNoRace host now ram buffers trees
+programs_have_no_race abi host source layouts first linked is_start is_safe labels now reached runs
+      ram buffers trees =
+    has_no_race host ram buffers trees
+      (programs_are_race_free (a64 abi) host source layouts first linked is_start is_safe) reached
+      runs

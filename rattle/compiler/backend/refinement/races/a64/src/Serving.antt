@@ -1,0 +1,565 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Services that change memory or the pages of the process, or that show in its trace, as steps of the thread
+-- machine. Another system may give each in one call, with the changes that `Changes` says. It may also refuse. A
+-- move of pages (`mremap`) is only here as a refused one, since it moves what waits in the buffers of all
+-- threads.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Running use Abi
+from RattleBehavior.TheTarget use page_bytes
+from RattleDenotation.Platform use Event, Exchange, SystemCall, SystemRequest, replied, requested
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Proofs.Landing use Cleans, StepsBy, grown, joined, same_seen, stays, then_step
+from RattleRacesA64.Answering use DoesSo
+from RattleRacesA64.Failing use a64
+from RattleThreads.Buffers use Buffered, IsWithin, Store, seen_by, stores, through
+from RattleThreads.Kernel use
+    Service, Size, Transfer, advises, claims_stack, discards, filled_with, fits_buffers, found_in,
+    kernel_fills, kernel_writes, maps, reads_size, remaps, request_for, sent_from, sets_up,
+    transfers, unmaps, whole_pages
+from RattleThreads.Machine use
+    Host, IsAnswer, KernelStep, Label, Phase, Process, Task, answered, asking, by_kernel, charged,
+    copies, copying, entered, gathers, grants_pages, grants_stack, has_advised, has_copied,
+    has_discarded, has_set_up, has_told, holding, in_kernel, keeps_pages, other_step, refuses_move,
+    refuses_pages, refuses_stack, removes_pages, replies, reserves_pages, sends, set_up,
+    stack_above, starts_discard, takes_advice, tells_size, with_action, with_bytes, with_task,
+    working
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the system knows of the process, as far as it decides what the system may do.
+pub record Known : Type 0 where
+  pub count : ℕ  -- of the threads so far
+  pub mapped : (address : ℕ) → Bool
+  pub leaving : (address : ℕ) → Bool
+  pub log : List Event
+
+-- What a call finds or leaves: memory, the stores that wait in its thread's buffer, and what is known.
+pub record Left : Type 0 where
+  pub ram : (address : ℕ) → ℕ
+  pub buffer : List Store
+  pub known : Known
+
+abbrev seen_in : Left → (address : ℕ) → ℕ
+seen_in now = through now.buffer now.ram
+
+-- A transfer as it shows in the trace.
+abbrev pub request_in : Transfer → Left → SystemRequest
+request_in it now = request_for it (sent_from (seen_in now) it)
+
+abbrev pub exchange_of : Transfer → (received : List (List ℕ)) (result : ℤ) → Left → Exchange
+exchange_of it received result now = record {
+  request = request_in it now;
+  received = received;
+  result = result;
+}
+
+abbrev pub log_asked : ThreadId → Transfer → Left → List Event
+log_asked id it now = now.known.log ++ [ requested id (request_in it now) ]
+
+-- A store by the system, for the thread that called it.
+pub record IsSystems (area : (address : ℕ) → Bool) (it : Store) : Type 0 where
+  pub writes_bytes : (address n : ℕ) → it.patch address ≡ some n → n < 256
+  pub is_within : IsWithin it.patch area
+
+abbrev pub AreSystems : (area : (address : ℕ) → Bool) → List Store → Type 0
+AreSystems _ [] = Unit
+AreSystems area (it ∷ rest) = IsSystems area it × AreSystems area rest
+
+mod _ {abi : Abi a64_chip} where
+  abbrev pub known_of : Process (a64 abi) → Known
+  known_of now = record {
+    count = now.task_count;
+    mapped = now.mapped;
+    leaving = now.leaving;
+    log = now.trace;
+  }
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
+  -- New pages can be here.
+  pub record IsPlace (start size : ℕ) (known : Known) : Type 0 where
+    pub is_aligned : start % page_bytes ≡ 0
+    pub isnt_first : page_bytes ≤ start
+    pub is_below : end_of (whole_pages (range start size)) + page_bytes ≤ 2 ^ 47
+    pub is_free : (address : ℕ)
+        → in_range (whole_pages (range start size)) address ≡ true
+        → host.is_loaded address || known.mapped address || known.leaving address ≡ false
+
+  -- A service with a result that it may give, whether the thread's stores have to be in memory before, and
+  -- what it leaves.
+  pub data Changes (id : ThreadId) (now : Left)
+      : Service → (result : ℤ) → Bool → Left → Type 0 where
+    -- They are all zero.
+    gets_pages : {size : ℕ} (start : ℕ)
+        → IsPlace start size now.known
+        → Changes id now (maps size) (pos start) false (record now {
+          ram = λ address.
+              cond (in_range (whole_pages (range start size)) address) 0 (now.ram address);
+          known.mapped = λ address.
+              in_range (whole_pages (range start size)) address || now.known.mapped address;
+        })
+    gets_no_pages : {size error : ℕ} → Changes id now (maps size) (negsuc error) false now
+    gives_pages : {part : Range} {result : ℤ}
+        → Changes id now (unmaps part) result true (record now {
+          known.mapped =
+              λ address. not (in_range (whole_pages part) address) && now.known.mapped address;
+          known.leaving =
+              λ address. not (in_range (whole_pages part) address) && now.known.leaving address;
+        })
+    -- It may leave them mapped, with any result.
+    gives_no_pages : {part : Range} {result : ℤ} → Changes id now (unmaps part) result true now
+    moves_no_pages :
+        {part : Range} {size error : ℕ} → Changes id now (remaps part size) (negsuc error) false now
+    drops_pages : {part : Range} {result : ℤ}
+        → Changes id now (discards part) result true (record now {
+          known.mapped =
+              λ address. not (in_range (whole_pages part) address) && now.known.mapped address;
+          known.leaving =
+              λ address. in_range (whole_pages part) address || now.known.leaving address;
+        })
+    hears : {part : Range} {result : ℤ} → Changes id now (advises part) result false now
+    is_set : {settings : Range} → Changes id now (sets_up settings) (pos 0) true now
+    gets_stack : {probe : ℕ} (bytes : ℕ → ℕ)
+        → ((address : ℕ)
+            → in_range (stack_above host probe) address ≡ true
+            → (host.is_loaded address ≡ false) × bytes address < 256)
+        → Changes id now (claims_stack probe) (negsuc 21) false (record now {
+          ram = with_bytes (stack_above host probe) bytes now.ram;
+          known.mapped = in_range (stack_above host probe);
+        })
+    gets_no_stack : {probe : ℕ} → Changes id now (claims_stack probe) (negsuc 13) false now
+    -- The system's stores wait behind the thread's own.
+    tells : {size : Size} {place : ℕ} (pieces : List Store)
+        → AreSystems (kernel_writes (reads_size size place)) pieces
+        → IsAnswer host size place (through (now.buffer ++ pieces) now.ram)
+        → Changes id now
+            (reads_size size place)
+            (pos 0)
+            false
+            (record now { buffer = now.buffer ++ pieces })
+    exchanges :
+        {it : Transfer} {result : ℤ} (row : SystemCall) (received : List (List ℕ))
+        (pieces : List Store)
+        → host.system_calls it.name ≡ some row
+        → row.allows (log_asked id it now) (exchange_of it received result now) ≡ true
+        → fits i64 result ≡ true
+        → fits_buffers it.filled received ≡ true
+        → AreSystems (kernel_writes (transfers it)) pieces
+        → ((address : ℕ)
+            → kernel_fills (transfers it) address ≡ true
+            → through (now.buffer ++ pieces) now.ram address
+              ≡ filled_with it.filled received (seen_in now) address)
+        → Changes id now (transfers it) result false (record now {
+          buffer = now.buffer ++ pieces;
+          known.log = log_asked id it now ++ [ replied id (exchange_of it received result now) ];
+        })
+
+  -- ## The same here
+
+  serves_once :
+      {now next : Process (a64 abi)} {id : ThreadId} {registers : Registers} {service : Service}
+      {phase later : Phase}
+      → now.ended ≡ none
+      → now.tasks id ≡ in_kernel registers service phase
+      → KernelStep host now id registers service phase later next
+      → next.tasks ≡ now.tasks
+      → StepsBy host id now [ other_step ] (with_task next id (in_kernel registers service later))
+  serves_once {now} {next} {id} {registers} {service} {later = later} runs is_inside step same =
+      then_step runs (by_kernel is_inside step)
+        (λ other differs.
+          assigned_elsewhere next.tasks id (in_kernel registers service later) other differs
+          ∙ ap (λ (tasks : ThreadId → Task (a64 abi)). tasks other) same)
+        stays
+
+  -- The system has put these stores behind the thread's own.
+  record HasCopied (now : Process (a64 abi)) (id : ThreadId) (pieces : List Store) : Type 0 where
+    last : Process (a64 abi)
+    labels : List Label
+    steps : StepsBy host id now labels last
+    same_task : last.tasks id ≡ now.tasks id
+    same_ram : last.memory.ram ≡ now.memory.ram
+    is_buffer : last.memory.buffers id ≡ now.memory.buffers id ++ pieces
+    same_buffers :
+        (other : ThreadId) → ¬ (other ≡ id) → last.memory.buffers other ≡ now.memory.buffers other
+    same_known : known_of last ≡ known_of now
+    still_runs : last.ended ≡ none
+
+  one_more : (list : List Store) (it : Store) (rest : List Store)
+      → (list ++ [ it ]) ++ rest ≡ list ++ it ∷ rest
+  one_more [] _ _ = refl
+  one_more (first ∷ list) it rest = ap (first ∷◌) (one_more list it rest)
+
+  none_more : (list : List Store) → list ++ [] ≡ list
+  none_more [] = refl
+  none_more (first ∷ rest) = ap (first ∷◌) (none_more rest)
+
+  copies_all :
+      {id : ThreadId} {registers : Registers} {service : Service} {wanted : ℕ → ℕ} {result : ℤ}
+      (now : Process (a64 abi)) (pieces : List Store)
+      → now.ended ≡ none
+      → now.tasks id ≡ in_kernel registers service (copying wanted result)
+      → AreSystems (kernel_writes service) pieces
+      → HasCopied now id pieces
+  copies_all {id} now [] runs _ _ = record {
+    last = now;
+    labels = [];
+    steps = stays;
+    same_task = refl;
+    same_ram = refl;
+    is_buffer = sym (none_more (now.memory.buffers id));
+    same_buffers = λ _ _. refl;
+    same_known = refl;
+    still_runs = runs;
+  }
+  copies_all {id} {registers} {service} {wanted} {result} now (piece ∷ rest) runs is_inside
+        (good, more) =
+      let task : Task (a64 abi) = in_kernel registers service (copying wanted result) in
+      let stored = with_action now id (stores piece) in
+      let first =
+        serves_once {next = stored} runs is_inside
+          (copies piece
+            (record {
+              finds = λ _ _ never. absurd (cc only never);
+              writes_bytes = good.writes_bytes;
+              is_drained = λ never. absurd never;
+            })
+            good.is_within)
+          refl in
+      let next = with_task stored id task in
+      let then = copies_all next rest runs (assigned_here now.tasks id task) more in
+      record {
+        last = then.last;
+        labels = _;
+        steps = joined first then.steps;
+        same_task = then.same_task ∙ assigned_here now.tasks id task ∙ sym is_inside;
+        same_ram = then.same_ram;
+        is_buffer =
+            then.is_buffer
+            ∙ ap (◌++ rest)
+                (assigned_here now.memory.buffers id (now.memory.buffers id ++ [ piece ]))
+            ∙ one_more (now.memory.buffers id) piece rest;
+        same_buffers = λ other differs.
+            then.same_buffers other differs
+            ∙ assigned_elsewhere now.memory.buffers id (now.memory.buffers id ++ [ piece ]) other
+                differs;
+        same_known = then.same_known;
+        still_runs = then.still_runs;
+      }
+
+  abbrev here : Process (a64 abi) → List Store → Left
+  here now clean = record { ram = now.memory.ram; buffer = clean; known = known_of now }
+
+  mod _ (now : Process (a64 abi)) (id : ThreadId) {before after : Registers}
+      (runs : now.ended ≡ none) where
+    abbrev Does : Left → Type 0
+    Does left =
+        (does : DoesSo host now id before after left.ram left.buffer) × (known_of does.next
+          ≡ left.known)
+
+    abbrev inside : Service → Phase → Process (a64 abi) → Process (a64 abi)
+    inside service phase next = with_task next id (in_kernel before service phase)
+
+    -- It takes one step or two, none of which touches a buffer.
+    in_steps :
+        {service : Service} {result : ℤ} {clean : List Store} {labels : List Label}
+        (next : Process (a64 abi))
+        → host.kernel.service_at before ≡ some service
+        → host.kernel.Resumes before result after
+        → found_in (seen_by now.memory id) service ≡ service
+        → StepsBy host id
+            (inside service entered now)
+            labels
+            (inside service (answered result) next)
+        → next.memory.buffers ≡ now.memory.buffers
+        → next.ended ≡ none
+        → Cleans (now.memory.buffers id) clean
+        → Does (record { ram = next.memory.ram; buffer = clean; known = known_of next })
+    in_steps {service} {result} {clean} {labels} next is_service resumes_so is_found steps same
+          still_runs cleans =
+        (record {
+          service = service;
+          is_service = is_service;
+          result = result;
+          resumes_so = resumes_so;
+          next = inside service (answered result) next;
+          labels = labels;
+          steps =
+              subst
+                (λ service_found.
+                  StepsBy host id (inside service_found entered now) labels
+                    (inside service (answered result) next))
+                (sym is_found) steps;
+          is_answered =
+              assigned_here next.tasks id (in_kernel before service (answered result))
+              ∙ ap (λ it. in_kernel before it (answered result)) (sym is_found);
+          same_ram = refl;
+          cleans =
+              subst (λ list. Cleans list clean)
+                (sym (ap (λ (it : ThreadId → List Store). it id) same)) cleans;
+          same_buffers = λ other _. ap (λ (it : ThreadId → List Store). it other) same;
+          still_runs = still_runs;
+        },
+          refl)
+
+    -- It fills a buffer: some steps up to where it copies, the copies, and the answer.
+    copied_so :
+        {service : Service} {result : ℤ} {wanted : ℕ → ℕ} {clean pieces : List Store}
+        {labels : List Label} {start : Process (a64 abi)}
+        → host.kernel.service_at before ≡ some service
+        → host.kernel.Resumes before result after
+        → found_in (seen_by now.memory id) service ≡ service
+        → Cleans (now.memory.buffers id) clean
+        → StepsBy host id
+            (inside service entered now)
+            labels
+            (inside service (copying wanted result) start)
+        → start.memory ≡ now.memory
+        → (copied : HasCopied (inside service (copying wanted result) start) id pieces)
+        → KernelStep host copied.last id before service
+            (copying wanted result)
+            (answered result)
+            copied.last
+        → Does (record { ram = now.memory.ram; buffer = clean ++ pieces; known = known_of start })
+    copied_so {service} {result} {wanted} {clean} {pieces} {labels} {start} is_service resumes_so
+          is_found cleans first same_memory copied last =
+        (record {
+          service = service;
+          is_service = is_service;
+          result = result;
+          resumes_so = resumes_so;
+          next = inside service (answered result) copied.last;
+          labels = _;
+          steps =
+              subst
+                (λ service_found.
+                  StepsBy host id (inside service_found entered now)
+                    (labels ++ (copied.labels ++ [ other_step ]))
+                    (inside service (answered result) copied.last))
+                (sym is_found)
+                (joined first (
+                  joined copied.steps (
+                    serves_once copied.still_runs
+                      (copied.same_task
+                        ∙ assigned_here start.tasks id
+                            (in_kernel before service (copying wanted result)))
+                      last refl)));
+          is_answered =
+              assigned_here copied.last.tasks id (in_kernel before service (answered result))
+              ∙ ap (λ it. in_kernel before it (answered result)) (sym is_found);
+          same_ram = copied.same_ram ∙ ap (λ (it : Buffered). it.ram) same_memory;
+          cleans =
+              subst (λ list. Cleans list (clean ++ pieces))
+                (sym
+                  (copied.is_buffer ∙ ap (λ (it : Buffered). it.buffers id ++ pieces) same_memory))
+                (grown pieces cleans);
+          same_buffers = λ other differs.
+              copied.same_buffers other differs
+              ∙ ap (λ (it : Buffered). it.buffers other) same_memory;
+          still_runs = copied.still_runs;
+        },
+          copied.same_known)
+
+    changes_here :
+        {service : Service} {result : ℤ} {is_drained : Bool} {clean : List Store} {left : Left}
+        → host.kernel.service_at before ≡ some service
+        → host.kernel.Resumes before result after
+        → Cleans (now.memory.buffers id) clean
+        → (is_drained ≡ true → now.memory.buffers id ≡ [])
+        → Changes id (here now clean) service result is_drained left
+        → Does left
+    changes_here is_service resumes_so cleans _ (gets_pages {size} start place) =
+        let one : Process (a64 abi) = record (inside (maps size) entered now) {
+          ledger = charged now.ledger (maps size);
+        } in
+        in_steps _ is_service resumes_so refl
+          (joined
+            (serves_once {next = one} runs
+              (assigned_here now.tasks id (in_kernel before (maps size) entered)) reserves_pages
+              refl)
+            (serves_once runs (assigned_here one.tasks id (in_kernel before (maps size) working))
+              (grants_pages start place.is_aligned place.isnt_first place.is_below place.is_free)
+              refl))
+          refl runs cleans
+    changes_here is_service resumes_so cleans _ (gets_no_pages {size} {error}) =
+        in_steps _ is_service resumes_so refl
+          (serves_once runs (assigned_here now.tasks id (in_kernel before (maps size) entered))
+            (refuses_pages error) refl)
+          refl runs cleans
+    changes_here is_service resumes_so cleans is_empty (gives_no_pages {part} {result}) =
+        in_steps _ is_service resumes_so refl
+          (serves_once runs (assigned_here now.tasks id (in_kernel before (unmaps part) entered))
+            (keeps_pages result (is_empty refl)) refl)
+          refl runs cleans
+    changes_here is_service resumes_so cleans _ (moves_no_pages {part} {size} {error}) =
+        in_steps _ is_service resumes_so refl
+          (serves_once runs
+            (assigned_here now.tasks id (in_kernel before (remaps part size) entered))
+            (refuses_move error) refl)
+          refl runs cleans
+    changes_here is_service resumes_so cleans _ (gets_no_stack {probe}) =
+        in_steps _ is_service resumes_so refl
+          (serves_once runs
+            (assigned_here now.tasks id (in_kernel before (claims_stack probe) entered))
+            refuses_stack refl)
+          refl runs cleans
+    changes_here is_service resumes_so cleans is_empty (gives_pages {part} {result}) =
+        in_steps _ is_service resumes_so refl
+          (serves_once runs (assigned_here now.tasks id (in_kernel before (unmaps part) entered))
+            (removes_pages result (is_empty refl)) refl)
+          refl runs cleans
+    changes_here is_service resumes_so cleans is_empty (drops_pages {part} {result}) =
+        in_steps _ is_service resumes_so refl
+          (joined
+            (serves_once runs
+              (assigned_here now.tasks id (in_kernel before (discards part) entered))
+              (starts_discard (is_empty refl)) refl)
+            (serves_once runs
+              (assigned_here (inside (discards part) entered now).tasks id
+                (in_kernel before (discards part) working))
+              (has_discarded result) refl))
+          refl runs cleans
+    changes_here is_service resumes_so cleans _ (hears {part} {result}) =
+        in_steps _ is_service resumes_so refl
+          (joined
+            (serves_once runs (assigned_here now.tasks id (in_kernel before (advises part) entered))
+              takes_advice refl)
+            (serves_once runs
+              (assigned_here (inside (advises part) entered now).tasks id
+                (in_kernel before (advises part) working))
+              (has_advised result) refl))
+          refl runs cleans
+    changes_here is_service resumes_so cleans is_empty (is_set {settings}) =
+        in_steps _ is_service resumes_so refl
+          (joined
+            (serves_once runs
+              (assigned_here now.tasks id (in_kernel before (sets_up settings) entered)) set_up
+              refl)
+            (serves_once runs
+              (assigned_here (inside (sets_up settings) entered now).tasks id
+                (in_kernel before (sets_up settings) working))
+              (has_set_up (is_empty refl)) refl))
+          refl runs cleans
+    changes_here is_service resumes_so cleans _ (gets_stack {probe} bytes is_new) =
+        in_steps _ is_service resumes_so refl
+          (serves_once runs
+            (assigned_here now.tasks id (in_kernel before (claims_stack probe) entered))
+            (grants_stack bytes is_new) refl)
+          refl runs cleans
+    changes_here {clean} is_service resumes_so cleans _
+          (tells {size} {place} pieces good is_answer) =
+        let service = reads_size size place in
+        let wanted = through (clean ++ pieces) now.memory.ram in
+        let one = inside service (copying wanted (pos 0)) (inside service entered now) in
+        let copied =
+          copies_all {wanted = wanted} {result = pos 0} one pieces runs
+            (assigned_here (inside service entered now).tasks id
+              (in_kernel before service (copying wanted (pos 0))))
+            good in
+        let same_after : seen_by copied.last.memory id ≡ wanted =
+          ap₂ through copied.is_buffer copied.same_ram
+          ∙ same_seen now.memory.ram (grown pieces cleans) in
+        copied_so is_service resumes_so refl cleans
+          (serves_once runs (assigned_here now.tasks id (in_kernel before service entered))
+            (tells_size wanted is_answer) refl)
+          refl copied (has_told (subst (IsAnswer host size place) (sym same_after) is_answer))
+    changes_here {clean} is_service resumes_so cleans _
+          (exchanges {it} {result} row received pieces is_row allows fits fits_all good is_filled) =
+        let service = transfers it in
+        let sent = sent_from (seen_by now.memory id) it in
+        let wanted = filled_with it.filled received (seen_by now.memory id) in
+        let event : Exchange = record {
+          request = request_for it sent;
+          received = received;
+          result = result;
+        } in
+        let same_before : seen_by now.memory id ≡ through clean now.memory.ram =
+          same_seen now.memory.ram cleans in
+        let start = inside service entered now in
+        let gathered = inside service (holding sent) start in
+        let sending : Process (a64 abi) = record gathered {
+          trace = now.trace ++ [ requested id (request_for it sent) ];
+        } in
+        let sent_off = inside service (asking sent) sending in
+        let replied_to : Process (a64 abi) = record sent_off {
+          trace = sending.trace ++ [ replied id event ];
+        } in
+        let one = inside service (copying wanted result) replied_to in
+        let steps =
+          joined
+            (serves_once runs (assigned_here now.tasks id (in_kernel before service entered))
+              gathers refl)
+            (joined
+              (serves_once {next = sending} runs
+                (assigned_here start.tasks id (in_kernel before service (holding sent))) sends refl)
+              (serves_once {next = replied_to} runs
+                (assigned_here sending.tasks id (in_kernel before service (asking sent)))
+                (replies row received result event refl is_row
+                  (subst
+                    (λ seen.
+                      row.allows
+                        (now.trace ++ [ requested id (request_for it (sent_from seen it)) ])
+                        (record {
+                          request = request_for it (sent_from seen it);
+                          received = received;
+                          result = result;
+                        })
+                      ≡ true)
+                    (sym same_before) allows)
+                  fits fits_all)
+                refl)) in
+        let copied =
+          copies_all {wanted = wanted} {result = result} one pieces runs
+            (assigned_here replied_to.tasks id (in_kernel before service (copying wanted result)))
+            good in
+        let same_after : seen_by copied.last.memory id ≡ through (clean ++ pieces) now.memory.ram =
+          ap₂ through copied.is_buffer copied.same_ram
+          ∙ same_seen now.memory.ram (grown pieces cleans) in
+        let last = has_copied λ address is_in.
+          ap (λ (seen : ℕ → ℕ). seen address) same_after
+          ∙ is_filled address is_in
+          ∙ ap (λ seen. filled_with it.filled received seen address) (sym same_before) in
+        subst
+          (λ seen. Does (record {
+            ram = now.memory.ram;
+            buffer = clean ++ pieces;
+            known = record (known_of now) {
+              log =
+                  (now.trace ++ [ requested id (request_for it (sent_from seen it)) ])
+                  ++ [ replied id (record {
+                    request = request_for it (sent_from seen it);
+                    received = received;
+                    result = result;
+                  }) ];
+            };
+          }))
+          same_before (copied_so is_service resumes_so refl cleans steps refl copied last)
+
+  -- For what another machine has, when the two are together.
+  pub changes_so :
+      {now : Process (a64 abi)} {id : ThreadId} {before after : Registers} {service : Service}
+      {result : ℤ} {is_drained : Bool} {there left : Left}
+      → now.ended ≡ none
+      → host.kernel.service_at before ≡ some service
+      → host.kernel.Resumes before result after
+      → now.memory.ram ≡ there.ram
+      → Cleans (now.memory.buffers id) there.buffer
+      → known_of now ≡ there.known
+      → (is_drained ≡ true → now.memory.buffers id ≡ [])
+      → Changes id there service result is_drained left
+      → (does : DoesSo host now id before after left.ram left.buffer) × (known_of does.next
+          ≡ left.known)
+  changes_so {now} {id} {service} {result} {is_drained} {there} {left} runs is_service resumes_so
+        same_ram cleans same_known is_empty changes =
+      let same : there ≡ here now there.buffer = cc only (same_ram, same_known) in
+      changes_here now id runs is_service resumes_so cleans is_empty
+        (subst (λ (it : Left). Changes id it service result is_drained left) same changes)

@@ -1,0 +1,112 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The toy processor, with a compare-exchange that is only a load when it fails. What `by_atomic` then
+-- asks besides holds of the code for MIR's compare-exchange, and refuses code that is right without it.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Operations use AtomicAnswer, atomic, compare_exchange, on_world
+from RattleFunction.Agreement use Agree
+from RattleFunction.Operations use IsShared, StoresNothing, at_builtin
+from RattleFunction.Processor use Cpu, OnlyLoads, Processor, Setting
+from RattleFunctionTests.Goes use reads_number
+from RattleFunctionTests.Rules use loaded_encodes
+from RattleFunctionTests.Toy use
+    Instruction, PointsToCode, Registers, exchange_if, fetch, get, r0, r1, r2, read_word, toy
+from RattleLanguage.Bytes use Bytes, digits, read_digits
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Value use Pointer, no_provenance
+from RattleMachine.Thread use Caller, Computation
+from RattleMemory.Memory use Memory, load_bytes
+from RattleMemory.Result use done
+from native.Bool use eqb
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev HasFailed : Instruction → Cpu Registers → Type 0
+HasFailed (exchange_if size address expected _) cpu =
+    eqb (read_word cpu.bytes (get address cpu) size) (get expected cpu) ≡ false
+HasFailed _ _ = ⊥
+
+abbrev loading : List Instruction → Processor
+loading code = record (toy code) { fails_as_load = some λ _ cpu. HasFailed (fetch code cpu) cpu }
+
+mod _ (code : List Instruction) (setting : Setting) (cpu : Cpu Registers) (order : Ordering)
+    (pointer : Pointer) (memory : Memory) (is_at : get r0 cpu ≡ pointer.address)
+    (is_shared : IsShared memory pointer)
+    (agree : Agree (PointsToCode setting.image) memory cpu.bytes) where
+  is_found : (n : ℕ) (old : Bytes)
+      → load_bytes memory pointer 4 4 ≡ done old
+      → read_digits 4 old ≡ some n
+      → read_word cpu.bytes (get r0 cpu) 4 ≡ n
+  is_found n old is_loaded is_number =
+      ap (λ at. read_word cpu.bytes at 4) is_at
+      ∙ reads_number (PointsToCode setting.image) memory 4 n old
+          (λ i. cpu.bytes (pointer.address + i))
+          (loaded_encodes (PointsToCode setting.image) memory cpu.bytes pointer 4 4 old agree
+            is_shared is_loaded)
+          is_number
+
+  -- The code compares with the number that MIR expects, so MIR's fails if the instruction does.
+  both_fail :
+      (expected : ℕ) (new : Bytes)
+      (next : AtomicAnswer (compare_exchange expected new) → Computation) (callers : List Caller)
+      → fetch code cpu ≡ exchange_if 4 r0 r1 r2
+      → get r1 cpu ≡ expected
+      → OnlyLoads (loading code) setting.image cpu
+      → StoresNothing
+          (at_builtin
+            (on_world (atomic order (compare_exchange expected new) pointer 4))
+            next callers)
+          memory
+  both_fail expected new _ _ is_code is_expected fails old is_loaded =
+      by_number (read_digits 4 old) refl
+    where
+      differs : eqb (read_word cpu.bytes (get r0 cpu) 4) (get r1 cpu) ≡ false
+      differs = rw is_code at fails
+
+      by_number : (number : Option ℕ)
+          → read_digits 4 old ≡ number
+          → bind number (λ n. only_if (eqb n expected) new) ≡ none
+      by_number none _ = refl
+      by_number (some n) is_number =
+          let is_other : eqb n expected ≡ false =
+            grind_qf only (differs, is_found n old is_loaded is_number, is_expected) in
+          rw is_other
+
+-- MIR replaces a 0 by a 0. The code compares with 5 and writes 5, so it leaves memory as MIR does, whatever
+-- it finds. But if it finds the 0, the instruction only loads, where MIR's operation stores, and so
+-- publishes what the thread did before.
+abbrev wrong_code : List Instruction
+wrong_code = [ exchange_if 4 r0 r1 r1 ]
+
+same_in_memory :
+    (found : ℕ) → (cond (eqb found 5) 5 found ≡ found) × (cond (eqb found 0) 0 found ≡ found)
+same_in_memory found = (grind_qf, grind_qf)
+
+mod _ (setting : Setting) (cpu : Cpu Registers) (order : Ordering) (pointer : Pointer)
+    (memory : Memory) (old : Bytes) (is_at : get r0 cpu ≡ pointer.address)
+    (is_first : cpu.registers.now.pc ≡ 0) (is_shared : IsShared memory pointer)
+    (agree : Agree (PointsToCode setting.image) memory cpu.bytes)
+    (is_loaded : load_bytes memory pointer 4 4 ≡ done old) (is_zero : read_digits 4 old ≡ some 0)
+    (is_five : get r1 cpu ≡ 5)
+    (next : AtomicAnswer (compare_exchange 0 (digits 0 no_provenance)) → Computation)
+    (callers : List Caller) where
+  isnt_fine : ¬ (
+      OnlyLoads (loading wrong_code) setting.image cpu
+      → StoresNothing
+          (at_builtin
+            (on_world (atomic order (compare_exchange 0 (digits 0 no_provenance)) pointer 4))
+            next callers)
+          memory)
+  isnt_fine fine =
+      let is_code : fetch wrong_code cpu ≡ exchange_if 4 r0 r1 r1 = rw is_first in
+      let found =
+        is_found wrong_code setting cpu order pointer memory is_at is_shared agree 0 old is_loaded
+          is_zero in
+      let fails : OnlyLoads (loading wrong_code) setting.image cpu =
+        rw is_code (grind_qf only (found, is_five)) in
+      let stores_none = fine fails old is_loaded in none-ne-some _ (sym (rw is_zero at stores_none))

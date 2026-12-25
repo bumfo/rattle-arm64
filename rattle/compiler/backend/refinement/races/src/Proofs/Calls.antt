@@ -1,0 +1,263 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the system uses for a thread, no other thread stores to, nor loads if the system writes it. The theorem
+-- about threads says so of threads that are in a call or an instruction. One that is about to begin takes that
+-- step first, which changes nothing for the others.
+
+from Prim.Native.Nat use ℕ
+from RattleFunction.Processor use Processor, Rights, atomic, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Behavior use Source
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Calls use
+    CallsAlone, CallsAreAlone, IsUsing, MayLoad, before_call, before_it, in_call, in_instruction,
+    touches
+from RattleRaces.Proofs.Behind use is_in_middle
+from RattleRaces.Proofs.Beside use repeats
+from RattleRaces.Proofs.Loads use one_more
+from RattleThreads.Buffers use
+    Buffered, Holds, IsPlain, Log, Patch, Permits, Store, assigned, lets_write, locks, patched,
+    seen_by
+from RattleThreads.Kernel use Service, ends_thread, found_in, kernel_writes, remaps, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, absent, acts, begins,
+    by_kernel, by_user, entered, enters, executing, flushes, flushes_early, grants_pages,
+    grants_stack, in_kernel, moves_pages, other_step, retires, with_task
+from RattleThreads.Proofs.Landing.Facts use assigned_again, same_or_not
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from RattleThreads.Proofs.Theorem use threads_are_correct
+from RattleThreads.Races use Loads
+from RattleThreads.Runs use
+    FollowsSource, IsSound, ProcessSteps, is_answered, is_being_filled, is_buffered, is_pinned,
+    is_update, service_of
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (host : Host processor) {source : Source} {first : Process processor}
+    (follows : FollowsSource host source first) (labels : List Label) (now : Process processor)
+    (path : ProcessSteps host first labels now) (goes_on : now.ended ≡ none) where
+  -- The process with the thread in the call. It is `now` but for the thread's task.
+  record InCall (uses : Service → (address : ℕ) → Bool) (id : ThreadId) (address : ℕ) : Type 0 where
+    task : Task processor
+    before : List Label
+    there : ProcessSteps host first before (with_task now id task)
+    isnt_answered : is_answered task ≡ false
+    is_used : uses (service_of task) address ≡ true
+    is_task : ¬ (task ≡ absent)
+
+  get_in : {uses : Service → (address : ℕ) → Bool} {id : ThreadId} {address : ℕ}
+      → ((service : Service) → uses service address ≡ true → ¬ (service ≡ ends_thread))
+      → IsUsing host now uses id address
+      → InCall uses id address
+  get_in {id} uses_none (in_call isnt_answered is_used) = record {
+    task = now.tasks id;
+    before = labels;
+    there =
+        subst (λ tasks. ProcessSteps host first labels (record now { tasks = tasks }))
+          (fun_ext (assigned_again now.tasks id)) path;
+    isnt_answered = isnt_answered;
+    is_used = is_used;
+    is_task = λ never. uses_none _ is_used (ap service_of never);
+  }
+  get_in {id} _ (before_call registers service is_task is_service is_used) = record {
+    task = in_kernel registers (found_in (seen_by now.memory id) service) entered;
+    before = _;
+    there = one_more host id path goes_on (by_user is_task (enters is_service));
+    isnt_answered = refl;
+    is_used = is_used;
+    is_task = λ never. cc only never;
+  }
+
+  ending_uses_nothing :
+      (address : ℕ) (service : Service) → touches service address ≡ true → ¬ (service ≡ ends_thread)
+  ending_uses_nothing address service uses same =
+      absurd (false≢true (ap (λ it. touches it address) (sym same) ∙ uses))
+
+  ending_writes_nothing : (address : ℕ) (service : Service)
+      → kernel_writes service address ≡ true
+      → ¬ (service ≡ ends_thread)
+  ending_writes_nothing address service uses same =
+      absurd (false≢true (ap (λ it. kernel_writes it address) (sym same) ∙ uses))
+
+  no_store_waits : (id other : ThreadId) (address : ℕ)
+      → IsUsing host now touches id address
+      → is_buffered now.memory other address ≡ true
+      → other ≡ id
+  no_store_waits id other address using waits =
+      let it = get_in (ending_uses_nothing address) using in
+      let pinned : is_pinned (assigned now.tasks id it.task id) address ≡ true =
+        ap (λ task. is_pinned task address) (assigned_here now.tasks id it.task)
+        ∙ grind_qf only (it.isnt_answered, it.is_used) in
+      sym (((follows.is_sound _ _ it.there goes_on other).buffer address waits).no_race id pinned)
+
+  unseen : (id other : ThreadId) (address : ℕ)
+      → IsUsing host now kernel_writes id address
+      → MayLoad host now other address
+      → other ≡ id
+  unseen id other address using loads = elim (same_or_not other id) [
+    | inl same ↦ same
+    | inr differs ↦ is_not differs loads
+  ]
+    where
+      it : InCall kernel_writes id address
+      it = get_in (ending_writes_nothing address) using
+
+      inside : Process processor
+      inside = with_task now id it.task
+
+      -- The other thread is in the instruction, with the call beside it.
+      in_both :
+          {labels : List Label} (both : Process processor) (start : processor.Registers) (log : Log)
+          → ProcessSteps host first labels both
+          → both.ended ≡ none
+          → both.tasks id ≡ it.task
+          → both.tasks other ≡ executing start log
+          → Loads host (both.stable other) start log address
+          → other ≡ id
+      in_both both start log there goes_on is_call is_task loads =
+          let (rights, bytes, alone, reads, _, _, _) =
+            (follows.is_sound _ both there goes_on other).instruction start log is_task in
+          sym (
+            (reads address (loads rights bytes alone)).no_race id (
+              ap (λ task. is_being_filled task address) is_call
+              ∙ grind_qf only (it.isnt_answered, it.is_used)))
+
+      is_not : ¬ (other ≡ id) → MayLoad host now other address → other ≡ id
+      is_not differs (in_instruction start log is_task loads) =
+          in_both inside start log it.there goes_on (assigned_here now.tasks id it.task)
+            (assigned_elsewhere now.tasks id it.task other differs ∙ is_task) loads
+      is_not differs (before_it start is_task no_service loads) =
+          let task : Task processor = executing start [] in
+          let stable = assigned now.stable other now.mapped in
+          let both : Process processor = record (with_task inside other task) { stable = stable } in
+          let begins_it : ProcessStep host inside other other_step both =
+            by_user (assigned_elsewhere now.tasks id it.task other differs ∙ is_task)
+              (begins no_service) in
+          in_both both start [] (one_more host other it.there goes_on begins_it) goes_on
+            (assigned_elsewhere inside.tasks other task id (λ same. differs (sym same))
+              ∙ assigned_here now.tasks id it.task)
+            (assigned_here inside.tasks other task)
+            (subst (λ (it : ℕ → Bool). Loads host it start [] address)
+              (sym (assigned_here now.stable other now.mapped)) loads)
+
+  -- The step of the other thread, with the first one in its call.
+  mod _ {id other : ThreadId} {address : ℕ} (differs : ¬ (other ≡ id))
+      (it : InCall touches id address)
+      (no_move : (registers : processor.Registers) (part : Range) (size : ℕ)
+        → ¬ (now.tasks other ≡ in_kernel registers (remaps part size) entered)) where
+    abbrev inside : Process processor
+    inside = with_task now id it.task
+
+    sound : (who : ThreadId) → IsSound host inside who
+    sound = follows.is_sound _ inside it.there goes_on
+
+    pinned : is_pinned (inside.tasks id) address ≡ true
+    pinned =
+        ap (λ task. is_pinned task address) (assigned_here now.tasks id it.task)
+        ∙ grind_qf only (it.isnt_answered, it.is_used)
+
+    is_mapped : host.is_loaded address || now.mapped address ≡ true
+    is_mapped = ((sound id).pins address pinned).is_mapped
+
+    plain_writes : (rights : Rights) (old new : Patch)
+        → IsPlain rights × Permits rights (locks old new)
+        → is_some (new address) ≡ true
+        → (lets_write rights address ≡ true) × (is_update rights ≡ false)
+    plain_writes (plain _ _) _ _ (_, (_, writes)) hits = (writes address hits, refl)
+    plain_writes (atomic _) _ _ (never, _) _ = absurd never
+
+    not_locked : (new : Patch)
+        → (is_some (new address) ≡ true → Holds now.memory.ram new)
+        → patched new now.memory.ram address ≡ now.memory.ram address
+    not_locked new holds =
+        by_test (is_some (new address)) (λ hits. held (new address) refl (holds hits))
+          λ misses. grind_qf only misses
+      where
+        held : (found : Option ℕ)
+            → new address ≡ found
+            → Holds now.memory.ram new
+            → patched new now.memory.ram address ≡ now.memory.ram address
+        held none same _ = grind_qf only same
+        held (some n) same holds = grind_qf only (same, holds address n same)
+
+    landed : (patch : Patch)
+        → (is_some (patch address) ≡ true → is_buffered now.memory other address ≡ true)
+        → patched patch now.memory.ram address ≡ now.memory.ram address
+    landed patch is_waiting = not_locked patch λ hits.
+        absurd (differs (sym (((sound other).buffer address (is_waiting hits)).no_race id pinned)))
+
+    user_keeps : {theirs : Task processor} {label : Label} {next : Process processor}
+        → inside.tasks other ≡ theirs
+        → UserStep host inside other theirs label next
+        → next.memory.ram address ≡ now.memory.ram address
+    user_keeps is_theirs (acts {start} {log} (locks old new) can may) =
+        let (rights, bytes, alone, _, writes, _, _) =
+          (sound other).instruction start log is_theirs in
+        not_locked new λ hits.
+          let (lets, isnt_update) = plain_writes rights old new (may rights bytes alone) hits in
+          absurd (differs (sym ((writes address lets isnt_update).no_race id pinned)))
+    user_keeps is_theirs (retires {start} {log} (locks old new) registers can may) =
+        not_locked new λ hits.
+          elim ((sound other).update start registers log old new is_theirs can may id address
+            (grind_qf only (hits, pinned))) [
+              | inl same ↦ absurd (differs (sym same))
+              | inr holds ↦ holds
+            ]
+    user_keeps _ _ = refl
+
+    kernel_keeps :
+        {registers : processor.Registers} {service : Service} {phase following : Phase}
+        {next : Process processor}
+        → inside.tasks other ≡ in_kernel registers service phase
+        → KernelStep host inside other registers service phase following next
+        → next.memory.ram address ≡ now.memory.ram address
+    kernel_keeps _ (grants_pages {size} start _ _ _ free) =
+        by_test (in_range (whole_pages (range start size)) address)
+          (λ is_new. absurd (grind_qf only (is_new, free address is_new, is_mapped)))
+          λ isnt_new. grind_qf only isnt_new
+    kernel_keeps {registers} is_theirs (moves_pages {part} {size} _ _ _ _ _) = absurd (
+        no_move registers part size
+          (sym (assigned_elsewhere now.tasks id it.task other differs) ∙ is_theirs))
+    kernel_keeps is_theirs (grants_stack {probe} _ _) =
+        elim ((sound other).claims_alone probe id (ap service_of is_theirs)) [
+          | inl same ↦ absurd (differs (sym same))
+          | inr never ↦ absurd (it.is_task (sym (assigned_here now.tasks id it.task) ∙ never))
+        ]
+    kernel_keeps _ _ = refl
+
+    keeps : {label : Label} {next : Process processor}
+        → ProcessStep host inside other label next
+        → next.memory.ram address ≡ now.memory.ram address
+    keeps (by_user is_theirs went) = user_keeps is_theirs went
+    keeps (by_kernel is_theirs went) = kernel_keeps is_theirs went
+    keeps (flushes oldest rest is_buffer) =
+        landed oldest.patch
+          λ hits. ap (any λ (it : Store). is_some (it.patch address)) is_buffer ∙ grind_qf only hits
+    keeps (flushes_early older patch newer _ is_buffer _) = landed patch λ hits.
+        ap (any λ (it : Store). is_some (it.patch address)) is_buffer
+        ∙ is_in_middle older newer (record { patch = patch; is_unordered = true }) address hits
+
+  pub calls_alone : CallsAlone host now
+  calls_alone = record {
+    no_store_waits = no_store_waits;
+    unseen = unseen;
+    stays = λ id other address label next differs using no_move step.
+        let it = get_in (ending_uses_nothing address) using in
+        elim (repeats host now id other differs it.task now.stable refl step) [
+          | inl same ↦ same address
+          | inr again ↦
+              ap (λ (it : Buffered). it.ram address) (sym again.same_memory)
+              ∙ keeps differs it no_move again.step
+        ];
+  }
+
+pub calls_are_alone : CallsAreAlone
+calls_are_alone processor host source layouts first linked it safe labels now path goes_on =
+    calls_alone host (threads_are_correct processor host source layouts first linked it safe) labels
+      now path goes_on

@@ -1,0 +1,339 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant implies that no thread stores to the bytes of another's unordered store, or loads them.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use remap_pages, wait
+from RattleFunction.Operations use IsAtomic, is_readable
+from RattleFunction.Processor use Processor, Rights, atomic, in_cache, plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    CanAct, Holds, IsPlain, Log, Patch, Permits, lets_read, locks, patched, replayed, through
+from RattleThreads.Build use Region, in_slots, setting_of
+from RattleThreads.Kernel use remaps, waits, whole_pages
+from RattleThreads.Machine use Host, MayBeAlone, Process, Task, entered, executing, in_kernel
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Landing.Unordered use waits_in_buffer
+from RattleThreads.Proofs.Protocol use
+    CodeMove, Sequel, Serves, Spare, atomically, clears, for_remap, for_wait, offers, on_cache,
+    plainly, takes
+from RattleThreads.Proofs.SharingLaws use Local, NoOtherUnordered, Whole, rights_of
+from RattleThreads.Proofs.Steps.Alone use
+    atomic_request, cache_word, own_rights, permits_writing, replays_last, runs_alone
+from RattleThreads.Proofs.Steps.Invariant use
+    Core, Delay, Ghost, IsIn, Premises, leaving, leaving_rights, living, local_of, rights_for,
+    scene_of, sequel_of, slice_of, unborn, whole_of, with_bytes
+from RattleThreads.Proofs.Steps.Moves use Inside, IsAwake, defined_of, inside_of, sync_of
+from RattleThreads.Proofs.Steps.Outcomes use or_left
+from RattleThreads.Proofs.Steps.Serving use behaves_as, has_entered
+from RattleThreads.Proofs.Steps.Unveil use update_reads
+from RattleThreads.Proofs.Steps.User use bare_image, leaves_alone, may_be_alone
+from RattleThreads.Races use KeepsApart, Loads, LoadsPlainly, MayLock, at_last, in_part
+from RattleThreads.Runs use is_buffered, is_update, is_waiting_on
+from std.Bool use Bool, false≢true, true, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub may_lock :
+    {processor : Processor} (host : Host processor) {stable : ℕ → Bool}
+    {start : processor.Registers} {log : Log} {old new : Patch}
+    → MayLock host stable start log old new
+    → (rights : Rights) (bytes : ℕ → ℕ) → MayBeAlone host stable start log rights bytes
+    → Permits rights (locks old new)
+may_lock _ (in_part is_part) rights bytes alone = (is_part rights bytes alone).1
+may_lock _ (at_last _ may) rights bytes alone = (may rights bytes alone).0
+
+no_plain_update : (rights : Rights) → IsPlain rights → ¬ (is_update rights ≡ true)
+no_plain_update (plain _ _) _ never = false≢true never
+no_plain_update (atomic _) never _ = never
+
+mod _ {processor : Processor} (given : Premises processor) {now : Process processor} {tags : Tags}
+    {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  abbrev whole : Whole processor
+  whole = whole_of (scene_of now tags) ghost
+
+  mod _ (id : ThreadId) where
+    abbrev HasNone : (address : ℕ) → Type 0
+    HasNone = NoOtherUnordered given.build whole id
+
+    outside_has_none : (address : ℕ)
+        → is_some (given.build.host.image.bytes address)
+            || in_cache given.build.host.image address
+            || in_slots given.build address
+          ≡ true
+        → HasNone address
+    outside_has_none address outside other waiting = absurd (
+        given.laws.outside_has_no_stores whole other address core.shared outside
+          (waits_in_buffer now.memory other address waiting))
+
+    mod _ {region : Region} {spare : Spare} (code mir : given.protocol.Rank)
+        (state : State processor) (awake : IsAwake given id ghost) where
+      plain_is_unseen : (bytes : ℕ → ℕ)
+          → Inside given id (scene_of now tags) ghost region spare (with_bytes state bytes)
+          → (address : ℕ)
+          → lets_read (rights_of given.build id (local_of region spare state)) address ≡ true
+          → HasNone address
+      plain_is_unseen _ inside address may other waiting = sym (
+          (given.laws.has_buffer whole other address core.shared
+              (waits_in_buffer now.memory other address waiting)).1
+            id _ inside.is_in.own may)
+
+      move_is_unseen :
+          (move : CodeMove given.build id region (sequel_of given id region code mir) spare state)
+          → Inside given id (scene_of now tags) ghost region spare state
+          → (address : ℕ) → lets_read (rights_for given id region spare _ state move) address ≡ true
+          → HasNone address
+      move_is_unseen (plainly _) inside address may =
+          plain_is_unseen state.cpu.bytes inside address may
+      move_is_unseen (on_cache access _ _ _ is_word _ _) _ address may =
+          let cached =
+            (cache_word given.build.host.image access is_word).0 address (or_left _ may) in
+          outside_has_none address (grind_qf only cached)
+      move_is_unseen (atomically access atomic_step in_sync _) inside address may =
+          let (request, next, callers, is_at, _, _, _) = atomic_request atomic_step in
+          (sync_of given id inside in_sync).atomic_is_unseen request next callers access
+            (subst (λ it. IsAtomic (setting_of given.build region) state.memory it access) is_at
+              atomic_step)
+            (defined_of given id inside awake request next callers is_at) address may
+      move_is_unseen (takes index _ below _ _) _ address may =
+          outside_has_none address (grind_qf only (below, may))
+      move_is_unseen (clears _ _ _ _ _) _ _ never = absurd (false≢true never)
+      move_is_unseen (offers index _ below _ _ _ _ _ _ _) _ address may =
+          outside_has_none address (grind_qf only (below, may))
+
+      any_is_unseen :
+          (log : Log)
+          (move : CodeMove given.build id region (sequel_of given id region code mir) spare state)
+          → IsPlain (rights_for given id region spare _ state move) ⊎ (log ≡ [])
+          → Inside given id
+              (scene_of now tags)
+              ghost region spare
+              (with_bytes state (replayed log state.cpu.bytes))
+          → (address : ℕ) → lets_read (rights_for given id region spare _ state move) address ≡ true
+          → HasNone address
+      any_is_unseen _ (plainly _) _ inside = plain_is_unseen _ inside
+      any_is_unseen _ _ (inl never) _ = absurd never
+      any_is_unseen _ move (inr is_empty) inside = move_is_unseen move (
+          subst
+            (λ it.
+              Inside given id (scene_of now tags) ghost region spare
+                (with_bytes state (replayed it state.cpu.bytes)))
+            is_empty inside)
+
+    instruction_is_unseen : (start : processor.Registers) (log : Log)
+        → now.tasks id ≡ executing start log
+        → (address : ℕ) → Loads given.build.host (now.stable id) start log address
+        → HasNone address
+    instruction_is_unseen start log is_task address loads =
+        elim (behaves_as given id core is_task) [
+          | living it ↦
+              let alone =
+                runs_alone given id it (scene_of now tags) ghost core.books core.shared refl in
+              any_is_unseen it.code it.mir it.now it.awake log it.move it.has_log
+                (inside_of given id core it.is_in) address
+                (loads (own_rights given id it) alone.bytes
+                  (may_be_alone given id alone (now.stable id) it.is_stable))
+          | leaving _ _ _ _ it ↦
+              let has =
+                loads (leaving_rights given) (bare_image given id)
+                  (leaves_alone given id whole core.shared (now.stable id) start log it).0 in
+              outside_has_none address (grind_qf only has)
+          | unborn _ _ _ _ is_absent _ ↦ absurd (cc only is_absent)
+        ]
+
+    -- What the instruction loads plainly from its own memory, or from outside it.
+    data PlainlyFrom (address : ℕ) : Type 0 where
+      from_own : (own : Local processor)
+          → ghost.locals id ≡ some own
+          → is_readable (setting_of given.build own.region) own.memory own.touched address ≡ true
+          → PlainlyFrom address
+      from_outside :
+          is_some (given.build.host.image.bytes address)
+              || in_cache given.build.host.image address
+              || in_slots given.build address
+            ≡ true
+          → PlainlyFrom address
+
+    loads_from : (start : processor.Registers) (log : Log)
+        → now.tasks id ≡ executing start log
+        → (address : ℕ) → LoadsPlainly given.build.host (now.stable id) start log address
+        → PlainlyFrom address
+    loads_from start log is_task address loads = elim (behaves_as given id core is_task) [
+      | living it ↦
+          let alone =
+            runs_alone given id it (scene_of now tags) ghost core.books core.shared refl in
+          let (is_plain, may) =
+            loads (own_rights given id it) alone.bytes
+              (may_be_alone given id alone (now.stable id) it.is_stable) in
+          plain_from it.code it.mir it.now it.move _ (inside_of given id core it.is_in).is_in.own
+            is_plain may
+      | leaving _ _ _ _ it ↦
+          let has =
+            loads (leaving_rights given) (bare_image given id)
+              (leaves_alone given id whole core.shared (now.stable id) start log it).0 in
+          from_outside (grind_qf only has.1)
+      | unborn _ _ _ _ is_absent _ ↦ absurd (cc only is_absent)
+    ]
+      where
+        plain_from :
+            {region : Region} {spare : Spare} (code mir : given.protocol.Rank)
+            (state : State processor)
+            (move : CodeMove given.build id region (sequel_of given id region code mir) spare state)
+            (bytes : ℕ → ℕ)
+            → ghost.locals id ≡ some (local_of region spare (with_bytes state bytes))
+            → IsPlain (rights_for given id region spare _ state move)
+            → lets_read (rights_for given id region spare _ state move) address ≡ true
+            → PlainlyFrom address
+        plain_from {region} {spare} _ _ state (plainly _) bytes own _ may =
+            by_test (is_readable (setting_of given.build region) state.memory state.touched address)
+              (λ readable. from_own (local_of region spare (with_bytes state bytes)) own readable)
+              λ not_there. from_outside (grind_qf only (may, not_there))
+        plain_from _ _ _ (on_cache _ _ _ _ _ _ _) _ _ never _ = absurd never
+        plain_from _ _ _ (atomically _ _ _ _) _ _ never _ = absurd never
+        plain_from _ _ _ (takes _ _ _ _ _) _ _ never _ = absurd never
+        plain_from _ _ _ (clears _ _ _ _ _) _ _ never _ = absurd never
+        plain_from _ _ _ (offers _ _ _ _ _ _ _ _ _ _) _ _ never _ = absurd never
+
+    plain_has_none : (address : ℕ)
+        → PlainlyFrom address
+        → (other : ThreadId) → is_buffered now.memory other address ≡ true
+        → other ≡ id
+    plain_has_none address (from_own own is_own readable) other theirs = sym (
+        (given.laws.has_buffer whole other address core.shared theirs).1 id own is_own
+          (or_left _ readable))
+    plain_has_none address (from_outside outside) other theirs =
+        absurd (given.laws.outside_has_no_stores whole other address core.shared outside theirs)
+
+    -- Another thread's locked instruction.
+    locks_nothing_there : (address : ℕ)
+        → PlainlyFrom address
+        → is_buffered now.memory id address ≡ true
+        → (other : ThreadId) (start : processor.Registers) (log : Log) (old new : Patch)
+        → now.tasks other ≡ executing start log
+        → CanAct now.memory other (locks old new)
+        → MayLock given.build.host (now.stable other) start log old new
+        → is_some (new address) ≡ true
+        → (other ≡ id) ⊎ Holds now.memory.ram new
+    locks_nothing_there address (from_outside outside) mine _ _ _ _ _ _ _ _ _ =
+        absurd (given.laws.outside_has_no_stores whole id address core.shared outside mine)
+    locks_nothing_there address (from_own own is_own readable) _ other start log old new is_task can
+          may hits =
+        elim (behaves_as given other core is_task) [
+          | living it ↦
+              let rights = own_rights given other it in
+              let alone =
+                runs_alone given other it (scene_of now tags) ghost core.books core.shared refl in
+              let there = may_be_alone given other alone (now.stable other) it.is_stable in
+              let permits = may_lock given.build.host may rights alone.bytes there in
+              let writes = permits_writing rights (locks old new) permits in
+              elim alone.writes_alone [
+                | inl unread ↦
+                    inl (sym (unread address (writes address hits) id own is_own readable))
+                | inr unchanged ↦ elim may [
+                  | in_part is_part ↦
+                      absurd
+                        (no_plain_update rights (is_part rights alone.bytes there).0 unchanged.0)
+                  | at_last _ may_retire ↦ inr λ place n found.
+                      let may = writes place (ap is_some found) in
+                      let is_new : patched new (replayed log alone.bytes) place ≡ n =
+                        grind_qf only found in
+                      ap (λ buffer. through buffer now.memory.ram place) (sym (can.is_drained tt))
+                      ∙ alone.sees place (update_reads rights place unchanged.0 may)
+                      ∙ sym (
+                          unchanged.1 _ place
+                            ((may_retire rights alone.bytes there).1
+                              (replays_last given other alone (locks old new) permits can))
+                            may)
+                      ∙ is_new
+                ]
+              ]
+          | leaving _ _ _ _ it ↦
+              let alone =
+                leaves_alone given other whole core.shared (now.stable other) start log it in
+              absurd (false≢true (
+                (may_lock given.build.host may (leaving_rights given) (bare_image given other)
+                    alone.0).1
+                  address hits))
+          | unborn _ _ _ _ is_absent _ ↦ absurd (cc only is_absent)
+        ]
+
+    remaps_apart_there : (address : ℕ)
+        → PlainlyFrom address
+        → is_buffered now.memory id address ≡ true
+        → (other : ThreadId) (registers : processor.Registers) (part : Range) (size : ℕ)
+        → now.tasks other ≡ in_kernel registers (remaps part size) entered
+        → in_range (whole_pages part) address ≡ true
+        → other ≡ id
+    remaps_apart_there address (from_outside outside) mine _ _ _ _ _ _ =
+        absurd (given.laws.outside_has_no_stores whole id address core.shared outside mine)
+    remaps_apart_there address (from_own own is_own readable) _ other _ _ _ is_task is_old =
+        let it = has_entered given other core is_task tt in
+        served is_old it.serves it.is_in it.awake
+      where
+        served :
+            {region : Region} {spare : Spare} {state : State processor}
+            {sequel : Sequel given.build} {part : Range} {size : ℕ}
+            → in_range (whole_pages part) address ≡ true
+            → Serves given.build other region sequel spare state (remaps part size)
+            → IsIn (slice_of ghost other) region spare state
+            → IsAwake given other ghost
+            → other ≡ id
+        served is_old (for_remap pointer size new_size next callers is_at in_sync _ grows _ _ _)
+              is_in awake =
+            let inside = inside_of given other core is_in in
+            sym (
+              (((sync_of given other inside in_sync).remaps_pages pointer size new_size grows.0 (
+                    defined_of given other inside awake (remap_pages pointer size new_size) next
+                      callers is_at)).0
+                  address is_old).1.1
+                id own is_own (or_left _ readable))
+
+    wait_is_unseen : (task : Task processor)
+        → now.tasks id ≡ task
+        → (address : ℕ) → is_waiting_on task address ≡ true
+        → HasNone address
+    wait_is_unseen (in_kernel registers (waits start _ _) entered) is_task address in_word =
+        let it = has_entered given id core is_task tt in served it.serves it.is_in it.awake
+      where
+        served :
+            {region : Region} {spare : Spare} {state : State processor}
+            {sequel : Sequel given.build} {expected : ℕ} {timeout : Option Range}
+            → Serves given.build id region sequel spare state (waits start expected timeout)
+            → IsIn (slice_of ghost id) region spare state
+            → IsAwake given id ghost
+            → HasNone address
+        served (for_wait pointer expected timeout next callers is_at in_sync _ is_shared _ _) is_in
+              awake =
+            let inside = inside_of given id core is_in in
+            (sync_of given id inside in_sync).wait_is_unseen pointer expected (is_some timeout)
+              is_shared
+              (defined_of given id inside awake (wait pointer expected (is_some timeout)) next
+                callers is_at)
+              address in_word
+    wait_is_unseen _ _ _ never = absurd (false≢true never)
+
+  pub core_keeps_apart : KeepsApart given.build.host now
+  core_keeps_apart = record {
+    stores_alone = λ id other address waiting theirs.
+        given.laws.unordered_is_alone whole id other address core.shared waiting theirs;
+    unseen = λ id other address start log waiting is_task loads.
+        sym (instruction_is_unseen other start log is_task address loads id waiting);
+    unseen_by_waits = λ id other address waiting in_word.
+        sym (wait_is_unseen other (now.tasks other) refl address in_word id waiting);
+    plainly_apart = λ id other address start log is_task loads theirs.
+        plain_has_none id address (loads_from id start log is_task address loads) other theirs;
+    locks_nothing = λ id other address start theirs log their_log old new is_task loads mine.
+        locks_nothing_there id address (loads_from id start log is_task address loads) mine other
+          theirs their_log old new;
+    remaps_apart = λ id other address start registers log part size is_task loads mine.
+        remaps_apart_there id address (loads_from id start log is_task address loads) mine other
+          registers part size;
+  }

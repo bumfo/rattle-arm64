@@ -1,5 +1,6 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-25
 
 -- An instruction under way could be running alone, and what follows when it retires.
 
@@ -8,10 +9,11 @@ from RattleDenotation.Operations use Request, RequestAnswer, fence, on_world
 from RattleDenotation.Platform use Event
 from RattleFunction.Cache use no_updates, then_update
 from RattleFunction.Operations use
-    IsAtomic, at_builtin, is_atomic, is_fence, perform_atomic, resumed
+    IsAtomic, StoresNothing, at_builtin, is_atomic, is_fence, perform_atomic, resumed
 from RattleFunction.Processor use
     Access, Cpu, Image, Processor, Rights, Setting, atomic, in_cache, plain, reads, updates, writes
 from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Failing use always, if_fails
 from RattleFunction.Simulation use
     Executes, IsValid, State, after_instruction, after_step, is_cache_word, plain_rights,
     with_tables
@@ -20,10 +22,12 @@ from RattleMachine.Thread use Caller, Computation, Thread
 from RattleMachine.World use Sleeper, World
 from RattleMemory.Memory use Memory, ThreadId
 from RattleThreads.Buffers use
-    Action, Buffered, CanAct, IsPlain, IsWithin, Log, Permits, Replays, Store, after_action,
-    assigned, lets_read, lets_write, loads, locks, patched, read_by, replayed, stores, written_by
+    Action, Buffered, CanAct, IsItsLoad, IsPlain, IsWithin, Log, Patch, Permits, Replays, Store,
+    after_action, assigned, lets_read, lets_write, loads, locks, patched, read_by, replayed, stores,
+    written_by
 from RattleThreads.Build use Region, setting_of
 from RattleThreads.Machine use Process, Task, executing
+from RattleThreads.Proofs.Failing use Makes, its_load_reads
 from RattleThreads.Proofs.Foresight use Tags
 from RattleThreads.Proofs.Protocol use
     CodeMove, Spare, atomically, clears, offers, on_cache, plainly, takes
@@ -69,7 +73,7 @@ permits_reading (atomic (updates _)) (locks _ _) covers =
     λ address found. sym (covers.0 address) ∙ found
 permits_reading (atomic _) _ never = absurd never
 
-cache_word : (image : Image) (access : Access)
+pub cache_word : (image : Image) (access : Access)
     → is_cache_word image access ≡ true
     → ((address : ℕ)
         → lets_read (atomic access) address || lets_write (atomic access) address ≡ true
@@ -82,6 +86,20 @@ cache_word image (reads part) is_word =
     (λ address inside. grind_qf, λ _ _. elim [ stores _ ↦ absurd | _ ↦ λ _. refl ])
 cache_word image (updates part) is_word =
     (λ address inside. grind_qf, λ _ _. elim [ stores _ ↦ absurd | _ ↦ λ _. refl ])
+
+abbrev CacheAccess : Image → Action → Type 0
+CacheAccess image action =
+    (access : Access) × (is_cache_word image access ≡ true) × Permits (atomic access) action
+
+loads_a_word : (image : Image) (access : Access) (action : Action)
+    → is_cache_word image access ≡ true
+    → IsItsLoad (atomic access) action
+    → CacheAccess image action
+loads_a_word _ (updates part) (loads _) is_word covers = (reads part, is_word, covers)
+loads_a_word _ (updates _) (stores _) _ never = absurd never
+loads_a_word _ (updates _) (locks _ _) _ never = absurd never
+loads_a_word _ (reads _) _ _ never = absurd never
+loads_a_word _ (writes _) _ _ never = absurd never
 
 pub atomic_request : {setting : Setting} {memory : Memory} {thread : Thread} {access : Access}
     → IsAtomic setting memory thread access
@@ -109,6 +127,21 @@ mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
   replays_last {rights} alone last permits can_act =
       (λ address n found.
           sym (alone.sees address (permits_reading rights last permits address (ap is_some found)))
+          ∙ can_act.finds address n found,
+        alone.replays)
+
+  pub replays_load :
+      {scene : Scene} {ghost : Ghost processor} {region : Region} {spare : Spare}
+      {rank : given.protocol.Rank} {start : processor.Registers} {log : Log} {rights : Rights}
+      (alone : Alone given id scene ghost region spare rank start log rights) (old : Patch)
+      → IsItsLoad rights (loads old)
+      → CanAct scene.real id (loads old)
+      → Replays (loads old ∷ log) alone.bytes
+  replays_load {rights} alone old only_loads can_act =
+      (λ address n found.
+          sym (
+            alone.sees address
+              (its_load_reads rights (loads old) only_loads address (ap is_some found)))
           ∙ can_act.finds address n found,
         alone.replays)
 
@@ -149,7 +182,9 @@ mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
           is_delivered = λ address may. laws.rights_are_delivered address (
               grind_qf only (may,
                 is_also_readable (setting_of given.build region) now.memory now.touched address));
-          retire = λ last registers tags permits can_act retags went.
+          retire = λ last registers tags makes can_act retags went.
+              let permits : Permits (rights_of given.build id (local_of region spare now)) last =
+                elim makes [ inl it ↦ it | inr (_, never) ↦ absurd never ] in
               let bytes = replayed (last ∷ log) now.cpu.bytes in
               let next = executes.1 (record { registers = registers; bytes = bytes }) went in
               let changed =
@@ -246,7 +281,12 @@ mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
           is_delivered = λ address may.
               given.laws.outside_is_delivered (whole_of scene ghost) id address inside.shared
                 (grind_qf only (word.0 address may));
-          retire = λ last registers tags permits can_act retags went.
+          retire = λ last registers tags makes can_act retags went.
+              -- For the cache, an update that stores nothing is just a load.
+              let (as_made, is_made_word, permits) : CacheAccess image last = elim makes [
+                | inl it ↦ (access, is_word, it)
+                | inr (_, only_loads) ↦ loads_a_word image access last is_word only_loads
+              ] in
               let cpu : Cpu processor.Registers = record {
                 registers = registers;
                 bytes = patched (written_by last) bytes;
@@ -288,9 +328,9 @@ mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
                             later))
                         (same_tags retags (
                           ap (λ (it : ThreadId → List Store). length (it id))
-                            (word.1 scene.real id last permits)))
-                        (laws.on_cache_word access last (record { callee = callee }) next is_word
-                          permits can_act proved.0 result.0);
+                            ((cache_word image as_made is_made_word).1 scene.real id last permits)))
+                        (laws.on_cache_word as_made last (record { callee = callee }) next
+                          is_made_word permits can_act proved.0 result.0);
                   is_in = record {
                     thread = inside.is_in.thread;
                     own = assigned_here ghost.locals id (some own);
@@ -315,11 +355,12 @@ mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
             (defined_of given id inside awake request next callers is_at) in
         let before = seeing given id now picture in
         let thread = resumed (next answer) callers in
-        let executes =
+        let safe =
           body before thread memory
             (sees_picture given id inside.books region spare now picture
               (plain_of given id inside).others_update well_formed holds)
             (ap (λ it. perform_atomic it picture.memory) is_at ∙ performed) in
+        let executes = always processor.fails_as_load safe in
         record {
           bytes = picture.bytes;
           may_run = executes.0;
@@ -341,13 +382,23 @@ mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
                 (subst (λ it. IsAtomic (setting_of given.build region) now.memory it access) is_at
                   atomic_step)
                 (defined_of given id inside awake request next callers is_at);
-          retire = λ last registers tags permits can_act retags went.
+          retire = λ last registers tags makes can_act retags went.
               let cpu : Cpu processor.Registers = record {
                 registers = registers;
                 bytes = patched (written_by last) picture.bytes;
               } in
               let result = executes.1 cpu went in
-              let (world, does, once) = finishes last tags permits can_act retags result.0 in
+              let as_mir : Makes (atomic access)
+                  (StoresNothing (at_builtin (on_world request) next callers) picture.memory) last =
+                elim makes [
+                  | inl permits ↦ inl permits
+                  | inr (only_loads_now, only_loads) ↦
+                      inr
+                        (subst (λ it. StoresNothing it picture.memory) is_at
+                            (if_fails processor.fails_as_load safe only_loads_now),
+                          only_loads)
+                ] in
+              let (world, does, once) = finishes last tags as_mir can_act retags result.0 in
               let kept =
                 keeps_the_rest id request no_reply does.0 ghost.world world answer does.1 in
               let middle =

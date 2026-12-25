@@ -129,6 +129,7 @@ None of this is trusted, except `x86`'s `Subset`. `linux/lemmas/InFlight.antt`, 
 | `instances` | `Program` | MIR's machine, where a call may also run a specialized function. With none of those it has MIR's runs |
 | `function` | `README.md` | What a backend proves of one function |
 | `threads` | `Theorem` | If every function is implemented, so is the program, on a machine with store buffers |
+| `races` | `Races` | No two threads of such a program race on that machine. This is for A64, and nothing about x86-64 uses it |
 | `model` | `README.md` | Lemmas about the model of x86-64 and Linux |
 | `x86` | `README.md` | That machine follows the model's instructions |
 | `assembly` | `Follows` | So does the small machine that an `asm fn` is proved on, with the bytes that it assembles |

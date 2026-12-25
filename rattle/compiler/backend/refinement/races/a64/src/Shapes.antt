@@ -1,0 +1,241 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the trees of A64's instructions look like: either all requests are plain, or there is one request, an
+-- ordered one, and then the instruction has ended. None of them writes FPCR.
+
+from A64.Machine.Program use
+    Answer, Program, Request, ask, barrier as barrier_request, bind, exit, load as load_request,
+    misaligned, plain, ret, store as store_request, stuck, unpredictable
+from A64.Machine.State use State, get_sp, next, set, set_sp, set_vector
+from A64.Meaning.Float use float_step
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use integer_step
+from A64.Meaning.Lanes use with_fpcr
+from A64.Meaning.Memory use
+    Access, VectorAccess, access, address_in, are_equal, are_equal_vectors, bytes_of, fetch_with,
+    is_aligned_base, is_load, is_same, literal_access, load_vector, loads, loads_signed,
+    memory_step, move_one, move_vector, pair_access, store_vector, stores, vector_access,
+    vector_pair_access, with_atomic, with_base, write_back, writes_back
+from A64.Meaning.Vector use vector_step
+from A64.Syntax.Float use Float
+from A64.Syntax.Instruction use Instruction, float, integer, memory, vector
+from A64.Syntax.Integer use Integer
+from A64.Syntax.Memory use
+    Memory, Mode, compare_swap, fetch, indexed, indexed_vector, literal, literal_vector,
+    load_all_lanes, load_lane, load_ordered, near, near_vector, pair, pair_vector, prefetch,
+    prefetch_indexed, prefetch_near, scaled, scaled_vector, store_lane, store_release, swap
+from A64.Syntax.Operand use Lane, Reg, RegSp, Size, VReg, lane_log, reg, x64, zr
+from A64.Syntax.Vector use Vector
+from A64.Word use truncate
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub IsPlainRequest : Request → Type 0
+IsPlainRequest (load_request plain _ _) = Unit
+IsPlainRequest (store_request plain _ _ _) = Unit
+IsPlainRequest (barrier_request _) = Unit
+IsPlainRequest _ = ⊥
+
+unfoldable pub IsPlainly : Program State → Type 0
+IsPlainly (ret after) = after.fpcr ≡ 0
+IsPlainly (exit _) = Unit
+IsPlainly (ask q rest) = IsPlainRequest q × ((answer : Answer q) → IsPlainly (rest answer))
+
+abbrev pub Ends : Program State → Type 0
+Ends tree = (after : State) × (tree ≡ ret after) × (after.fpcr ≡ 0)
+
+pub data IsUsual (tree : Program State) : Type 0 where
+  plainly : IsPlainly tree → IsUsual tree
+  at_once : (q : Request) (rest : Answer q → Program State)
+      → tree ≡ ask q rest
+      → ((answer : Answer q) → Ends (rest answer))
+      → IsUsual tree
+
+-- ## Registers
+
+set_keeps : (size : Size) (r : Reg) (value : ℕ) (s : State) → (set size r value s).fpcr ≡ s.fpcr
+set_keeps _ (reg _) _ _ = refl
+set_keeps _ zr _ _ = refl
+
+set_sp_keeps :
+    (size : Size) (r : RegSp) (value : ℕ) (s : State) → (set_sp size r value s).fpcr ≡ s.fpcr
+set_sp_keeps _ (RegSp.reg_sp _) _ _ = refl
+set_sp_keeps _ RegSp.sp _ _ = refl
+
+vector_keeps : (r : VReg) (value : ℕ) (s : State) → (set_vector r value s).fpcr ≡ s.fpcr
+vector_keeps (VReg.vec _) _ _ = refl
+
+ends_plainly : (after : State) → after.fpcr ≡ 0 → IsPlainly (ret after)
+unfolding IsPlainly
+ends_plainly _ is_usual = is_usual
+
+if_plainly :
+    (b : Bool) (yes no : Program State) → IsPlainly yes → IsPlainly no → IsPlainly (cond b yes no)
+if_plainly true _ _ it _ = it
+if_plainly false _ _ _ it = it
+
+vectors : (i : Vector) (s : State) → s.fpcr ≡ 0 → IsPlainly (vector_step i s)
+unfolding vector_step with_fpcr IsPlainly
+vectors i s is_usual = grind (vector_keeps, set_keeps, is_usual)
+
+floats : (i : Float) (s : State) → s.fpcr ≡ 0 → IsPlainly (float_step i s)
+unfolding float_step with_fpcr IsPlainly
+floats i s is_usual = grind (vector_keeps, set_keeps, is_usual)
+
+integers : (i : Integer) (s : State) → s.fpcr ≡ 0 → IsPlainly (integer_step i s)
+unfolding integer_step IsPlainly
+integers i s is_usual = grind (set_sp_keeps, set_keeps, is_usual)
+
+-- ## Memory
+
+moves : (a : Access) (t : Reg) (address : ℕ) (old s : State)
+    → s.fpcr ≡ 0
+    → IsPlainly (move_one a t address old s)
+unfolding move_one IsPlainly
+moves (stores _) _ _ _ _ is_usual = (tt, λ _. is_usual)
+moves (loads _ _) _ _ _ s is_usual = (tt, λ _. set_keeps _ _ _ s ∙ is_usual)
+moves (loads_signed _ _) _ _ _ s is_usual = (tt, λ _. set_keeps _ _ _ s ∙ is_usual)
+
+loads_vector : (address bytes : ℕ) (k : ℕ → State)
+    → ((value : ℕ) → (k value).fpcr ≡ 0)
+    → IsPlainly (load_vector address bytes k)
+unfolding load_vector IsPlainly
+loads_vector _ bytes _ is_usual =
+    if_plainly (eqb bytes 16) _ _ (tt, λ _. (tt, λ _. is_usual _)) (tt, λ _. is_usual _)
+
+moves_vector : (a : VectorAccess) (t : VReg) (address : ℕ) (old s : State)
+    → s.fpcr ≡ 0
+    → IsPlainly (move_vector a t address old s)
+unfolding move_vector store_vector IsPlainly
+moves_vector a t _ _ s is_usual =
+    if_plainly a.fills _ _ (loads_vector _ _ _ λ _. vector_keeps t _ s ∙ is_usual)
+      (if_plainly (eqb a.bytes 16) _ _ (tt, λ _. (tt, λ _. is_usual)) (tt, λ _. is_usual))
+
+then_plainly : (tree : Program State) (more : State → Program State)
+    → IsPlainly tree
+    → ((s : State) → s.fpcr ≡ 0 → IsPlainly (more s))
+    → IsPlainly (bind tree more)
+unfolding IsPlainly bind
+then_plainly (ret s) _ it next = next s it
+then_plainly (exit _) _ _ _ = tt
+then_plainly (ask _ rest) more it next =
+    (it.0, λ answer. then_plainly (rest answer) more (it.1 answer) next)
+
+from_base : (base : RegSp) (s : State) (k : ℕ → Program State)
+    → ((address : ℕ) → IsPlainly (k address))
+    → IsPlainly (with_base base s k)
+unfolding with_base IsPlainly
+from_base base s k it =
+    if_plainly (is_aligned_base base s) (k (get_sp s x64 base)) (exit (stuck misaligned)) (it _) tt
+
+written_back : (mode : Mode) (base : RegSp) (address bytes : ℕ) (s : State)
+    → (write_back mode base address bytes s).fpcr ≡ s.fpcr
+written_back mode base address bytes s = grind_qf only (set_sp_keeps x64 base (address + bytes) s)
+
+atomically : (width : Lane) (base : RegSp) (s : State) (k : (address bytes : ℕ) → Program State)
+    → ((address bytes : ℕ) → IsUsual (k address bytes))
+    → IsUsual (with_atomic width base s k)
+unfolding with_atomic with_base IsPlainly
+atomically width base s k it =
+    let address = get_sp s x64 base in
+    let bytes = 2 ^ lane_log width in
+    let is_multiple = eqb (address % bytes) 0 in
+    let none = exit (stuck misaligned) in
+    if_usual (is_aligned_base base s) (cond is_multiple (k address bytes) none) none
+      (if_usual is_multiple (k address bytes) none (it _ _) (plainly tt)) (plainly tt)
+  where
+    if_usual :
+        (b : Bool) (yes no : Program State) → IsUsual yes → IsUsual no → IsUsual (cond b yes no)
+    if_usual true _ _ it _ = it
+    if_usual false _ _ _ it = it
+
+fetches : (f : (old operand : ℕ) → ℕ) (width : Lane) (r t : Reg) (base : RegSp) (s : State)
+    → s.fpcr ≡ 0
+    → IsUsual (fetch_with f width r t base s)
+unfolding fetch_with IsPlainly
+fetches _ _ _ zr _ _ _ = plainly tt
+fetches _ width _ (reg _) base s is_usual =
+    atomically width base s _ λ _ _. at_once _ _ refl λ _. (_, refl, is_usual)
+
+memories : (i : Memory) (s : State) → s.fpcr ≡ 0 → IsUsual (memory_step i s)
+unfolding memory_step IsPlainly
+memories (scaled move t base _) s is_usual =
+    plainly (from_base base s _ λ _. moves (access move) t _ s (next s) is_usual)
+memories (scaled_vector move t base _) s is_usual =
+    plainly (from_base base s _ λ _. moves_vector (vector_access move) t _ s (next s) is_usual)
+memories (near move mode t base bytes) s is_usual = plainly (
+    if_plainly (writes_back mode && is_same base t) (exit (stuck unpredictable))
+      (with_base base s λ b.
+        move_one (access move) t (address_in mode b bytes) s
+          (write_back mode base b bytes (next s)))
+      tt
+      (from_base base s _
+        λ b. moves (access move) t _ s _ (written_back mode base b bytes (next s) ∙ is_usual)))
+memories (near_vector move mode t base bytes) s is_usual = plainly (
+    from_base base s _ λ b.
+      moves_vector (vector_access move) t _ s _
+        (written_back mode base b bytes (next s) ∙ is_usual))
+memories (indexed move t base _ _ _) s is_usual =
+    plainly (from_base base s _ λ _. moves (access move) t _ s (next s) is_usual)
+memories (indexed_vector move t base _ _ _) s is_usual =
+    plainly (from_base base s _ λ _. moves_vector (vector_access move) t _ s (next s) is_usual)
+memories (literal move t _) s is_usual =
+    plainly (moves (literal_access move) t _ s (next s) is_usual)
+memories (literal_vector move t _) s is_usual =
+    plainly (loads_vector _ _ _ λ _. vector_keeps t _ (next s) ∙ is_usual)
+memories (pair move mode t u base units) s is_usual =
+    let a = pair_access move in
+    let offset = units * bytes_of a in
+    let both = λ (b : ℕ).
+      let address = address_in mode b offset in
+      bind (move_one a t address s (write_back mode base b offset (next s)))
+        (move_one a u (truncate 64 (address + bytes_of a)) s) in
+    plainly (
+      if_plainly
+        ((is_load a && are_equal t u) || (writes_back mode && (is_same base t || is_same base u)))
+        (exit (stuck unpredictable)) (with_base base s both) tt
+        (from_base base s both λ b.
+          then_plainly _ _ (moves a t _ s _ (written_back mode base b offset (next s) ∙ is_usual))
+            λ after is_usual. moves a u _ s after is_usual))
+memories (pair_vector move mode t u base units) s is_usual =
+    let a = vector_pair_access move in
+    let offset = units * a.bytes in
+    let both = λ (b : ℕ).
+      let address = address_in mode b offset in
+      bind (move_vector a t address s (write_back mode base b offset (next s)))
+        (move_vector a u (truncate 64 (address + a.bytes)) s) in
+    plainly (
+      if_plainly (a.fills && are_equal_vectors t u) (exit (stuck unpredictable))
+        (with_base base s both) tt
+        (from_base base s both λ b.
+          then_plainly _ _
+            (moves_vector a t _ s _ (written_back mode base b offset (next s) ∙ is_usual))
+            λ after is_usual. moves_vector a u _ s after is_usual))
+memories (prefetch _ _ _) _ is_usual = plainly is_usual
+memories (prefetch_near _ _ _) _ is_usual = plainly is_usual
+memories (prefetch_indexed _ _ _ _ _) _ is_usual = plainly is_usual
+memories (load_ordered _ width t base) s is_usual =
+    atomically width base s _
+      λ _ _. at_once _ _ refl λ _. (_, refl, set_keeps x64 t _ (next s) ∙ is_usual)
+memories (store_release width _ base) s is_usual =
+    atomically width base s _ λ _ _. at_once _ _ refl λ _. (_, refl, is_usual)
+memories (compare_swap _ zr _ _) _ _ = plainly tt
+memories (compare_swap width (reg _) _ base) s is_usual =
+    atomically width base s _ λ _ _. at_once _ _ refl λ _. (_, refl, is_usual)
+memories (swap width r t base) s is_usual = fetches _ width r t base s is_usual
+memories (fetch _ width r t base) s is_usual = fetches _ width r t base s is_usual
+memories (load_all_lanes _ t base) s is_usual =
+    plainly (from_base base s _ λ _. (tt, λ _. vector_keeps t _ (next s) ∙ is_usual))
+memories (load_lane _ _ t base) s is_usual =
+    plainly (from_base base s _ λ _. (tt, λ _. vector_keeps t _ (next s) ∙ is_usual))
+memories (store_lane _ _ _ base) s is_usual = plainly (from_base base s _ λ _. (tt, λ _. is_usual))
+
+pub each_is_usual : (i : Instruction) (s : State) → s.fpcr ≡ 0 → IsUsual (step i s)
+unfolding step
+each_is_usual (integer i) s is_usual = plainly (integers i s is_usual)
+each_is_usual (memory i) s is_usual = memories i s is_usual
+each_is_usual (vector i) s is_usual = plainly (vectors i s is_usual)
+each_is_usual (float i) s is_usual = plainly (floats i s is_usual)

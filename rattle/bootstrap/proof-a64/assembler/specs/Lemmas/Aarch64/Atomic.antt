@@ -4,15 +4,16 @@
 -- The atomic operations on memory.
 
 from A64.Encoding.Instruction use IsValid
-from A64.Machine.Program use ask, ret, update as update_request
+from A64.Machine.Program use Exit, Program, ask, exit, ret, update as update_request
 from A64.Machine.State use Flags as Status, State, get, get_sp, next, set
 from A64.Meaning.Instruction use step
 from A64.Meaning.Integer use add_or_sub, holds, integer_step, logic, shifted, sum
-from A64.Meaning.Memory use fetch_result, fetch_with, memory_step
+from A64.Meaning.Memory use
+    fetch_result, fetch_with, is_aligned_base, memory_step, with_atomic, with_base
 from A64.Syntax.Instruction use Instruction as Word, integer, memory
 from A64.Syntax.Integer use eor, logic_shifted
 from A64.Syntax.Memory use add as fetch_add, compare_swap
-from A64.Syntax.Operand use add, lane_log, lsl, reg, reg_sp, w32, x64
+from A64.Syntax.Operand use Lane, Reg, RegSp, add, lane_log, lsl, reg, reg_sp, w32, x64, zr
 from A64.Word use shift_left
 from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.assembler.specs.Aarch64.Chip use Agrees, Grants, written
@@ -33,9 +34,10 @@ from Rattle.assembler.specs.Lemmas.Aarch64.Goes use Goes, fits_plain, goes_nowhe
 from Rattle.assembler.specs.Lemmas.Aarch64.Moves use copy_goes, is_near, loaded_is_word
 from Rattle.assembler.specs.Lemmas.Aarch64.Ordered use
     at_multiple, base_differs, base_fits, base_is_plain, base_works, settles_once
-from Rattle.assembler.specs.Lemmas.Aarch64.Performing use Acts
+from Rattle.assembler.specs.Lemmas.Aarch64.Performing use Acts, Knows
 from Rattle.assembler.specs.Lemmas.Aarch64.Reaching use either
 from Rattle.assembler.specs.Lemmas.Aarch64.Results use goes_forget, on_two
+from Rattle.assembler.specs.Lemmas.Aarch64.Running use IsMissed
 from Rattle.assembler.specs.Lemmas.Aarch64.World use
     IsPlain, World, get_is_read, put, put_flags, read, shown_next, shown_set
 from Rattle.assembler.specs.Lemmas.Bytes use load-lt
@@ -48,8 +50,8 @@ from native.Bool use eqb
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, not, true
 from std.List use [], append_assoc, ◌++◌, ◌∷◌
-from std.Option use Option, none, some
-from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What allows the abstract access allows the word's.
 updates_are_granted : (rights : Rights) (address bytes : ℕ) (f : ℕ → Option ℕ)
@@ -306,8 +308,38 @@ exchanged_bytes v address rax new bytes fits =
     by_answer true = stored_low count address _ new bytes (low_of v new)
     by_answer false = sym (fun_ext λ at. stored_same count address bytes at fits)
 
+missed_if : (b : Bool) (tree : Program State) (e : Exit) (memory : ℕ → ℕ)
+    → IsMissed (cond b tree (exit e)) memory
+    → IsMissed tree memory
+missed_if true _ _ _ it = it
+missed_if false _ _ _ never = absurd never
+
+-- SWPAL and LDADDAL store whatever they find.
+never_missed :
+    (f : (old operand : ℕ) → ℕ) (width : Lane) (r t : Reg) (base : RegSp) (s : State)
+    (bytes : ℕ → ℕ)
+    → ¬ IsMissed (fetch_with f width r t base s) bytes
+unfolding fetch_with with_atomic with_base
+never_missed f width r zr base s bytes never = never
+never_missed f width r (reg n) base s bytes missed = none-ne-some _ (
+    sym (
+      missed_if (eqb (get_sp s x64 base % 2 ^ lane_log width) 0) _ _ bytes
+        (missed_if (is_aligned_base base s) _ _ bytes missed)))
+
 mod _ (rights : Rights) (s : Core) (to : ℕ) (v : Width) (a : Address) (r : Register)
     (r_plain : IsNotRsp r) (near : IsNear a.offset) where
+  swap_knows : Knows (swap_acts rights s to v a r r_plain near)
+  unfolding step memory_step swap_acts fetch_acts
+  swap_knows _ _ t _ bytes _ _ _ _ _ _ missed =
+      never_missed (λ old operand. operand) (lane v) (x r) (x r) (at_spot_or_sp (base_of a).base) t
+        bytes missed
+
+  add_knows : Knows (add_acts rights s to v a r r_plain near)
+  unfolding step memory_step add_acts fetch_acts
+  add_knows _ _ t _ bytes _ _ _ _ _ _ missed =
+      never_missed (fetch_result fetch_add (8 * 2 ^ lane_log (lane v))) (lane v) (x r) (x r)
+        (at_spot_or_sp (base_of a).base) t bytes missed
+
   exchange_acts :
       Acts rights
         (act_of (Locked LockedOp.CompareSwap v a r) to)
@@ -379,6 +411,28 @@ mod _ (rights : Rights) (s : Core) (to : ℕ) (v : Width) (a : Address) (r : Reg
                   refl)));
   }
 
+  exchange_knows : Knows exchange_acts
+  unfolding step memory_step exchange_acts
+  exchange_knows extra words t pc bytes shown ends is_low has_bytes can_run is_allowed missed =
+      let count = byte_count v in
+      let address = effective a s in
+      let shown' = shown_with bytes shown in
+      let old = load count address bytes in
+      let expected = get t x64 (reg 16) % 2 ^ (8 * count) in
+      let new = get t x64 (x r) % 2 ^ (8 * count) in
+      let f : ℕ → Option ℕ = λ old. cond (eqb old expected) (some new) none in
+      let (_, aligned) = updates_are_granted rights address count f is_allowed in
+      let is_none : cond (eqb old expected) (some new) none ≡ none =
+        subst (λ tree. IsMissed tree bytes) (at_multiple v (spare 17) refl shown' aligned) missed in
+      subst (λ n. eqb old n ≡ false)
+        (ap (◌% 2 ^ (8 * count)) (get_is_read shown' (spare 16) refl)
+          ∙ same_widths v (s.register Rax))
+        (by_test (eqb old expected) new is_none)
+    where
+      by_test : (b : Bool) (new : ℕ) → cond b (some new) none ≡ none → b ≡ false
+      by_test true _ never = absurd (none-ne-some _ (sym never))
+      by_test false _ _ = refl
+
 pub locked_acts :
     (rights : Rights) (s : Core) (to : ℕ) (op : LockedOp) (v : Width) (a : Address) (r : Register)
     → InRange (Locked op v a r)
@@ -389,3 +443,15 @@ locked_acts rights s to LockedOp.Add v a r (r_plain, fits) =
     add_acts rights s to v a r r_plain (is_near a.offset fits)
 locked_acts rights s to LockedOp.CompareSwap v a r (r_plain, fits) =
     exchange_acts rights s to v a r r_plain (is_near a.offset fits)
+
+pub locked_knows :
+    (rights : Rights) (s : Core) (to : ℕ) (op : LockedOp) (v : Width) (a : Address) (r : Register)
+    (fits : InRange (Locked op v a r))
+    → Knows (locked_acts rights s to op v a r fits)
+unfolding locked_acts swap_acts add_acts exchange_acts
+locked_knows rights s to LockedOp.Swap v a r (r_plain, fits) =
+    swap_knows rights s to v a r r_plain (is_near a.offset fits)
+locked_knows rights s to LockedOp.Add v a r (r_plain, fits) =
+    add_knows rights s to v a r r_plain (is_near a.offset fits)
+locked_knows rights s to LockedOp.CompareSwap v a r (r_plain, fits) =
+    exchange_knows rights s to v a r r_plain (is_near a.offset fits)

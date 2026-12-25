@@ -1,0 +1,353 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The thread machine beside the one of the theorem about A64's order of memory, for one thread: whatever the
+-- other machine does in an instruction, this one does too, and the buffers stay the same but for empty
+-- stores. `clean` is the thread's buffer there. `Landing.antt` in `../../src/Proofs` has the stores that land.
+
+from A64.Machine.Program use
+    Answer, Program, Request, ask, barrier, load, plain, releases, ret, store, update
+from A64.Machine.State use State
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip, answer
+use Rattle.assembler.specs.Machine as M
+from Rattle.assembler.specs.Running use Abi
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Proofs.Landing use
+    Cleans, MayLand, StepsBy, drains as empties_buffer, grown, joined, lands, nothing, same_seen,
+    with_memory
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Patches use put, put_is_stored, put_small, stored_is
+from RattleRacesA64.Requests use
+    AllOf, HasSplit, IsAt, IsPiece, IsSplit, changed_so, drains, end_is_made, is_inside, is_over,
+    memory_after, request_is_made
+from RattleThreads.Buffers use Buffered, Store, assigned, patched, seen_by, through
+from RattleThreads.Machine use Host, Label, Process, ready
+from RattleThreads.Proofs.Landing.Facts use assigned_again
+from RattleThreads.Proofs.Steps.Moves use assigned_here
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ## The pieces of a plain store
+
+-- As a whole, as others see it at a multiple of its size.
+abbrev pub whole : (at bytes value : ℕ) → List Store
+whole at bytes value = [ record { patch = put at bytes value; is_unordered = true } ]
+
+within_put : (at bytes value : ℕ)
+    → IsPiece at bytes (record { patch = put at bytes value; is_unordered = true })
+within_put at bytes value = (λ address inside. grind_qf only inside, put_small at bytes value)
+
+pub whole_is_split : (at bytes value : ℕ) → IsSplit at bytes value (whole at bytes value)
+whole_is_split at bytes value = record {
+  same = put_is_stored at bytes value;
+  each = (within_put at bytes value, tt);
+}
+
+-- Byte by byte.
+unfoldable pub single_bytes : (bytes at value : ℕ) → List Store
+single_bytes zero _ _ = []
+single_bytes (suc bytes) at value =
+    record { patch = put at 1 value; is_unordered = true }
+    ∷ single_bytes bytes (at + 1) (value / 256)
+
+bytes_store : (bytes at value : ℕ) (memory : ℕ → ℕ)
+    → through (single_bytes bytes at value) memory ≡ M.stored bytes at value memory
+unfolding single_bytes M.stored
+bytes_store zero _ _ _ = refl
+bytes_store (suc bytes) at value memory =
+    let first = patched (put at 1 value) memory in
+    bytes_store bytes (at + 1) (value / 256) first
+    ∙ fun_ext λ a. grind_qf only (stored_is bytes (at + 1) (value / 256) first a,
+        stored_is bytes (at + 1) (value / 256) memory a)
+
+are_bytes : (bytes at value low high : ℕ)
+    → low ≤ at
+    → at + bytes ≤ low + high
+    → AllOf (IsPiece low high) (single_bytes bytes at value)
+unfolding single_bytes
+are_bytes zero _ _ _ _ _ _ = tt
+are_bytes (suc bytes) at value low high is_after ends =
+    ((λ address inside. grind (inside, is_after, ends), put_small at 1 value),
+      are_bytes bytes (at + 1) (value / 256) low high omega omega)
+
+pub bytes_are_split : (at bytes value : ℕ) → IsSplit at bytes value (single_bytes bytes at value)
+bytes_are_split at bytes value = record {
+  same = bytes_store bytes at value;
+  each = are_bytes bytes at value at bytes omega omega;
+}
+
+-- ## Requests
+
+-- What goes into the buffer, and what memory is at once.
+abbrev pub issues : Request → (pieces : List Store) → List Store
+issues (store plain _ _ _) pieces = pieces
+issues (store releases at bytes value) _ =
+    [ record { patch = put at bytes value; is_unordered = false } ]
+issues _ _ = []
+
+abbrev pub ram_after : Request → (seen ram : ℕ → ℕ) → ℕ → ℕ
+ram_after (update at bytes new) seen ram = elim (new (M.load bytes at seen)) [
+  | some value ↦ patched (put at bytes value) ram
+  | none ↦ ram
+]
+ram_after _ _ ram = ram
+
+no_more : (list : List Store) → list ++ [] ≡ list
+no_more [] = refl
+no_more (first ∷ rest) = ap (first ∷◌) (no_more rest)
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) (id : ThreadId) where
+  -- The other machine's thread is where this one's is, and its buffer has the same stores.
+  pub record IsBeside (now : Process (a64 abi)) (start : Registers) (rest : Program State)
+      (ram : ℕ → ℕ) (clean : List Store) : Type 0 where
+    pub is_at : IsAt host now id start rest
+    pub same_ram : now.memory.ram ≡ ram
+    pub same_buffer : Cleans (now.memory.buffers id) clean
+
+  -- All but this thread's task and buffer, and memory, stays.
+  abbrev pub OnlyChanges : (now next : Process (a64 abi)) → Type 0
+  OnlyChanges now next = next ≡ record now {
+    tasks = assigned now.tasks id (next.tasks id);
+    memory = record {
+      ram = next.memory.ram;
+      buffers = assigned now.memory.buffers id (next.memory.buffers id);
+    };
+  }
+
+  pub record Goes (now : Process (a64 abi)) (start : Registers) (rest : Program State) (ram : ℕ → ℕ)
+      (clean : List Store) : Type 0 where
+    pub next : Process (a64 abi)
+    pub labels : List Label
+    pub steps : StepsBy host id now labels next
+    pub is_beside : IsBeside next start rest ram clean
+    pub only_changes : OnlyChanges now next
+
+  mod _ (memory : Buffered) where
+    stays_same :
+        memory ≡ record memory { buffers = assigned memory.buffers id (memory.buffers id ++ []) }
+    stays_same =
+        ap (λ buffers. record memory { buffers = buffers })
+          (fun_ext (assigned_again memory.buffers id)
+            ∙ ap (λ buffer. assigned memory.buffers id buffer) (sym (no_more (memory.buffers id))))
+
+    if_found : (found : Option ℕ) (at bytes : ℕ)
+        → elim found [
+          | some value ↦ record memory { ram = patched (put at bytes value) memory.ram }
+          | none ↦ memory
+        ]
+          ≡ record {
+            ram = elim found [
+              | some value ↦ patched (put at bytes value) memory.ram
+              | none ↦ memory.ram
+            ];
+            buffers = assigned memory.buffers id (memory.buffers id ++ []);
+          }
+    if_found (some value) at bytes =
+        ap (λ (it : Buffered). record it { ram = patched (put at bytes value) memory.ram })
+          stays_same
+    if_found none _ _ = stays_same
+
+    same_memory : (q : Request) (pieces : List Store)
+        → memory_after q pieces memory id ≡ record {
+          ram = ram_after q (seen_by memory id) memory.ram;
+          buffers = assigned memory.buffers id (memory.buffers id ++ issues q pieces);
+        }
+    same_memory (load _ _ _) _ = stays_same
+    same_memory (barrier _) _ = stays_same
+    same_memory (store plain _ _ _) _ = refl
+    same_memory (store releases _ _ _) _ = refl
+    same_memory (update at bytes new) _ =
+        if_found (new (M.load bytes at (seen_by memory id))) at bytes
+
+  pub moved : {now later : Process (a64 abi)} {start : Registers} {rest : Program State}
+      → later.tasks id ≡ now.tasks id
+      → IsAt host now id start rest
+      → IsAt host later id start rest
+  moved same (is_inside log inside) = is_inside log (record {
+    is_task = same ∙ inside.is_task;
+    instruction = inside.instruction;
+    is_there = inside.is_there;
+    leaves = inside.leaves;
+  })
+  moved same (is_over after is_task) = is_over after (same ∙ is_task)
+
+  -- If the thread's buffer changed before, that no longer shows.
+  through_first :
+      (now : Process (a64 abi)) (ram : ℕ → ℕ) (buffer : List Store) (next : Process (a64 abi))
+      → record (with_memory host id now ram buffer) {
+        tasks = assigned now.tasks id (next.tasks id);
+        memory = record {
+          ram = next.memory.ram;
+          buffers = assigned (assigned now.memory.buffers id buffer) id (next.memory.buffers id);
+        };
+      }
+        ≡ record now {
+          tasks = assigned now.tasks id (next.tasks id);
+          memory = record {
+            ram = next.memory.ram;
+            buffers = assigned now.memory.buffers id (next.memory.buffers id);
+          };
+        }
+  through_first now ram buffer next =
+      let same : assigned (assigned now.memory.buffers id buffer) id (next.memory.buffers id)
+          ≡ assigned now.memory.buffers id (next.memory.buffers id) =
+        fun_ext λ other. grind_qf in
+      ap
+        (λ buffers. record now {
+          tasks = assigned now.tasks id (next.tasks id);
+          memory = record { ram = next.memory.ram; buffers = buffers };
+        })
+        same
+
+  mod _ {now : Process (a64 abi)} {start : Registers} (runs : now.ended ≡ none) where
+    from_here :
+        (q : Request) (rest : Answer q → Program State) (pieces : List Store) (ram : ℕ → ℕ)
+        (clean : List Store)
+        → IsBeside now start (ask q rest) ram clean
+        → HasSplit q pieces
+        → (drains q (seen_by now.memory id) → now.memory.buffers id ≡ [])
+        → Goes now start
+            (rest (answer q (through clean ram)))
+            (ram_after q (through clean ram) ram)
+            (clean ++ issues q pieces)
+    from_here q rest pieces ram clean beside split is_drained =
+        let made = request_is_made host runs q rest pieces beside.is_at split is_drained in
+        let memory = memory_after q pieces now.memory id in
+        let next = changed_so host now id made.task memory in
+        let same = same_memory now.memory q pieces in
+        let same_seen_there : seen_by now.memory id ≡ through clean ram =
+          same_seen now.memory.ram beside.same_buffer ∙ ap (through clean) beside.same_ram in
+        let buffer = now.memory.buffers id ++ issues q pieces in
+        let is_buffer : memory.buffers id ≡ buffer =
+          ap (λ (it : Buffered). it.buffers id) same ∙ assigned_here now.memory.buffers id buffer in
+        record {
+          next = next;
+          labels = made.labels;
+          steps = made.steps;
+          is_beside = record {
+            is_at =
+                subst (λ seen. IsAt host next id start (rest (answer q seen))) same_seen_there
+                  made.is_at;
+            same_ram =
+                ap (λ (it : Buffered). it.ram) same
+                ∙ ap₂ (ram_after q) same_seen_there beside.same_ram;
+            same_buffer =
+                subst (λ list. Cleans list (clean ++ issues q pieces)) (sym is_buffer)
+                  (grown (issues q pieces) beside.same_buffer);
+          };
+          only_changes =
+              ap₂ (λ task (it : Buffered). changed_so host now id task it)
+                (sym (assigned_here now.tasks id made.task))
+                (same
+                  ∙ ap₂
+                      (λ ram buffer. record {
+                        ram = ram;
+                        buffers = assigned now.memory.buffers id buffer;
+                      })
+                      (sym (ap (λ (it : Buffered). it.ram) same)) (sym is_buffer));
+        }
+
+  mod _ {now : Process (a64 abi)} {start : Registers} (runs : now.ended ≡ none) where
+    -- A step `asks` of the other machine.
+    pub request_goes :
+        (q : Request) (rest : Answer q → Program State) (pieces : List Store) (ram : ℕ → ℕ)
+        (clean : List Store)
+        → IsBeside now start (ask q rest) ram clean
+        → HasSplit q pieces
+        → (drains q (through clean ram) → clean ≡ [])
+        → Goes now start
+            (rest (answer q (through clean ram)))
+            (ram_after q (through clean ram) ram)
+            (clean ++ issues q pieces)
+    request_goes (load kind at bytes) rest pieces ram clean beside split _ =
+        from_here runs (load kind at bytes) rest pieces ram clean beside split λ never. absurd never
+    request_goes (barrier it) rest pieces ram clean beside split _ =
+        from_here runs (barrier it) rest pieces ram clean beside split λ never. absurd never
+    request_goes (store kind at bytes value) rest pieces ram clean beside split _ =
+        from_here runs (store kind at bytes value) rest pieces ram clean beside split
+          λ never. absurd never
+    request_goes (update at bytes new) rest pieces ram clean beside split is_drained =
+        by_found (is_some (new (M.load bytes at (through clean ram)))) refl
+      where
+        same_seen_there : seen_by now.memory id ≡ through clean ram
+        same_seen_there =
+            same_seen now.memory.ram beside.same_buffer ∙ ap (through clean) beside.same_ram
+
+        by_found : (b : Bool)
+            → is_some (new (M.load bytes at (through clean ram))) ≡ b
+            → Goes now start
+                (rest (M.load bytes at (through clean ram)))
+                (ram_after (update at bytes new) (through clean ram) ram)
+                (clean ++ [])
+        by_found false is_none =
+            from_here runs (update at bytes new) rest pieces ram clean beside split λ is_new.
+              absurd (false≢true (
+                sym is_none
+                ∙ ap (λ seen. is_some (new (M.load bytes at seen))) (sym same_seen_there)
+                ∙ is_new))
+        by_found true is_new =
+            let is_empty = is_drained is_new in
+            let (labels, steps) =
+              empties_buffer host id now runs
+                (subst (Cleans (now.memory.buffers id)) is_empty beside.same_buffer) in
+            let first = with_memory host id now now.memory.ram [] in
+            let no_buffer : first.memory.buffers id ≡ [] = assigned_here now.memory.buffers id [] in
+            let there : IsBeside first start (ask (update at bytes new) rest) ram clean = record {
+              is_at = moved refl beside.is_at;
+              same_ram = beside.same_ram;
+              same_buffer = subst₂ Cleans (sym no_buffer) (sym is_empty) nothing;
+            } in
+            let goes =
+              from_here {now = first} runs (update at bytes new) rest pieces ram clean there split
+                λ _. no_buffer in
+            record {
+              next = goes.next;
+              labels = labels ++ goes.labels;
+              steps = joined steps goes.steps;
+              is_beside = goes.is_beside;
+              only_changes = goes.only_changes ∙ through_first now now.memory.ram [] goes.next;
+            }
+
+    -- A step `lands` of the other machine.
+    pub landing_goes :
+        (rest : Program State) (ram : ℕ → ℕ) (older : List Store) (it : Store) (newer : List Store)
+        → IsBeside now start rest ram (older ++ it ∷ newer)
+        → MayLand host id older it
+        → Goes now start rest (patched it.patch ram) (older ++ newer)
+    landing_goes rest ram older it newer beside may_land =
+        let (labels, left, steps, cleans) =
+          lands host id now older it newer runs beside.same_buffer may_land in
+        let next = with_memory host id now (patched it.patch now.memory.ram) left in
+        let is_left : next.memory.buffers id ≡ left = assigned_here now.memory.buffers id left in
+        record {
+          next = next;
+          labels = labels;
+          steps = steps;
+          is_beside = record {
+            is_at = moved refl beside.is_at;
+            same_ram = ap (patched it.patch) beside.same_ram;
+            same_buffer = subst (λ list. Cleans list (older ++ newer)) (sym is_left) cleans;
+          };
+          only_changes =
+              ap₂
+                (λ tasks buffer. record now {
+                  tasks = tasks;
+                  memory = record {
+                    ram = patched it.patch now.memory.ram;
+                    buffers = assigned now.memory.buffers id buffer;
+                  };
+                })
+                (fun_ext (assigned_again now.tasks id)) (sym is_left);
+        }
+
+    -- A step `ends`. After an ordered request this machine has nothing left to do.
+    pub ending_goes : (after : State) (ram : ℕ → ℕ) (clean : List Store)
+        → IsBeside now start (ret after) ram clean
+        → (registers : Registers) × (registers.state ≡ after)
+          × (labels : List Label) × StepsBy host id now labels
+              (changed_so host now id (ready registers) now.memory)
+    ending_goes after _ _ beside = end_is_made host runs after beside.is_at

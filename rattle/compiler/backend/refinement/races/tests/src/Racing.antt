@@ -1,0 +1,140 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- States with a race, and the part of `IsCalm` that refuses each of them. Thread 0 is in an instruction
+-- that loads byte 100 plainly. Thread 1 has a store to a byte in its buffer.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleFunction.Processor use Processor, Rights, plain
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Races use IsCalm, LoadsAlone, in_instruction
+from RattleThreads.Buffers use IsPlain, Log, Patch, Store, lets_read
+from RattleThreads.Machine use Host, MayBeAlone, Process, Task, absent, executing, flushes
+from RattleThreads.Proofs.Landing.Unordered use waits_in_buffer
+from RattleThreads.Races use KeepsApart, Loads, LoadsPlainly, holds_unordered
+from RattleThreads.Runs use is_buffered, is_waiting_on
+from native.Bool use eqb
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub apart_by_one : (n : ℕ) → ¬ (zero ≡ suc n)
+apart_by_one _ same = omega same
+
+abbrev pub only : (at value : ℕ) → Patch
+only at value = λ address. cond (eqb address at) (some value) none
+
+-- Whatever the instruction is, it runs with these rights only.
+abbrev with_rights : Processor → Rights → Processor
+with_rights base rights = record base { MayRun = λ _ own _. own ≡ rights }
+
+abbrev loads_100 : Rights
+loads_100 = plain (λ address. eqb address 100) λ _. false
+
+mod _ (base : Processor) (rights : Rights) (host : Host (with_rights base rights))
+    (now : Process (with_rights base rights)) (start : base.Registers) where
+  -- `theirs` waits in the buffer of thread 1, and thread 0 has nothing in its own.
+  abbrev racing : (theirs : List Store) → Process (with_rights base rights)
+  racing theirs = record now {
+    tasks = elim [ zero ↦ executing start [] | suc _ ↦ absent ];
+    memory = record { ram = λ _. 0; buffers = elim [ suc zero ↦ theirs | _ ↦ [] ] };
+  }
+
+mod _ (base : Processor) (host : Host (with_rights base loads_100))
+    (now : Process (with_rights base loads_100)) (start : base.Registers) where
+  abbrev state : List Store → Process (with_rights base loads_100)
+  state = racing base loads_100 host now start
+
+  loads : (theirs : List Store) → LoadsPlainly host ((state theirs).stable 0) start [] 100
+  loads theirs rights bytes alone =
+      subst (λ (it : Rights). IsPlain it × (lets_read it 100 ≡ true)) (sym alone.may_run) (tt, refl)
+
+  -- An unordered store to the byte that thread 0 loads.
+  abbrev unordered : List Store
+  unordered = [ record { patch = only 100 7; is_unordered = true } ]
+
+  is_seen : ¬ KeepsApart host (state unordered)
+  is_seen apart = apart_by_one _ (
+      apart.unseen 1 0 100 start [] refl refl
+        λ rights bytes alone. (loads unordered rights bytes alone).1)
+
+  -- With a store that keeps x86-64's order it is a race still, since the load is plain.
+  abbrev ordered : List Store
+  ordered = [ record { patch = only 100 7; is_unordered = false } ]
+
+  isnt_apart : ¬ KeepsApart host (state ordered)
+  isnt_apart apart =
+      apart_by_one _ (sym (apart.plainly_apart 0 1 100 start [] refl (loads ordered) refl))
+
+  -- The store lands before the load.
+  isnt_alone : ¬ LoadsAlone host (state ordered)
+  isnt_alone alone = apart_by_one _ (
+      sym (
+        alone 0 1 100 _ _ (λ same. apart_by_one _ (sym same))
+          (in_instruction start [] refl (loads ordered))
+          (flushes (record { patch = only 100 7; is_unordered = false }) [] refl)))
+
+  -- `IsCalm` takes no such state.
+  isnt_calm : ¬ IsCalm host (state unordered)
+  isnt_calm calm = is_seen calm.keeps_apart
+
+  -- With the store at another byte the same state is allowed, if the instruction can run there.
+  abbrev elsewhere : List Store
+  elsewhere = [ record { patch = only 200 7; is_unordered = true } ]
+
+  mod _ (bytes : ℕ → ℕ)
+      (alone : MayBeAlone host ((state elsewhere).stable 0) start [] loads_100 bytes) where
+    is_200 : (id : ThreadId) (address : ℕ)
+        → is_buffered (state elsewhere).memory id address ≡ true
+        → (id ≡ 1) × (eqb address 200 ≡ true)
+    is_200 zero _ never = absurd (false≢true never)
+    is_200 (suc zero) address has = (refl, grind_qf only has)
+    is_200 (suc (suc _)) _ never = absurd (false≢true never)
+
+    is_0 : (id : ThreadId) (at : base.Registers) (log : Log)
+        → (state elsewhere).tasks id ≡ executing at log
+        → id ≡ 0
+    is_0 zero _ _ _ = refl
+    is_0 (suc _) _ _ never = absurd (cc only never)
+
+    waits_there : (id : ThreadId) (address : ℕ)
+        → holds_unordered (state elsewhere).memory id address ≡ true
+        → is_buffered (state elsewhere).memory id address ≡ true
+    waits_there = waits_in_buffer (state elsewhere).memory
+
+    abbrev LoadsOf : (address : ℕ) → Task (with_rights base loads_100) → Type 0
+    LoadsOf address (executing at log) = Loads host ((state elsewhere).stable 0) at log address
+    LoadsOf _ _ = Unit
+
+    not_200 : (id : ThreadId) (at : base.Registers) (log : Log) (address : ℕ)
+        → (state elsewhere).tasks id ≡ executing at log
+        → eqb address 200 ≡ true
+        → ¬ Loads host ((state elsewhere).stable id) at log address
+    not_200 zero at log address is_task is_there loads =
+        let mine = subst (LoadsOf address) (sym is_task) loads in
+        false≢true (grind_qf only (is_there, mine loads_100 bytes alone))
+    not_200 (suc _) _ _ _ never _ _ = absurd (cc only never)
+
+    is_apart : KeepsApart host (state elsewhere)
+    is_apart = record {
+      stores_alone = λ id other address waiting theirs.
+          (is_200 other address theirs).0
+          ∙ sym (is_200 id address (waits_there id address waiting)).0;
+      unseen = λ id other address at log waiting is_task loads. absurd (
+          not_200 other at log address is_task
+            (is_200 id address (waits_there id address waiting)).1 loads);
+      unseen_by_waits = λ id other address _ never. absurd (no_wait other address never);
+      plainly_apart = λ id other address at log is_task loads theirs. absurd (
+          not_200 id at log address is_task (is_200 other address theirs).1
+            λ rights bytes alone. (loads rights bytes alone).1);
+      locks_nothing = λ id _ address at _ log _ _ _ is_task _ mine _ _ _ _.
+          absurd (apart_by_one _ (sym (is_0 id at log is_task) ∙ (is_200 id address mine).0));
+      remaps_apart = λ id _ address at _ log _ _ is_task _ mine _ _.
+          absurd (apart_by_one _ (sym (is_0 id at log is_task) ∙ (is_200 id address mine).0));
+    }
+      where
+        no_wait : (id : ThreadId) (address : ℕ)
+            → ¬ (is_waiting_on ((state elsewhere).tasks id) address ≡ true)
+        no_wait zero _ never = false≢true never
+        no_wait (suc _) _ never = false≢true never

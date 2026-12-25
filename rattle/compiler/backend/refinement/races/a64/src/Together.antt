@@ -1,0 +1,675 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- All threads of the machine that the theorem about A64's order of memory has: whatever they do, a linked
+-- program does the same here, so no state that they come to has a race. `Whole` and `StepOf` are that
+-- machine's, but that a store is a patch and that `Calls` stands for its calls of the outside. What is
+-- asked of the calls is `KeepsUp`. Nothing here shows it for macOS. `Threads.antt` shows it for calls that start
+-- a thread, wait, wake, yield or end, on any host whose kernel does them as upstream's machine says.
+
+from A64.Machine.Program use Answer, Program, Request, ask, load, plain, ret
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip, answer, code_only, instruction_at
+from Rattle.assembler.specs.Running use Abi
+from RattleFunction.Processor use Image
+from RattleInstances.Behavior use IsSafe, Source
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Proofs.Landing use
+    Cleans, MayLand, StepsBy, lands, nothing, stays, steps_of, then_step, with_memory
+from RattleRaces.Proofs.Theorem use programs_are_race_free
+from RattleRaces.Races use IsRaceFree
+from RattleRacesA64.Beside use Goes, ending_goes, issues, moved, ram_after, request_goes
+from RattleRacesA64.Calm use HasNoRace, has_no_race, holds, holds_loose
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Loads use loads_from
+from RattleRacesA64.Requests use HasSplit, IsAt, begins_so, changed_so, drains
+from RattleThreads.Buffers use Store, assigned, patched, through
+from RattleThreads.Machine use Host, Label, Process, Task, absent, executing, ready
+from RattleThreads.Proofs.Landing.Facts use same_or_not
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from RattleThreads.Runs use ProcessSteps, then_steps
+from RattleThreads.Start use IsStart, Layouts
+from RattleThreads.Theorem use IsLinked
+from native.Bool use all_below
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- Between two instructions, or in the one that began in `start`.
+pub data Phase : Type 0 where
+  between : State → Phase
+  within : (start : State) (rest : Program State) → Phase
+
+pub record Whole (Trace : Type 0) : Type 0 where
+  pub phases : ThreadId → Phase
+  pub ram : (address : ℕ) → ℕ
+  pub buffers : ThreadId → List Store
+  pub trace : Trace  -- what the calls of the outside leave
+
+abbrev pub seen : {Trace : Type 0} → Whole Trace → ThreadId → (address : ℕ) → ℕ
+seen now id = through (now.buffers id) now.ram
+
+abbrev pub with_phase : {Trace : Type 0} → Whole Trace → ThreadId → Phase → Whole Trace
+with_phase now id phase = record now { phases = assigned now.phases id phase }
+
+abbrev pub after_request : {Trace : Type 0} (now : Whole Trace)
+    → ThreadId
+    → (start : State) (q : Request) → (Answer q → Program State)
+    → (pieces : List Store) → Whole Trace
+after_request now id start q rest pieces = record now {
+  phases = assigned now.phases id (within start (rest (answer q (seen now id))));
+  ram = ram_after q (seen now id) now.ram;
+  buffers = assigned now.buffers id (now.buffers id ++ issues q pieces);
+}
+
+abbrev pub landed :
+    {Trace : Type 0} → Whole Trace → ThreadId → (left : List Store) → Store → Whole Trace
+landed now id left it = record now {
+  ram = patched it.patch now.ram;
+  buffers = assigned now.buffers id left;
+}
+
+abbrev pub tree_of : Phase → Option (Program State)
+tree_of (between _) = none
+tree_of (within _ rest) = some rest
+
+pub everywhere :
+    {A : Type 0} (Holds : ThreadId → A → Type 0) (table : ThreadId → A) (id : ThreadId) (new : A)
+    → Holds id new
+    → ((other : ThreadId) → ¬ (other ≡ id) → Holds other (table other))
+    → (other : ThreadId) → Holds other (assigned table id new other)
+everywhere Holds table id new here others other = elim (same_or_not other id) [
+  | inl same ↦
+      subst (Holds other) (sym (ap (assigned table id new) same ∙ assigned_here table id new))
+        (subst (λ who. Holds who new) (sym same) here)
+  | inr differs ↦
+      subst (Holds other) (sym (assigned_elsewhere table id new other differs))
+        (others other differs)
+]
+
+-- The process but for its threads and their memory.
+abbrev pub bare : {abi : Abi a64_chip} → Process (a64 abi) → Process (a64 abi)
+bare now = record now {
+  tasks = λ _. absent;
+  memory = record { ram = λ _. 0; buffers = λ _. [] };
+  stable = λ _ _. false;
+}
+
+pub record Outside (abi : Abi a64_chip) : Type 1 where
+  pub Trace : Type 0
+  pub Calls : ThreadId → Whole Trace → Whole Trace → Type 0
+  -- What a thread may be doing here while it is about to make a call there: it may be in the system, not
+  -- started, or started but not told so there.
+  pub Waits : Trace → ThreadId → Task (a64 abi) → State → Type 0
+  -- What the calls so far say of a thread that isn't waiting so.
+  pub HasBegun : Trace → ThreadId → Type 0
+  -- What the process here has besides its threads and memory, and the calls there.
+  pub Agrees : Process (a64 abi) → Trace → Type 0
+
+abbrev pub has_word : Image → (address : ℕ) → Bool
+has_word image address = all_below 4 λ i. is_some ((code_only image).bytes (address + i))
+
+-- Bytes that the image doesn't have are 0 for `instruction_at`, and four of them are the instruction `udf #0`. The
+-- chip never runs that, and here such an address has no instruction.
+abbrev pub code_at : Image → (address : ℕ) → Option Instruction
+code_at image address = cond (has_word image address) (instruction_at image address) none
+
+is_found : (image : Image) (address : ℕ) (instruction : Instruction)
+    → code_at image address ≡ some instruction
+    → instruction_at image address ≡ some instruction
+is_found _ _ _ same = grind_qf only same
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) where
+  -- The instruction that a thread in this state runs next. At an address of a service it runs none.
+  pub record Runs (s : State) (instruction : Instruction) : Type 0 where
+    pub is_there : code_at host.image s.pc ≡ some instruction
+    pub isnt_call :
+        (registers : Registers) → registers.state ≡ s → host.kernel.service_at registers ≡ none
+
+  mod _ (outside : Outside abi) where
+    pub data StepOf (id : ThreadId) (now : Whole outside.Trace) : Whole outside.Trace → Type 0 where
+      begins_one : {s : State} {instruction : Instruction}
+          → now.phases id ≡ between s
+          → Runs s instruction
+          → StepOf id now (with_phase now id (within s (step instruction s)))
+      asks_one :
+          {start : State} {q : Request} {rest : Answer q → Program State} (pieces : List Store)
+          → now.phases id ≡ within start (ask q rest)
+          → HasSplit q pieces
+          → (drains q (seen now id) → now.buffers id ≡ [])
+          → StepOf id now (after_request now id start q rest pieces)
+      ends_one : {start after : State}
+          → now.phases id ≡ within start (ret after)
+          → StepOf id now (with_phase now id (between after))
+      lands_one : (older : List Store) (it : Store) (newer : List Store)
+          → now.buffers id ≡ older ++ it ∷ newer
+          → MayLand host id older it
+          → StepOf id now (landed now id (older ++ newer) it)
+      calls_one : {next : Whole outside.Trace} → outside.Calls id now next → StepOf id now next
+
+    pub data Reaches (start : Whole outside.Trace) : Whole outside.Trace → Type 0 where
+      starts : Reaches start start
+      then_one : {id : ThreadId} {before after : Whole outside.Trace}
+          → Reaches start before
+          → StepOf id before after
+          → Reaches start after
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) (outside : Outside abi) where
+  -- Where a thread is here. If no instruction is next there, it need not be ready here. Then only a call
+  -- brings it on.
+  pub data Stands (now : Process (a64 abi)) (trace : outside.Trace) (id : ThreadId)
+      : Phase → Type 0 where
+    is_ready : (registers : Registers)
+        → outside.HasBegun trace id
+        → now.tasks id ≡ ready registers
+        → Stands now trace id (between registers.state)
+    -- `s` is the state before the instruction there. Nothing here depends on it.
+    is_in : {s : State} {start : Registers} {rest : Program State}
+        → outside.HasBegun trace id
+        → IsAt host now id start rest
+        → Stands now trace id (within s rest)
+    is_out : {s : State}
+        → outside.Waits trace id (now.tasks id) s
+        → ((instruction : Instruction) → ¬ Runs host s instruction)
+        → Stands now trace id (between s)
+
+  pub record AreTogether (now : Process (a64 abi)) (there : Whole outside.Trace) : Type 0 where
+    pub same_ram : now.memory.ram ≡ there.ram
+    pub same_buffers : (id : ThreadId) → Cleans (now.memory.buffers id) (there.buffers id)
+    pub stands : (id : ThreadId) → Stands now there.trace id (there.phases id)
+    pub agrees : outside.Agrees (bare now) there.trace
+
+  -- A state that the program reaches here, beside one of the other machine.
+  pub record Follows (first : Process (a64 abi)) (there : Whole outside.Trace) : Type 0 where
+    pub now : Process (a64 abi)
+    pub labels : List Label
+    pub steps : ProcessSteps host first labels now
+    pub runs : now.ended ≡ none
+    pub together : AreTogether now there
+
+  pub stays_put :
+      {now later : Process (a64 abi)} {trace : outside.Trace} {id : ThreadId} {phase : Phase}
+      → later.tasks id ≡ now.tasks id
+      → Stands now trace id phase
+      → Stands later trace id phase
+  stays_put same (is_ready registers begun is_task) = is_ready registers begun (same ∙ is_task)
+  stays_put {id} same (is_in begun is_at) = is_in begun (moved host id same is_at)
+  stays_put {trace} {id} same (is_out {s} waits isnt_there) =
+      is_out (subst (λ task. outside.Waits trace id task s) (sym same) waits) isnt_there
+
+  -- A call says nothing new of this thread.
+  pub record SaysNothingOf (other : ThreadId) (old new : outside.Trace) : Type 0 where
+    pub waits : (task : Task (a64 abi)) (s : State)
+        → outside.Waits old other task s
+        → outside.Waits new other task s
+    pub has_begun : outside.HasBegun old other → outside.HasBegun new other
+
+  pub stands_on :
+      {now : Process (a64 abi)} {old new : outside.Trace} {other : ThreadId} {phase : Phase}
+      → SaysNothingOf other old new
+      → Stands now old other phase
+      → Stands now new other phase
+  stands_on says (is_ready registers begun is_task) =
+      is_ready registers (says.has_begun begun) is_task
+  stands_on says (is_in begun is_at) = is_in (says.has_begun begun) is_at
+  stands_on {now} {other} says (is_out {s} waits isnt_there) =
+      is_out (says.waits (now.tasks other) s waits) isnt_there
+
+  -- What a step of the other machine is here.
+  pub record GoesOn (now : Process (a64 abi)) (id : ThreadId) (there : Whole outside.Trace)
+      : Type 0 where
+    pub later : Process (a64 abi)
+    pub labels : List Label
+    pub steps : StepsBy host id now labels later
+    pub still_runs : later.ended ≡ none
+    pub together : AreTogether later there
+
+  mod _ {now : Process (a64 abi)} {there : Whole outside.Trace} {id : ThreadId}
+      (beside : AreTogether now there) where
+    after_goes :
+        {start : Registers} {rest : Program State} {ram : ℕ → ℕ} {clean : List Store} (s : State)
+        → now.ended ≡ none
+        → outside.HasBegun there.trace id
+        → Goes host id now start rest ram clean
+        → GoesOn now id (record there {
+          phases = assigned there.phases id (within s rest);
+          ram = ram;
+          buffers = assigned there.buffers id clean;
+        })
+    after_goes {rest} {clean} s runs begun goes =
+        let others = goes.only_changes in
+        record {
+          later = goes.next;
+          labels = goes.labels;
+          steps = goes.steps;
+          still_runs = ap (λ (it : Process (a64 abi)). it.ended) others ∙ runs;
+          together = record {
+            same_ram = goes.is_beside.same_ram;
+            same_buffers =
+                everywhere (λ who list. Cleans (goes.next.memory.buffers who) list) there.buffers id
+                  clean goes.is_beside.same_buffer
+                  λ other differs.
+                    subst (λ list. Cleans list (there.buffers other))
+                      (sym (
+                        ap (λ (it : Process (a64 abi)). it.memory.buffers other) others
+                        ∙ assigned_elsewhere now.memory.buffers id (goes.next.memory.buffers id)
+                            other differs))
+                      (beside.same_buffers other);
+            stands =
+                everywhere (Stands goes.next there.trace) there.phases id (within s rest)
+                  (is_in begun goes.is_beside.is_at)
+                  λ other differs.
+                    stays_put
+                      (ap (λ (it : Process (a64 abi)). it.tasks other) others
+                        ∙ assigned_elsewhere now.tasks id (goes.next.tasks id) other differs)
+                      (beside.stands other);
+            agrees =
+                subst (λ it. outside.Agrees it there.trace) (sym (ap bare others)) beside.agrees;
+          };
+        }
+
+    -- Only this thread's task changes.
+    pub with_new_phase : {later : Process (a64 abi)} {phase : Phase}
+        → later.memory ≡ now.memory
+        → bare later ≡ bare now
+        → ((other : ThreadId) → ¬ (other ≡ id) → later.tasks other ≡ now.tasks other)
+        → Stands later there.trace id phase
+        → AreTogether later (with_phase there id phase)
+    with_new_phase {later} {phase} same same_bare others stands = record {
+      same_ram = ap (λ (it : _). it.ram) same ∙ beside.same_ram;
+      same_buffers = λ who.
+          subst (λ (it : _). Cleans (it.buffers who) (there.buffers who)) (sym same)
+            (beside.same_buffers who);
+      stands =
+          everywhere (Stands later there.trace) there.phases id phase stands
+            λ other differs. stays_put (others other differs) (beside.stands other);
+      agrees = subst (λ it. outside.Agrees it there.trace) (sym same_bare) beside.agrees;
+    }
+
+    begins_there : {s : State} {instruction : Instruction} {phase : Phase}
+        → now.ended ≡ none
+        → Stands now there.trace id phase
+        → phase ≡ between s
+        → Runs host s instruction
+        → GoesOn now id (with_phase there id (within s (step instruction s)))
+    begins_there {s} {instruction} runs (is_ready registers begun is_task) same it =
+        let same_state : registers.state ≡ s = cc only same in
+        let (made, is_at) = begins_so host is_task (it.isnt_call registers same_state) (
+          ap (λ (s : State). instruction_at host.image s.pc) same_state
+          ∙ is_found host.image s.pc instruction it.is_there) in
+        record {
+          later = _;
+          labels = _;
+          steps =
+              then_step runs made (assigned_elsewhere now.tasks id (executing registers [])) stays;
+          still_runs = runs;
+          together =
+              with_new_phase refl refl (assigned_elsewhere now.tasks id (executing registers [])) (
+                subst (λ s. Stands _ there.trace id (within s (step instruction s))) same_state
+                  (is_in begun is_at));
+        }
+    begins_there _ (is_in _ _) same _ = absurd (cc only same)
+    begins_there {s} {instruction} _ (is_out {s = other} _ isnt_there) same it =
+        absurd
+          (isnt_there instruction (subst (λ s. Runs host s instruction) (sym (cc only same)) it))
+
+    -- The thread is in this instruction here, too.
+    is_within : {phase : Phase} {start : State} {rest : Program State}
+        → Stands now there.trace id phase
+        → phase ≡ within start rest
+        → (registers : Registers) × outside.HasBegun there.trace id
+          × IsAt host now id registers rest
+    is_within (is_ready _ _ _) same = absurd (cc only same)
+    is_within (is_in {start = registers} {rest = here} begun is_at) same =
+        (registers, begun, subst (IsAt host now id registers) (cc only same) is_at)
+    is_within (is_out _ _) same = absurd (cc only same)
+
+    asks_there :
+        {start : State} {q : Request} {rest : Answer q → Program State} (pieces : List Store)
+        → now.ended ≡ none
+        → there.phases id ≡ within start (ask q rest)
+        → HasSplit q pieces
+        → (drains q (seen there id) → there.buffers id ≡ [])
+        → GoesOn now id (after_request there id start q rest pieces)
+    asks_there {start} {q} {rest} pieces runs is_there split is_empty =
+        let (_, begun, is_at) = is_within (beside.stands id) is_there in
+        let goes =
+          request_goes host id runs q rest pieces there.ram (there.buffers id)
+            (record {
+              is_at = is_at;
+              same_ram = beside.same_ram;
+              same_buffer = beside.same_buffers id;
+            })
+            split is_empty in
+        after_goes start runs begun goes
+
+    ends_there : {start after : State}
+        → now.ended ≡ none
+        → there.phases id ≡ within start (ret after)
+        → GoesOn now id (with_phase there id (between after))
+    ends_there {after} runs is_there =
+        let (_, begun, is_at) = is_within (beside.stands id) is_there in
+        let (registers, same, labels, steps) =
+          ending_goes host id runs after there.ram (there.buffers id) (record {
+            is_at = is_at;
+            same_ram = beside.same_ram;
+            same_buffer = beside.same_buffers id;
+          }) in
+        record {
+          later = _;
+          labels = labels;
+          steps = steps;
+          still_runs = runs;
+          together = with_new_phase refl refl (assigned_elsewhere now.tasks id (ready registers)) (
+              subst
+                (λ s.
+                  Stands (changed_so host now id (ready registers) now.memory) there.trace id
+                    (between s))
+                same (is_ready registers begun (assigned_here now.tasks id (ready registers))));
+        }
+
+    lands_there : (older : List Store) (it : Store) (newer : List Store)
+        → now.ended ≡ none
+        → there.buffers id ≡ older ++ it ∷ newer
+        → MayLand host id older it
+        → GoesOn now id (landed there id (older ++ newer) it)
+    lands_there older it newer runs is_buffer may_land =
+        let (labels, left, steps, cleans) =
+          lands host id now older it newer runs
+            (subst (Cleans (now.memory.buffers id)) is_buffer (beside.same_buffers id)) may_land in
+        record {
+          later = with_memory host id now (patched it.patch now.memory.ram) left;
+          labels = labels;
+          steps = steps;
+          still_runs = runs;
+          together = record {
+            same_ram = ap (patched it.patch) beside.same_ram;
+            same_buffers =
+                everywhere (λ who list. Cleans (assigned now.memory.buffers id left who) list)
+                  there.buffers id (older ++ newer)
+                  (subst (λ list. Cleans list (older ++ newer))
+                    (sym (assigned_here now.memory.buffers id left)) cleans)
+                  λ other differs.
+                    subst (λ list. Cleans list (there.buffers other))
+                      (sym (assigned_elsewhere now.memory.buffers id left other differs))
+                      (beside.same_buffers other);
+            stands = λ who. stays_put refl (beside.stands who);
+            agrees = beside.agrees;
+          };
+        }
+
+  -- ## All that the other machine comes to
+
+  mod _ (first : Process (a64 abi)) where
+    -- What is asked of the calls of the outside. Here a call is steps of its thread, which may change
+    -- memory. Or it leaves memory alone, and the program here can be beside after it by any steps.
+    abbrev pub KeepsUp : Type 0
+    KeepsUp =
+        (id : ThreadId) (there next : Whole outside.Trace) (it : Follows first there)
+        → outside.Calls id there next
+        → GoesOn it.now id next ⊎ (Follows first next × (next.ram ≡ there.ram))
+
+    pub follow_on : {start now later : Process (a64 abi)} {before after : List Label}
+        → ProcessSteps host start before now
+        → ProcessSteps host now after later
+        → ProcessSteps host start (before ++ after) later
+    follow_on ProcessSteps.stays more = more
+    follow_on (then_steps id runs step rest) more = then_steps id runs step (follow_on rest more)
+
+    pub goes_on : {id : ThreadId} {there next : Whole outside.Trace}
+        → KeepsUp
+        → (it : Follows first there) → StepOf host outside id there next
+        → GoesOn it.now id next ⊎ (Follows first next × (next.ram ≡ there.ram))
+    goes_on {id} _ it (begins_one is_there runs) =
+        inl (begins_there it.together it.runs (it.together.stands id) is_there runs)
+    goes_on _ it (asks_one pieces is_there split is_empty) =
+        inl (asks_there it.together pieces it.runs is_there split is_empty)
+    goes_on _ it (ends_one is_there) = inl (ends_there it.together it.runs is_there)
+    goes_on _ it (lands_one older store newer is_buffer may_land) =
+        inl (lands_there it.together older store newer it.runs is_buffer may_land)
+    goes_on {id} {there} {next} keeps_up it (calls_one call) = keeps_up id there next it call
+
+    pub follows_by : {id : ThreadId} {there next : Whole outside.Trace} (it : Follows first there)
+        → GoesOn it.now id next
+        → Follows first next
+    follows_by it goes = record {
+      now = goes.later;
+      labels = it.labels ++ goes.labels;
+      steps = follow_on it.steps (steps_of goes.steps);
+      runs = goes.still_runs;
+      together = goes.together;
+    }
+
+    pub still_follows : {start there : Whole outside.Trace}
+        → KeepsUp
+        → Follows first start
+        → Reaches host outside start there
+        → Follows first there
+    still_follows _ begin starts = begin
+    still_follows keeps_up begin (then_one before step) =
+        let it = still_follows keeps_up begin before in
+        elim (goes_on keeps_up it step) [
+          | inl goes ↦ follows_by it goes
+          | inr (follows, _) ↦ follows
+        ]
+
+    -- `IsCalm` of the theorem about the order of memory.
+    pub record IsCalmThere (there : Whole outside.Trace) : Type 0 where
+      pub stores_alone : (id other : ThreadId) (address : ℕ)
+          → ¬ (other ≡ id)
+          → holds_loose address (there.buffers id) ≡ true
+          → holds address (there.buffers other) ≡ false
+      pub unseen :
+          (id other : ThreadId) (address : ℕ) (start : State) (q : Request)
+          (rest : Answer q → Program State)
+          → ¬ (other ≡ id)
+          → holds_loose address (there.buffers id) ≡ true
+          → there.phases other ≡ within start (ask q rest)
+          → loads_from q address ≡ false
+      pub loads_alone :
+          (id other : ThreadId) (address at bytes : ℕ) (start : State) (rest : ℕ → Program State)
+          (next : Whole outside.Trace)
+          → ¬ (other ≡ id)
+          → there.phases id ≡ within start (ask (load plain at bytes) rest)
+          → in_range (range at bytes) address ≡ true
+          → StepOf host outside other there next
+          → next.ram address ≡ there.ram address
+
+    pub is_calm_there : {there : Whole outside.Trace}
+        → IsRaceFree host first
+        → KeepsUp
+        → Follows first there
+        → IsCalmThere there
+    is_calm_there {there} free keeps_up it =
+        let none_races : HasNoRace host it.now there.ram there.buffers
+            (λ id. tree_of (there.phases id)) =
+          has_no_race host there.ram there.buffers (λ id. tree_of (there.phases id)) free it.steps
+            it.runs
+            (record {
+              same_ram = it.together.same_ram;
+              same_buffers = it.together.same_buffers;
+              same_places = λ id rest is_tree. place (it.together.stands id) is_tree;
+            }) in
+        record {
+          stores_alone = none_races.stores_alone;
+          unseen = λ id other address start q rest differs waits is_there.
+              none_races.unseen id other address q rest differs waits (ap tree_of is_there);
+          loads_alone = λ id other address at bytes start rest next differs is_there inside step.
+              elim (goes_on keeps_up it step) [
+                | inl goes ↦
+                    ap (λ (ram : ℕ → ℕ). ram address) (sym goes.together.same_ram)
+                    ∙ none_races.loads_alone id other address at bytes rest goes.labels goes.later
+                        differs (ap tree_of is_there) inside goes.steps
+                | inr (_, same) ↦ ap (λ (ram : ℕ → ℕ). ram address) same
+              ];
+        }
+      where
+        place : {id : ThreadId} {phase : Phase} {rest : Program State}
+            → Stands it.now there.trace id phase
+            → tree_of phase ≡ some rest
+            → (start : Registers) × IsAt host it.now id start rest
+        place (is_ready _ _ _) never = absurd (cc only never)
+        place {id} (is_in {start} _ is_at) same =
+            (start, subst (IsAt host it.now id start) (cc only same) is_at)
+        place (is_out _ _) never = absurd (cc only never)
+
+  -- ## The start
+
+  -- The first thread is where it is here, and no instruction is next for another.
+  pub record IsFirst (first : Process (a64 abi)) (registers : Registers)
+      (start : Whole outside.Trace) : Type 0 where
+    pub same_state : start.phases 0 ≡ between registers.state
+    pub same_memory : start.ram ≡ first.memory.ram
+    pub no_stores : (id : ThreadId) → start.buffers id ≡ []
+    pub has_begun : outside.HasBegun start.trace 0
+    pub others_wait : (n : ℕ)
+        → (s : State) × (start.phases (suc n) ≡ between s)
+          × outside.Waits start.trace (suc n) absent s
+          × ((instruction : Instruction) → ¬ Runs host s instruction)
+    pub agrees : outside.Agrees (bare first) start.trace
+
+  pub start_follows :
+      {source : Source} {layouts : Layouts host source} {first : Process (a64 abi)}
+      {start : Whole outside.Trace} (begin : IsStart host layouts first)
+      → IsFirst first begin.registers start
+      → Follows first start
+  start_follows {first} {start} begin it = record {
+    now = first;
+    labels = [];
+    steps = ProcessSteps.stays;
+    runs = begin.is_new.is_running;
+    together = record {
+      same_ram = sym it.same_memory;
+      same_buffers = λ id. subst₂ Cleans (sym (no_stores_here id)) (sym (it.no_stores id)) nothing;
+      stands = stands;
+      agrees = it.agrees;
+    };
+  }
+    where
+      no_stores_here : (id : ThreadId) → first.memory.buffers id ≡ []
+      no_stores_here zero = begin.no_stores
+      no_stores_here (suc n) = begin.is_new.no_other_stores n
+
+      stands : (id : ThreadId) → Stands first start.trace id (start.phases id)
+      stands zero =
+          subst (Stands first start.trace 0) (sym it.same_state)
+            (is_ready begin.registers it.has_begun begin.is_ready)
+      stands (suc n) =
+          let (s, same, waits, isnt_there) = it.others_wait n in
+          subst (Stands first start.trace (suc n)) (sym same) (
+            is_out
+              (subst (λ task. outside.Waits start.trace (suc n) task s)
+                (sym (begin.is_new.no_others n)) waits)
+              isnt_there)
+
+-- With the premises of `ThreadsAreCorrect` and those on the calls: no state that the other machine comes to
+-- has a race.
+pub runs_have_no_races :
+    (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : Layouts host source)
+    (first : Process (a64 abi)) (outside : Outside abi) (start : Whole outside.Trace)
+    → ((place : layouts.Place) → IsLinked (layouts.build place))
+    → (begin : IsStart host layouts first) → IsSafe source
+    → IsFirst host outside first begin.registers start
+    → KeepsUp host outside first
+    → (there : Whole outside.Trace) → Reaches host outside start there
+    → IsCalmThere host outside first there
+runs_have_no_races abi host source layouts first outside start linked begin is_safe is_first
+      keeps_up there reached =
+    is_calm_there host outside first
+      (programs_are_race_free (a64 abi) host source layouts first linked begin is_safe) keeps_up
+      (still_follows host outside first keeps_up (start_follows host outside begin is_first)
+        reached)
+
+-- ## Another way to tell what the calls leave
+
+-- What a system asks for may be told from another trace, such as the list of all calls.
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) (outside : Outside abi) {Trace : Type 0}
+    (told : Trace → outside.Trace) (Calls : ThreadId → Whole Trace → Whole Trace → Type 0) where
+  abbrev pub told_from : Outside abi
+  told_from = record {
+    Trace = Trace;
+    Calls = Calls;
+    Waits = λ trace. outside.Waits (told trace);
+    HasBegun = λ trace. outside.HasBegun (told trace);
+    Agrees = λ now trace. outside.Agrees now (told trace);
+  }
+
+  abbrev pub as_told : Whole Trace → Whole outside.Trace
+  as_told there = record {
+    phases = there.phases;
+    ram = there.ram;
+    buffers = there.buffers;
+    trace = told there.trace;
+  }
+
+  stands_as_told : {now : Process (a64 abi)} {trace : Trace} {id : ThreadId} {phase : Phase}
+      → Stands host told_from now trace id phase
+      → Stands host outside now (told trace) id phase
+  stands_as_told (is_ready registers begun is_task) = is_ready registers begun is_task
+  stands_as_told (is_in begun is_at) = is_in begun is_at
+  stands_as_told (is_out waits isnt_there) = is_out waits isnt_there
+
+  stands_from_told : {now : Process (a64 abi)} {trace : Trace} {id : ThreadId} {phase : Phase}
+      → Stands host outside now (told trace) id phase
+      → Stands host told_from now trace id phase
+  stands_from_told (is_ready registers begun is_task) = is_ready registers begun is_task
+  stands_from_told (is_in begun is_at) = is_in begun is_at
+  stands_from_told (is_out waits isnt_there) = is_out waits isnt_there
+
+  together_from : {now : Process (a64 abi)} {there : Whole Trace}
+      → AreTogether host outside now (as_told there)
+      → AreTogether host told_from now there
+  together_from it = record {
+    same_ram = it.same_ram;
+    same_buffers = it.same_buffers;
+    stands = λ id. stands_from_told (it.stands id);
+    agrees = it.agrees;
+  }
+
+  -- It is enough that each call is one of that system.
+  pub told_keeps_up : (first : Process (a64 abi))
+      → KeepsUp host outside first
+      → ((id : ThreadId) (there next : Whole Trace)
+          → Calls id there next
+          → outside.Calls id (as_told there) (as_told next))
+      → KeepsUp host told_from first
+  told_keeps_up first keeps_up is_one id there next it call =
+      elim (keeps_up id (as_told there) (as_told next)
+        (record {
+          now = it.now;
+          labels = it.labels;
+          steps = it.steps;
+          runs = it.runs;
+          together = record {
+            same_ram = it.together.same_ram;
+            same_buffers = it.together.same_buffers;
+            stands = λ who. stands_as_told (it.together.stands who);
+            agrees = it.together.agrees;
+          };
+        })
+        (is_one id there next call)) [
+          | inl goes ↦ inl (record {
+            later = goes.later;
+            labels = goes.labels;
+            steps = goes.steps;
+            still_runs = goes.still_runs;
+            together = together_from goes.together;
+          })
+          | inr (follows, same) ↦
+              inr
+                (record {
+                  now = follows.now;
+                  labels = follows.labels;
+                  steps = follows.steps;
+                  runs = follows.runs;
+                  together = together_from follows.together;
+                },
+                  same)
+        ]
