@@ -1,6 +1,6 @@
 # The claim about an executable for macOS
 
-`IsCompiledForMac` in [`specs/Executable.antt`](specs/Executable.antt) says what a compiler for the Mac is to prove of each file that it writes. It is upstream's `IsCompiledFrom` ([`../linux/specs/Executable.antt`](../linux/specs/Executable.antt)) for macOS on arm64, field by field, and holds or fails for any generator. The claim is written down, and two small files that no compiler wrote meet it, with a simple model of memory. No compiler is proved to meet it.
+`IsCompiledForMac` in [`specs/Executable.antt`](specs/Executable.antt) says what a compiler for the Mac is to prove of each file that it writes. It is upstream's `IsCompiledFrom` ([`../linux/specs/Executable.antt`](../linux/specs/Executable.antt)) for macOS on arm64, field by field, and holds or fails for any generator. The claim is written down, and four small files that no compiler wrote meet it, with a simple model of memory. No compiler is proved to meet it.
 
 | Folder | |
 |---|---|
@@ -74,6 +74,8 @@ A refused `munmap` isn't in the ledger, nor is `mprotect` or the stack that libp
 
 [`Simulates`](lemmas/src/Simulates.antt) is a relation between states of MIR and of the process that is enough for `RunsAs`. In it each step of a thread lowers a number, so it serves programs whose runs all end or wait for ever. `tests/src/Fine` gives such a relation for a process with one thread: `Fine left here mir` says that the thread runs well from here on and ends in fewer than `left` steps, whatever the outside answers and wherever new pages lie. `Rules` has a rule for each kind of step.
 
+For the file with two threads, `Threads` says what a step of any thread may lead to. In `Crew`, `RunsWith` says that a thread runs well for every state that the other may have left, and which bytes each may use, so that neither disturbs a call of the other. `Together` shows that two such threads make a process that runs as its MIR says: every step, that no use of memory is undefined, and that one of them is always awake. `Pair` names the stages of the two and what holds of the shared memory in each, `Turns` and `Slots` have the rules, and `BothRun` follows both threads. `Pair`, `Turns` and `Crew` are written for this one file. A proof about generated code needs the same with an invariant of its own.
+
 ## Where each assumption stands
 
 `M` is `a64-model/macos/antt/MacOS`.
@@ -123,12 +125,20 @@ These weren't in the plan, and are assumed too:
 - `Meets`: `tiny_is_compiled`. The claim can be met. A file of 33,280 bytes, which no compiler wrote and which both Macs run, is compiled in this sense from `fn main() -> u8 { 42 }`: for every launch, wherever it lies, and for every choice of the calls that may hang.
 - `Writes`: `hello_is_compiled`. A second file writes `hi!` and a line's end to descriptor 1, and ends with the count of bytes that were written, or with 255 after a failure. It holds for each count and error that `write` may give, and whether or not `write` may hang.
 - `GetsPage`: `maps_is_compiled`. A third file maps 0x4000 bytes, stores 42 there, loads it again and ends with it, or ends with 255 if it gets no memory.
+- `StartsThread`: `threaded_is_compiled`. A fourth file makes a detached thread and waits until that has stored 1 at an address. The thread wakes it and returns, and the file ends with 42. It ends with 255 if there is no thread, and traps if `pthread_attr_init` fails. It holds however the steps of the two threads mix, and for waits that end early.
 - `Keeps`: `tiny_meets_claim`. The program that returns 42 is verified, by hand, so its file meets the claim that it returns 42 and asks the system nothing. `tiny_meets_no_other`: it doesn't meet the same with 43.
 - `Examples`: `tiny_is_not_compiled_from_41`. The same file isn't compiled from the program that returns 41, although no premise fails.
 - `Shown`: what a snapshot has of calls, failures, panics, memory, threads, waits and ways to end, and which flags a message may have.
 - `Starts`: a run of MIR to compare with exists for every launch.
 
-What these files show is small. The model of memory is the simple one, for which nothing is claimed about a real processor. The programs of `Writes` and `GetsPage` are trees of MIR's steps, not functions with a body. They have no source in Rattle, and `has_signature` says nothing of them: it speaks only of a `main` that is among the program's functions. Upstream's has the same form. None of the three proofs uses `IsSafe`.
+What these files show is small. The model of memory is the simple one, for which nothing is claimed about a real processor. The programs of `Writes`, `GetsPage` and `StartsThread` are trees of MIR's steps, not functions with a body. They have no source in Rattle, and `has_signature` says nothing of them: it speaks only of a `main` that is among the program's functions. Upstream's has the same form. None of the four proofs uses `IsSafe`.
+
+What the file with a thread shows about the statement:
+
+- What it says of a thread's end can be met: the registers are kept, no call of another uses the stack, and it isn't the first thread. A process whose last awake thread has ended shows as a deadlock (`ends_leave_a_deadlock` in `Shown`).
+- The ledger has no refused `pthread_attr_init`. MIR can explain the trap only as a stack overflow, which it allows only where it reserves a frame. So a program has to make the attribute before `main` runs, and trap there if it gets none. `bootstrap/darwin/start.c` makes it at each new thread now and ignores a failure.
+- In the proof MIR's second thread never moves, since MIR lets a wait end for no reason. So the statement can't tell from the trace whether a wake was done. A missing one shows only if the process then sleeps for ever, which is a deadlock that MIR's program doesn't have.
+- MIR doesn't see the store of 1 either: nothing in a snapshot has the program's memory.
 
 Faults that these proofs found in the statement or in the model, all repaired:
 
@@ -147,4 +157,4 @@ ANTT=.../antt python3 tests/refused.py FOLDER
 
 The first checks the definitions, the lemmas and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call, and MIR allows all those that the model does. This tests the definitions that `Replies` is about.
 
-The third makes mistakes, one after another, and expects a proof to fail for each: 45 in the statement, which the examples find but for one that a lemma finds, 6 in the MIR of `Writes` and `GetsPage`, and 13 in the statement or the model that would let the model give a reply, a step or a descriptor that MIR doesn't allow, which the lemmas find.
+The third makes mistakes, one after another, and expects a proof to fail for each: 46 in the statement, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 13 in the statement or the model that would let the model give a reply, a step or a descriptor that MIR doesn't allow, which the lemmas find.

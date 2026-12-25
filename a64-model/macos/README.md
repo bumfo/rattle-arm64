@@ -54,7 +54,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Loading` | Every valid file has a `Loaded` state, for every launch and model of memory |
 | `Reading` | A file has only one layout, whichever description it came from |
 | `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them |
-| `Hello`, `Maps` | Two more descriptions with their bytes: a file that writes a line, and one that maps a page and uses it. macOS runs both |
+| `Hello`, `Maps`, `Threaded` | Three more descriptions with their bytes: a file that writes a line, one that maps a page and uses it, and one that starts a thread and waits for it. macOS runs all three |
 | `Placed` | Where the parts of such a small file lie, whatever launch it has: which pages are mapped, what they hold, that the 64 KiB below the first `sp` are apart from them, and the same of a page that `mmap` gave |
 | `Running` | In the model the file of `Tiny` can end with status 42 |
 | `Always` | It always does: on every run, from every `Loaded` state, unless it is killed |
@@ -73,7 +73,7 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 | In `tests` | Does | Result on build 26B131 |
 |---|---|---|
 | `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
-| `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello` or `Maps` without AnTT and runs it | They end with 42, with 4 after `hi!`, and with 42, on both chips. `hello` ends with 255 if descriptor 1 is closed |
+| `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello`, `Maps` or `Threaded` without AnTT and runs it | They end with 42, with 4 after `hi!`, with 42, and with 42, on both chips. `Threaded` did so in 506 runs on the M1 Max and 300 on the M5 Max. `hello` ends with 255 if descriptor 1 is closed |
 | `late.c` | closes a terminal whose output nobody reads, so that `close` hangs, and opens a file in another thread meanwhile | The file gets the number that is being closed, on both chips |
 | `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42. 3 with one changed byte are killed. All on both chips |
 | `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 100 mistakes are found, 54 of them by a proof that fails |
