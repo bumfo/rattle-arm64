@@ -1,0 +1,312 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- In each process of a program's file there is a state in which the start code's call of `main` begins. So
+-- `DoesItsMir.implements` isn't empty, however many tables the program has.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Encoding use x_number
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Instructions use R14, R15, Rsp
+from Rattle.assembler.specs.Lemmas.Aarch64.Performs use a64_performs
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use processor_of
+from Rattle.link.specs.Image use Image
+from Rattle.object.specs.Object use Object
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Built use entry_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.File use image_has_bytes
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, address_of, cache_range, in_an_item, is_in_item, is_present, item_is_inside,
+    which_item
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use image_is_not_cache, image_is_present
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use IsSpace, tables_are_not_in_image, tables_are_owned
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.x64_linking.specs.Lemmas.Tables use image_in, linking_for, setting_at, symbols_in
+from Rattle.x64_linking.specs.Objects use Choices
+from Rattle.x64_linking.specs.Program use RunsItsMir
+from Rattle.x64_refinement.specs.Linking use Growth, abi_of
+use RattleBehavior.Behavior
+from RattleDenotation.Operations use call
+from RattleFunction.Agreement use IsWellFormed, is_outside_mir, is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use CallSite, IsEntry, IsExit, Simulation, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Processor, Setting, in_cache, program_in
+from RattleFunction.Simulation use IsValid, State, encoding
+from RattleInstances.Program use enter
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleTableAssembly.TheReserve use stack_reserve
+from RattleTables.Table use or_zero
+from RattleThreads.Build use Region
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The call that the start code makes, which may go through `main`'s thunk.
+abbrev pub call_of_main : (by_thunk : Bool) (main : FunctionId) → CallSite
+call_of_main by_thunk main = record {
+  callee = record { id = main; generic_args = [] };
+  arguments = [];
+  result_type = scalar (Ty.int u8);
+  way = cond by_thunk 1 0;
+  callers = [];
+}
+
+-- A stack that the program's file isn't in.
+pub record IsFree (mapped : Mapped) (stack : Range) : Type 0 where
+  pub is_aligned : (stack.start % 16 ≡ 0) × (stack.size % 16 ≡ 0)
+  pub has_room : stack_reserve ≤ stack.size
+  pub is_mapped : (16384 ≤ stack.start) × (end_of stack + 16384 < 2 ^ 47)
+  pub is_apart :
+      (address : ℕ) → in_range stack address ≡ true → is_present mapped address ≡ false
+
+-- macOS maps nothing of a file below 4 GiB, and nothing in the last page of user space.
+present_is_inside : (mapped : Mapped) (address : ℕ)
+    → is_present mapped address ≡ true
+    → (2 ^ 32 ≤ address) × (address + 16384 < 2 ^ 47)
+present_is_inside mapped address present =
+    let bounds = mapped.program.has_bounds in
+    let in_item : in_an_item mapped (λ _. true) address ≡ true
+        → (2 ^ 32 ≤ address) × (address + 16384 < 2 ^ 47) =
+      λ found.
+        let owns = (which_item mapped (λ _. true) address found).1 in
+        omega only (owns.is_inside, item_is_inside mapped owns.is_item, bounds.in_user_space,
+          bounds.is_above_null) in
+    grind_qf only (present, in_item, bounds.in_user_space, bounds.has_locals, bounds.is_above_null,
+      mapped.program.has_pointers.1, mapped.program.has_cache.is_in_range)
+
+pub some_stack_is_free : (mapped : Mapped) → IsFree mapped (range 0x1000000 0x100000)
+some_stack_is_free mapped = record {
+  is_aligned = (refl, refl);
+  has_room = omega only;
+  is_mapped = (omega only, omega only);
+  is_apart = λ address inside.
+      let never : ¬ (is_present mapped address ≡ true) =
+        λ present. grind_qf only (inside, present_is_inside mapped address present) in
+      grind_qf only never;
+}
+
+one_of_two : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+one_of_two true _ _ = inl refl
+one_of_two false _ is_one = inr is_one
+
+mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : Space) (growth : Growth)
+    (is_space : IsSpace mapped space)
+    (starts_zeroed : (address : ℕ)
+        → in_cache (image_in choices mapped space) address ≡ true
+        → growth.bytes growth.first address ≡ 0)
+    (by_thunk : Bool) (main : FunctionId)
+    (has_entry : by_thunk ≡ true → choices.tables.has_thunk main ≡ true)
+    (region : Region) (is_free : IsFree mapped region.stack) where
+  abbrev the_processor : Processor
+  the_processor = processor_of a64_chip (abi_of a64_chip (linking_for source choices mapped space growth))
+
+  abbrev setting : Setting
+  setting = setting_at source choices mapped space region
+
+  -- `main` is called at the top of the stack, and returns to the start code.
+  abbrev registers : Registers
+  registers = record {
+    state = record {
+      x = λ n.
+          cond (eqb n 30) (address_of mapped (Symbols.Runtime Runtime.Start))
+            (cond (eqb n (x_number R15)) (region.stack.start + stack_reserve)
+              (cond (eqb n (x_number R14)) setting.thread_pointer 0));
+      sp = end_of region.stack;
+      pc = address_of mapped (entry_of by_thunk main);
+      flags = record { n = false; z = false; c = false; v = false };
+      v = λ _. 0;
+      fpcr = 0;
+      fpsr = 0;
+    };
+    is_usual = refl;
+  }
+
+  abbrev bytes_at_start : (address : ℕ) → ℕ
+  bytes_at_start address = or_zero ((image_in choices mapped space).bytes address)
+
+  abbrev start : State the_processor
+  start = record {
+    thread =
+        resumed
+          (enter (program_in setting) (call (call_of_main by_thunk main).callee [] (scalar (Ty.int u8))))
+          [];
+    memory = [];
+    frames = [ call_frame ];
+    touched = [];
+    steps = 0;
+    cpu = record { registers = registers; bytes = bytes_at_start };
+    tables = growth.first;
+    instructions = 0;
+  }
+
+  cache_is_empty : (address : ℕ)
+      → in_cache (image_in choices mapped space) address ≡ true
+      → (image_in choices mapped space).bytes address ≡ none
+  cache_is_empty address inside =
+      elim (one_of_two (in_range (cache_range mapped) address) (in_range (range space.start space.table_size) address) inside) [
+        | inl in_words ↦
+            let never : ¬ (is_some ((image_in choices mapped space).bytes address) ≡ true) = λ is.
+              grind_qf only (in_words, image_is_not_cache mapped space (symbols_in choices mapped) address is) in
+            nothing _ never
+        | inr in_tables ↦ tables_are_not_in_image mapped space is_space address in_tables
+      ]
+    where
+      nothing : (it : Option ℕ) → ¬ (is_some it ≡ true) → it ≡ none
+      nothing none _ = refl
+      nothing (some _) never = absurd (never refl)
+
+  outside_is_present : (address : ℕ)
+      → is_outside_mir setting address ≡ true
+      → is_present mapped address ≡ true
+  outside_is_present address is_one =
+      elim (one_of_two (is_some ((image_in choices mapped space).bytes address)) (in_cache (image_in choices mapped space) address) is_one) [
+        | inl found ↦ image_is_present mapped space (symbols_in choices mapped) address found
+        | inr inside ↦ elim (one_of_two (in_range (cache_range mapped) address) (in_range (range space.start space.table_size) address) inside) [
+          | inl in_words ↦ grind_qf only in_words
+          | inr in_tables ↦ rw (
+              is_in_item mapped (λ _. true) (tables_are_owned mapped space is_space address in_tables).0 refl)
+        ]
+      ]
+
+  well_formed : IsWellFormed setting [] bytes_at_start
+  well_formed = record {
+    has_bytes = λ address. is_small ((image_in choices mapped space).bytes address) (image_has_bytes mapped space (symbols_in choices mapped) address);
+    has_image = λ _ _ found. ap or_zero found;
+    is_mapped = λ address is_one.
+        elim (one_of_two (in_range region.stack address) (is_outside_mir setting address) is_one) [
+          | inl on_stack ↦ grind_qf only (on_stack, is_free.is_mapped)
+          | inr outside ↦ 
+              let (above, below) = present_is_inside mapped address (outside_is_present address outside) in
+              (omega only above, omega only below)
+        ];
+    image_is_apart = λ address outside.
+        let never : ¬ (in_range region.stack address ≡ true) = λ on_stack.
+          cc only (is_free.is_apart address on_stack, outside_is_present address outside) in
+        grind_qf only never;
+    cache_is_apart = λ address inside. ap is_some (cache_is_empty address inside);
+    has_statics = λ _ _ _ never. absurd (cc only never);
+    are_disjoint = λ _ _ _ never. absurd (cc only never);
+    owns_stack = λ _ _ _ never. absurd (cc only never);
+  }
+    where
+      is_small : (it : Option ℕ) → ((n : ℕ) → it ≡ some n → n < 256) → or_zero it < 256
+      is_small (some n) small = small n refl
+      is_small none _ = omega only
+
+  abbrev core : Core
+  core = core_of a64_chip start.cpu
+
+  is_at : (image_in choices mapped space).entry (routine_of (call_of_main by_thunk main))
+      ≡ some (address_of mapped (entry_of by_thunk main))
+  unfolding std.Option.bind
+  is_at = at by_thunk has_entry
+    where
+      at : (way : Bool)
+          → (way ≡ true → choices.tables.has_thunk main ≡ true)
+          → (image_in choices mapped space).entry (routine_of (call_of_main way main))
+            ≡ some (address_of mapped (entry_of way main))
+      at true has = rw has refl
+      at false _ = refl
+
+  passes : the_processor.Passes setting growth.first
+        (encoding the_processor setting start)
+        (is_private setting [])
+        (routine_of (call_of_main by_thunk main)) [] start.cpu
+  passes = by_way by_thunk
+    where
+      bounds : (region.stack.start % 16 ≡ 0) × (region.stack.size % 16 ≡ 0)
+          × (stack_reserve ≤ region.stack.size)
+          × (end_of region.stack + 16384 < 2 ^ 47)
+      bounds = (is_free.is_aligned.0, is_free.is_aligned.1, is_free.has_room, is_free.is_mapped.1)
+
+      address_is_low : address_of mapped (Symbols.Runtime Runtime.Start) < 2 ^ 47
+      address_is_low =
+          let own = mapped.program.has_bounds in
+          omega only (own.last (Symbols.Runtime Runtime.Start), own.in_user_space)
+
+      by_way : (way : Bool)
+          → the_processor.Passes setting growth.first
+              (encoding the_processor setting start)
+              (is_private setting [])
+              (routine_of (call_of_main way main)) [] start.cpu
+      by_way true = record {
+        has_arguments = tt;
+        has_descriptor = λ _ never. absurd (omega only never);
+        has_result_place = record {
+          is_above = (omega only bounds, omega only bounds);
+          each = λ _ never. absurd (grind only never);
+        };
+        can_return = omega only
+            (address_is_low, load-stored 8 (core.register Rsp - 8) core.link core.bytes);
+        is_aligned = omega only bounds;
+        has_thread_pointer = omega only;
+        has_limit = omega only bounds;
+        is_above_limit = omega only bounds;
+      }
+      by_way false = record {
+        has_arguments = tt;
+        has_descriptor = λ _ never. absurd (omega only never);
+        has_result_place = record {
+          is_above = (omega only bounds, omega only bounds);
+          each = λ _ never. absurd (grind only never);
+        };
+        can_return = omega only
+            (address_is_low, load-stored 8 (core.register Rsp - 8) core.link core.bytes);
+        is_aligned = omega only bounds;
+        has_thread_pointer = omega only;
+        has_limit = omega only bounds;
+        is_above_limit = omega only bounds;
+      }
+
+  pub main_can_start : (start : State the_processor)
+      × IsValid the_processor setting start
+      × IsEntry the_processor setting (call_of_main by_thunk main) start
+  main_can_start = (start, is_valid, is_entry)
+    where
+      is_valid : IsValid the_processor setting start
+      is_valid = (well_formed, no_updates, λ address inside.
+          ap or_zero (cache_is_empty address inside) ∙ sym (starts_zeroed address inside))
+
+      is_entry : IsEntry the_processor setting (call_of_main by_thunk main) start
+      is_entry = record {
+        has_entered = refl;
+        is_call = record {
+          is_at = is_at;
+          in_sync = λ _ _ _ never. absurd (cc only never);
+          passes = passes;
+          stack_is_free = λ _ _ never. absurd (cc only never);
+        };
+        has_frame = refl;
+      }
+
+-- And from there the code does what `main`'s MIR says.
+pub main_does_its_mir :
+    {source : Behavior.Source} {objects : List Object} {choices : Choices} {ids : List ℕ}
+    {process : Image} {stack_size : ℕ} {told : (address : ℕ) → ℕ}
+    (it : RunsItsMir source objects choices ids process stack_size told)
+    (by_thunk : Bool) (main : FunctionId)
+    (has_entry : by_thunk ≡ true → choices.tables.has_thunk main ≡ true)
+    (region : Region) → IsFree it.mapped region.stack
+    → let processor =
+        processor_of a64_chip (abi_of a64_chip (linking_for source choices it.mapped it.space it.growth)) in
+      let setting = setting_at source choices it.mapped it.space region in
+      let site = call_of_main by_thunk main in
+      (start : State processor) × IsValid processor setting start × IsEntry processor setting site start
+      × Simulation processor setting start (IsExit processor setting site start)
+main_does_its_mir {source} {choices} it by_thunk main has_entry region is_free =
+    let (start, is_valid, is_entry) =
+      main_can_start source choices it.mapped it.space it.growth it.is_space it.does.starts_zeroed
+        by_thunk main has_entry region is_free in
+    (start, is_valid, is_entry,
+      it.does.implements a64_chip a64_performs region main (call_of_main by_thunk main) start refl is_entry)
