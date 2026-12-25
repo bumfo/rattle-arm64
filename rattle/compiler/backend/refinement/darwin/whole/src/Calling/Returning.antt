@@ -1,0 +1,182 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel beside has answered, and the function comes back to its caller with what that answer allows. This is the
+-- last step of every call that the kernel serves, but for the first `mmap`, the `munmap` at a thread's end and
+-- `pthread_create`.
+
+from A64.Machine.State use State
+from MacOS.Function use Function, create_thread
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use IsKept, Pin, Process, calling, ready
+from MacOS.Machine.Service use Errno, Service as MacService, give
+from MacOS.Machine.Step use IsReturn, SetsErrno, has_result, progress, set_all
+from MacOS.Numbers use room
+from MacOSOrder.Buffers use Buffer, Fills, buffers
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage, mapped_bytes
+from RattleDarwin.Observe use ledger_of
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use answered, executing, in_kernel
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Alike use Alike
+from RattleWhole.Calling.Leaving use IsReturning, leaves_home
+from RattleWhole.Calling.Quieting use same_twice
+from RattleWhole.Calls use Leaves
+from RattleWhole.Frames use or_left
+from RattleWhole.Going use has_asked_as
+from RattleWhole.Host use Loading, PlaceOf, mac_host, resumed
+from RattleWhole.Libsystem use
+    FindsAfter, Ghost, Home, Quiet, back_with, comes_back, in_code, is_at_code, mac_chip, may_change, none_yet,
+    of_first_thread, of_other_thread, quiet_at, refused, returns, room_of
+from RattleWhole.Positions use InFunction
+from RattleWhole.Sides use Keeps, Next
+from RattleWhole.Stage use Stage, has_asked, mac_relation
+from RattleWhole.Tables use at_own
+from RattleWhole.World use AttributeFits, Owns, World, world_of
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The registers that a function keeps are the same on both sides.
+kept_beside : {s registers after : State} → Alike s registers → IsKept s after → IsKept registers after
+kept_beside {registers} (_, same) keeps = record {
+  registers = λ n low high.
+      let isnt : eqb n 18 ≡ false = grind only low in
+      keeps.registers n low high ∙ ap (λ (it : State). it.x n) same ∙ rw isnt refl;
+  stack = keeps.stack ∙ ap (λ (it : State). it.sp) same;
+  vectors = λ n low high. keeps.vectors n low high ∙ ap (λ (it : State). it.v n % 2 ^ 64) same;
+  fpcr = keeps.fpcr ∙ ap (λ (it : State). it.fpcr) same;
+}
+
+lends_room : (function : Function) (answer : ℤ) (s : State) (address : ℕ)
+    → in_range (room_of s) address ≡ true
+    → may_change (comes_back function answer) s address ≡ true
+lends_room create_thread _ _ _ inside = or_left _ inside
+lends_room _ _ _ _ inside = inside
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage} {is_chosen : Bool}
+    {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  -- With a region, the start has asked for it.
+  pub has_begun : {s : State} {ghost : Ghost}
+      → ¬ (ghost.home ≡ none_yet)
+      → id ≡ 0
+      → has_asked (ready s) ghost ≡ false
+      → (ledger_of now.trace).asked mapped_bytes ≡ 0
+  has_begun {ghost} has_one _ early = absurd (by_home ghost.home has_one early)
+    where
+      by_home : (home : Home)
+          → ¬ (home ≡ none_yet)
+          → ¬ (elim home [ none_yet ↦ false | _ ↦ true ] ≡ false)
+      by_home none_yet never _ = never refl
+      by_home refused _ never = false≢true (sym never)
+      by_home (of_first_thread _) _ never = false≢true (sym never)
+      by_home of_other_thread _ never = false≢true (sym never)
+
+  pub returns_home : {function : Function} {s after : State} {pins : List Pin} {is_int : Bool} {result : ℕ}
+      {errno : Errno} {registers : Registers} {ghost : Ghost} {service : Service} {answer : ℤ} {left : List ℕ}
+      {memory with_errno : ℕ → ℕ} {view seen : Buffer}
+      → now.threads id ≡ calling function s pins (give is_int result errno)
+      → beside.tasks id ≡ in_kernel (registers, ghost) service (answered answer)
+      → InFunction loading.fixed function s registers
+      -- The thread keeps its region.
+      → resumed loading.fixed place.start registers.state ghost answer
+        ≡ record ghost { doing = returns answer }
+      → Owns loading.fixed.attribute_at place.start id w ghost false []
+      → AttributeFits loading.fixed.attribute_at place.start id w ghost.attribute
+      → (id ≡ 0 → has_asked (ready s) ghost ≡ false → (ledger_of now.trace).asked mapped_bytes ≡ 0)
+      -- Whatever the Mac returns is what the answer allows.
+      → ((x0 later : ℕ)
+          → has_result is_int result x0 ≡ true
+          → x0 < 2 ^ 64
+          → Leaves errno ghost.errno later
+          → FindsAfter function registers.state answer x0 later)
+      → Keeps (mac_host loading abi place) beside
+      → (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P) (may_hang : HangingCalls)
+      → IsReturn s is_int result after
+      → length left ≡ room
+      → Fills now.memory (now.views id) (s.sp - room) left memory view
+      → SetsErrno {M = buffers} id w.errno_at memory view errno with_errno seen
+      → Next (mac_relation loading abi start_takes some_place first) may_hang old
+          (record { activity = progress id; event = none })
+          (set_all now id (ready after) with_errno seen)
+          none
+  returns_home {function} {s} {after} {registers} {ghost} {service} {answer} is_there is_beside there same owns
+      attribute starts finds keeps some_place first may_hang back is_room filled sets =
+      leaves_home loading abi old id (record {
+        is_there = is_there;
+        registers = registers;
+        pending = pending;
+        alike = there.alike;
+        what = comes_back function answer;
+        is_quiet = rw (there.is_there) refl;
+        no_code = ap is_some (old.pages.functions registers.state.pc function there.is_there);
+        has_room = lends_room function answer registers.state;
+        log = [];
+        has_stored = tt;
+        labels = [ Middle.other_step, Middle.other_step ];
+        stable = assigned beside.stable id beside.mapped;
+        steps = steps;
+        errno_fits = owns.errno;
+        home = owns.home;
+        has_place = owns.place;
+        awake = owns.sleeps;
+        attribute = ghost.attribute;
+        attribute_fits = attribute;
+        starts = λ who early. starts who early;
+      }) keeps some_place first may_hang back is_room filled sets
+        λ error ends same_state forgets left.
+          (record {
+              at_caller =
+                  ap (λ (it : State). it.pc) same_state ∙ back.at_caller ∙ ap (λ (it : State). it.x 30) there.alike.1;
+              keeps =
+                  subst⁻¹ (λ last. IsKept registers.state last) same_state (kept_beside there.alike back.keeps);
+              forgets = forgets;
+            },
+            refl,
+            subst⁻¹ (λ (last : State). FindsAfter function registers.state answer (last.x 0) error) same_state
+              (finds (after.x 0) error back.gives (back.are_words.general 0) left))
+    where
+      pending : Ghost
+      pending = record ghost { doing = returns answer }
+
+      resumed_beside : Middle.Process P
+      resumed_beside = Middle.with_task beside id (Middle.ready (registers, pending))
+
+      steps : ProcessSteps (mac_host loading abi place) beside [ Middle.other_step, Middle.other_step ]
+          (record beside {
+            tasks = assigned beside.tasks id (executing (registers, pending) []);
+            stable = assigned beside.stable id beside.mapped;
+          })
+      steps =
+          then_steps id old.runs
+            (Middle.by_user is_beside (Middle.resumes (refl, sym same)))
+            (subst (λ last. ProcessSteps (mac_host loading abi place) resumed_beside [ Middle.other_step ] last)
+              (λ i. record beside {
+                tasks =
+                    same_twice beside.tasks id (Middle.ready (registers, pending))
+                      (executing (registers, pending) []) i;
+                stable = assigned beside.stable id beside.mapped;
+              })
+              (then_steps id old.runs
+                (Middle.by_user (at_own beside.tasks id _) (Middle.begins refl)) stays))
