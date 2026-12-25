@@ -76,6 +76,6 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 | `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello`, `Maps` or `Threaded` without AnTT, for `NAME` in small letters | The bytes are those of the proofs. When run they end with 42, with 4 after `hi!`, with 42, and with 42, on both chips. `Threaded` did so in 556 runs on the M1 Max and 300 on the M5 Max. `hello` ends with 255 if descriptor 1 is closed |
 | `late.c` | closes a terminal whose output nobody reads, so that `close` hangs, and calls `dup` in another thread meanwhile | It gets the number that is being closed, on both chips |
 | `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42, and 45 with 40 random ones on 26C91. 3 with one changed byte are killed. All on both chips |
-| `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 100 mistakes are found, 54 of them by a proof that fails |
+| `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 101 mistakes are found, 55 of them by a proof that fails |
 
 What the tests don't show: a wait that ended early without a reason, which the contract allows; a `munmap`, `mprotect` or `pthread_create` that fails for lack of memory, because no test uses up a limit; a signal that arrives in a call; and any other build.

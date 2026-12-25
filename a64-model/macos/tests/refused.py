@@ -118,6 +118,7 @@ MACHINE = {
     "other threads at the start": ("Start.antt", "    pub is_only : now.thread_count ≡ 1\n", "    pub is_only : now.thread_count ≡ 2\n"),
     "the first stack is small": ("Start.antt", "now.environment.stack_from 0 + main_stack ≤ registers.sp", "now.environment.stack_from 0 ≤ registers.sp"),
     "pages lie anywhere": ("Start.antt", "        → page * page_bytes < address_end\n", "        → page * page_bytes < 2 ^ 64\n"),
+    "the file may lie at 0": ("Start.antt", "        → pagezero_end ≤ page * page_bytes\n", "        → page * page_bytes ≤ page * page_bytes\n"),
     "other pages at the start": ("Start.antt", "        → it ≡ first_thread_page\n", "        → it ≡ it\n"),
     "fair threads may stop": ("Machine/Run.antt", "    | ended ↦ true\n    | calling _ _ _ rest ↦ waits_in now id may_hang rest\n    | _ ↦ false\n", "    | ended ↦ true\n    | calling _ _ _ rest ↦ waits_in now id may_hang rest\n    | _ ↦ true\n"),
     "every call may hang": ("Machine/Run.antt", "  waits_in _ _ _ _ = false\n", "  waits_in _ _ _ _ = true\n"),

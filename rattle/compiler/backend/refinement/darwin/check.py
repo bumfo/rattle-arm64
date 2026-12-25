@@ -207,7 +207,8 @@ if sys.argv[1:] == ["--only-write"]:
 antt = os.environ.get("ANTT", os.path.join(RATTLE, "../antt/target/release/antt"))
 if sys.argv[1:2] == ["--calls"]:
     sys.exit(compare_calls(antt, sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0))
-for folder in (HERE, *(os.path.join(HERE, name) for name in ("file", "lemmas", "tests"))):
-    result = subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=folder)
+# Beside `file/src` are the crates' definitions, and some of those need types that only the compiler makes.
+for folder in (".", "file/src", "lemmas", "tests"):
+    result = subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=os.path.join(HERE, folder))
     if result.returncode:
         sys.exit(result.returncode)
