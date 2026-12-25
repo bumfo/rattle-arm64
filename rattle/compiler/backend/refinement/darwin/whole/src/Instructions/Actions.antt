@@ -1,0 +1,467 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the machine beside does for each request of an instruction: one step for a load, one for each piece of a plain
+-- store, and the end of the instruction with an ordered or atomic request. `RattleRacesA64.Steps` has this for the chip
+-- without libSystem's steps.
+
+from A64.Machine.Program use
+    LoadKind, Program, acquires, acquires_pc, ask, load, plain, releases, ret, store, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from A64Order.Buffers use stored_whole
+from ByteOrder.Buffers use changed, write_there
+from ByteOrder.Language use Write, byte, covers, in_part
+from MacOS.Machine.Interface use ThreadId
+from MacOSOrder.Buffers use Buffer
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Permits, Registers, but_x18, outcome, written
+use Rattle.assembler.specs.Machine as M
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleFunction.Processor use Processor, Rights, atomic, plain as plainly
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleRacesA64.Loads use Leaves, begun, has_loaded, has_stored, pushed
+from RattleRacesA64.Patches use same_load, taken, taken_covers, taken_holds
+from RattleRacesA64.Shapes use IsUsual, each_is_usual
+from RattleRacesA64.Steps use code_at, is_first, is_found
+use RattleThreads.Buffers as B
+from RattleThreads.Buffers use
+    CanAct, Covers, Holds, IsItsLoad, IsPlain, IsWithin, Log, assigned, loads, locks, no_patch,
+    patched, replayed, seen_by, stores, through
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    MayBeAlone, Process, UserStep, acts, advancing, by_user, executing, fails, other_step, ready,
+    with_action, with_task
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Instructions.Beside use at_code, permitted, retires_so, same_x18
+from RattleWhole.Instructions.Bytes use ArePieces, byte_is_small, loose, no_piece, piece
+from RattleWhole.Lands use patch_of, same_store, store_of
+from RattleWhole.Libsystem use Ghost, mac_chip, notes
+from RattleWhole.Stores use is_within, write_of, written_is
+from RattleWhole.Tables use at_own, unchanged
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Stores as patches
+
+patch_is_small : (it : Write) (address n : ℕ) → patch_of it address ≡ some n → n < 256
+patch_is_small it address n is = by_test (covers it address) is
+  where
+    by_test : (test : Bool) → cond test (some (byte it address)) none ≡ some n → n < 256
+    by_test true same = subst (◌< 256) (std.Option.some-injective _ _ same) (byte_is_small it address)
+    by_test false never = absurd (none-ne-some _ never)
+
+pub patch_covers : (at bytes value : ℕ) → Covers (patch_of (write_of at bytes value)) (range at bytes)
+unfolding covers in_part
+patch_covers at bytes value address = by_test (in_range (range at bytes) address)
+  where
+    by_test : (test : Bool)
+        → is_some (cond test (some (byte (write_of at bytes value) address)) none) ≡ test
+    by_test true = refl
+    by_test false = refl
+
+pub patch_stores : (at bytes value : ℕ) (memory : ℕ → ℕ)
+    → patched (patch_of (write_of at bytes value)) memory ≡ M.stored bytes at value memory
+patch_stores at bytes value memory =
+    fun_ext (λ address. same_store (write_of at bytes value) address {one = memory} {other = memory} refl)
+    ∙ written_is bytes at value memory
+
+-- ## Rights
+
+never_some : {area : ℕ → Bool} → IsWithin no_patch area
+never_some _ never = absurd (false≢true never)
+
+load_permitted :
+    {kind : LoadKind} {rest : ℕ → Program State} (at bytes : ℕ) (seen : ℕ → ℕ) (rights : Rights)
+    (memory : ℕ → ℕ)
+    → Permits rights memory (ask (load kind at bytes) rest)
+    → B.Permits rights (loads (taken (range at bytes) seen))
+unfolding Permits
+load_permitted at bytes seen (plainly readable _) _ permits =
+    (λ address inside. permits.0.each address (grind_qf only inside) (grind_qf only inside), never_some)
+load_permitted {kind = plain} _ _ _ (atomic _) _ never = absurd never.0
+load_permitted {kind = acquires} at bytes seen (atomic only) _ permits =
+    subst (λ it. B.Permits (atomic it) (loads (taken (range at bytes) seen))) (sym permits.0)
+      (taken_covers (range at bytes) seen)
+load_permitted {kind = acquires_pc} at bytes seen (atomic only) _ permits =
+    subst (λ it. B.Permits (atomic it) (loads (taken (range at bytes) seen))) (sym permits.0)
+      (taken_covers (range at bytes) seen)
+
+only_plain : (at bytes : ℕ) (rest : ℕ → Program State) (rights : Rights) (memory : ℕ → ℕ)
+    → Permits rights memory (ask (load plain at bytes) rest)
+    → IsPlain rights
+unfolding Permits
+only_plain _ _ _ (plainly _ _) _ _ = tt
+only_plain _ _ _ (atomic _) _ never = absurd never.0
+
+abbrev ordered_store : (at bytes value : ℕ) → B.Store
+ordered_store at bytes value = record { patch = patch_of (write_of at bytes value); is_unordered = false }
+
+release_permitted :
+    {rest : Unit {0} → Program State} (at bytes value : ℕ) (rights : Rights) (memory : ℕ → ℕ)
+    → Permits rights memory (ask (store releases at bytes value) rest)
+    → B.Permits rights (stores (ordered_store at bytes value))
+unfolding Permits
+release_permitted at bytes value (plainly _ writable) _ permits = (never_some,
+    is_within at bytes value writable λ address inside.
+      permits.0.each address (grind_qf only inside) (grind_qf only inside))
+release_permitted at bytes value (atomic only) _ permits =
+    subst (λ it. B.Permits (atomic it) (stores (ordered_store at bytes value))) (sym permits.0)
+      (patch_covers at bytes value, refl)
+
+update_permitted :
+    {new : ℕ → Option ℕ} {rest : ℕ → Program State} (at bytes value : ℕ) (seen : ℕ → ℕ)
+    (rights : Rights) (memory : ℕ → ℕ)
+    → Permits rights memory (ask (update at bytes new) rest)
+    → B.Permits rights (locks (taken (range at bytes) seen) (patch_of (write_of at bytes value)))
+unfolding Permits
+update_permitted _ _ _ _ (plainly _ _) _ never = absurd never.0
+update_permitted at bytes value seen (atomic only) _ permits =
+    subst
+      (λ it.
+        B.Permits (atomic it)
+          (locks (taken (range at bytes) seen) (patch_of (write_of at bytes value))))
+      (sym permits.0) (taken_covers (range at bytes) seen, patch_covers at bytes value)
+
+only_loads :
+    {new : ℕ → Option ℕ} {rest : ℕ → Program State} (at bytes : ℕ) (seen : ℕ → ℕ) (rights : Rights)
+    (memory : ℕ → ℕ)
+    → Permits rights memory (ask (update at bytes new) rest)
+    → IsItsLoad rights (loads (taken (range at bytes) seen))
+unfolding Permits
+only_loads _ _ _ (plainly _ _) _ never = never.0
+only_loads at bytes seen (atomic only) _ permits =
+    subst (λ it. IsItsLoad (atomic it) (loads (taken (range at bytes) seen))) (sym permits.0)
+      (taken_covers (range at bytes) seen)
+
+-- What a thread's store may do, it may do in pieces.
+piece_permitted :
+    {rest : Unit {0} → Program State} (at bytes value : ℕ) (rights : Rights) (memory : ℕ → ℕ) (it : Write)
+    → at ≤ it.at
+    → it.at + it.bytes ≤ at + bytes
+    → Permits rights memory (ask (store plain at bytes value) rest)
+    → IsPlain rights × B.Permits rights (stores (store_of (loose it)))
+unfolding Permits covers in_part
+piece_permitted at bytes value (plainly _ writable) _ it low high permits = (tt, (never_some,
+    λ address inside. by_test address (in_range (range it.at it.bytes) address) refl inside))
+  where
+    by_test : (address : ℕ) (test : Bool)
+        → in_range (range it.at it.bytes) address ≡ test
+        → is_some (cond test (some (byte it address)) none) ≡ true
+        → writable address ≡ true
+    by_test address true is _ =
+        permits.0.each address (grind only (is, low)) (grind only (is, high))
+    by_test _ false _ never = absurd (false≢true never)
+piece_permitted _ _ _ (atomic _) _ _ _ _ never = absurd never.0
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading)
+    {now : Process (processor_of (mac_chip loading.fixed) abi)} {id : ThreadId} {registers : Registers}
+    {ghost : Ghost} {i : Instruction}
+    (is_there : code_at loading.fixed.image registers.state.pc ≡ some i)
+    (runs : now.ended ≡ none) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev host : Middle.Host P
+  host = mac_host loading abi place
+
+  abbrev start : P.Registers
+  start = (registers, ghost)
+
+  -- ## Requests that aren't the last
+
+  pub loads_so : {log : Log} {at bytes : ℕ} {rest : ℕ → Program State}
+      → now.tasks id ≡ executing start log
+      → Leaves (step i registers.state) log (ask (load plain at bytes) rest)
+      → let action = loads (taken (range at bytes) (seen_by now.memory id)) in
+        ProcessSteps host now
+            [ other_step ]
+            (with_task now id (executing start (action ∷ log)))
+          × Leaves (step i registers.state) (action ∷ log)
+              (rest (M.load bytes at (seen_by now.memory id)))
+  loads_so {log} {at} {bytes} {rest} is_task leaves =
+      let seen = seen_by now.memory id in
+      let part = range at bytes in
+      (then_steps id runs
+          (by_user is_task (
+            acts (loads (taken part seen))
+              (record {
+                finds = taken_holds part seen;
+                writes_bytes = λ _ _ never. absurd (none-ne-some _ never);
+                is_drained = λ never. absurd never;
+              })
+              λ rights memory alone.
+                let may = permitted loading abi place {now = now} {id = id} is_there leaves (now.stable id) rights memory
+                    alone in
+                (only_plain at bytes rest rights (replayed log memory) may,
+                  load_permitted at bytes seen rights (replayed log memory) may)))
+          stays,
+        has_loaded (taken part seen) (M.load bytes at seen) leaves (same_load at bytes seen))
+
+  -- ## Requests with which an instruction ends
+
+  -- The registers after an instruction that has left this state.
+  abbrev left_by : (after : State) → after.fpcr ≡ 0 → Registers
+  left_by after is_usual = record { state = after; is_usual = is_usual; last = some i }
+
+  abbrev over : (after : State) → after.fpcr ≡ 0 → P.Registers
+  over after is_usual = (left_by after is_usual, notes loading.fixed.image registers ghost)
+
+  pub acquires_so :
+      {log : Log} {kind : LoadKind} {at bytes : ℕ} {rest : ℕ → Program State} (after : State)
+      (is_usual : after.fpcr ≡ 0)
+      → now.tasks id ≡ executing start log
+      → Leaves (step i registers.state) log (ask (load kind at bytes) rest)
+      → rest (M.load bytes at (seen_by now.memory id)) ≡ ret after
+      → ProcessSteps host now [ advancing id ] (with_task now id (ready (over after is_usual)))
+  unfolding outcome
+  acquires_so {at} {bytes} {rest} after is_usual is_task leaves is_last =
+      let seen = seen_by now.memory id in
+      let part = range at bytes in
+      then_steps id runs
+        (by_user is_task (
+          retires_so loading abi place is_there leaves (loads (taken part seen)) (left_by after is_usual) refl
+            (record {
+              finds = taken_holds part seen;
+              writes_bytes = λ _ _ never. absurd (none-ne-some _ never);
+              is_drained = λ never. absurd never;
+            })
+            (load_permitted at bytes seen)
+            λ memory holds.
+              ap (λ n. outcome (rest n) memory) (same_load at bytes seen memory holds)
+              ∙ ap (λ tree. outcome tree memory) is_last))
+        stays
+
+  pub releases_so :
+      {log : Log} {at bytes value : ℕ} {rest : Unit {0} → Program State} (after : State)
+      (is_usual : after.fpcr ≡ 0)
+      → now.tasks id ≡ executing start log
+      → Leaves (step i registers.state) log (ask (store releases at bytes value) rest)
+      → rest tt ≡ ret after
+      → ProcessSteps host now [ advancing id ] (
+          with_task (with_action now id (stores (ordered_store at bytes value))) id
+            (ready (over after is_usual)))
+  unfolding outcome
+  releases_so {at} {bytes} {value} after is_usual is_task leaves is_last =
+      then_steps id runs
+        (by_user is_task (
+          retires_so loading abi place is_there leaves (stores (ordered_store at bytes value))
+            (left_by after is_usual) refl
+            (record {
+              finds = λ _ _ never. absurd (none-ne-some _ never);
+              writes_bytes = patch_is_small (write_of at bytes value);
+              is_drained = λ never. absurd never;
+            })
+            (release_permitted at bytes value)
+            λ memory _.
+              ap (λ tree. outcome tree (M.stored bytes at value memory)) is_last
+              ∙ ap (λ memory. some (record { state = after; memory = memory }))
+                  (sym (patch_stores at bytes value memory))))
+        stays
+
+  pub updates_so :
+      {log : Log} {at bytes value : ℕ} {new : ℕ → Option ℕ} {rest : ℕ → Program State} (after : State)
+      (is_usual : after.fpcr ≡ 0)
+      → now.tasks id ≡ executing start log
+      → Leaves (step i registers.state) log (ask (update at bytes new) rest)
+      → rest (M.load bytes at (seen_by now.memory id)) ≡ ret after
+      → new (M.load bytes at (seen_by now.memory id)) ≡ some value
+      → now.memory.buffers id ≡ []
+      → ProcessSteps host now [ advancing id ] (
+          with_task
+            (with_action now id
+              (locks (taken (range at bytes) (seen_by now.memory id)) (patch_of (write_of at bytes value))))
+            id
+            (ready (over after is_usual)))
+  unfolding outcome
+  updates_so {at} {bytes} {value} {new} {rest} after is_usual is_task leaves is_last is_new is_drained =
+      let seen = seen_by now.memory id in
+      let part = range at bytes in
+      then_steps id runs
+        (by_user is_task (
+          retires_so loading abi place is_there leaves
+            (locks (taken part seen) (patch_of (write_of at bytes value))) (left_by after is_usual) refl
+            (record {
+              finds = taken_holds part seen;
+              writes_bytes = patch_is_small (write_of at bytes value);
+              is_drained = λ _. is_drained;
+            })
+            (update_permitted at bytes value seen)
+            λ memory holds.
+              let same = same_load at bytes seen memory holds in
+              ap (λ n. outcome (rest n) (written at bytes (new n) memory)) same
+              ∙ ap (λ tree. outcome tree (written at bytes (new (M.load bytes at seen)) memory)) is_last
+              ∙ ap (λ found. some (record { state = after; memory = written at bytes found memory })) is_new
+              ∙ ap (λ memory. some (record { state = after; memory = memory }))
+                  (sym (patch_stores at bytes value memory))))
+        stays
+
+  -- A CASAL that finds another number than it expects is a load. The thread's stores may still wait.
+  pub fails_so :
+      {log : Log} {at bytes : ℕ} {new : ℕ → Option ℕ} {rest : ℕ → Program State} (after : State)
+      (is_usual : after.fpcr ≡ 0)
+      → now.tasks id ≡ executing start log
+      → Leaves (step i registers.state) log (ask (update at bytes new) rest)
+      → rest (M.load bytes at (seen_by now.memory id)) ≡ ret after
+      → new (M.load bytes at (seen_by now.memory id)) ≡ none
+      → ProcessSteps host now [ advancing id ] (with_task now id (ready (over after is_usual)))
+  unfolding outcome
+  fails_so {log} {at} {bytes} {new} {rest} after is_usual is_task leaves is_last is_none =
+      let seen = seen_by now.memory id in
+      let part = range at bytes in
+      let (is_empty, is_asked) =
+        is_first (each_is_usual i registers.state registers.is_usual) leaves λ never. never in
+      let own = at_code loading.fixed.image registers is_there in
+      then_steps id runs
+        (by_user (is_task ∙ ap (executing start) is_empty) (
+          fails (taken part seen) (over after is_usual) refl
+            (record {
+              finds = taken_holds part seen;
+              writes_bytes = λ _ _ never. absurd (none-ne-some _ never);
+              is_drained = λ never. absurd never;
+            })
+            λ rights memory alone.
+              (only_loads at bytes seen rights memory (
+                  permitted loading abi place {now = now} {id = id} is_there
+                    (subst (λ log. Leaves (step i registers.state) log (ask (update at bytes new) rest))
+                      is_empty leaves)
+                    (now.stable id) rights memory alone),
+                λ replays.
+                  let is_read = same_load at bytes seen memory replays.0 in
+                  let misses : new (M.load bytes at memory) ≡ none = ap new is_read ∙ is_none in
+                  (record {
+                    instruction = i;
+                    decodes = is_found loading.fixed.image registers.state.pc i is_there;
+                    address = at;
+                    bytes = bytes;
+                    new = new;
+                    rest = rest;
+                    is_update = is_asked;
+                    stores_none = misses;
+                  },
+                    inl (own, refl, record {
+                      instruction = i;
+                      decodes = is_found loading.fixed.image registers.state.pc i is_there;
+                      left = after;
+                      ends = rw (is_asked, misses, is_read, is_last) refl;
+                      x18 = after.x 18;
+                      same_but_x18 = same_x18 after;
+                      leaves = refl;
+                    })))))
+        stays
+
+-- ## A plain store, in the Mac's pieces
+
+same_entry : {A : Type 0} (table : ThreadId → A) (id : ThreadId) {entry : A}
+    → entry ≡ table id
+    → assigned table id entry ≡ table
+same_entry table id is =
+    fun_ext λ other. ap (λ entry. assigned table id entry other) is ∙ unchanged table id other
+
+twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (one two : A)
+    → assigned (assigned table id one) id two ≡ assigned table id two
+twice table id one two = fun_ext λ other. grind_qf
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading)
+    (id : ThreadId) (registers : Registers) (ghost : Ghost) (at bytes : ℕ) where
+  abbrev chip : Processor
+  chip = processor_of (mac_chip loading.fixed) abi
+
+  -- After these stores, the first of them first.
+  abbrev pub issued : Process chip → Buffer → Log → Process chip
+  issued now pieces log = record now {
+    tasks = assigned now.tasks id (executing (registers, ghost) (pushed (map store_of pieces) log));
+    memory = record now.memory {
+      buffers = assigned now.memory.buffers id (now.memory.buffers id ++ map store_of pieces);
+    };
+  }
+
+  abbrev pub one_for_each : Buffer → List Middle.Label
+  one_for_each [] = []
+  one_for_each (_ ∷ rest) = other_step ∷ one_for_each rest
+
+  -- The instruction may store there, whatever it has done.
+  abbrev MayStore : (stable : ℕ → Bool) → Log → Type 0
+  MayStore stable log =
+      (rights : Rights) (memory : ℕ → ℕ)
+      → MayBeAlone (mac_host loading abi place) stable (registers, ghost) log rights memory
+      → (it : Write) → at ≤ it.at → it.at + it.bytes ≤ at + bytes
+      → IsPlain rights × B.Permits rights (stores (store_of (loose it)))
+
+  pub issues_so : {pieces : Buffer} (now : Process chip) (log : Log)
+      → ArePieces at bytes pieces
+      → now.ended ≡ none
+      → now.tasks id ≡ executing (registers, ghost) log
+      → MayStore (now.stable id) log
+      → ProcessSteps (mac_host loading abi place) now (one_for_each pieces) (issued now pieces log)
+  issues_so now log no_piece _ is_task _ =
+      subst⁻¹
+        (λ (both : (ThreadId → Middle.Task chip) × (ThreadId → List B.Store)).
+          ProcessSteps (mac_host loading abi place) now [] (record now {
+            tasks = both.0;
+            memory = record now.memory { buffers = both.1 };
+          }))
+        (λ i. (same_entry now.tasks id (sym is_task) i,
+            same_entry now.memory.buffers id (append-nil (now.memory.buffers id)) i))
+        stays
+  issues_so now log (piece {it} {rest} _ low high more) runs is_task may =
+      let store = store_of (loose it) in
+      let task = executing (registers, ghost) (stores store ∷ log) in
+      let one = now.memory.buffers id ++ [ store ] in
+      let last = pushed (map store_of rest) (stores store ∷ log) in
+      subst
+        (λ (both : (ThreadId → Middle.Task chip) × (ThreadId → List B.Store)).
+          ProcessSteps (mac_host loading abi place) now (one_for_each (loose it ∷ rest)) (record now {
+            tasks = both.0;
+            memory = record now.memory { buffers = both.1 };
+          }))
+        (λ i. (twice now.tasks id task (executing (registers, ghost) last) i,
+            (twice now.memory.buffers id one (assigned now.memory.buffers id one id ++ map store_of rest)
+              ∙ ap (assigned now.memory.buffers id)
+                  (ap (◌++ map store_of rest) (at_own now.memory.buffers id one)
+                    ∙ append_assoc (now.memory.buffers id) [ store ] (map store_of rest))) i))
+        (then_steps id runs
+          (by_user is_task (
+            acts (stores store)
+              (record {
+                finds = λ _ _ never. absurd (none-ne-some _ never);
+                writes_bytes = patch_is_small it;
+                is_drained = λ never. absurd never;
+              })
+              λ rights memory alone. may rights memory alone it low high))
+          (issues_so (with_task (with_action now id (stores store)) id task) (stores store ∷ log) more
+            runs (at_own now.tasks id task)
+            λ rights memory alone. may rights memory (record {
+              may_run = alone.may_run;
+              can_read = alone.can_read;
+              can_write = alone.can_write;
+              reads_enough = alone.reads_enough;
+              has_bytes = alone.has_bytes;
+              has_image = alone.has_image;
+              replays = alone.replays.1;
+            })))
+
+  -- All pieces of an instruction's store.
+  pub stores_so :
+      {i : Instruction} {log : Log} {value : ℕ} {pieces : Buffer} {rest : Unit {0} → Program State}
+      (now : Process chip)
+      → code_at loading.fixed.image registers.state.pc ≡ some i
+      → now.ended ≡ none
+      → now.tasks id ≡ executing (registers, ghost) log
+      → Leaves (step i registers.state) log (ask (store plain at bytes value) rest)
+      → ArePieces at bytes pieces
+      → ((memory : ℕ → ℕ) → through (map store_of pieces) memory ≡ M.stored bytes at value memory)
+      → ProcessSteps (mac_host loading abi place) now (one_for_each pieces) (issued now pieces log)
+        × Leaves (step i registers.state) (pushed (map store_of pieces) log) (rest tt)
+  stores_so {log} {value} {pieces} {rest} now is_there runs is_task leaves are same =
+      (issues_so now log are runs is_task λ rights memory alone it low high.
+          piece_permitted {rest = rest} at bytes value rights (replayed log memory) it low high
+            (permitted loading abi place {now = now} {id = id} is_there leaves (now.stable id) rights memory
+              alone),
+        has_stored (map store_of pieces) leaves same)
