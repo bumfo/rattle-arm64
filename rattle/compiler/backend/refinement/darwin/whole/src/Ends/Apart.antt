@@ -6,10 +6,11 @@
 
 from MacOS.Machine.Environment use Page, file, is_thread, page_of, read_write
 from MacOS.Machine.Interface use ThreadId
-from MacOS.Machine.Process use Process
+from MacOS.Machine.Process use
+    IsUndisturbed, Pin, Process, Thread, absent, calling, disturbs, disturbs_any, ended, overlaps, pins_of, ready, running
 from MacOS.Numbers use attribute_bytes
 from MacOSOrder.Buffers use buffers
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Aarch64.Chip use code_only
 from Rattle.assembler.specs.Running use Abi, processor_of
 from RattleBehavior.Budget use Usage
@@ -21,14 +22,15 @@ from RattleThreads.Races use holds_unordered
 from RattleThreads.Runs use IsSound, MayWrite, is_being_filled, is_buffered, ProcessSteps, is_pinned, stays
 from RattleWhole.Ends.Back use
     Early, Kept, Late, Leaves, Returns, comes_so, early_itself, is_asleep, late_itself
-from RattleWhole.Ends.Pinned use Held, by_itself, by_kernel, by_return, makes_attribute, opens, in_own, reads_attribute, reads_code
+from RattleWhole.Ends.Pinned use
+    Held, PinsHeld, all_held, by_itself, by_kernel, by_return, makes_attribute, opens, in_own, reads_attribute, reads_code
 from RattleWhole.Host use Loading, PlaceOf, mac_host
 from RattleWhole.Libsystem use mac_chip
 from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page, is_visible
 from RattleWhole.Own use attribute_isnt_shown, errno_page, one_owner
 from RattleWhole.Sides use Keeps, steps_append
 from RattleWhole.Stage use Stage
-from native.Bool use eqb
+from native.Bool use eqb, leb, ltb
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -44,7 +46,7 @@ or_left : {one other : Bool} → one ≡ true → one || other ≡ true
 or_left {one} is = rw is refl
 
 -- An unordered store is one.
-any_then : (address : ℕ) (buffer : List Store)
+pub any_then : (address : ℕ) (buffer : List Store)
     → any (λ (it : Store). it.is_unordered && is_some (it.patch address)) buffer ≡ true
     → any (λ (it : Store). is_some (it.patch address)) buffer ≡ true
 any_then _ [] never = never
@@ -70,6 +72,39 @@ through_same (first ∷ rest) address {ram} {other} same =
         → elim found [ some n ↦ n | none ↦ ram address ] ≡ elim found [ some n ↦ n | none ↦ other address ]
     by_patch none = same
     by_patch (some _) = refl
+
+both_so : {one other : Bool} → one && other ≡ true → (one ≡ true) × (other ≡ true)
+both_so {one = true} is = (refl, is)
+both_so {one = false} never = absurd (false≢true never)
+
+-- Two buffers that overlap have a byte in common.
+common : (address size other other_size : ℕ)
+    → overlaps address size other other_size ≡ true
+    → (at : ℕ) × (in_range (range address size) at ≡ true) × (in_range (range other other_size) at ≡ true)
+common address size other other_size meet =
+    let one : ltb address (other + other_size) ≡ true = (both_so (both_so (both_so meet).0).0).0 in
+    let two : ltb other (address + size) ≡ true = (both_so (both_so (both_so meet).0).0).1 in
+    let three : ltb 0 size ≡ true = (both_so (both_so meet).0).1 in
+    let four : ltb 0 other_size ≡ true = (both_so meet).1 in
+    let below : address < other + other_size = grind only one in
+    let above : other < address + size = grind only two in
+    let some_ : 0 < size = positive size three in
+    let some_too : 0 < other_size = positive other_size four in
+    elim (leb_or address other) [
+      | inl low ↦ (other, grind only (low, above), grind only some_too)
+      | inr low ↦ (address, grind only some_, grind only (low, below))
+    ]
+  where
+    positive : (size : ℕ) → ltb 0 size ≡ true → 0 < size
+    positive zero never = absurd (false≢true never)
+    positive (suc _) _ = omega
+
+    leb_or : (one two : ℕ) → (one ≤ two) ⊎ (two ≤ one)
+    leb_or one two = by_test (leb one two) refl
+      where
+        by_test : (test : Bool) → leb one two ≡ test → (one ≤ two) ⊎ (two ≤ one)
+        by_test true is = inl (grind only is)
+        by_test false isnt = inr (grind only isnt)
 
 mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
     {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
@@ -454,3 +489,59 @@ mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Us
           by_either : (test : Bool) → one ≡ test → now.thread_count ≡ 1
           by_either true is = alone is
           by_either false isnt = other_alone (or_second isnt lent)
+
+  -- ## As the model says it
+
+  -- An access disturbs no other thread's call if it meets none of its bytes.
+  pub undisturbed : (id : ThreadId) (writes : Bool) (address size : ℕ)
+      → ((other : ThreadId)
+          → ¬ (other ≡ id)
+          → lives other
+          → (is_lent : Bool) → writes || is_lent ≡ true
+          → (at : ℕ) → in_range (range address size) at ≡ true
+          → Held_ other is_lent at
+          → ⊥)
+      → IsUndisturbed now id writes address size
+  undisturbed id writes address size never other differs =
+      by_life (is_live (now.threads other)) refl
+    where
+      no_pins : (thread : Thread) → is_live thread ≡ false → pins_of thread ≡ []
+      no_pins absent _ = refl
+      no_pins ended _ = refl
+      no_pins (ready _) _ = refl
+      no_pins (running _ _) _ = refl
+      no_pins (calling _ _ _ _) isnt = absurd (false≢true (sym isnt))
+
+      each_apart : lives other
+          → (pins : List Pin)
+          → PinsHeld loading abi old other pins
+          → disturbs_any writes address size pins ≡ false
+      each_apart _ [] _ = refl
+      each_apart alive (pin ∷ rest) (held, more) =
+          by_test (disturbs writes address size pin) refl (each_apart alive rest more)
+        where
+          by_test : (test : Bool) {later : Bool}
+              → disturbs writes address size pin ≡ test
+              → later ≡ false
+              → test || later ≡ false
+          by_test false _ is = is
+          by_test true is _ =
+              let (meet, uses) = both_so is in
+              let (at, inside, inside_too) = common address size pin.address pin.size meet in
+              absurd (never other differs alive pin.is_lent uses at inside (held at inside_too))
+
+      by_life : (test : Bool)
+          → is_live (now.threads other) ≡ test
+          → disturbs_any writes address size (pins_of (now.threads other)) ≡ false
+      by_life false isnt = ap (disturbs_any writes address size) (no_pins (now.threads other) isnt)
+      by_life true alive = each_apart alive _ (all_held loading abi old other keeps)
+
+  -- A call may use what it holds.
+  pub undisturbed_there : {id : ThreadId}
+      → lives id
+      → (writes : Bool) (address size : ℕ)
+      → ((at : ℕ) → in_range (range address size) at ≡ true → Held_ id writes at)
+      → IsUndisturbed now id writes address size
+  undisturbed_there {id} alive writes address size held =
+      undisturbed id writes address size λ _ differs other_alive _ uses at inside other_held.
+        apart differs alive other_alive (held at inside) other_held uses
