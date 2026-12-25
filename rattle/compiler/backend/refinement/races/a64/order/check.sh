@@ -14,4 +14,5 @@ antt=${ANTT:-build/cargo/release/antt}
 rm -rf build/a64-order
 cp -R ../a64-model/order/instructions/A64Order build/a64-order
 
-exec "$antt" check -j "${JOBS:-4}" compiler/backend/refinement/races/a64/order
+"$antt" check -j "${JOBS:-4}" compiler/backend/refinement/races/a64/order
+exec "$antt" check -j "${JOBS:-4}" compiler/backend/refinement/races/a64/order/tests
