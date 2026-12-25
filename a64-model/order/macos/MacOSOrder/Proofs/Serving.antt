@@ -1,0 +1,254 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each request of an instruction can be done once the thread has promised what it stores.
+
+from A64.Machine.Program use
+    Request, acquires, acquires_pc, barrier, load, plain, releases, store, update
+from A64.Syntax.Integer use all, instructions, loads, stores
+from A64Order.Arm use asking, deciding, fence_of, known_from, order_of, order_of_store, storing
+from A64Order.Code use Needs
+from A64Order.Registers use answer_to, numbers
+use ByteOrder.Language as Small
+from ByteOrder.Language use
+    LoadKind, Operand, ThreadId, Write, all_of, covers, in_part, number, parts, value_of
+from ByteOrder.Promising use Memory, Views, after_read, after_write, before_load, before_store, execute, found, goes_on, is_quiet, latest, make_all, may_read, may_write, read_rests, read_view, taken, view_of, with_message, all_in, Message, moment
+from ByteOrder.Proofs.Alone use Extends, alike, adds_one
+from ByteOrder.Proofs.Bytes use all_in_so
+from ByteOrder.Proofs.Later use early_past, load_past, load_rests_past, needs_past, rests_of_past, view_past
+from ByteOrder.Proofs.Past use latest_there, which_comes, which_comes
+from ByteOrder.Proofs.Reading use CanRead, Reads, can_read, early, needs, place, rests_of, was_there, loaded, update_rests, write_of, updated
+from MacOSOrder.Proofs.Going use Stand, makes_all, may_read_as_of, may_write_there, promised, promised_more, promised_stand, message_there
+from MacOSOrder.Proofs.Within use Within, still_within, loaded_keeps
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The thread promises these stores, and then does the instruction.
+pub record CanDo (memory : Memory) (id : ThreadId) (s : Views) (it : Small.Instruction)
+    : Type 0 where
+  pub writes : List Write
+  pub choice : ℕ → ℕ
+  pub after : Views
+  pub does : execute (promised id writes memory) id s it choice ≡ some after
+
+mod _ {memory : Memory} {id : ThreadId} {s : Views} (within : Within memory.length s) where
+  pub can_load : (kind : LoadKind) (into bytes : ℕ) (at : Operand)
+      → CanDo memory id s (Small.load kind into bytes at)
+  unfolding promised
+  can_load kind into bytes at = record {
+    writes = [];
+    choice = λ _. memory.length;
+    after = _;
+    does =
+        ap
+          (λ may.
+            cond may
+              (some (goes_on (
+                after_read memory s (Small.is_acquire kind) into bytes (place s at) (rests_of s at)
+                  (early s kind at) λ _. memory.length)))
+              none)
+          (may_read_as_of {memory = memory} {s = s} memory.length bytes (place s at) omega
+            (early_past within.past kind at) within.coherent);
+  }
+
+  pub can_store : (kind : Small.StoreKind) (bytes : ℕ) (at value : Operand)
+      → CanDo memory id s (Small.store kind bytes at value)
+  can_store kind bytes at value =
+      let write : Write = record {
+        at = place s at;
+        bytes = bytes;
+        value = value_of value s.own.registers;
+        is_call = false;
+      } in
+      let all : ℕ = max (rests_of s at) (rests_of s value) in
+      let past = within.past in
+      let early : before_store s (Small.is_release kind) all ≤ memory.length =
+        go (Small.is_release kind) (rests_of_past past at) (rests_of_past past value) in
+      let (after, makes) =
+        makes_all {memory = promised id (parts kind write) memory} {id = id}
+          {is_release = Small.is_release kind}
+          {before = before_store s (Small.is_release kind) all}
+          {needs = max (needs s at) (needs s value)} {rests = all}
+          (parts kind write) memory.length (λ n. suc (n + memory.length)) s
+          (λ _. refl) early within.coherent within.unmade
+          (promised_stand id (parts kind write) memory) in
+      record {
+        writes = parts kind write;
+        choice = λ n. suc (n + memory.length);
+        after = goes_on (record after { control = max (rests_of s at) s.control });
+        does =
+            ap
+              (λ made. elim made [
+                | some it ↦ some (goes_on (record it { control = max (rests_of s at) s.control }))
+                | none ↦ none
+              ])
+              makes;
+      }
+    where
+      go : {first second : ℕ} (is_release : Bool)
+          → first ≤ memory.length
+          → second ≤ memory.length
+          → before_store s is_release (max first second) ≤ memory.length
+      go true one other = omega (one, other, within.past.control, within.past.acquired, within.stored,
+          within.past.read, within.past.written)
+      go false one other =
+          omega (one, other, within.past.control, within.past.acquired, within.stored)
+
+  pub can_fence : (kind : Small.Fence) → CanDo memory id s (Small.fence kind)
+  can_fence Small.full =
+      record { writes = []; choice = λ _. 0; after = _; does = refl }
+  can_fence Small.loads =
+      record { writes = []; choice = λ _. 0; after = _; does = refl }
+  can_fence Small.stores =
+      record { writes = []; choice = λ _. 0; after = _; does = refl }
+
+-- ## Atomic operations
+
+quiet_now : (memory : Memory) (id : ThreadId) (address first last : ℕ)
+    → ((other : ℕ)
+        → first < other
+        → other < last
+        → covers (memory.message other).write address ≡ false)
+    → is_quiet memory id address first last ≡ true
+unfolding is_quiet
+quiet_now _ _ _ _ zero _ = refl
+quiet_now memory id address first (suc last) none_between =
+    go (which_comes first last) (quiet_now memory id address first last λ other after before.
+        none_between other after omega)
+  where
+    go : (first < last) ⊎ (last ≤ first)
+        → is_quiet memory id address first last ≡ true
+        → is_quiet memory id address first (suc last) ≡ true
+    go (inl later) rest = grind (none_between last later omega, rest)
+    go (inr early) rest = grind (early, rest)
+
+mod _ {memory : Memory} {id : ThreadId} {s : Views} {into bytes : ℕ} {at : Operand}
+    {uses : List ℕ} {new : ℕ → List ℕ → Option ℕ} (choice : ℕ → ℕ)
+    (may : may_read memory s (early s Small.acquires at) bytes (place s at) (λ _. choice 0) ≡ true)
+    where
+  update_fails :
+      new (was_there memory s bytes at λ _. choice 0) (all_of uses s.own.registers) ≡ none
+      → execute memory id s (Small.update into bytes at uses new) choice
+        ≡ some (goes_on (loaded memory s bytes at Small.acquires into λ _. choice 0))
+  update_fails gives = grind_qf (may, gives)
+
+  update_does : (value : ℕ)
+      → new (was_there memory s bytes at λ _. choice 0) (all_of uses s.own.registers) ≡ some value
+      → (may_write memory id
+            (loaded memory s bytes at Small.acquires into λ _. choice 0)
+            (before_store
+              (loaded memory s bytes at Small.acquires into λ _. choice 0)
+              true
+              (update_rests memory s bytes at uses λ _. choice 0))
+            (write_of s bytes at value)
+            (choice 1)
+          && all_in bytes (place s at)
+              λ address.
+                is_quiet memory id address (taken memory s (λ _. choice 0) address) (choice 1))
+        ≡ true
+      → execute memory id s (Small.update into bytes at uses new) choice
+        ≡ some (goes_on (updated memory id s into bytes at uses (λ _. choice 0) value (choice 1)))
+  update_does value gives can = grind_qf (may, gives, can)
+
+mod _ {memory : Memory} {id : ThreadId} {s : Views} (within : Within memory.length s) where
+  -- The load takes the latest store to each byte, and the store comes right after it.
+  pub can_update :
+      (into bytes : ℕ) (at : Operand) (uses : List ℕ) (new : ℕ → List ℕ → Option ℕ)
+      → CanDo memory id s (Small.update into bytes at uses new)
+  unfolding promised
+  can_update into bytes at uses new =
+      go (new (was_there memory s bytes at now) (all_of uses s.own.registers)) refl
+    where
+      now : ℕ → ℕ
+      now = λ _. memory.length
+
+      before_past : early s Small.acquires at ≤ memory.length
+      before_past = early_past within.past Small.acquires at
+
+      reads : may_read memory s (early s Small.acquires at) bytes (place s at) now ≡ true
+      reads = may_read_as_of {memory = memory} {s = s} memory.length bytes (place s at) omega before_past
+            within.coherent
+
+      can : Reads memory s bytes at Small.acquires now
+      can = can_read memory s (early s Small.acquires at) bytes (place s at) now reads
+
+      go : (found_new : Option ℕ)
+          → new (was_there memory s bytes at now) (all_of uses s.own.registers) ≡ found_new
+          → CanDo memory id s (Small.update into bytes at uses new)
+      go none nothing = record {
+        writes = [];
+        choice = now;
+        after = goes_on (loaded memory s bytes at Small.acquires into now);
+        does =
+            update_fails {memory = memory} {id = id} {s = s} {into = into} {bytes = bytes} {at = at}
+              {uses = uses} {new = new} now reads nothing;
+      }
+      go (some value) gives =
+          let write : Write = write_of s bytes at value in
+          let new_message : Message = record { by = id; write = write } in
+          let bigger : Memory = with_message memory new_message in
+          let more : Extends memory bigger = adds_one memory new_message in
+          let same = alike more Small.acquires bytes at now within.past can in
+          let loaded_there : Views = loaded bigger s bytes at Small.acquires into now in
+          let rests : ℕ = update_rests bigger s bytes at uses now in
+          let rests_past : rests ≤ memory.length =
+            omega (same.rests, load_rests_past within.past Small.acquires bytes at now can,
+              view_past uses s.rests memory.length within.past.rests) in
+          let there : Within memory.length loaded_there =
+            subst (Within memory.length) (sym (same.after into))
+              (loaded_keeps {memory = memory} Small.acquires bytes at into now within can) in
+          let may : may_write bigger id loaded_there (before_store loaded_there true rests) write
+              (suc memory.length) ≡ true =
+            may_write_there {memory = bigger} {s = loaded_there} memory.length
+              (omega (rests_past, there.past.control, there.past.acquired, there.stored,
+                there.past.read, there.past.written))
+              there.coherent (there.unmade (suc memory.length) omega) omega
+              (message_there memory new_message) in
+          let quiet : all_in bytes (place s at)
+              (λ address. is_quiet bigger id address (taken bigger s now address)
+                (suc memory.length)) ≡ true =
+            all_in_so bytes (place s at) _ λ address _.
+              quiet_now bigger id address (taken bigger s now address) (suc memory.length)
+                (none_between bigger address (within.past.forward_time address)) in
+          let choice : ℕ → ℕ = λ n. cond (eqb n 0) memory.length (suc memory.length) in
+          record {
+            writes = [ write ];
+            choice = choice;
+            after = _;
+            does =
+                update_does {memory = bigger} {id = id} {s = s} {into = into} {bytes = bytes} {at = at}
+                  {uses = uses} {new = new} choice
+                  (may_read_as_of {memory = bigger} {s = s} memory.length bytes (place s at) omega
+                    before_past within.coherent)
+                  value
+                  (ap (λ it. new it (all_of uses s.own.registers)) same.was ∙ gives)
+                  (grind_qf (may, quiet));
+          }
+        where
+          none_between : (bigger : Memory) (address : ℕ)
+              → s.forward_time address ≤ memory.length
+              → (other : ℕ)
+              → taken bigger s now address < other
+              → other < suc memory.length
+              → covers (bigger.message other).write address ≡ false
+          none_between bigger address own other after before =
+              not_there (covers (bigger.message other).write address) refl
+            where
+              same_time : moment s now address ≡ memory.length
+              same_time = omega own
+
+              later : latest bigger memory.length address < other
+              later = subst (λ time. latest bigger time address < other) same_time after
+
+              not_there : (it : Bool)
+                  → covers (bigger.message other).write address ≡ it
+                  → covers (bigger.message other).write address ≡ false
+              not_there false other_byte = other_byte
+              not_there true stored_there =
+                  absurd (omega (later, latest_there bigger address other memory.length omega omega stored_there))
