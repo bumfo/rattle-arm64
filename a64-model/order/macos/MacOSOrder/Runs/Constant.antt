@@ -1,0 +1,652 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What stays as it is in a run: the program's code, the functions that the file imports, and what a thread
+-- got at its start.
+--
+-- Each executable page is one of the file. The model has no step that makes another one executable, and
+-- none that changes a page of the file.
+from MacOSOrder.Runs.Log use taken_shape, at_number, Log, shape_at, tables_of
+from A64.Encoding.Instruction use decode
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Environment, IsFree, Page, allows_byte, allows_first, file, free_thread, has_byte, if_ours,
+    is_in, is_of_thread, is_ours, is_some, is_thread, map_pages, no_rights, of_thread, open_pages,
+    opened, page_of, read_write, refuses_some, set_pages, with_rights, without_thread
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use Next, call, finish, instruction, next_at, no_code, unknown
+from MacOS.Machine.Service use Ask, Gives, ask
+from MacOS.Machine.Step use Birth, new_page, with_thread
+from MacOSOrder.Runs.Changing use is_set
+from MacOSOrder.Runs.Parting use
+    Shares, answer, asleep, change, forbid, look, notify, open_up, request, show, unmap, wait,
+    wake_all, wake_nobody, wake_one
+from MacOSOrder.Runs.Script use Shape
+from MacOSOrder.Runs.Slipping use Steady
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌≤◌
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective, some-ne-none
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsExecutable : Environment → (page : ℕ) → Page → Type 0
+IsExecutable now page it = (now.pages page ≡ some it) × (it.rights.executable ≡ true)
+
+-- The premise on the start. `is_open` is that no call is still mapping the page.
+pub record OnlyFile (now : Environment) : Type 0 where
+  pub owner : (page : ℕ) (it : Page) → IsExecutable now page it → it.owner ≡ file
+  pub is_open : (page : ℕ) (it : Page) → IsExecutable now page it → it.opened_by ≡ none
+
+pub record SameCode (one two : Environment) : Type 0 where
+  pub code : one.code ≡ two.code
+  pub entries : one.entries ≡ two.entries
+  pub there : (page : ℕ) (it : Page) → IsExecutable one page it → IsExecutable two page it
+  pub back : (page : ℕ) (it : Page) → IsExecutable two page it → IsExecutable one page it
+
+pub record SameStart (one two : Environment) (u : ThreadId) : Type 0 where
+  pub registers : one.first_registers u ≡ two.first_registers u
+  pub errno : one.errno_at u ≡ two.errno_at u
+
+pub record Keeps (one two : Shape) : Type 0 where
+  pub only_file : OnlyFile two.environment
+  pub same_code : SameCode one.environment two.environment
+  pub no_fewer : one.thread_count ≤ two.thread_count
+  pub same_start :
+      (u : ThreadId) → ltb u one.thread_count ≡ true → SameStart one.environment two.environment u
+
+-- ## The next instruction
+
+same_back : {one two : Environment} → SameCode one two → SameCode two one
+same_back same = record {
+  code = sym same.code;
+  entries = sym same.entries;
+  there = same.back;
+  back = same.there;
+}
+
+start_back : {one two : Environment} {u : ThreadId} → SameStart one two u → SameStart two one u
+start_back same = record { registers = sym same.registers; errno = sym same.errno }
+
+abbrev may_run : Environment → (at : ℕ) → Bool
+may_run now at = allows_first now (λ it. it.executable) at 4 && eqb (at % 4) 0
+
+abbrev refused : Environment → (at : ℕ) → Bool
+refused now at = refuses_some now (λ it. it.executable) at 4
+
+abbrev word : Environment → (at : ℕ) → Option Instruction
+word now at = decode (number_of (bytes_at now.code at 4))
+
+abbrev chosen :
+    (is_end : Bool) (entry : Option Function) (may : Bool) (word : Option Instruction)
+    (is_refused : Bool)
+    → Next
+chosen is_end entry may word is_refused = cond is_end finish (elim entry [
+  | some function ↦ call function
+  | none ↦
+      cond may (elim word [ some it ↦ instruction it | none ↦ unknown ])
+        (cond is_refused no_code unknown)
+])
+
+abbrev the_instruction : Next → Option Instruction
+the_instruction (instruction it) = some it
+the_instruction _ = none
+
+abbrev the_call : Next → Option Function
+the_call (call it) = some it
+the_call _ = none
+
+only_instruction :
+    (is_end : Bool) (entry : Option Function) (may : Bool) (word : Option Instruction)
+    (is_refused : Bool) {i : Instruction}
+    → chosen is_end entry may word is_refused ≡ instruction i
+    → (is_end ≡ false) × (entry ≡ none) × (may ≡ true) × (word ≡ some i)
+only_instruction false none true (some _) _ it = (refl, refl, refl, ap the_instruction it)
+only_instruction false none true none _ it = absurd (some-ne-none _ (sym (ap the_instruction it)))
+only_instruction false none false _ true it = absurd (some-ne-none _ (sym (ap the_instruction it)))
+only_instruction false none false _ false it = absurd (some-ne-none _ (sym (ap the_instruction it)))
+only_instruction false (some _) _ _ _ it = absurd (some-ne-none _ (sym (ap the_instruction it)))
+only_instruction true _ _ _ _ it = absurd (some-ne-none _ (sym (ap the_instruction it)))
+
+only_call :
+    (is_end : Bool) (entry : Option Function) (may : Bool) (word : Option Instruction)
+    (is_refused : Bool) {function : Function}
+    → chosen is_end entry may word is_refused ≡ call function
+    → (is_end ≡ false) × (entry ≡ some function)
+only_call false (some _) _ _ _ it = (refl, ap the_call it)
+only_call false none true (some _) _ it = absurd (some-ne-none _ (sym (ap the_call it)))
+only_call false none true none _ it = absurd (some-ne-none _ (sym (ap the_call it)))
+only_call false none false _ true it = absurd (some-ne-none _ (sym (ap the_call it)))
+only_call false none false _ false it = absurd (some-ne-none _ (sym (ap the_call it)))
+only_call true _ _ _ _ it = absurd (some-ne-none _ (sym (ap the_call it)))
+
+both_true : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
+both_true true true _ = (refl, refl)
+both_true true false both = absurd (true≢false (sym both))
+both_true false _ both = absurd (true≢false (sym both))
+
+mod _ {one two : Environment} (only_file : OnlyFile one) (same : SameCode one two) where
+  byte_too : (address : ℕ)
+      → allows_byte one (λ it. it.executable) address ≡ true
+      → allows_byte two (λ it. it.executable) address ≡ true
+  byte_too address may = go (one.pages (page_of address)) refl may
+    where
+      byte_in : Option Page → Bool
+      byte_in page = elim page [
+        | some it ↦
+            it.rights.executable && has_byte two it.owner address && not (is_some it.opened_by)
+        | none ↦ false
+      ]
+
+      go : (page : Option Page)
+          → one.pages (page_of address) ≡ page
+          → elim page [
+            | some it ↦
+                it.rights.executable && has_byte one it.owner address && not (is_some it.opened_by)
+            | none ↦ false
+          ]
+            ≡ true
+          → allows_byte two (λ it. it.executable) address ≡ true
+      go none _ may = absurd (true≢false (sym may))
+      go (some it) there may =
+          let (both, _) = both_true _ _ may in
+          let (runs, _) = both_true _ _ both in
+          let there_too = same.there _ it (there, runs) in
+          ap byte_in there_too.0
+          ∙ ap₂ (λ runs owner. runs && has_byte two owner address && not (is_some it.opened_by))
+              there_too.1 (only_file.owner _ it (there, runs))
+          ∙ ap (λ by. not (is_some by)) (only_file.is_open _ it (there, runs))
+
+  all_too : (address size : ℕ)
+      → allows_first one (λ it. it.executable) address size ≡ true
+      → allows_first two (λ it. it.executable) address size ≡ true
+  all_too _ zero _ = refl
+  all_too address (suc size) may =
+      let (first, rest) = both_true _ _ may in
+      ap₂ (λ one two. one && two) (byte_too (address + size) first) (all_too address size rest)
+
+  same_end : {u : ThreadId}
+      → SameStart one two u
+      → (at : ℕ) → eqb at ((one.first_registers u).x 30) ≡ eqb at ((two.first_registers u).x 30)
+  same_end start at = ap (λ (s : State). eqb at (s.x 30)) start.registers
+
+  same_entry : (at : ℕ) → one.entries at ≡ two.entries at
+  same_entry at = ap (λ (entries : ℕ → Option Function). entries at) same.entries
+
+  same_word : (at : ℕ) → word one at ≡ word two at
+  same_word at = ap (λ (code : ℕ → ℕ). decode (number_of (bytes_at code at 4))) same.code
+
+  pub same_next_instruction : {u : ThreadId} {at : ℕ} {i : Instruction}
+      → SameStart one two u
+      → next_at one u at ≡ instruction i
+      → next_at two u at ≡ instruction i
+  same_next_instruction {u} {at} {i} start is_it =
+      let (not_end, no_entry, may, it) =
+        only_instruction (eqb at ((one.first_registers u).x 30)) (one.entries at) (may_run one at)
+          (word one at) (refused one at) is_it in
+      let (runs, aligned) = both_true _ _ may in
+      ap₂ (λ is_end entry. chosen is_end entry (may_run two at) (word two at) (refused two at))
+        (sym (same_end start at) ∙ not_end) (sym (same_entry at) ∙ no_entry)
+      ∙ ap₂ (λ may word. chosen false none may word (refused two at))
+          (ap₂ (λ one two. one && two) (all_too at 4 runs) aligned) (sym (same_word at) ∙ it)
+
+  pub same_next_call : {u : ThreadId} {at : ℕ} {function : Function}
+      → SameStart one two u
+      → next_at one u at ≡ call function
+      → next_at two u at ≡ call function
+  same_next_call {u} {at} {function} start is_it =
+      let (not_end, it) =
+        only_call (eqb at ((one.first_registers u).x 30)) (one.entries at) (may_run one at)
+          (word one at) (refused one at) is_it in
+      ap₂ (λ is_end entry. chosen is_end entry (may_run two at) (word two at) (refused two at))
+        (sym (same_end start at) ∙ not_end) (sym (same_entry at) ∙ it)
+
+-- ## What each step leaves
+
+-- What a page's change leaves of the executable ones.
+record PagesKept (before after : ℕ → Option Page) : Type 0 where
+  there : (page : ℕ) (it : Page)
+      → before page ≡ some it
+      → it.rights.executable ≡ true
+      → after page ≡ some it
+  back : (page : ℕ) (it : Page)
+      → after page ≡ some it
+      → it.rights.executable ≡ true
+      → before page ≡ some it
+
+pages_same : (pages : ℕ → Option Page) → PagesKept pages pages
+pages_same _ = record { there = λ _ _ there _. there; back = λ _ _ there _. there }
+
+-- If a change of a page of the file is none, and no page becomes executable, it is one that keeps them.
+record IsHarmless (now : Environment) (change : Option Page → Option Page) : Type 0 where
+  on_file : (page : ℕ) (it : Page) → IsExecutable now page it → change (some it) ≡ some it
+  makes_none : (page : ℕ) (it : Page)
+      → change (now.pages page) ≡ some it
+      → it.rights.executable ≡ true
+      → now.pages page ≡ some it
+
+changed_pages : {now : Environment} (first count : ℕ) {change : Option Page → Option Page}
+    → IsHarmless now change
+    → PagesKept now.pages (set_pages first count change now).pages
+changed_pages {now} first count {change} harmless = record {
+  there = λ page it there runs. go page it there runs (is_in first count page);
+  back = λ page it. come page it (is_in first count page);
+}
+  where
+    go : (page : ℕ) (it : Page)
+        → now.pages page ≡ some it
+        → it.rights.executable ≡ true
+        → (inside : Bool) → cond inside (change (now.pages page)) (now.pages page) ≡ some it
+    go page it there runs true = ap change there ∙ harmless.on_file page it (there, runs)
+    go page it there runs false = there
+
+    come : (page : ℕ) (it : Page) (inside : Bool)
+        → cond inside (change (now.pages page)) (now.pages page) ≡ some it
+        → it.rights.executable ≡ true
+        → now.pages page ≡ some it
+    come page it true there runs = harmless.makes_none page it there runs
+    come page it false there _ = there
+
+mod _ {now : Environment} (only : OnlyFile now) where
+  unmaps_harmless : IsHarmless now (if_ours λ _. none)
+  unmaps_harmless = record {
+    on_file =
+        λ page it so. ap (λ owner. cond (is_ours owner) none (some it)) (only.owner page it so);
+    makes_none = λ page it. go (now.pages page) it;
+  }
+    where
+      go : (page : Option Page) (it : Page)
+          → if_ours (λ _. none) page ≡ some it
+          → it.rights.executable ≡ true
+          → page ≡ some it
+      go none _ there _ = there
+      go (some old) it there _ = by_owner (is_ours old.owner) there
+        where
+          by_owner : (is_ours : Bool) → cond is_ours none (some old) ≡ some it → some old ≡ some it
+          by_owner true there = absurd (some-ne-none _ (sym there))
+          by_owner false there = there
+
+  forbids_harmless : IsHarmless now (if_ours (with_rights no_rights))
+  forbids_harmless = record {
+    on_file = λ page it so.
+        ap (λ owner. cond (is_ours owner) (with_rights no_rights (some it)) (some it))
+          (only.owner page it so);
+    makes_none = λ page it. go (now.pages page) it;
+  }
+    where
+      go : (page : Option Page) (it : Page)
+          → if_ours (with_rights no_rights) page ≡ some it
+          → it.rights.executable ≡ true
+          → page ≡ some it
+      go none _ there _ = there
+      go (some old) it there runs = by_owner (is_ours old.owner) there
+        where
+          by_owner : (is_ours : Bool)
+              → cond is_ours (with_rights no_rights (some old)) (some old) ≡ some it
+              → some old ≡ some it
+          by_owner true there = absurd (true≢false (
+                sym runs
+                ∙ sym (ap (λ (it : Page). it.rights.executable) (some-injective _ _ there))))
+          by_owner false there = there
+
+  opens_all : (id : ThreadId) → PagesKept now.pages (open_pages id now).pages
+  opens_all id = record {
+    there = λ page it there runs.
+        ap (opened id) there
+        ∙ ap (λ by. some (record it { opened_by = cond (is_thread by id) none by }))
+            (only.is_open page it (there, runs))
+        ∙ ap (λ by. some (record it { opened_by = by })) (sym (only.is_open page it (there, runs)));
+    back = λ page it there runs. go page it (now.pages page) refl there runs;
+  }
+    where
+      go : (page : ℕ) (it : Page) (old : Option Page)
+          → now.pages page ≡ old
+          → opened id old ≡ some it
+          → it.rights.executable ≡ true
+          → old ≡ some it
+      go _ _ none _ there _ = there
+      go page it (some old) was there runs =
+          let runs_too : old.rights.executable ≡ true =
+            ap (λ (it : Page). it.rights.executable) (some-injective _ _ there) ∙ runs in
+          let is_open = only.is_open page old (was, runs_too) in
+          ap (λ by. some (record old { opened_by = by })) is_open
+          ∙ sym
+              (ap (λ by. some (record old { opened_by = cond (is_thread by id) none by })) is_open)
+          ∙ there
+
+  frees_thread : (id : ThreadId) → PagesKept now.pages (free_thread id now).pages
+  frees_thread id = record {
+    there = λ page it there runs.
+        ap (without_thread id) there
+        ∙ ap (λ owner. cond (is_of_thread id owner) none (some it))
+            (only.owner page it (there, runs));
+    back = λ page it there _. go it (now.pages page) there;
+  }
+    where
+      go : (it : Page) (old : Option Page) → without_thread id old ≡ some it → old ≡ some it
+      go _ none there = there
+      go it (some old) there = by_owner (is_of_thread id old.owner) there
+        where
+          by_owner : (is_its : Bool) → cond is_its none (some old) ≡ some it → some old ≡ some it
+          by_owner true there = absurd (some-ne-none _ (sym there))
+          by_owner false there = there
+
+  maps_new : {first count : ℕ} (new : Page)
+      → new.rights.executable ≡ false
+      → IsFree now first count
+      → PagesKept now.pages (map_pages first count new now).pages
+  maps_new {first} {count} new not_run is_free = record {
+    there = λ page it there _. go page it there (is_in first count page) refl;
+    back = λ page it. come page it (is_in first count page);
+  }
+    where
+      go : (page : ℕ) (it : Page)
+          → now.pages page ≡ some it
+          → (inside : Bool) → is_in first count page ≡ inside
+          → cond inside (some new) (now.pages page) ≡ some it
+      go page it there true inside = absurd (some-ne-none _ (sym there ∙ is_free.2 page inside))
+      go page it there false _ = there
+
+      come : (page : ℕ) (it : Page) (inside : Bool)
+          → cond inside (some new) (now.pages page) ≡ some it
+          → it.rights.executable ≡ true
+          → now.pages page ≡ some it
+      come page it true there runs = absurd (true≢false (
+            sym runs
+            ∙ sym (ap (λ (it : Page). it.rights.executable) (some-injective _ _ there))
+            ∙ not_run))
+      come page it false there _ = there
+
+-- ## Between two shapes
+
+keeps_if : {one two : Shape}
+    → OnlyFile one.environment
+    → one.environment.code ≡ two.environment.code
+    → one.environment.entries ≡ two.environment.entries
+    → PagesKept one.environment.pages two.environment.pages
+    → one.thread_count ≤ two.thread_count
+    → ((u : ThreadId) → ltb u one.thread_count ≡ true → SameStart one.environment two.environment u)
+    → Keeps one two
+keeps_if only code entries pages no_fewer same_start = record {
+  only_file = record {
+    owner = λ page it (there, runs). only.owner page it (pages.back page it there runs, runs);
+    is_open = λ page it (there, runs). only.is_open page it (pages.back page it there runs, runs);
+  };
+  same_code = record {
+    code = code;
+    entries = entries;
+    there = λ page it (there, runs). (pages.there page it there runs, runs);
+    back = λ page it (there, runs). (pages.back page it there runs, runs);
+  };
+  no_fewer = no_fewer;
+  same_start = same_start;
+}
+
+pub keeps_itself : {it : Shape} → OnlyFile it.environment → Keeps it it
+keeps_itself {it} only =
+    keeps_if only refl refl (pages_same it.environment.pages) omega
+      λ _ _. record { registers = refl; errno = refl }
+
+pub keeps_on : {one two three : Shape} → Keeps one two → Keeps two three → Keeps one three
+keeps_on first second = record {
+  only_file = second.only_file;
+  same_code = record {
+    code = first.same_code.code ∙ second.same_code.code;
+    entries = first.same_code.entries ∙ second.same_code.entries;
+    there = λ page it so. second.same_code.there page it (first.same_code.there page it so);
+    back = λ page it so. first.same_code.back page it (second.same_code.back page it so);
+  };
+  no_fewer = omega (first.no_fewer, second.no_fewer);
+  same_start = λ u early.
+      let one = first.same_start u early in
+      let two = second.same_start u (still_early u early first.no_fewer) in
+      record { registers = one.registers ∙ two.registers; errno = one.errno ∙ two.errno };
+}
+  where
+    still_early : (u : ThreadId) {n m : ℕ} → ltb u n ≡ true → n ≤ m → ltb u m ≡ true
+    still_early u early more = (ltb-eq-true_iff _ _).1 (omega ((ltb-eq-true_iff _ _).0 early, more))
+
+-- The same threads.
+leaves_starts : {one two : Environment} {count : ℕ}
+    → one.first_registers ≡ two.first_registers
+    → one.errno_at ≡ two.errno_at
+    → (u : ThreadId) → ltb u count ≡ true
+    → SameStart one two u
+leaves_starts registers errno u _ = record {
+  registers = ap (λ (f : ThreadId → State). f u) registers;
+  errno = ap (λ (f : ThreadId → ℕ). f u) errno;
+}
+
+pub share_keeps :
+    {now : Environment} {id : ThreadId} {asked : Ask} {given : Gives asked} {is_drained : Bool}
+    {event : Option Event} {after : Environment} {count : ℕ} {trace trace' : List Event}
+    → OnlyFile now
+    → Shares now id asked given is_drained event after
+    → Keeps
+        (record { environment = now; thread_count = count; trace = trace })
+        (record { environment = after; thread_count = count; trace = trace' })
+share_keeps {now} only request =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only (answer _) =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only show =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only look =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only change =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only notify =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only (unmap {first} {count}) =
+    keeps_if only refl refl (changed_pages first count (unmaps_harmless only)) omega
+      (leaves_starts refl refl)
+share_keeps {now} only (forbid {first} {count}) =
+    keeps_if only refl refl (changed_pages first count (forbids_harmless only)) omega
+      (leaves_starts refl refl)
+share_keeps {id = id} only open_up =
+    keeps_if only refl refl (opens_all only id) omega (leaves_starts refl refl)
+share_keeps {now} only (wait _) =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only wake_all =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only (wake_one _ _) =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+share_keeps {now} only (wake_nobody _) =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+
+pub map_keeps :
+    {now : Environment} {id : ThreadId} {first count threads : ℕ} {trace trace' : List Event}
+    → OnlyFile now
+    → IsFree now first count
+    → Keeps
+        (record { environment = now; thread_count = threads; trace = trace })
+        (record {
+          environment = map_pages first count (new_page id) now;
+          thread_count = threads;
+          trace = trace';
+        })
+map_keeps {id = id} only is_free =
+    keeps_if only refl refl (maps_new only (new_page id) refl is_free) omega
+      (leaves_starts refl refl)
+
+pub sleep_keeps :
+    {now : Environment} {id : ThreadId} {address threads : ℕ} (is_same : Bool)
+    {trace trace' : List Event}
+    → OnlyFile now
+    → Keeps
+        (record { environment = now; thread_count = threads; trace = trace })
+        (record {
+          environment = asleep now id address is_same;
+          thread_count = threads;
+          trace = trace';
+        })
+sleep_keeps {now} true only =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+sleep_keeps {now} false only =
+    keeps_if only refl refl (pages_same now.pages) omega (leaves_starts refl refl)
+
+pub free_keeps : {now : Environment} {id : ThreadId} {threads : ℕ} {trace trace' : List Event}
+    → OnlyFile now
+    → Keeps
+        (record { environment = now; thread_count = threads; trace = trace })
+        (record { environment = free_thread id now; thread_count = threads; trace = trace' })
+free_keeps {id = id} only =
+    keeps_if only refl refl (frees_thread only id) omega (leaves_starts refl refl)
+
+pub spawn_keeps : {now : Environment} {start argument threads : ℕ} {trace trace' : List Event}
+    → OnlyFile now
+    → (birth : Birth now start argument)
+    → Keeps
+        (record { environment = now; thread_count = threads; trace = trace })
+        (record {
+          environment = with_thread threads birth;
+          thread_count = suc threads;
+          trace = trace';
+        })
+spawn_keeps {now} {threads = threads} only birth =
+    keeps_if only refl refl
+      (maps_new only (record { owner = of_thread threads; rights = read_write; opened_by = none })
+        refl birth.is_free)
+      omega
+      λ u early. record {
+        registers = sym ((is_set {before = now.first_registers}).others u (not_last u early));
+        errno = sym ((is_set {before = now.errno_at}).others u (not_last u early));
+      }
+  where
+    not_last : (u : ThreadId) → ltb u threads ≡ true → eqb u threads ≡ false
+    not_last u early = grind early
+
+-- ## Along a log
+
+-- Each step keeps it, from the shape before the first step to the one after the last.
+unfoldable pub Chain : Shape → List (ThreadId × Shape) → Shape → Type 0
+Chain first [] last = Keeps first last
+Chain first ((_, next) ∷ rest) last = Keeps first next × Chain next rest last
+
+chain_from : {first middle last : Shape} (steps : List (ThreadId × Shape))
+    → Keeps first middle
+    → Chain middle steps last
+    → Chain first steps last
+unfolding Chain
+chain_from [] one more = keeps_on one more
+chain_from (_ ∷ _) one (next, more) = (keeps_on one next, more)
+
+pub chain_on : {first middle last : Shape} (steps more : List (ThreadId × Shape))
+    → Chain first steps middle
+    → Chain middle more last
+    → Chain first (steps ++ more) last
+unfolding Chain
+chain_on [] more one two = chain_from more one two
+chain_on (_ ∷ rest) more (one, others) two = (one, chain_on rest more others two)
+
+-- The shape after so many of the steps.
+shape_after : Shape → List (ThreadId × Shape) → ℕ → Option Shape
+shape_after first _ zero = some first
+shape_after _ steps (suc n) = taken_shape (at_number steps n)
+
+kept_from : {first last next : Shape} (steps : List (ThreadId × Shape)) (n : ℕ)
+    → Chain first steps last
+    → taken_shape (at_number steps n) ≡ some next
+    → Keeps first next
+unfolding Chain at_number
+kept_from [] _ _ nope = absurd (some-ne-none _ (sym nope))
+kept_from ((_, one) ∷ _) zero (keeps, _) is_it =
+    subst (λ next. Keeps _ next) (some-injective _ _ is_it) keeps
+kept_from (_ ∷ rest) (suc n) (keeps, more) is_it = keeps_on keeps (kept_from rest n more is_it)
+
+pub last_only : {first last : Shape} (steps : List (ThreadId × Shape))
+    → Chain first steps last
+    → OnlyFile last.environment
+unfolding Chain
+last_only [] keeps = keeps.only_file
+last_only (_ ∷ rest) (_, more) = last_only rest more
+
+-- Of two shapes in the log the earlier one keeps to the later one.
+in_order : {first last one two : Shape} (steps : List (ThreadId × Shape)) (n m : ℕ)
+    → OnlyFile first.environment
+    → Chain first steps last
+    → shape_after first steps n ≡ some one
+    → shape_after first steps m ≡ some two
+    → n ≤ m
+    → Keeps one two
+unfolding Chain at_number shape_after
+in_order {first} _ zero zero only _ is_one is_two _ =
+    subst (λ two. Keeps _ two) (some-injective _ _ is_two)
+      (subst (λ one. Keeps one first) (some-injective _ _ is_one) (keeps_itself only))
+in_order steps zero (suc m) _ chain is_one is_two _ =
+    subst (λ one. Keeps one _) (some-injective _ _ is_one) (kept_from steps m chain is_two)
+in_order _ (suc _) zero _ _ _ _ wrong = absurd (omega wrong)
+in_order [] (suc _) (suc _) _ _ nope _ _ = absurd (some-ne-none _ (sym nope))
+in_order {first} {last} {one} {two} ((by, next) ∷ rest) (suc n) (suc m) _ (keeps, more) is_one
+      is_two early =
+    in_order {first = next} rest n m keeps.only_file more (from_rest by n is_one)
+      (from_rest by m is_two) omega
+  where
+    from_rest : {it : Shape} (by : ThreadId) (n : ℕ)
+        → taken_shape (at_number ((by, next) ∷ rest) n) ≡ some it
+        → shape_after next rest n ≡ some it
+    from_rest _ zero is_it = is_it
+    from_rest _ (suc _) is_it = is_it
+
+mod _ (log : Log) {last : Shape} (only : OnlyFile log.first_shape.environment)
+    (chain : Chain log.first_shape log.taken last) where
+  there : (steps : ℕ) {it : Shape}
+      → shape_at log steps ≡ some it
+      → shape_after log.first_shape log.taken steps ≡ some it
+  unfolding shape_after
+  there zero is_it = is_it
+  there (suc _) is_it = is_it
+
+  record Both (one two : Shape) : Type 0 where
+    only_one : OnlyFile one.environment
+    code : SameCode one.environment two.environment
+    starts : (u : ThreadId)
+        → ltb u one.thread_count ≡ true
+        → ltb u two.thread_count ≡ true
+        → SameStart one.environment two.environment u
+
+  kept_both : (first second : ℕ) {one two : Shape}
+      → shape_at log first ≡ some one
+      → shape_at log second ≡ some two
+      → Both one two
+  kept_both first second {one} {two} is_one is_two = go (leb first second) refl
+    where
+      go : (is_early : Bool) → leb first second ≡ is_early → Both one two
+      go true early =
+          let keeps =
+            in_order log.taken first second only chain (there _ is_one) (there _ is_two)
+              ((leb-eq-true_iff _ _).0 early) in
+          record {
+            only_one =
+                (in_order log.taken first first only chain (there _ is_one) (there _ is_one)
+                  omega).only_file;
+            code = keeps.same_code;
+            starts = λ u in_one _. keeps.same_start u in_one;
+          }
+      go false late =
+          let keeps =
+            in_order log.taken second first only chain (there _ is_two) (there _ is_one)
+              (is_later late) in
+          record {
+            only_one = keeps.only_file;
+            code = same_back keeps.same_code;
+            starts = λ u _ in_two. start_back (keeps.same_start u in_two);
+          }
+        where
+          is_later : leb first second ≡ false → second ≤ first
+          is_later late = grind late
+
+  pub steady : Steady (tables_of log)
+  steady = record {
+    same_instruction = λ is_one is_two in_one in_two it.
+        let both = kept_both _ _ is_one is_two in
+        same_next_instruction both.only_one both.code (both.starts _ in_one in_two) it;
+    same_call = λ is_one is_two in_one in_two it.
+        let both = kept_both _ _ is_one is_two in
+        same_next_call both.only_one both.code (both.starts _ in_one in_two) it;
+    same_errno =
+        λ is_one is_two in_one in_two. ((kept_both _ _ is_one is_two).starts _ in_one in_two).errno;
+  }
