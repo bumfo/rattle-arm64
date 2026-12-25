@@ -30,7 +30,7 @@ __attribute__((noreturn)) void look(struct first *first, uint8_t *entry) {
   int status = 0, line = 0;
 #define HOLDS(what) (line++, status = status ? status : (what) ? 0 : line)
   HOLDS((word)base % 16384 == 0 && (word)base >> 32 && (word)(zeros + ZERO_BYTES) >> 47 == 0); // 1
-  HOLDS(first->sp % 16 == 0 && first->sp >> 47 == 0 && first->fpcr == 0);
+  HOLDS(first->sp % 16 == 0 && first->sp >> 32 && first->sp >> 47 == 0 && first->fpcr == 0);
   // The strings, and the null after them.
   char **arguments = (char **)first->x[1], **environment = (char **)first->x[2];
   HOLDS((uint32_t)first->x[0] == 3 && !arguments[3]); // 3
@@ -56,7 +56,7 @@ __attribute__((noreturn)) void look(struct first *first, uint8_t *entry) {
   HOLDS(first->x30 && !(first->x30 >= (word)base && first->x30 < (word)zeros + ZERO_BYTES));
   // `errno` lies above the stack that is left, or below it.
   word error = (word)CALL(ERRNO, int *(*)(void))();
-  HOLDS(error % 4 == 0 && (error >= first->sp || error + 4 <= first->sp - (1 << 20))); // 10
+  HOLDS(error % 4 == 0 && error >> 32 && (error >= first->sp || error + 4 <= first->sp - (1 << 20))); // 10
   // 1 MiB of stack is there.
   volatile uint8_t *stack = (volatile uint8_t *)(first->sp - (1 << 20));
   int left = 1;

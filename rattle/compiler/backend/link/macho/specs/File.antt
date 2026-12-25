@@ -1,0 +1,239 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes that `write` gives, from mach-o/loader.h, mach-o/fixup-chains.h and kern/cs_blobs.h.
+-- `compiler/backend/refinement/darwin/file` proves that they are a plain file of the model of macOS.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.macho.specs.Layout use AreInOrder, Layout
+from Rattle.sha256.specs.Digest use big_bytes, digest
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Widths use w16, w32, w64
+from native.Bool use ltb
+from native.List use drop, length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Numbers
+
+abbrev pub halves : List ℕ → List ℕ
+halves = flat_map (to_le_bytes w16)
+
+abbrev pub words : List ℕ → List ℕ
+words = flat_map (to_le_bytes w32)
+
+abbrev pub longs : List ℕ → List ℕ
+longs = flat_map (to_le_bytes w64)
+
+abbrev pub big_words : List ℕ → List ℕ
+big_words = flat_map (big_bytes 4)
+
+abbrev pub big_longs : List ℕ → List ℕ
+big_longs = flat_map (big_bytes 8)
+
+abbrev pub round_up : (unit size : ℕ) → ℕ
+round_up unit size = (size + (unit - 1)) / unit * unit
+
+-- With zeros after it, up to `size` bytes.
+unfoldable pub extended : (size : ℕ) → List ℕ → List ℕ
+extended size bytes = bytes ++ replicate (size - length bytes) 0
+
+abbrev pub filled : (unit : ℕ) → List ℕ → List ℕ
+filled unit bytes = extended (round_up unit (length bytes)) bytes
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined = flat_map λ part. part
+
+-- ## Slots
+
+-- `struct dyld_chained_ptr_64_bind`: a 1, the distance to the next slot in units of 4 bytes, and the
+-- number of the import.
+abbrev pub slot : (count index : ℕ) → List ℕ
+slot count index = to_le_bytes w64 (2 ^ 63 + (cond (ltb (index + 1) count) (2 * 2 ^ 51) 0 + index))
+
+unfoldable pub first_slots : (count index : ℕ) → List ℕ
+first_slots _ zero = []
+first_slots count (suc index) = first_slots count index ++ slot count index
+
+abbrev pub slots : (count : ℕ) → List ℕ
+slots count = extended 16384 (first_slots count count)
+
+-- ## What dyld binds
+
+-- A symbol begins with `_`, and ends with a zero.
+abbrev pub symbol : (name : List ℕ) → List ℕ
+symbol name = 95 ∷ name ++ [ 0 ]
+
+abbrev pub symbols : (names : List (List ℕ)) → List ℕ
+symbols = flat_map symbol
+
+-- `struct dyld_chained_import`: the library's number, which is 1, and where the name starts.
+unfoldable pub entries : (start : ℕ) → (names : List (List ℕ)) → List ℕ
+entries _ [] = []
+entries start (name ∷ names) =
+    to_le_bytes w32 (1 + start * 2 ^ 9) ++ entries (start + length (symbol name)) names
+
+-- `struct dyld_chained_fixups_header`, `dyld_chained_starts_in_image` for 7 segments, and
+-- `dyld_chained_starts_in_segment` for the third, whose first page has the slots.
+unfoldable pub table_start : (count : ℕ) → List ℕ
+table_start count =
+    words [ 0, 32, 88, 88 + 4 * count, count, 1, 0, 0 ]
+    ++ (words [ 7, 0, 0, 32, 0, 0, 0, 0 ]
+      ++ (words [ 24 ] ++ (halves [ 16384, 6 ] ++ (longs [ 16384 ] ++ (words [ 0 ] ++ halves [ 1, 0 ])))))
+
+unfoldable pub table : (names : List (List ℕ)) → List ℕ
+table names =
+    filled 16 (table_start (length names) ++ (entries 1 names ++ 0 ∷ symbols names))
+
+-- ## The first page
+
+unfoldable pub command : (kind : ℕ) (contents : List ℕ) → List ℕ
+command kind contents =
+    let whole = filled 8 contents in words [ kind, length whole + 8 ] ++ whole
+
+-- LC_SEGMENT_64, without sections. The most rights that it can have are those that it has.
+unfoldable pub segment :
+    (name : List ℕ) (address memory_size offset file_size rights : ℕ) → List ℕ
+segment name address memory_size offset file_size rights = command 0x19 (
+    name ++ (longs [ address, memory_size, offset, file_size ] ++ words [ rights, rights, 0, 0 ]))
+
+-- One that lies from `start` to `end` both in the file and in memory.
+abbrev pub segment_between : (name : List ℕ) (rights start end : ℕ) → List ℕ
+segment_between name rights start end =
+    segment name (2 ^ 32 + start) (end - start) start (end - start) rights
+
+-- What the names of the segments and the paths are, in ASCII: `__PAGEZERO`, `__TEXT`, `__DATA_CONST`,
+-- `__CONST`, `__CODE`, `__DATA`, `__LINKEDIT`, `/usr/lib/dyld` and `/usr/lib/libSystem.B.dylib`.
+abbrev pub pagezero_name : List ℕ
+pagezero_name = [ 95, 95, 80, 65, 71, 69, 90, 69, 82, 79, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub text_name : List ℕ
+text_name = [ 95, 95, 84, 69, 88, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub data_const_name : List ℕ
+data_const_name = [ 95, 95, 68, 65, 84, 65, 95, 67, 79, 78, 83, 84, 0, 0, 0, 0 ]
+
+abbrev pub const_name : List ℕ
+const_name = [ 95, 95, 67, 79, 78, 83, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub code_name : List ℕ
+code_name = [ 95, 95, 67, 79, 68, 69, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub data_name : List ℕ
+data_name = [ 95, 95, 68, 65, 84, 65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub linkedit_name : List ℕ
+linkedit_name = [ 95, 95, 76, 73, 78, 75, 69, 68, 73, 84, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub dyld_path : List ℕ
+dyld_path = [ 47, 117, 115, 114, 47, 108, 105, 98, 47, 100, 121, 108, 100, 0 ]
+
+abbrev pub library_path : List ℕ
+library_path = [ 47, 117, 115, 114, 47, 108, 105, 98, 47, 108, 105, 98, 83, 121, 115, 116, 101, 109, 46,
+  66, 46, 100, 121, 108, 105, 98, 0 ]
+
+-- `fixups` and `signature` are the sizes of these parts.
+mod _ (places : Layout) (fixups signature stack : ℕ) (identifier : List ℕ) where
+  unfoldable pub segments : List (List ℕ)
+  segments = [
+    segment pagezero_name 0 (2 ^ 32) 0 0 0,
+    segment_between text_name 5 0 16384,
+    segment_between data_const_name 3 16384 32768,
+    segment_between const_name 1 32768 places.code,
+    segment_between code_name 5 places.code places.variables,
+    segment data_name (2 ^ 32 + places.variables) (places.end - places.variables) places.variables
+        (places.zeros - places.variables) 3,
+    segment linkedit_name (2 ^ 32 + places.end) (round_up 16384 (fixups + signature)) places.zeros
+        (fixups + signature) 1,
+  ]
+
+  unfoldable pub other_commands : List (List ℕ)
+  other_commands = [
+    command 0x80000034 (words [ places.zeros, fixups ]),
+    command 0x2 (words (replicate 4 0)),
+    command 0xb (words (replicate 18 0)),
+    command 0xe (words [ 12 ] ++ dyld_path),
+    command 0x1b identifier,
+    command 0x32 (words [ 1, 0xe0400, 0xe0400, 0 ]),
+    command 0x80000028 (longs [ places.entry, stack ]),
+    command 0xc (words [ 24, 2, 0x5000000, 0x10000 ] ++ library_path),
+    command 0x1d (words [ places.zeros + fixups, signature ]),
+  ]
+
+  unfoldable pub commands : List ℕ
+  commands = joined segments ++ joined other_commands
+
+  unfoldable pub first_page : List ℕ
+  first_page =
+      extended 16384 (
+        words [ 0xfeedfacf, 0x100000c, 0, 2 ]
+        ++ (words [ 16, length commands ] ++ (words [ 0x200085, 0 ] ++ commands)))
+
+-- ## The signature
+
+-- The hashes of the pages. The last may be shorter than the others.
+unfoldable pub hashes : (count : ℕ) (bytes : List ℕ) → List (List ℕ)
+hashes zero _ = []
+hashes (suc count) bytes = digest (take 16384 bytes) ∷ hashes count (drop 16384 bytes)
+
+abbrev pub page_count : (size : ℕ) → ℕ
+page_count size = (size + 16383) / 16384
+
+abbrev pub signature_size : (signed : ℕ) → ℕ
+signature_size signed = (115 + page_count signed * 32 + 15) / 16 * 16
+
+-- `CS_SuperBlob` with one part, and that: `CS_CodeDirectory` of version 0x20400, for a main program, with
+-- the flags CS_ADHOC and CS_RUNTIME. The program is called `rattle`.
+unfoldable pub signature_start : (signed count : ℕ) → List ℕ
+signature_start signed count =
+    big_words [ 0xfade0cc0, 115 + 32 * count, 1, 0, 20 ]
+    ++ (big_words [ 0xfade0c02, 95 + 32 * count, 0x20400 ]
+      ++ (big_words [ 0x10002, 95, 88 ]
+        ++ (big_words [ 0, count, signed ]
+          ++ ([ 32, 2, 0, 14 ]
+            ++ (big_words [ 0, 0, 0, 0 ]
+              ++ (big_longs [ 0 ]
+                ++ (big_longs [ 0, 16384, 1 ] ++ [ 114, 97, 116, 116, 108, 101, 0 ])))))))
+
+unfoldable pub signature : (signed : ℕ) (digests : List (List ℕ)) → List ℕ
+signature signed digests =
+    extended (signature_size signed) (signature_start signed (length digests) ++ joined digests)
+
+-- ## The file
+
+abbrev pub signed_size : (places : Layout) (names : List (List ℕ)) → ℕ
+signed_size places names = places.zeros + length (table names)
+
+-- `body` is what lies from the constants to the zeros.
+mod _ (places : Layout) (names : List (List ℕ)) (stack : ℕ) (body identifier : List ℕ) where
+  unfoldable pub signed : List ℕ
+  signed =
+      first_page places (length (table names)) (signature_size (signed_size places names)) stack
+        identifier
+      ++ (slots (length names) ++ (body ++ table names))
+
+  unfoldable pub file : List ℕ
+  file =
+      let size = signed_size places names in
+      signed ++ signature size (hashes (page_count size) signed)
+
+pub record IsWritten (places : Layout) (names : List (List ℕ)) (stack : ℕ) (body bytes : List ℕ)
+    : Type 0 where
+  pub in_order : AreInOrder places
+  pub some_names : 0 < length names
+  pub few_names : length names ≤ 2048
+  pub has_stack : (stack ≡ 0) ⊎ (2 ^ 21 ≤ stack) × (stack ≤ 2 ^ 28)
+  pub stack_on_page : stack % 16384 ≡ 0
+  pub body_fits : 32768 + length body ≡ places.zeros
+  pub body_bytes : All (λ byte. byte < 256) body
+  pub is_small :
+      places.end + length (table names) + signature_size (signed_size places names) < 2 ^ 32
+  -- The program's UUID.
+  pub identifier : List ℕ
+  pub identifier_size : length identifier ≡ 16
+  pub identifier_bytes : All (λ byte. byte < 256) identifier
+  pub is_file : bytes ≡ file places names stack body identifier

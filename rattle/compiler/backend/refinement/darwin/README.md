@@ -7,6 +7,7 @@
 | [`specs`](specs) | The claim. A user has to read these files |
 | [`lemmas`](lemmas/src) | What a proof about generated code can start from. It holds for every program and every model of memory |
 | [`tests`](tests/src) | Examples, and wrong statements that are refused |
+| [`file`](file/src) | That a file which the linker's crate `macho` writes is one of the model's plain files |
 
 It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The process is the one of [`a64-model/macos`](../../../../../a64-model/macos/README.md). `Behavior.antt` names its target in one line, so `check.py` builds the same library with `lp64 16384` in place of `x86_64` and leaves everything else as it is.
 
@@ -39,7 +40,7 @@ It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The p
 What a snapshot shows differs in these points ([`specs/Observe.antt`](specs/Observe.antt)):
 
 - The runtime's own calls are left out of the trace, as on Linux: memory, threads, waiting, `sigaction` for SIGPIPE, the address of `errno`, and `sysconf` for the size of a page.
-- The ledger counts what `mmap` was asked for. It leaves out `mprotect`, and the stack that `pthread_create` maps for a thread by itself, whose size Apple doesn't promise.
+- The ledger counts what `mmap` was asked for. It leaves out the stack that `pthread_create` maps for a thread by itself, whose size Apple doesn't promise. Of `mprotect` it has only the refusals: each excuses one refused thread, since the runtime starts no thread whose stack has no page below it that no one may touch.
 - Before `main` begins, the start may map a region for the first thread: a stack of 4 GiB, the overhead of a thread, and a copy of the strings (`start_takes` in [`specs/Settings.antt`](specs/Settings.antt)). `without_start` takes these bytes off the ledger, so at any time a process may have asked for that much more than its MIR. On Linux the kernel makes the first stack, and upstream doesn't count it either.
 - `darwin_calls` ([`specs/Calls.antt`](specs/Calls.antt)) makes each call's meaning from the row of the model's table, so MIR expects no more than the model allows. `fcntl` has a name for each command. The size of each path follows the arguments, since MIR has no strings that end with a zero.
 
@@ -70,9 +71,25 @@ They rest on a lemma for each row. The plain ones share one (`Rows`), and lists 
 
 The same threads sleep at each address on both sides (`Agree` in `Kernel`), and a wake, a wait's start and its end keep that. It rests on `sleeps_once` in [`Sleepers`](lemmas/src/Sleepers.antt): in no state that a process can reach is a thread twice among the sleepers.
 
-A refused `munmap` isn't in the ledger, nor is `mprotect` or the stack that libpthread maps.
+A refused `munmap` isn't in the ledger, nor is the stack that libpthread maps.
 
 `munmap` is the other way round than `mmap`: the pages are gone at the model's `unmap`, and another thread may get them, before the unmapping shows in the ledger. So MIR has to unmap at the first of the two steps. Its ledger is one ahead until the second, which `MayAsk` allows.
+
+## The linker's file
+
+`written-is-plain` in [`file/src/Plain.antt`](file/src/Plain.antt) says that a file which meets `IsWritten` of the crate [`macho`](../../link/macho/specs/File.antt) is `encode` of a plain file that meets `is_valid`, if its imports are the symbols of listed functions. The contract of the crate's `write` promises `IsWritten` of each file that it gives, whatever places, stack, imports and body it is asked for, and the crate's own theorem proves that. The definitions of the crate name no part of the model, so they can't have been fitted to it: this library loads them beside the model and proves them equal, SHA-256 among them (`digest-is-sha256`). `Example` has a file that meets the premises.
+
+`written-maps-body` in [`Loads.antt`](file/src/Loads.antt) says what a process has of such a file at its first instruction (`Image`; `loaded-is-image` says that each process that the model starts has it, for every launch and model of memory): from 32 KiB after the file's start on, the body and then zeros, with each segment's rights; from 16 KiB on, a slot for each import with the address of its function; and `pc` at the entry. `MapsBody` is what the linker's lemmas ask of Linux under the same name. By `written-can-be-loaded` there is such a process for each file and launch, so the premise is never empty.
+
+Which items the body holds is the linker's part. [`link/a64`](../../link/a64/tree.py) makes the linker's crate for a compiler that only writes A64 code, from the shared files and a few of its own, in the tree of `bootstrap/proof-a64/tree.sh`. The contract of `link` there promises `IsProgram` of each file that it gives:
+
+- the file is a plain one, and `can-start` gives a process of it for each launch and model of memory;
+- each process that `IsImage` describes has `HasProgram`, as upstream states it for Linux: each item of the objects at its own place, with its bytes after relocation, its alignment and the rights that its kind has; the caches and thread locals zero; the list of pointers; `pc` at `Runtime::Start`;
+- besides, a slot for each function that the runtime lists, if the model has them all, and the end of the file's memory within `image_size`.
+
+`link/a64/check.py` proves this and refuses 23 wrong statements and lines of code. It holds of the source in that tree. There the branches for Linux and for the runtime that is made into a program by clang are left out, as `tree.py` shows. It doesn't say that `link` gives a file for each list of objects that `CanLink` allows, as upstream's contract does for Linux: the file may be too large for `macho`, an item may want more alignment than a page, or the runtime's list may be missing.
+
+The runtime's `darwin::listed` writes such a list of names as `IsList` in [`runtime/specs/Names.antt`](../../runtime/specs/Names.antt) says, and by `reads_list` in [`link/lemmas/Bound.antt`](../../link/lemmas/Bound.antt) the linker reads the same names back, if none is empty or holds a zero. That the runtime's object has the list isn't proved: `macos::object` has no contract yet.
 
 ## One file at a time
 
@@ -115,7 +132,7 @@ These weren't in the plan, and are assumed too:
 | The arguments and variables have less than 2 GiB together | `IsLaunch.are_short`. macOS allows 1 MiB |
 | A new thread has 256 KiB of stack, and its `errno` lies above its first `sp` in the same new pages | `Birth.has_stack`, `Birth.has_errno` |
 | `sigaction` can't fail if it ignores SIGPIPE | `ignore_signal` in `M/Contracts/Contract` |
-| Nothing is ever mapped below 4 GiB, and none of the program's pages lies above 2^47 | `refuses_byte` and `IsFree` in `M/Machine/Environment`, `Loaded.are_low` |
+| Nothing is ever mapped below 4 GiB, and none of the program's pages lies above 2^47 | `refuses_byte` and `IsFree` in `M/Machine/Environment`, `Loaded.are_low` and `are_high` |
 | A wait compares and falls asleep in one step, as to wakes at its address, and sees what those threads had done that woke others there before | `sleep` of `Serves` in `M/Machine/Step` |
 | A wake fails only if nobody sleeps there | `wake_there` in `M/Contracts/Contract` |
 | The program can't read libSystem's code | `HasFile.are_outside`. A read there is undefined, so this only takes programs away |
@@ -166,4 +183,4 @@ ANTT=.../antt python3 tests/refused.py FOLDER
 
 The first checks the definitions, the lemmas and the examples. The second takes a file of real calls that `a64-model/macos/tests/check.py` wrote, and compares what `darwin_calls` and `Observe` make of each. Of 162 calls recorded on an M5 Max, 157 agree. MIR can't make the other 5: three give a count of buffers that is negative or above 1,024, one gives `_NSGetExecutablePath` a buffer of 3 bytes, and one is the runtime's `sysconf`. It also makes 30 random replies to each call, and MIR allows all those that the model does. This tests the definitions that `Replies` is about.
 
-The third makes mistakes, one after another, and expects a proof to fail for each: 54 in the statement, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 17 in the statement or the model that would let the model give a reply, a step, a sleeper or a descriptor that MIR doesn't allow, which the lemmas find.
+The third makes mistakes, one after another, and expects a proof to fail for each: 57 in the statement or the model, which the examples find but for one that a lemma finds, 11 in the MIR of `Writes`, `GetsPage` and `StartsThread` or in how the model starts and ends a thread, and 17 in the statement or the model that would let the model give a reply, a step, a sleeper or a descriptor that MIR doesn't allow, which the lemmas find.
