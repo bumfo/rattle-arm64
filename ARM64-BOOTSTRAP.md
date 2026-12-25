@@ -2,7 +2,7 @@
 
 Design and cost estimate, December 2026. Fork: `bumfo/rattle-arm64`, branch `dev`. Upstream: `anthropics/rattle` at `3237c14`.
 
-How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md). How upstream's optimizers work, which this port builds on, is described in [rattle/docs/optimizers](rattle/docs/optimizers/README.md).
+How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md). How upstream's optimizers work, which this port builds on, is described in [rattle/docs/optimizers](rattle/docs/optimizers/README.md). What is done toward proofs for programs on a Mac is in [ARM64-PROOF.md](ARM64-PROOF.md).
 
 > [!WARNING]
 > **Nobody checks the proofs of a program that you build for macOS.** Plain Rattle code doesn't test indices or overflow at run time, because its proofs are meant to rule out both. Without them a wrong index can silently read or overwrite other memory, even in safe code. [Check the program's proofs](#checking-a-programs-proofs-on-a-mac) before you rely on it.
@@ -31,7 +31,7 @@ Since 2026-12-24:
 
 ### Not included
 
-- **Theorems.** There is no formal AArch64 or macOS model, so no arm64 executable gets a theorem. `--unproved` is required, and a proved build for this target is refused.
+- **Theorems.** No arm64 executable gets a theorem. The models of AArch64 and macOS that one needs exist since 2026-12-25, and the proofs are being worked on ([ARM64-PROOF.md](ARM64-PROOF.md)). `--unproved` is required, and a proved build for this target is refused.
 - **Vector operations, 16-byte atomics and the other operations that upstream's bootstrap backend already leaves out.** A function that uses one traps when called, as upstream does.
 - Calls from C to Rattle code (D4), and signals and sockets in `std` (D2).
 - `rattle build --incremental`.
@@ -207,7 +207,7 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/a64_lower`: the A64 code for each operation that dev and O3 know from x86-64, and what A64's flags mean after it. Its `encode` has a function for each A64 instruction. In `compiler/` this crate and `a64_back` are empty, and their code is in `overlay/`.
 - `compiler/backend/codegen/quick` (dev): the steps before machine code are upstream's. `emit/a64.rt` and `encode/a64.rt` in `overlay/` write the A64 code, and make a jump that doesn't reach far enough longer. If the function is so large that a jump could still miss its target, dev declines it.
 - `compiler/backend/codegen/optimizing` (O3): the passes up to the allocation of registers are upstream's, with A64's registers (`x86/target`). `a64_back` in `overlay/` then turns the result into A64 code, improves that code, and lays it out. Shared generic code goes to the baseline if it uses a generic type or a witness in a way that O3 has no shared code for.
-- No theorem covers any of it: proofs for an AArch64 and macOS model are out of scope for this bootstrap, and could follow. Each function that only AArch64 code needs has `requires { ⊥ }`, a condition that never holds, so the proofs of the x86-64 compiler show that it is never called there, and say nothing about what it does (see [the follow-up](#follow-up-the-x86-64-proofs)). Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
+- No theorem covers any of it. Proofs for the baseline are being worked on ([ARM64-PROOF.md](ARM64-PROOF.md)); dev and O3 will not have any for now. Each function that only AArch64 code needs has `requires { ⊥ }`, a condition that never holds, so the proofs of the x86-64 compiler show that it is never called there, and say nothing about what it does (see [the follow-up](#follow-up-the-x86-64-proofs)). Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
 - That code stops with a panic at a bad index, an overflow or a number that doesn't fit in the field of an instruction. Plain Rattle tests none of these at run time. So the copies that a Mac compiles put each module with such code in the Rust dialect (`checked_modules` in `bootstrap/darwin/host.sh`), and `compiler/backend/aarch64` has a second version of `fields.rt`, like that of `choice.rt`. All modules of `overlay/` are in that dialect themselves. The encoders of `a64_lower`, dev and O3 test each number against its field with that `fields.rt`. The files that the proofs read don't change. A lossy cast is not caught, and neither is a wrong argument to a function of upstream's whose `requires` nothing checks. `bootstrap/darwin/tests/checked.py` checks that the tests are in.
 
 ### D9. A development harness outside the trust chain
@@ -342,6 +342,13 @@ From M3 on, the plan was revised on 2026-12-21: from stage 2 on, the compiler wr
 - One mistake was found on the way: a compiler built at dev crashed when it compiled at O3. Dev had put two numbers in the same scratch register, for an access at an index times 32 or more with an offset of 16 MiB or more. `tests/offsets.rt` crashed before the repair and passes now.
 - The encoders of `a64_lower`, dev and O3 now panic if a number doesn't fit in its field. That costs 0.08% more instructions at dev and 0.07% at O3 to compile the compiler. No other test here has made one panic.
 - The x86-64 code didn't change: for all 212 crates and each of the three generators, this compiler writes the same x86-64 files as the one built from `ad0ae757b`, before dev and O3 were ported.
+
+**A review of that, 2026-12-25,** in a clean copy of `7ea677d71`:
+
+- `./bootstrap-darwin.sh`, started from a given compiler, took 37 minutes with 4 jobs, and stages 4 and 5 are equal. That was at `9e02e5283`, after which only tests, this document and the mode of `prove.py` changed. AnTT didn't build stage 1 again. Nothing that stage 1 is made of has changed since `1d7184360`.
+- Dev declines 1 of the compiler's 98,446 functions, and O3 470 of 89,251. The comparisons above were repeated with this compiler: the program tests with the same numbers, the same bytes from the compilers built at each level, the x86-64 code and the show cases. 1,845 new random programs gave no difference in 3,840 comparisons.
+- One repair in O3: where two choices between vectors share a mask, a register could be read after it had been overwritten (`selects` in `a64_back/src/fuse.rt`). It was found by reading. No program is known that shows it, and the compiler's 212 crates, the library among them, get the same code with and without the repair.
+- Deliberate mistakes were put into the encoders, dev, O3 and the checks, one at a time. Some passed all tests: an encoder without the check of a distance, a wrong limit for O3's jumps on one bit, wrong words from the stack in the wrapper of shared generic code, and a generator that declined every function. `lowering-tests.sh`, `large.py`, `shared.rt` and the counts of functions stop these now. This says nothing about the mistakes that nobody tried.
 
 ## Tests
 
@@ -590,7 +597,7 @@ So the native compiler made the same x86-64 code and the same proofs as the x86-
 ### What a pass covers
 
 - **Only the x86-64 Linux compiler.** Its proofs are about source in which `aarch64::is_chosen` always says no, and they assume that no AArch64 code runs.
-- **Not the compiler that is built on a Mac, nor any program that it writes.** That one has the files below `bootstrap/darwin/overlay` in place of the proved ones, and runs the code that the proofs leave out. Only tests stand behind it, before and after this check. A theorem for it needs a model of AArch64 and macOS (see Later phases).
+- **Not the compiler that is built on a Mac, nor any program that it writes.** That one has the files below `bootstrap/darwin/overlay` in place of the proved ones, and runs the code that the proofs leave out. Only tests stand behind it, before and after this check. A theorem for it needs a model of AArch64 and macOS ([ARM64-PROOF.md](ARM64-PROOF.md)).
 - **For x86-64 Linux, no more than upstream claims.** The full verdict is that of `compiler/cli/verified`, the compiler without its prover. `rattle` itself links AnTT as foreign code and has a weaker verdict, and the front end isn't proved correct (`rattle/docs/THREAT_MODEL_DETAILS.md`).
 - **Not whether the front end reads Rattle correctly.** The proofs start from MIR, and the front end makes that from the source. Upstream trusts this part, on x86-64 Linux too. The recheck's `listing` doesn't help here: it is built from the same front end's source, so it shows only that the Mac's build of the front end reads the source as that source says. If the source of the front end itself has a mistake, every proof can pass.
 
@@ -598,11 +605,7 @@ Tests are what looks for such mistakes: upstream's 4,092 (`bazel test --define c
 
 ## Later phases
 
-These are not part of this estimate, and the figures are rough. Dev and O3 were two of them, and are done since 2026-12-24 (D8).
-
-| Phase | Work | Opus 5.5 cost |
-|---|---|---|
-| Theorems | A formal AArch64 and macOS model the size of `x86-model` (227k lines), plus reproving the backends | Research-scale work; not estimated |
+Theorems for programs on a Mac, built by the baseline, are being worked on since 2026-12-25: [ARM64-PROOF.md](ARM64-PROOF.md) has the plan and the state. Theorems for O3 and dev on a Mac, and for the Mac's compiler itself, would come after that.
 
 ## Licensing
 
@@ -618,6 +621,9 @@ Rattle is under the Apache License 2.0, and the fork follows its section 4:
 
 ```
 ARM64-BOOTSTRAP.md                         this document
+ARM64-PROOF.md                             what is done toward proofs for programs on a Mac
+a64-model/                                 the models of the processor and of macOS, for those proofs
+rattle/bootstrap/proof-a64/                a trial of the baseline's proof for A64
 rattle/bootstrap-darwin.sh                 D1
 rattle/bootstrap/darwin/sys.c              D2 (Linux system calls on macOS, for stage 1)
 rattle/bootstrap/darwin/start.c            D7 (runs an image; pages, threads, futexes)

@@ -1,0 +1,437 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every step of a process. A step is one of a thread, of memory, or of the outside.
+
+use A64.Machine.Program
+from A64.Machine.Program use Answer, Exit, Program, Request
+from A64.Machine.State use State, change as set_register
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from MacOS.Bytes use bytes_of, number_of, repeat
+from MacOS.Contracts.Allowed use allows, closed_descriptors, new_descriptors
+from MacOS.Contracts.Contract use contract
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Environment, IsFree, Page, any_sleeper, are_new as are_all_new, change as change_at,
+    change_sleepers, close_all, free_thread, gone, is_asleep_at, is_sleeper, map_pages, no_rights,
+    of_thread, open_all, open_pages, ours, page_of, protect_pages, read_write, unmap_pages, woken
+from MacOS.Machine.Interface use
+    Event, Notice, Reply, Request as Call, Status, ThreadId, crashed, exited, killed, noticed,
+    replied, requested, thread_ended, thread_started
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use
+    AreWords, IsKept, IsString, Next, Pin, Process, Thread, allowed, call, calling, ended, faults,
+    instruction, next_at, no_code, ready, running, verdict
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Ask, Errno, Gives, Service
+from MacOS.Numbers use SIGBUS, SIGILL, SIGSEGV, SIGTRAP, page_bytes, room, thread_stack
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a step does for a thread. Fairness counts `progress`.
+pub data Activity : Type 0 where
+  progress : ThreadId → Activity
+  background : Activity
+
+pub record Label : Type 0 where
+  pub activity : Activity
+  pub event : Option Event
+
+abbrev quiet : ThreadId → Label
+quiet id = record { activity = progress id; event = none }
+
+abbrev shows : ThreadId → Event → Label
+shows id event = record { activity = progress id; event = some event }
+
+-- ## Changing one thread
+
+mod _ {M : MemoryModel} (now : Process M) (id : ThreadId) where
+  abbrev pub set_thread : Thread → Process M
+  set_thread thread = record now { threads = change_at now.threads id thread }
+
+  -- It has used memory.
+  abbrev pub set_all : Thread → M.Memory → M.View → Process M
+  set_all thread memory view = record now {
+    threads = change_at now.threads id thread;
+    memory = memory;
+    views = change_at now.views id view;
+  }
+
+  abbrev pub set_environment : Environment → Process M
+  set_environment environment = record now { environment = environment }
+
+abbrev pub ends_with : {M : MemoryModel} → Process M → Status → Process M
+ends_with now status = record now { status = some status }
+
+-- ## A listed function's steps
+
+-- Its new pins, if any.
+abbrev pub pins_after : (asked : Ask) → Gives asked → List Pin → List Pin
+pins_after (Service.read address size) _ pins =
+    record { address = address; size = size; is_lent = false } ∷ pins
+pins_after (Service.read_string address) bytes pins =
+    record { address = address; size = suc (length bytes); is_lent = false } ∷ pins
+pins_after (Service.lend address size) _ pins =
+    record { address = address; size = size; is_lent = true } ∷ pins
+pins_after _ _ pins = pins
+
+-- The rows that the outside follows, and new descriptors that no other has.
+pub record MayAnswer (now : Environment) (asked : Call) (reply : Reply) : Type 0 where
+  pub row : Row
+  pub is_its_row : row_of asked.function ≡ some row
+  pub is_allowed : allows row asked.arguments reply ≡ true
+  pub are_new :
+      are_all_new now.is_open (new_descriptors asked.function asked.arguments reply) ≡ true
+
+abbrev pub after_answer : Call → Reply → Environment → Environment
+after_answer asked reply now = record now {
+  is_open =
+      close_all (closed_descriptors asked.function asked.arguments)
+        (open_all (new_descriptors asked.function asked.arguments reply) now.is_open);
+}
+
+-- A page that only the thread's call may use until it returns.
+abbrev pub new_page : ThreadId → Page
+new_page id = record { owner = ours; rights = read_write; opened_by = some id }
+
+-- What `pthread_create` gives a new thread. Its registers but `pc`, `sp`, x0, x30 and FPCR may hold
+-- anything. Its pages are free before, and are together. So its `errno` is in the same mapping as its
+-- stack, but above the first `sp`.
+pub record Birth (now : Environment) (start argument : ℕ) : Type 0 where
+  pub registers : State
+  pub first_page : ℕ
+  pub page_count : ℕ
+  pub errno_at : ℕ
+  pub at_start : registers.pc ≡ start
+  pub has_argument : registers.x 0 ≡ argument
+  pub is_aligned : registers.sp % 16 ≡ 0
+  pub fpcr : registers.fpcr ≡ 0
+  pub are_words : AreWords registers
+  pub is_free : IsFree now first_page page_count
+  -- The program may use at least this much of the stack.
+  pub has_stack : first_page * page_bytes + thread_stack ≤ registers.sp
+  pub has_errno :
+      (registers.sp ≤ errno_at) × (errno_at + 4 ≤ (first_page + page_count) * page_bytes)
+  pub is_errno_aligned : errno_at % 4 ≡ 0
+  -- It returns to code of libpthread, which is no page of the program and no listed function.
+  pub returns_outside :
+      (now.pages (page_of (registers.x 30)) ≡ none) × (now.entries (registers.x 30) ≡ none)
+
+abbrev pub with_thread : {start argument : ℕ} {now : Environment} (id : ThreadId)
+    → Birth now start argument
+    → Environment
+with_thread {now} id birth =
+    map_pages birth.first_page birth.page_count
+      (record { owner = of_thread id; rights = read_write; opened_by = none })
+      (record now {
+        first_registers = change_at now.first_registers id birth.registers;
+        stack_from = change_at now.stack_from id (birth.first_page * page_bytes);
+        errno_at = change_at now.errno_at id birth.errno_at;
+      })
+
+mod _ {M : MemoryModel} (now : Process M) (id : ThreadId) where
+  abbrev here : M.View
+  here = now.views id
+
+  abbrev set_view : M.Memory → M.View → Process M
+  set_view memory view = record now { memory = memory; views = change_at now.views id view }
+
+  -- What one step of a function gives it, with the process after it but for the thread itself.
+  pub data Serves : (asked : Ask) → Gives asked → Option Event → Process M → Type 0 where
+    read : {address size : ℕ} {bytes : List ℕ} {memory : M.Memory} {view : M.View}
+        → length bytes ≡ size
+        → M.Reads id now.memory here address bytes memory view
+        → Serves (Service.read address size) bytes none (set_view memory view)
+    read_string : {address : ℕ} {bytes after : List ℕ} {memory : M.Memory} {view : M.View}
+        → IsString bytes after
+        → M.Reads id now.memory here address (bytes ++ after) memory view
+        → Serves (Service.read_string address) bytes none (set_view memory view)
+    lend : {address size : ℕ} → Serves (Service.lend address size) tt none now
+    fill : {address : ℕ} {bytes : List ℕ} {memory : M.Memory} {view : M.View}
+        → M.Fills id now.memory here address bytes memory view
+        → Serves (Service.fill address bytes) tt none (set_view memory view)
+    request : {asked : Call} → Serves (Service.request asked) tt (some (requested id asked)) now
+    answer : {asked : Call} {reply : Reply}
+        → MayAnswer now.environment asked reply
+        → Serves
+            (Service.answer asked)
+            reply
+            (some (replied id asked reply))
+            (set_environment now id (after_answer asked reply now.environment))
+    choose : {test : ℕ → Bool} {number : ℕ}
+        → test number ≡ true
+        → Serves (Service.choose test) number none now
+    look : Serves Service.look now.environment none now
+    change : {f : Environment → Environment}
+        → Serves (Service.change f) tt none (set_environment now id (f now.environment))
+    notify : {notice : Notice} → Serves (Service.notify notice) tt (some (noticed id notice)) now
+    unmap : {first count : ℕ}
+        → Serves
+            (Service.unmap first count)
+            tt none
+            (set_environment now id (unmap_pages first count now.environment))
+    forbid : {first count : ℕ}
+        → Serves
+            (Service.forbid first count)
+            tt none
+            (set_environment now id (protect_pages first count no_rights now.environment))
+    -- The bytes are zeros. Anything may have been there before.
+    map : {size count first : ℕ} {memory : M.Memory} {view : M.View}
+        → IsFree now.environment first count
+        → M.Fills id now.memory here
+            (first * page_bytes)
+            (repeat (count * page_bytes) 0)
+            memory view
+        → Serves
+            (Service.map size count)
+            (some (first * page_bytes))
+            none
+            (record (set_view memory view) {
+              environment = map_pages first count (new_page id) now.environment;
+            })
+    refuse_map : {size count : ℕ} → Serves (Service.map size count) none none now
+    -- The stack holds anything. The new thread sees what this one has done.
+    spawn :
+        {start argument : ℕ} (birth : Birth now.environment start argument) {bytes : List ℕ}
+        {memory : M.Memory} {view : M.View} {known : M.Knowledge}
+        → length bytes ≡ birth.page_count * page_bytes
+        → M.Fills id now.memory here (birth.first_page * page_bytes) bytes memory view
+        → M.Releases id memory view known
+        → Serves
+            (Service.spawn start argument)
+            true
+            (some (noticed id (thread_started now.thread_count)))
+            (record now {
+              threads = change_at now.threads now.thread_count (ready birth.registers);
+              thread_count = suc now.thread_count;
+              environment = with_thread now.thread_count birth;
+              memory = memory;
+              views =
+                  change_at
+                    (change_at now.views id view)
+                    now.thread_count
+                    (M.learns known M.first_view);
+            })
+    refuse_spawn : {start argument : ℕ} → Serves (Service.spawn start argument) false none now
+    -- Whoever woke threads at this address before, this thread sees what that one had done.
+    sleep : {address value : ℕ} {bytes : List ℕ} {memory : M.Memory} {view : M.View}
+        → length bytes ≡ 4
+        → M.Reads id now.memory (M.learns (now.wakers address) here) address bytes memory view
+        → Serves
+            (Service.sleep address value)
+            (eqb (number_of bytes) value)
+            none
+            (record (set_view memory view) {
+              environment = elim (eqb (number_of bytes) value) [
+                | true ↦ record now.environment {
+                  sleepers =
+                      record { thread = id; address = address; is_woken = false }
+                      ∷ now.environment.sleepers;
+                }
+                | false ↦ now.environment
+              ];
+            })
+    -- A thread that was woken doesn't also report that its time is over.
+    wait : {has_limit was_woken : Bool}
+        → any_sleeper (λ it. is_sleeper id it && it.is_woken) now.environment.sleepers ≡ was_woken
+        → Serves (Service.wait has_limit) was_woken none (
+            set_environment now id (record now.environment {
+              sleepers = change_sleepers (is_sleeper id) gone now.environment.sleepers;
+            }))
+    wake_all : {address : ℕ} {known : M.Knowledge}
+        → M.Releases id now.memory here known
+        → Serves
+            (Service.wake address true)
+            (any_sleeper (is_asleep_at address) now.environment.sleepers)
+            none
+            (record now {
+              wakers = change_at now.wakers address (M.joins (now.wakers address) known);
+              environment = record now.environment {
+                sleepers = change_sleepers (is_asleep_at address) woken now.environment.sleepers;
+              };
+            })
+    -- Any one of them.
+    wake_one : {address : ℕ} {known : M.Knowledge} (other : ThreadId)
+        → M.Releases id now.memory here known
+        → any_sleeper
+            (λ it. is_asleep_at address it && is_sleeper other it)
+            now.environment.sleepers
+          ≡ true
+        → Serves (Service.wake address false) true none (record now {
+          wakers = change_at now.wakers address (M.joins (now.wakers address) known);
+          environment = record now.environment {
+            sleepers =
+                change_sleepers
+                  (λ it. is_asleep_at address it && is_sleeper other it)
+                  woken now.environment.sleepers;
+          };
+        })
+    wake_nobody : {address : ℕ} {known : M.Knowledge}
+        → M.Releases id now.memory here known
+        → any_sleeper (is_asleep_at address) now.environment.sleepers ≡ false
+        → Serves (Service.wake address false) false none (record now {
+          wakers = change_at now.wakers address (M.joins (now.wakers address) known);
+        })
+
+-- ## Back at the caller
+
+abbrev pub has_result : (is_int : Bool) (result x0 : ℕ) → Bool
+has_result is_int result x0 = eqb (cond is_int (x0 % 2 ^ 32) x0) result
+
+-- Any registers that the caller may find.
+pub record IsReturn (before : State) (is_int : Bool) (result : ℕ) (after : State) : Type 0 where
+  pub at_caller : after.pc ≡ before.x 30
+  pub gives : has_result is_int result (after.x 0) ≡ true
+  pub keeps : IsKept before after
+  pub are_words : AreWords after
+
+mod _ {M : MemoryModel} (id : ThreadId) (address : ℕ) where
+  -- `errno`'s four bytes.
+  pub data SetsErrno (memory : M.Memory) (view : M.View) : Errno → M.Memory → M.View → Type 0 where
+    holds : {error : ℕ} {after : M.Memory} {seen : M.View}
+        → M.Fills id memory view address (bytes_of 4 error) after seen
+        → SetsErrno memory view (Errno.holds error) after seen
+    anything : {bytes : List ℕ} {after : M.Memory} {seen : M.View}
+        → length bytes ≡ 4
+        → M.Fills id memory view address bytes after seen
+        → SetsErrno memory view Errno.anything after seen
+    as_before : SetsErrno memory view Errno.as_before memory view
+
+-- ## All steps
+
+mod _ {M : MemoryModel} (now : Process M) where
+  -- One step, whether or not the memory after it is a real one.
+  pub data RawStep : Label → Process M → Type 0 where
+    -- ## Instructions
+    start : {id : ThreadId} {s : State} {i : Instruction}
+        → now.threads id ≡ ready s
+        → next_at now.environment id s.pc ≡ instruction i
+        → RawStep
+            (quiet id)
+            (set_all now id (running s (step i s)) now.memory (M.begins i s (now.views id)))
+    access :
+        {id : ThreadId} {s : State} {asked : Request} {rest : Answer asked → Program State}
+        {given : Answer asked} {memory : M.Memory} {view : M.View}
+        → now.threads id ≡ running s (A64.Machine.Program.ask asked rest)
+        → verdict now.environment id asked ≡ allowed
+        → M.Serves id now.memory (now.views id) asked given memory view
+        → RawStep (quiet id) (set_all now id (running s (rest given)) memory view)
+    commit : {id : ThreadId} {s after : State}
+        → now.threads id ≡ running s (A64.Machine.Program.ret after)
+        → RawStep (quiet id) (set_all now id (ready after) now.memory (M.ends after (now.views id)))
+    -- ## Faults
+    fault :
+        {id : ThreadId} {s : State} {asked : Request} {rest : Answer asked → Program State}
+        {signal : ℕ}
+        → now.threads id ≡ running s (A64.Machine.Program.ask asked rest)
+        → verdict now.environment id asked ≡ faults
+        → (signal ≡ SIGSEGV) ⊎ (signal ≡ SIGBUS)
+        → RawStep (quiet id) (ends_with now (crashed signal))
+    fault_at_code : {id : ThreadId} {s : State} {signal : ℕ}
+        → now.threads id ≡ ready s
+        → next_at now.environment id s.pc ≡ no_code
+        → (signal ≡ SIGSEGV) ⊎ (signal ≡ SIGBUS)
+        → RawStep (quiet id) (ends_with now (crashed signal))
+    trap : {id : ThreadId} {s : State} {code : ℕ}
+        → now.threads id ≡ running s (A64.Machine.Program.exit (Exit.trap code))
+        → RawStep (quiet id) (ends_with now (crashed SIGTRAP))
+    illegal : {id : ThreadId} {s : State} {code : ℕ}
+        → now.threads id ≡ running s (A64.Machine.Program.exit (Exit.undefined code))
+        → RawStep (quiet id) (ends_with now (crashed SIGILL))
+    -- ## Calls
+    enter : {id : ThreadId} {s : State} {function : Function}
+        → now.threads id ≡ ready s
+        → next_at now.environment id s.pc ≡ call function
+        → RawStep (quiet id) (
+            set_thread now id (
+              calling function s
+                [ record { address = s.sp - room; size = room; is_lent = true } ]
+                (contract function id s)))
+    serve :
+        {id : ThreadId} {function : Function} {s : State} {pins : List Pin} {asked : Ask}
+        {rest : Gives asked → Service} {given : Gives asked} {event : Option Event}
+        {after : Process M}
+        → now.threads id ≡ calling function s pins (Service.ask asked rest)
+        → Serves now id asked given event after
+        → RawStep
+            (record { activity = progress id; event = event })
+            (set_thread after id (calling function s (pins_after asked given pins) (rest given)))
+    -- What it left below `sp` may be anything.
+    leave :
+        {id : ThreadId} {function : Function} {s after : State} {pins : List Pin} {is_int : Bool}
+        {result : ℕ} {errno : Errno} {left : List ℕ} {memory with_errno : M.Memory}
+        {view seen : M.View}
+        → now.threads id ≡ calling function s pins (Service.give is_int result errno)
+        → IsReturn s is_int result after
+        → length left ≡ room
+        → M.Fills id now.memory (now.views id) (s.sp - room) left memory view
+        → SetsErrno {M = M} id (now.environment.errno_at id) memory view errno with_errno seen
+        → RawStep
+            (quiet id)
+            (record (set_all now id (ready after) with_errno (M.returns after seen)) {
+              environment = open_pages id now.environment;
+            })
+    -- ## Ends
+    finish : {id : ThreadId} {s : State}
+        → now.threads id ≡ ready s
+        → next_at now.environment id s.pc ≡ Next.finish
+        → RawStep
+            (shows id (noticed id thread_ended))
+            (record (set_thread now id ended) { environment = free_thread id now.environment })
+    exit : {id : ThreadId} {function : Function} {s : State} {pins : List Pin} {code : ℕ}
+        → now.threads id ≡ calling function s pins (Service.exit code)
+        → RawStep (quiet id) (ends_with now (exited code))
+    -- ## Nobody's
+    -- The system may change x18 between any two instructions.
+    lose_x18 : {id : ThreadId} {s : State} {value : ℕ}
+        → now.threads id ≡ ready s
+        → value < 2 ^ 64
+        → RawStep
+            (record { activity = background; event = none })
+            (set_thread now id (ready (record s { x = set_register s.x 18 value })))
+    memory : {memory : M.Memory} {views : ThreadId → M.View}
+        → M.Moves now.memory now.views memory views
+        → RawStep
+            (record { activity = background; event = none })
+            (record now { memory = memory; views = views })
+    kill : {signal : ℕ}
+        → now.environment.is_deadly signal ≡ true
+        → RawStep (record { activity = background; event = none }) (ends_with now (killed signal))
+
+-- ## Steps that are real
+
+pub data Alone {M : MemoryModel} (id : ThreadId) (now : Process M) : Process M → Type 0 where
+  stays : Alone id now now
+  goes_on : {event : Option Event} {between after : Process M}
+      → Alone id now between
+      → between.status ≡ none
+      → RawStep between (record { activity = progress id; event = event }) after
+      → Alone id now after
+
+-- The thread can come to this memory and view if no other does anything.
+abbrev pub CanReachAlone : {M : MemoryModel} → Process M → ThreadId → M.Memory → M.View → Type 0
+CanReachAlone {M} now id there seen =
+    (after : Process M) × Alone id now after × (after.memory ≡ there) × (after.views id ≡ seen)
+
+abbrev pub IsReal : {M : MemoryModel} → Process M → Type 0
+IsReal {M} now = M.IsReal (CanReachAlone now) now.memory now.views
+
+abbrev pub add_event : {M : MemoryModel} → Option Event → Process M → Process M
+add_event (some event) now = record now { trace = now.trace ++ [ event ] }
+add_event none now = now
+
+-- After its end a process takes no step.
+pub data Step {M : MemoryModel} (now : Process M) : Label → Process M → Type 0 where
+  takes : {label : Label} {after : Process M}
+      → now.status ≡ none
+      → RawStep now label after
+      → IsReal after
+      → Step now label (add_event label.event after)

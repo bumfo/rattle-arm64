@@ -8,6 +8,7 @@ import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.join(HERE, "..", "a64", "antt")
+X86 = os.path.join(HERE, "..", "..", "x86-model", "x86", "antt")
 LIBRARY = os.path.join(HERE, "..", "..", "antt", "lib")
 ANTT = os.environ.get("ANTT", os.path.join(HERE, "..", "..", "antt", "target", "release", "antt"))
 
@@ -68,7 +69,8 @@ def parse(text):
                 continue
             if at < len(tokens) and tokens[at] == ",":
                 at += 1
-                head = (",", head, expression())
+                assert not items or head == []
+                return (",", items or head, expression())
             break
         if items:
             assert head == []

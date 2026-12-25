@@ -1,0 +1,77 @@
+# A model of macOS
+
+What this fork assumes of macOS, written down in AnTT: how a process starts, what 58 functions of libSystem do, and which files the system loads. It has no kernel. A program of the model never makes a system call itself, so what a function of libSystem does inside is not said.
+
+What we assume of macOS is written down and tested on the build 26B131 (macOS 27.2.1), on an M1 Max and an M5 Max. The tests ran on no other build. No program for the Mac is proved.
+
+## Contents
+
+| Files in `antt/MacOS` | |
+|---|---|
+| [`Function`](antt/MacOS/Function.antt) | The listed functions and their symbols |
+| [`Contracts/Table`](antt/MacOS/Contracts/Table.antt) | For the 44 functions that only ask the outside: their arguments, their buffers and the kind of result, with the manual page that each row follows |
+| [`Contracts/Allowed`](antt/MacOS/Contracts/Allowed.antt) | Which answers a row allows |
+| [`Contracts/Contract`](antt/MacOS/Contracts/Contract.antt) | The steps of every function. Those for memory, threads, waiting and signals have their own |
+| [`Machine/Memory`](antt/MacOS/Machine/Memory.antt), [`Laws`](antt/MacOS/Machine/Laws.antt) | What a model of memory must give |
+| [`Machine/Environment`](antt/MacOS/Machine/Environment.antt) | Pages and rights, imports, stacks, sleepers, descriptors |
+| [`Machine/Process`](antt/MacOS/Machine/Process.antt) | The state of a process, and where the model says what happens (`IsDefined`) |
+| [`Machine/Step`](antt/MacOS/Machine/Step.antt), [`Run`](antt/MacOS/Machine/Run.antt) | Every step of threads that run `../a64`'s instructions, and which runs are fair |
+| [`File/Plain`](antt/MacOS/File/Plain.antt), [`Sha256`](antt/MacOS/File/Sha256.antt) | The plain Mach-O file: `encode`, `is_valid`, `IsPlainMachO` |
+| [`Start`](antt/MacOS/Start.antt), [`Host`](antt/MacOS/Host.antt) | The state that dyld leaves (`Loaded`), and the Macs of which the model speaks (`IsMacHost`) |
+| `Proofs` | What shows that the definitions aren't empty, see below. Nothing here has to be trusted |
+
+The statement about programs that uses all this is in [`refinement/darwin`](../../rattle/compiler/backend/refinement/darwin/README.md), with a table that says where each assumption stands.
+
+## How a function works in the model
+
+A thread that jumps to an import's address is `calling`. It takes the function's steps one by one, and other threads may take theirs between them. The function reads its arguments and its buffers, shows a request, gets an answer, writes, and returns with `x0`. What a caller has to do comes first: `sp` is a multiple of 16 with 64 KiB below it, each buffer is the program's and lies outside those 64 KiB, and no other thread uses a buffer that is lent. A thread ends only when no call of another uses its stack, which is unmapped. A program that does otherwise gets to a state that isn't `IsDefined`, and the model claims nothing of it.
+
+- A function keeps x19 to x29, `sp`, the low halves of v8 to v15 and FPCR. All else may change.
+- The outside may give any answer that the row allows. No row says which errors there are, or what a file holds.
+- A new descriptor's number is one that wasn't open.
+- A failure sets `errno`, and a success may change it too. The manual pages promise neither that it stays nor that it doesn't.
+- A wait may end early, with or without an error. `os_sync_wake_by_address_*` fails only if nobody sleeps there.
+- `mmap` gives private memory without a file, `mprotect` only takes all rights away, `sigaction` only ignores SIGPIPE, and `pthread_create` only makes detached threads. Everything else is undefined.
+- The system may change x18 between any two instructions, and a deadly signal may end the process at any time.
+
+`getpwuid_r` isn't there, nor are signals that a program subscribes to.
+
+## What a model of memory must give
+
+`MemoryModel` is a parameter of the machine, for `../order` to fill. It has a type for memory and one for what a thread has seen, and says which answers a request of an instruction can get (`Serves`), how memory changes by itself (`Moves`), what a function of libSystem reads and writes (`Reads`, `Fills`), and how one thread hands on what it knows (`Releases`, `learns`): that happens at `pthread_create` and from a wake to a wait. `begins` tells it which instruction a thread starts and with which registers, since an instruction's tree doesn't say which registers an address came from. `IsReal` is for models with stores that are promised.
+
+`IsUsable` in `Laws` has what a model must meet for a statement about all runs to say something: every request has an answer in each state that a run can reach, and a load gives what was there at the start if nobody has stored. `Proofs/Simple` has a model that meets it, in which all threads see each store at once. It isn't Arm's. The same file has one that never answers, and shows that the laws refuse it. Two things aren't among the laws: that a real state always has a next one that is real, and that the model allows all that Arm does.
+
+## The plain file
+
+`encode` gives every byte of the file, so there is nothing in it that isn't said: a header, the commands, a first segment `__TEXT` with the head and constants, further segments with any rights but writable and executable together, zeros after the last one if it has no code, imports from the list with one slot each, bound by chained fixups, and an ad hoc signature with the SHA-256 of each page. `is_valid` says which descriptions are allowed. The signature asks for the hardened runtime (`CS_RUNTIME`), with which dyld ignores inserted libraries.
+
+## What is proved about the model
+
+| In `Proofs` | |
+|---|---|
+| `Loading` | Every valid file has a `Loaded` state, for every launch and model of memory |
+| `Reading` | A file has only one layout, whichever description it came from |
+| `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them |
+| `Running` | In the model that file can end with status 42 |
+| `Always` | It always does: on every run, from every `Loaded` state, unless it is killed |
+| `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
+| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it |
+| `Refused` | 26 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
+| `Steps` | Of single steps: new pages are none that the program has, `mmap` gives zeros, a new thread sees what its maker did, an answer follows its row, what is kept over a call and what is lost, and which accesses fault |
+| `Answers` | Examples of answers that `allows` accepts and refuses |
+
+No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings compute without a check (`"native-extensions"`). Check it with `antt check --no-cache .` in `antt`.
+
+## Tests
+
+`ANTT` names the `antt` program. `FOLDER` is any folder for temporary files, and has to be outside of a sandbox: some calls need a terminal or a local socket. The records have paths and numbers of the user, so don't pass them on.
+
+| In `tests` | Does | Result on build 26B131 |
+|---|---|---|
+| `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
+| `tiny.py FILE` | writes the file of `Proofs/Tiny` without AnTT and runs it | Ends with 42 |
+| `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42. 3 with one changed byte are killed. All on both chips |
+| `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 99 mistakes are found, 50 of them by a proof that fails |
+
+What the tests don't show: a wait that ended early without a reason, which the contract allows; a `munmap`, `mprotect` or `pthread_create` that fails for lack of memory, because no test uses up a limit; a signal that arrives in a call; and any other build.

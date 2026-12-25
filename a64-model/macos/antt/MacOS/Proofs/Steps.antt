@@ -1,0 +1,221 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What single steps do and what they may do, for calls that the tiny file doesn't make. Most of it holds
+-- in every model of memory.
+
+use A64.Machine.Program
+from A64.Machine.Program use Exit, LoadKind, StoreKind, load, store
+from A64.Machine.State use State
+from MacOS.Bytes use repeat
+from MacOS.Contracts.Allowed use allows, new_descriptors
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Page, any_sleeper, are_new, is_asleep_at, is_in
+from MacOS.Machine.Interface use Event, Reply, Request, ThreadId, crashed, killed
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use
+    IsKept, IsNextDefined, IsThreadDefined, Pin, Process, allowed, calling, faults, ready, running,
+    unclear, unknown, verdict
+from MacOS.Machine.Service use Errno, answer, give, map, spawn, undefined, wake
+from MacOS.Machine.Step use
+    Birth, IsReturn, RawStep, Serves, SetsErrno, answer as answered, background, ends_with, illegal,
+    kill, leave, map as mapped, progress, spawn as spawned, trap, wake_nobody
+from MacOS.Numbers use SIGTERM, page_bytes, room
+from MacOS.Proofs.Running use first
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {M : MemoryModel} {now : Process M} {id : ThreadId} where
+  is_self : (n : ℕ) → eqb n n ≡ true
+  is_self n = (eqb-eq-true_iff n n).1 refl
+
+  same_at : {A : Type 0} (n : ℕ) (new old : A) → cond (eqb n n) new old ≡ new
+  same_at n new old = ap (λ is. cond is new old) (is_self n)
+
+  -- ## New pages
+
+  -- They are none that the program has.
+  kept_page : (is_new : Bool) (before new it : Option Page)
+      → (is_new ≡ true → before ≡ none)
+      → {there : Page} → before ≡ some there
+      → cond is_new new before ≡ some there
+  kept_page true before _ _ is_free {there} same =
+      absurd (none-ne-some there (sym (is_free refl) ∙ same))
+  kept_page false _ _ _ _ same = same
+
+  pub mmap_takes_no_page : {size count at : ℕ} {event : Option Event} {after : Process M}
+      → Serves now id (map size count) (some at) event after
+      → (page : ℕ) (it : Page) → now.environment.pages page ≡ some it
+      → after.environment.pages page ≡ some it
+  mmap_takes_no_page (mapped {count} {first} (_, _, is_free) _) page it same =
+      kept_page (is_in first count page) _ _ none (is_free page) same
+
+  pub new_thread_takes_no_page : {start argument : ℕ} {event : Option Event} {after : Process M}
+      → Serves now id (spawn start argument) true event after
+      → (page : ℕ) (it : Page) → now.environment.pages page ≡ some it
+      → after.environment.pages page ≡ some it
+  new_thread_takes_no_page (spawned birth _ _ _) page it same =
+      kept_page (is_in birth.first_page birth.page_count page) _ _ none (birth.is_free.2 page) same
+
+  pub mmap_gives_zeros : {size count at : ℕ} {event : Option Event} {after : Process M}
+      → Serves now id (map size count) (some at) event after
+      → (view : M.View) × M.Fills id now.memory
+          (now.views id)
+          at
+          (repeat (count * page_bytes) 0)
+          after.memory view
+  mmap_gives_zeros (mapped {view} _ fills) = (view, fills)
+
+  -- ## A new thread
+
+  -- What a function of C may rely on at its start.
+  pub record StartsAs (start argument : ℕ) (s : State) : Type 0 where
+    pub at_start : s.pc ≡ start
+    pub has_argument : s.x 0 ≡ argument
+    pub is_aligned : s.sp % 16 ≡ 0
+    pub fpcr : s.fpcr ≡ 0
+
+  pub birth_starts : {start argument : ℕ} (birth : Birth now.environment start argument)
+      → StartsAs start argument birth.registers
+  birth_starts birth = record {
+    at_start = birth.at_start;
+    has_argument = birth.has_argument;
+    is_aligned = birth.is_aligned;
+    fpcr = birth.fpcr;
+  }
+
+  -- It sees what its maker had done.
+  pub new_thread_learns : {start argument : ℕ} {event : Option Event} {after : Process M}
+      → Serves now id (spawn start argument) true event after
+      → (view : M.View) × (known : M.Knowledge) × M.Releases id after.memory view known
+        × (after.views now.thread_count ≡ M.learns known M.first_view)
+  new_thread_learns (spawned _ {view} {known} _ _ releases) =
+      (view, known, releases, same_at now.thread_count _ _)
+
+  -- ## Answers
+
+  pub answers_follow_row :
+      {asked : Request} {reply : Reply} {event : Option Event} {after : Process M}
+      → Serves now id (answer asked) reply event after
+      → (row : Row) × (row_of asked.function ≡ some row) × (allows row asked.arguments reply ≡ true)
+  answers_follow_row (answered may) = (may.row, may.is_its_row, may.is_allowed)
+
+  pub new_descriptors_were_closed :
+      {asked : Request} {reply : Reply} {event : Option Event} {after : Process M}
+      → Serves now id (answer asked) reply event after
+      → are_new now.environment.is_open (new_descriptors asked.function asked.arguments reply)
+        ≡ true
+  new_descriptors_were_closed (answered may) = may.are_new
+
+  pub wake_finds_all : {address : ℕ} {event : Option Event} {after : Process M}
+      → Serves now id (wake address false) false event after
+      → any_sleeper (is_asleep_at address) now.environment.sleepers ≡ false
+  wake_finds_all (wake_nobody _ is_empty) = is_empty
+
+  -- ## Back from a call
+
+  pub returns_to_x30 : {before after : State} {is_int : Bool} {result : ℕ}
+      → IsReturn before is_int result after
+      → after.pc ≡ before.x 30
+  returns_to_x30 it = it.at_caller
+
+  -- Whatever the caller had in the 64 KiB below its `sp` may be gone.
+  pub room_may_be_lost :
+      {function : Function} {s after : State} {pins : List Pin} {result : ℕ} (left : List ℕ)
+      {memory with_errno : M.Memory} {view seen : M.View}
+      → now.threads id ≡ calling function s pins (give false result Errno.as_before)
+      → IsReturn s false result after
+      → length left ≡ room
+      → M.Fills id now.memory (now.views id) (s.sp - room) left memory view
+      → (last : Process M) × RawStep now (record { activity = progress id; event = none }) last
+        × (last.memory ≡ memory)
+        × (last.threads id ≡ ready after)
+  room_may_be_lost left found is_return size fills =
+      (_, leave found is_return size fills SetsErrno.as_before, refl, same_at id _ _)
+
+  -- ## Ends
+
+  -- As `kill` sends it.
+  pub may_be_killed :
+      now.environment.is_deadly SIGTERM ≡ true
+      → RawStep now (record { activity = background; event = none }) (ends_with now (killed 15))
+  may_be_killed is_deadly = kill is_deadly
+
+  pub udf_ends : {s : State} {code : ℕ}
+      → now.threads id ≡ running s (A64.Machine.Program.exit (Exit.undefined code))
+      → RawStep now (record { activity = progress id; event = none }) (ends_with now (crashed 4))
+  udf_ends found = illegal found
+
+  pub brk_ends : {s : State} {code : ℕ}
+      → now.threads id ≡ running s (A64.Machine.Program.exit (Exit.trap code))
+      → RawStep now (record { activity = progress id; event = none }) (ends_with now (crashed 5))
+  brk_ends found = trap found
+
+  -- ## What nothing is said of
+
+  pub unknown_is_undefined : (s : State) → ¬ IsNextDefined now id s unknown
+  unknown_is_undefined _ h = h
+
+  pub undefined_is_undefined : (function : Function) (s : State) (pins : List Pin)
+      → ¬ IsThreadDefined now id (calling function s pins undefined)
+  undefined_is_undefined _ _ _ h = h
+
+-- ## Registers
+
+pub keeps_x19_to_x29 : {before after : State}
+    → IsKept before after
+    → (after.x 19 ≡ before.x 19) × (after.x 29 ≡ before.x 29)
+keeps_x19_to_x29 it = (it.registers 19 omega omega, it.registers 29 omega omega)
+
+-- x18, x30, and all but the low halves of v8 to v15 may be lost.
+pub loses_others : (before : State) (value : ℕ)
+    → IsKept before (record before {
+      x = λ n. cond (ltb n 19 || eqb n 30) value (before.x n);
+      v = λ n. cond (ltb n 8 || ltb 15 n) value (before.v n % 2 ^ 64);
+    })
+loses_others before value = record {
+  registers = λ n low high. general n _ (is_other n low high);
+  stack = refl;
+  vectors = λ n low high. vector n _ (is_low n low high);
+  fpcr = refl;
+}
+  where
+    general :
+        (n : ℕ) (is_lost : Bool) → is_lost ≡ false → cond is_lost value (before.x n) ≡ before.x n
+    general _ false _ = refl
+    general _ true never = absurd (false≢true (sym never))
+
+    vector : (n : ℕ) (is_lost : Bool)
+        → is_lost ≡ false
+        → cond is_lost value (before.v n % 2 ^ 64) % 2 ^ 64 ≡ before.v n % 2 ^ 64
+    vector _ false _ = omega
+    vector _ true never = absurd (false≢true (sym never))
+
+    is_other : (n : ℕ) → 19 ≤ n → n ≤ 29 → ltb n 19 || eqb n 30 ≡ false
+    is_other n low high =
+        let above = (ltb-eq-false_iff n 19).1 low in
+        let below = (eqb-eq-false_iff n 30).1 λ e. absurd omega in grind_qf only (above, below)
+
+    is_low : (n : ℕ) → 8 ≤ n → n ≤ 15 → ltb n 8 || ltb 15 n ≡ false
+    is_low n low high =
+        let above = (ltb-eq-false_iff n 8).1 low in
+        let below = (ltb-eq-false_iff 15 n).1 high in grind_qf only (above, below)
+
+-- ## Accesses, in the first state of the tiny file
+
+-- It lies at 2 ^ 32 and has a page of code and a page of variables.
+pub accesses :
+    (verdict first.environment 0 (load LoadKind.plain (2 ^ 32) 8) ≡ allowed)
+    × (verdict first.environment 0 (store StoreKind.plain (2 ^ 32) 8 0) ≡ faults)
+    × (verdict first.environment 0 (store StoreKind.plain (2 ^ 32 + 0x4000) 8 0) ≡ allowed)
+    × (verdict first.environment 0 (store StoreKind.plain (2 ^ 32 + 0x3ffc) 8 0) ≡ faults)
+    × (verdict first.environment 0 (load LoadKind.plain 0 1) ≡ faults)
+    × (verdict first.environment 0 (load LoadKind.plain (2 ^ 33 - 1) 1) ≡ unclear)
+    × (verdict first.environment 0 (load LoadKind.plain (2 ^ 56) 1) ≡ unclear)
+accesses = (refl, refl, refl, refl, refl, refl, refl)

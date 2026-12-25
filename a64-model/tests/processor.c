@@ -81,9 +81,18 @@ static void handler(int number, siginfo_t *info, void *context) {
     put(c->pc, c->word);
 }
 
+static char **arguments;
+
 static void *map(uint64_t at, uint64_t size, int protection, int flags) {
     void *got = mmap((void *)at, size, protection, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
     if (got != (void *)at) {
+        // In some runs the system has put something else there. Another run has another layout.
+        const char *before = getenv("PROCESSOR_RUNS");
+        int runs = before ? atoi(before) : 0;
+        char number[8];
+        snprintf(number, sizeof number, "%d", runs + 1);
+        setenv("PROCESSOR_RUNS", number, 1);
+        if (runs < 20) execv(arguments[0], arguments);
         fprintf(stderr, "no memory at %llx\n", at);
         exit(1);
     }
@@ -91,6 +100,7 @@ static void *map(uint64_t at, uint64_t size, int protection, int flags) {
 }
 
 int main(int argc, char **argv) {
+    arguments = argv;
     // First, before the system puts something else there.
     map(CODE, HALF, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
     map(DATA, DATA_SIZE, PROT_READ | PROT_WRITE, 0);

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+"""Writes the program of ../antt/MacOS/Proofs/Tiny.antt, which ends with status 42.
+
+It shares nothing with `File/Plain.antt`: it was written from Apple's headers, and takes SHA-256 from Python.
+usage: tiny.py OUT
+       tiny.py --antt    prints the bytes as AnTT's list of runs
+"""
+import hashlib
+import os
+import struct
+import sys
+
+PAGE, BASE = 0x4000, 1 << 32
+HEAD, DATA, LINK = 0, PAGE, 2 * PAGE
+
+
+def padded(data, unit):
+    return data + bytes(-len(data) % unit)
+
+
+def command(number, body):
+    body = padded(body, 8)
+    return struct.pack("<II", number, 8 + len(body)) + body
+
+
+def segment(name, address, size, at, file_size, rights):
+    return struct.pack("<II16sQQQQIIII", 0x19, 72, name, address, size, at, file_size, rights, rights, 0, 0)
+
+
+def tiny():
+    # mov x0, #42; adrp x16, SLOT; ldr x16, [x16]; blr x16
+    code = struct.pack("<4I", 0xD2800540, 0xB0000010, 0xF9400210, 0xD63F0200)
+    slot = padded(struct.pack("<Q", 1 << 63), PAGE)
+
+    name = b"\0__exit\0"
+    starts = struct.pack("<I4I", 4, 0, 0, 24, 0) + bytes(4) + struct.pack("<IHHQIHH", 24, PAGE, 6, DATA, 0, 1, 0)
+    imports = struct.pack("<I", 1 | 1 << 9)
+    at = 32 + len(starts)
+    fixups = padded(struct.pack("<8I", 0, 32, at, at + 4, 1, 1, 0, 0) + starts + imports + name, 16)
+
+    signed = LINK + len(fixups)
+    pieces = (signed + 4095) // 4096
+    identifier = b"tiny\0"
+    directory_size = 88 + len(identifier) + 32 * pieces
+    signature_size = (20 + directory_size + 15) // 16 * 16
+
+    commands = [
+        segment(b"__PAGEZERO", 0, BASE, 0, 0, 0),
+        segment(b"__TEXT", BASE, PAGE, HEAD, PAGE, 5),
+        segment(b"__DATA", BASE + DATA, PAGE, DATA, PAGE, 3),
+        segment(b"__LINKEDIT", BASE + LINK, PAGE, LINK, len(fixups) + signature_size, 1),
+        command(0x80000034, struct.pack("<II", LINK, len(fixups))),
+        command(0x2, bytes(16)),
+        command(0xB, bytes(72)),
+        command(0xE, struct.pack("<I", 12) + b"/usr/lib/dyld\0"),
+        command(0x1B, bytes(range(16))),
+        command(0x32, struct.pack("<IIII", 1, 0x0E0400, 0x0E0400, 0)),
+        command(0x80000028, struct.pack("<QQ", PAGE - len(code), 0)),
+        command(0xC, struct.pack("<IIII", 24, 2, 0x05000000, 0x00010000) + b"/usr/lib/libSystem.B.dylib\0"),
+        command(0x1D, struct.pack("<II", signed, signature_size)),
+    ]
+    body = b"".join(commands)
+    header = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, len(commands), len(body), 0x200085, 0) + body
+    file = header + bytes(PAGE - len(code) - len(header)) + code + slot + fixups
+    assert len(file) == signed
+
+    directory = struct.pack(
+        ">9I4B4I4Q", 0xFADE0C02, directory_size, 0x20400, 0x10002, 88 + len(identifier), 88, 0, pieces, signed,
+        32, 2, 0, 12, 0, 0, 0, 0, 0, HEAD, PAGE, 1)
+    hashes = b"".join(hashlib.sha256(file[i : i + 4096]).digest() for i in range(0, signed, 4096))
+    signature = struct.pack(">5I", 0xFADE0CC0, 20 + directory_size, 1, 0, 20) + directory + identifier + hashes
+    return file + signature + bytes(signature_size - len(signature))
+
+
+def runs(data):
+    """Pairs of a list of bytes and the number of zeros after it. Fewer than 16 zeros aren't a run."""
+    result, at = [], 0
+    while at < len(data):
+        end = at
+        while end < len(data) and data[end : end + 16] != bytes(16):
+            end += 1
+        zeros = end
+        while zeros < len(data) and data[zeros] == 0:
+            zeros += 1
+        result.append((data[at:end], zeros - end))
+        at = zeros
+    return result
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--antt"]:
+        for data, zeros in runs(tiny()):
+            print(f"  ([ {', '.join(map(str, data))} ], {zeros}),")
+    elif len(sys.argv) == 2:
+        with open(sys.argv[1], "wb") as out:
+            out.write(tiny())
+        os.chmod(sys.argv[1], 0o755)
+    else:
+        sys.exit(__doc__)

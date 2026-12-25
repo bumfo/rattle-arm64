@@ -1,0 +1,148 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which answers a row allows. The tests in `../../tests` evaluate this on what macOS really answered.
+
+from MacOS.Bytes use are_bytes, has_zero, number_of
+use MacOS.Contracts.Param.{Param, Result}
+from MacOS.Contracts.Param use
+    Param, Result, any_int, any_long, filled, flag, named, same_as, small, used, zero_or_told
+from MacOS.Contracts.Table use Row
+from MacOS.Function use Function, close, fcntl, openat, pipe
+from MacOS.Machine.Interface use Arg, Reply, input, inputs, null, output, outputs, update, value
+from MacOS.Numbers use F_DUPFD_CLOEXEC, is_error
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ## Results
+
+abbrev pub is_int : Result → Bool
+is_int Result.zero = true
+is_int zero_or_told = true
+is_int small = true
+is_int flag = true
+is_int any_int = true
+is_int _ = false
+
+abbrev pub result_end : Result → ℕ
+result_end kind = cond (is_int kind) (2 ^ 32) (2 ^ 64)
+
+abbrev pub is_failure : Result → (result : ℕ) → Bool
+is_failure flag _ = false
+is_failure any_int _ = false
+is_failure any_long _ = false
+is_failure (same_as _) result = eqb result 0
+is_failure kind result = eqb result (result_end kind - 1)
+
+abbrev pub sets_errno : Result → Bool
+sets_errno zero_or_told = false
+sets_errno _ = true
+
+-- ## Buffers
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (first ∷ rest) = first + total rest
+
+abbrev pub lengths : List (List ℕ) → List ℕ
+lengths [] = []
+lengths (first ∷ rest) = length first ∷ lengths rest
+
+-- The sizes of the buffers that a call may fill, in order.
+abbrev pub rooms : List Arg → List ℕ
+rooms [] = []
+rooms (output size ∷ rest) = size ∷ rooms rest
+rooms (update bytes ∷ rest) = length bytes ∷ rooms rest
+rooms (outputs sizes ∷ rest) = sizes ++ rooms rest
+rooms (_ ∷ rest) = rooms rest
+
+-- What came back fits.
+abbrev pub fits : (rooms : List ℕ) (given : List (List ℕ)) → Bool
+fits [] [] = true
+fits (room ∷ rooms) (bytes ∷ given) = leb (length bytes) room && are_bytes bytes && fits rooms given
+fits _ _ = false
+
+-- A list of buffers is used in order: each to its end before the next.
+abbrev pub has_used : (count : ℕ) (sizes : List ℕ) (contents : List (List ℕ)) → Bool
+has_used count [] _ = eqb count 0
+has_used count (size ∷ sizes) contents =
+    leb (min count size) (length (get_or contents 0 []))
+    && has_used (count - size) sizes (drop 1 contents)
+
+abbrev pub given_from :
+    (argument : ℕ) (arguments : List Arg) (given : List (List ℕ)) → List (List ℕ)
+given_from argument arguments given = drop (length (rooms (take argument arguments))) given
+
+abbrev pub is_used : (count : ℕ) → Arg → (given : List (List ℕ)) → Bool
+is_used count (input bytes) _ = leb count (length bytes)
+is_used count (inputs all) _ = leb count (total (lengths all))
+is_used count (output size) given = leb count (length (get_or given 0 []))
+is_used count (outputs sizes) given = has_used count sizes given
+is_used count null _ = eqb count 0
+is_used _ _ _ = false
+
+-- What a success has done to a buffer.
+abbrev pub is_done : Param → Arg → (given : List (List ℕ)) → Bool
+is_done (filled _) (output size) given = eqb (length (get_or given 0 [])) size
+is_done (named _) (output _) given = has_zero (get_or given 0 [])
+is_done (named _) _ _ = false
+is_done _ _ _ = true
+
+abbrev pub are_done : List Param → List Arg → (given : List (List ℕ)) → Bool
+are_done (param ∷ params) (arg ∷ args) given =
+    is_done param arg given && are_done params args (drop (length (rooms [ arg ])) given)
+are_done _ _ _ = true
+
+-- ## A whole answer
+
+mod _ (row : Row) (arguments : List Arg) (reply : Reply) where
+  abbrev pub is_success_of : Result → Bool
+  is_success_of Result.zero = eqb reply.result 0
+  is_success_of zero_or_told = eqb reply.result 0
+  is_success_of small = ltb reply.result (2 ^ 31)
+  is_success_of Result.long = ltb reply.result (2 ^ 63)
+  is_success_of (used argument) =
+      ltb reply.result (2 ^ 63)
+      && is_used reply.result (get_or arguments argument null)
+          (given_from argument arguments reply.outputs)
+  -- A trace has no addresses, so here a 1 stands for the argument.
+  is_success_of (same_as _) = eqb reply.result 1
+  is_success_of flag = leb reply.result 1
+  is_success_of _ = true
+
+  abbrev pub allows : Bool
+  allows =
+      ltb reply.result (result_end row.result)
+      && ltb reply.error (2 ^ 32)
+      && fits (rooms arguments) reply.outputs
+      && cond (is_failure row.result reply.result)
+          (is_error reply.error || not (sets_errno row.result))
+          (is_success_of row.result && are_done row.params arguments reply.outputs)
+
+-- ## Descriptors
+
+abbrev pub value_at : List Arg → (argument : ℕ) → ℕ
+value_at arguments argument = elim (get_or arguments argument null) [ value n ↦ n | _ ↦ 0 ]
+
+-- The two that `pipe` gives, 4 bytes each.
+abbrev pub two_numbers : List ℕ → List ℕ
+two_numbers bytes = [ number_of (take 4 bytes), number_of (take 4 (drop 4 bytes)) ]
+
+-- The new ones that a successful call gives. No other function makes one: a `recvmsg` with control data
+-- could, and `Message` doesn't allow that.
+abbrev pub new_descriptors : Function → List Arg → Reply → List ℕ
+new_descriptors openat _ reply = cond (ltb reply.result (2 ^ 31)) [ reply.result ] []
+new_descriptors fcntl arguments reply =
+    cond (eqb (value_at arguments 1) F_DUPFD_CLOEXEC && ltb reply.result (2 ^ 31)) [ reply.result ]
+      []
+new_descriptors pipe _ reply =
+    cond (eqb reply.result 0) (two_numbers (get_or reply.outputs 0 [])) []
+new_descriptors _ _ _ = []
+
+-- `close` may fail and still have closed it.
+abbrev pub closed_descriptors : Function → List Arg → List ℕ
+closed_descriptors close arguments = [ value_at arguments 0 ]
+closed_descriptors _ _ = []

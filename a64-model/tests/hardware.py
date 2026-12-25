@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compares what the model says about instructions with what a processor does.
 
-  hardware.py make FOLDER CASES [N [SEED]]   N random cases of each form of the instructions that have a meaning
+  hardware.py make FOLDER CASES [N [SEED [PART...]]]   N random cases of each form of the parts integer, memory,
+                                             vector and float, or of all
+  hardware.py special FOLDER CASES           all combinations of special numbers in the lanes of vectors and in floats
   processor CASES RESULTS                    runs them. Compile processor.c on the Mac to test
   hardware.py compare FOLDER CASES RESULTS [wrong]
 
@@ -13,6 +15,7 @@ for that, so the model's requests are compared with `requests` below, which read
 
 import collections
 import concurrent.futures
+import itertools
 import os
 import random
 import struct
@@ -87,6 +90,250 @@ def any_machine(r):
     return Machine([any_word(r) for _ in range(31)], any_word(r) & ~15, 0, 0,
                    [any_word(r) | any_word(r) << 64 for _ in range(32)], bytes(WINDOW_SIZE))
 
+
+# ### Lanes and floats
+
+FRACTION = {32: 23, 64: 52}  # the bits of a float's fraction
+
+
+def fields(bits):
+    """The bits of the fraction, the infinity's word and the sign's bit."""
+    fraction = FRACTION[bits]
+    return fraction, (1 << bits - 1) - (1 << fraction), 1 << bits - 1
+
+
+def word_of(value, bits):
+    """The word of the float next to a Python number."""
+    try:
+        return int.from_bytes(struct.pack("<f" if bits == 32 else "<d", value), "little")
+    except OverflowError:
+        return fields(bits)[1] | (value < 0) << bits - 1
+
+
+def value_of(word, bits):
+    return struct.unpack("<f" if bits == 32 else "<d", word.to_bytes(bits // 8, "little"))[0]
+
+
+def any_nan(r, bits):
+    """A NaN of either kind and sign, with a payload that tells it from others."""
+    fraction, infinity, sign = fields(bits)
+    payload = r.choice((r.getrandbits(fraction - 1), r.getrandbits(fraction - 1), 0, 1, (1 << fraction - 1) - 1))
+    quiet = r.getrandbits(1) << fraction - 1
+    return infinity | (quiet | payload or 1) | r.choice((0, sign))
+
+
+# Around these numbers a conversion to an integer or a rounding to a whole number changes.
+LIMITS = [1 << 31, 1 << 32, 1 << 63, 1 << 64, 1 << 23, 1 << 24, 1 << 52, 1 << 53, 1 << 22, 1 << 51]
+
+
+def corner_float(r, bits):
+    fraction, infinity, sign = fields(bits)
+    normal = 1 << fraction
+    kind = r.randrange(6)
+    if kind == 0:
+        word = r.choice((0, 0, 1, 2, normal - 1, normal, normal + 1, infinity - 1, infinity, infinity))
+    elif kind == 1:
+        word = word_of(float(r.choice(LIMITS)), bits) + r.randrange(-2, 3)
+    elif kind == 2:
+        word = word_of(r.randrange(8) + r.choice((0, 0.25, 0.5, 0.5, 0.75)), bits) + r.choice((0, 0, 1, -1))
+    elif kind == 3:
+        word = r.randrange(1, 2 * normal)  # subnormal, or the smallest normal ones
+    elif kind == 4:
+        return any_nan(r, bits)
+    elif bits == 64:
+        # Around the limits of the other format, and between two of its numbers.
+        other = r.choice((r.randrange(1, 1 << 24), r.randrange(0x7F000000, 0x7F800000), r.getrandbits(31) % 0x7F800000))
+        word = word_of(value_of(other, 32), 64) + r.choice((0, 1 << 28, (1 << 28) + 1, (1 << 28) - 1, r.getrandbits(29)))
+    else:
+        word = word_of(r.getrandbits(r.randrange(1, 40)) / 4, bits)
+    return max(word, 0) % sign | r.choice((0, sign))
+
+
+def any_float(r, bits):
+    fraction, _, sign = fields(bits)
+    kind = r.randrange(8)
+    if kind < 4:
+        return corner_float(r, bits)
+    if kind == 4:
+        return r.getrandbits(bits)
+    # Near each other, so that sums cancel and products aren't too large.
+    middle = (1 << bits - 2 - fraction) - 1
+    exponent = middle + r.randrange(-3, 4) if kind < 7 else r.randrange(2 * middle + 1)
+    return r.choice((0, sign)) | exponent << fraction | r.choice((r.getrandbits(fraction), r.getrandbits(4), (1 << fraction) - 1 - r.getrandbits(3)))
+
+
+def related_floats(r, bits, count):
+    """The operands of one operation, where the last is the first of a sum with the product of the two before."""
+    fraction, infinity, sign = fields(bits)
+    kind = r.randrange(5)
+    if kind == 2:
+        # Two and three NaNs, infinities and zeros together.
+        return [r.choice((any_nan(r, bits), any_nan(r, bits), infinity, 0, word_of(1.0, bits))) | r.choice((0, sign))
+                for _ in range(count)]
+    out = [any_float(r, bits) for _ in range(count)]
+    if kind == 0 and count > 1:
+        near = out[1] % sign + r.choice((0, 0, 0, 1, -1))
+        out[-1] = max(near, 0) % sign | r.choice((0, sign))
+        out[2 if count > 2 else 0] = out[-1]
+    elif kind == 1 and count > 2:
+        # A product that the sum takes away again, or one around the smallest normal number.
+        middle = (1 << bits - 2 - fraction) - 1
+        e = r.choice((middle + r.randrange(-8, 9), r.randrange(1, 2 * middle)))
+        f = r.choice((2 * middle - e, middle + 1 - e + r.randrange(-3, 3), middle + 1 - e - fraction + r.randrange(-3, 3)))
+        f = min(max(f, 1), 2 * middle)
+        out[1], out[2] = (x << fraction | r.getrandbits(fraction) | r.choice((0, sign)) for x in (e, f))
+        x = word_of(value_of(out[1], bits) * value_of(out[2], bits), bits) if bits == 64 else word_of(
+            value_of(out[1], 32) * value_of(out[2], 32), 32)
+        out[0] = out[-1] = max(x % sign + r.choice((0, 0, 1, -1, 2)), 0) % sign | r.choice((0, sign))
+        if count == 4:
+            out[1], out[2] = out[1], x if r.randrange(8) == 0 else out[2]
+    return out
+
+
+def any_lane(r, bits):
+    """A number of 8, 16, 32 or 64 bits."""
+    top = 1 << bits
+    kind = r.randrange(4)
+    if kind == 0:
+        return r.choice((0, 1, 2, top // 2 - 1, top // 2, top // 2 + 1, top - 2, top - 1))
+    if kind == 1:
+        return r.randrange(-bits - 1, bits + 2) % top
+    return r.getrandbits(bits) >> (r.randrange(bits) if kind == 2 else 0)
+
+
+def related_lanes(r, bits, count):
+    out = [any_lane(r, bits) for _ in range(count)]
+    if count > 1 and r.randrange(3) == 0:
+        p, q = r.sample(range(count), 2)
+        out[q] = r.choice((out[p], out[p] + 1, out[p] - 1, -out[p], ~out[p])) % (1 << bits)
+    return out
+
+
+LANES = {"b8": 8, "h16": 16, "s32": 32, "d64": 64, "single": 32, "double": 64}
+
+# The operations on floats by the first word of their terms, but for moves.
+ON_FLOATS = {"one", "two", "three", "compare", "compare_zero", "compare_if", "select", "to_integer", "float_three",
+             "float_one", "float_by_lane"}
+ON_INTEGERS = {"from_integer", "from_fixed", "from_integer_in_place"}
+
+
+def prepare_vectors(r, m, term):
+    """Sets the vector registers of an instruction, and FPCR and FPSR."""
+    name, *a = term
+    registers = [x[1] for x in a if isinstance(x, tuple) and x[0] == "vec"]
+    bits = next((LANES[x[0]] for x in a if isinstance(x, tuple) and x[0] in LANES), r.choice((8, 16, 32, 64)))
+    is_float = name in ON_FLOATS and a[0] not in (("scvtf",), ("ucvtf",))
+    if name in ("convert", "float_long", "float_narrow"):
+        is_float, bits = True, {"convert": 96 - bits, "float_long": 32, "float_narrow": 64}[name]
+    if name in ("long", "shift_long", "narrow", "one_same") and r.randrange(2):
+        bits = min(64, 2 * bits)
+    if name in ("three_same", "one_same", "bitwise") and r.randrange(16) == 0:
+        bits = 64
+    make = related_floats if is_float else related_lanes
+    for i in range(0, 128, bits):
+        for n, x in zip(registers, make(r, bits, len(registers))):
+            m.v[n] = m.v[n] & ~((1 << bits) - 1 << i) | x << i
+    if name == "table":
+        m.v[registers[2]] = int.from_bytes(bytes(r.choice((r.randrange(34), r.getrandbits(8))) for _ in range(16)), "little")
+    if name in ON_INTEGERS:
+        general = [x[1] for x in a if isinstance(x, tuple) and x[0] == "reg"]
+        for n in general:
+            m.x[n] = any_word(r)
+            if r.randrange(2):
+                # A number between two floats, or beside such a one.
+                high, low = r.getrandbits(24) | 1 << 23, r.randrange(1, 40)
+                m.x[n] = ((2 * high + 1 << low) + r.choice((0, 0, 1, -1))) * r.choice((1, -1)) & M64
+    if r.randrange(4):
+        m.fpsr = 0
+    if is_float or name in ON_INTEGERS or name == "float_one":
+        # The model is silent for others.
+        m.fpcr = m.fpcr if r.randrange(40) == 0 else 0
+
+
+def operand_bits(term):
+    """How wide the lanes or floats are that the instruction reads, and whether they are floats."""
+    name, *a = term
+    bits = next((LANES[x[0]] for x in a if isinstance(x, tuple) and x[0] in LANES), 64)
+    if name in ("convert", "float_long", "float_narrow"):
+        return {"convert": 96 - bits, "float_long": 32, "float_narrow": 64}[name], True
+    return bits, name in ON_FLOATS and a[0] not in (("scvtf",), ("ucvtf",))
+
+
+def special_values(bits, is_float, count):
+    """Numbers to combine for `count` operands, fewer if there are more operands."""
+    top, sign = 1 << bits, 1 << bits - 1
+    if not is_float:
+        few = [0, 1, sign - 1, sign, sign + 1, top - 1]
+        shifts = [2, bits - 1, bits, bits + 1, top - 2, top - bits + 1, top - bits, top - bits - 1, 0x7F, 0x80 % top]
+        near = [x + d for k in (22, 23, 24, 31, 32, 51, 52, 53, 62) if k < bits for x in (1 << k, 3 << k - 1, top - (1 << k))
+                for d in (-1, 0, 1)]
+        return few if count > 2 else few + shifts if count == 2 else sorted({x % top for x in few + shifts + near})
+    fraction, infinity, _ = fields(bits)
+    quiet, normal = 1 << fraction - 1, 1 << fraction
+    # NaNs of both kinds, which differ in sign and payload.
+    few = [0, sign, infinity, sign | infinity, infinity | quiet | 0x11, sign | infinity | quiet | 0x22, infinity | 0x33,
+           sign | infinity | 0x44, word_of(1.5, bits), word_of(-1.5, bits)]
+    more = [1, sign | normal - 1, normal, sign | normal + 1, infinity - 1, sign | infinity - 1, word_of(1.0, bits) + 1]
+    if count > 2:
+        return few
+    if count == 2:
+        return few + more
+    halves = [word_of(x / 4, bits) for x in range(1, 14)]
+    limits = [word_of(float(x), bits) + d for x in LIMITS for d in (-2, -1, 0, 1, 2)]
+    between = [word_of(value_of(x, 32), 64) + d for x in (1, 2, 0x7FFFFF, 0x800000, 0x3F800001, 0x7F7FFFFF)
+               for d in (0, (1 << 28) - 1, 1 << 28, (1 << 28) + 1)] if bits == 64 else []
+    tiny = [word_of(2.0 ** -150, 64), word_of(2.0 ** -150, 64) + 1, word_of(2.0 ** -126, 64) - 1] if bits == 64 else []
+    all_ = few + more + [x ^ s for x in halves + limits + between + tiny for s in (0, sign)]
+    return list(dict.fromkeys(all_))
+
+
+def make_special(folder, path, seed):
+    """For each form of the instructions on lanes and floats, one word with different registers, and all combinations of
+    the special values in the lanes of its operands, the destination's old value included."""
+    r = random.Random(seed)
+    each_form = [(name, bits, value) for name, allowed, bits, value in forms.read(folder)
+                 if allowed and name.strip("(").startswith(("vector", "float"))]
+    drawn = [(name, value | r.getrandbits(32) & ~bits) for name, bits, value in each_form for _ in range(40)]
+    done, cases = set(), []
+    for (form, word), result in zip(drawn, words.decode(folder, [(w, 0) for _, w in drawn])):
+        if form in done or result is None:
+            continue
+        term = result[3]
+        registers = [x[1] for x in term[1:] if isinstance(x, tuple) and x[0] == "vec"]
+        general = [x[1] for x in term[1:] if isinstance(x, tuple) and x[0] == "reg"]
+        if len(set(registers)) < len(registers) or 18 in general or (
+                term[0] in ON_INTEGERS and not general and len(registers) < 2):
+            continue
+        done.add(form)
+        bits, is_float = operand_bits(term)
+        # A scalar has one lane. Its destination isn't an operand.
+        is_scalar = result[0][0] == "float"
+        fixed = registers[:1] if is_scalar and term[0] not in ("compare", "compare_zero", "compare_if", "to_integer") else []
+        varied = [x for x in registers if x not in fixed]
+        shared = any_machine(r)
+        combinations = [()]
+        if term[0] in ("from_integer", "from_fixed"):
+            combinations = [(x,) for x in special_values(64, False, 1) + special_values(32, False, 1)]
+        elif varied:
+            combinations = list(itertools.product(special_values(bits, is_float, len(varied)), repeat=len(varied)))
+        r.shuffle(combinations)
+        lanes = 1 if is_scalar else 128 // bits
+        for at in range(0, len(combinations), lanes):
+            m = Machine(shared.x, shared.sp, CODE + 4 * r.randrange(HALF // 4), r.getrandbits(4), shared.v,
+                        bytes(WINDOW_SIZE), word)
+            for i, some in enumerate(combinations[at:at + lanes]):
+                if term[0] in ("from_integer", "from_fixed"):
+                    m.x[general[0]] = some[0]
+                    continue
+                for n, x in zip(varied, some):
+                    m.v[n] = m.v[n] & ~((1 << bits) - 1 << i * bits) | x << i * bits
+            cases.append(m)
+    with open(path, "wb") as f:
+        f.writelines(m.pack() for m in cases)
+    print(f"{len(cases)} cases of {len(done)} forms, of {len(each_form)}")
+
+
+# ### Memory
 
 # How many bytes a constructor of the memory instructions names.
 BYTES = {"strb": 1, "ldrb": 1, "ldrsb_x": 1, "ldrsb_w": 1, "strh": 2, "ldrh": 2, "ldrsh_x": 2, "ldrsh_w": 2,
@@ -184,11 +431,13 @@ def any_code(r, value, bits):
     return value | word & ~bits
 
 
-def make(folder, path, each, seed):
+def make(folder, path, each, seed, which):
     r = random.Random(seed)
     each_form = [(name, bits, value) for name, allowed, bits, value in forms.read(folder)
-             if allowed and name.startswith(("(integer", "integer", "memory", "(memory"))]
-    drawn = [(name, any_code(r, value, bits)) for name, bits, value in each_form for _ in range(8 * each)]
+                 if allowed and name.strip("(").startswith(which)]
+    # Not every word can be used, above all of the instructions on memory.
+    drawn = [(name, any_code(r, value, bits)) for name, bits, value in each_form
+             for _ in range((2 if name.strip("(").startswith(("vector", "float")) else 8) * each)]
     have, cases, left = collections.Counter(), [], collections.Counter()
     r.shuffle(drawn)
     decoded = words.decode(folder, [(w, 0) for _, w in drawn])
@@ -203,6 +452,8 @@ def make(folder, path, each, seed):
             # The bits of FPCR and FPSR that these processors have: rounding, FZ, DN and AHP, and QC, IDC and the five
             # exceptions of IEEE 754.
             m.fpcr, m.fpsr = r.getrandbits(32) & 0x07C00000, r.getrandbits(32) & 0x0800009F
+            if result[0][0] in ("vector", "float"):
+                prepare_vectors(r, m, result[3])
             if prepare(r, m, result[3]):
                 have[form] += 1
                 cases.append(m)
@@ -215,7 +466,7 @@ def make(folder, path, each, seed):
 
 # ## Comparing
 
-SILENCE = {1 << 80: "no meaning", 1 << 81: "unpredictable", 1 << 82: "misaligned"}
+SILENCE = {1 << 80: "no meaning", 1 << 81: "unpredictable", 1 << 82: "misaligned", 1 << 85: "FPCR isn't 0"}
 
 
 def kind(case, result):
@@ -244,8 +495,11 @@ def requests(word):
         return [(ACQUIRE_PC, 1 << size)]
     if has(0x3FFFFC00, 0x089FFC00):  # STLR
         return [(RELEASE, 1 << size)]
-    if has(0x3FE0FC00, 0x08E0FC00) or has(0x3FE08C00, 0x38E00000) or has(0x3FE0FC00, 0x38E08000):  # CASAL, LDADDAL, SWPAL
-        return [(UPDATE, 1 << size)]
+    is_cas = has(0x3FE0FC00, 0x08E0FC00)  # CASAL
+    if is_cas or has(0x3FE08C00, 0x38E00000) or has(0x3FE0FC00, 0x38E08000):  # LDADDAL, SWPAL
+        # With the zero register for what was loaded, it doesn't acquire, which no kind of request says.
+        loaded = word >> 16 & 31 if is_cas else word & 31
+        return [(None if loaded == 31 else UPDATE, 1 << size)]
     if has(0xFFFFF000, 0x4D40C000):  # LD1R
         return [(LOAD, 1 << (word >> 10 & 3))]
     if has(0xBFBF0000, 0x0D000000):  # LD1 and ST1 of one lane, with the opcode in bits 13 to 15
@@ -309,7 +563,7 @@ def judge_part(job):
             for (c, e), (_, bits, asked) in zip(pairs, out)]
 
 
-def judge(folder, pairs, part=1000, jobs=5):
+def judge(folder, pairs, part=1000, jobs=4):
     parts = [(os.path.join(folder, f"part{i // part}"), pairs[i:i + part]) for i in range(0, len(pairs), part)]
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         return [x for result in pool.map(judge_part, parts) for x in result]
@@ -363,6 +617,8 @@ def compare(folder, cases_path, results_path, wrong):
     tally, bad = collections.defaultdict(collections.Counter), 0
     for c, e, bits, spoiled, text in zip(cases, results, found, spoilt, texts):
         name = " ".join(text[0]) if text else "not decoded"
+        if text and text[0][0] in ("vector", "float") and isinstance(text[3][1], tuple) and len(text[3][1]) == 1:
+            name += " " + text[3][1][0]
         expected = 0 if spoiled is None else 1 << spoiled
         if bits in SILENCE:
             tally[name][SILENCE[bits] + (" with an exception" if kind(c, e)[0] else "")] += 1
@@ -386,8 +642,10 @@ def compare(folder, cases_path, results_path, wrong):
 def main():
     command, folder, *rest = sys.argv[1:]
     if command == "make":
-        path, each, seed = (rest + ["20", "1"][len(rest) - 1:])[:3]
-        return make(folder, path, int(each), int(seed))
+        path, each, seed, *which = rest + ["20", "1"][len(rest) - 1:]
+        return make(folder, path, int(each), int(seed), tuple(which) or ("integer", "memory", "vector", "float"))
+    if command == "special":
+        return make_special(folder, rest[0], 1)
     return compare(folder, rest[0], rest[1], rest[2:] == ["wrong"])
 
 

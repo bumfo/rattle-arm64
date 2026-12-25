@@ -732,6 +732,7 @@ def convert_math(folder, checks, sources):
 BUILD = '''#!/bin/bash
 # Builds %(label)s with rustc: ./build.sh [OUTPUT], by default ./%(program)s.
 # RUSTC is the compiler, a nightly one for std::simd, and RUSTFLAGS_MORE has further flags for each crate.
+# With OVERFLOW_CHECKS=off, no crate tests integers for overflow. By default those of the Rust dialect do, as in Rattle.
 set -euo pipefail
 cd "$(dirname "$0")"
 output=${1:-%(program)s}
@@ -800,7 +801,7 @@ def main():
         if len(dialects) == 2:
             print('note: the crate %s has modules in both dialects. rustc checks overflow in a whole crate or not at all, '
                   'so here it does not in %s' % (short, ', '.join(it.name for it in done if it.is_rust)), file=sys.stderr)
-        overflow = 'on' if dialects == {True} else 'off'
+        overflow = '${OVERFLOW_CHECKS:-on}' if dialects == {True} else 'off'
         for file in done:
             by_hand += [(file.name,) + it for it in file.by_hand]
             for why, count in file.counts.items():

@@ -1,0 +1,153 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whether MIR's calls agree with what a process shows of a call that was really made. `../check.py
+-- --calls` evaluates this on the records of `a64-model/macos/tests`. It makes the operands that MIR
+-- would have had from the registers.
+
+from MacOS.Contracts.Allowed use allows, rooms
+use MacOS.Contracts.Param.{Param}
+from MacOS.Contracts.Param use Param, int, stacked
+from MacOS.Contracts.Table use row_of
+from MacOS.Function use Function, preadv, pwritev, readv, recvmsg, sendmsg, writev
+from MacOS.Machine.Interface use Arg, Reply, Request, null, string, value
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from RattleDarwin.Calls use darwin_calls
+from RattleDarwin.Observe use exchange_of, request_of
+from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Pointer, Value, byte, int as number, no_provenance, ptr, uninit
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record Area : Type 0 where
+  pub start : ℕ
+  pub bytes : List ℕ
+
+pub record Seen : Type 0 where
+  pub asked : Request
+  pub reply : Reply
+  pub registers : List ℕ
+  pub before : List Area
+
+pub data Answer : Type 0 where
+  agrees : Answer
+  -- MIR has no such call, or not with these operands or bytes.
+  not_made : Answer
+  wrong : (what : ℕ) → Answer
+
+mod _ (seen : Seen) where
+  abbrev nth : List ℕ → (at : ℕ) → ℕ
+  nth [] _ = 0
+  nth (first ∷ _) zero = first
+  nth (_ ∷ rest) (suc at) = nth rest at
+
+  abbrev register : (at : ℕ) → ℕ
+  register = nth seen.registers
+
+  -- MIR has an empty buffer at 1.
+  abbrev pointer : (at size : ℕ) → Value
+  pointer at size =
+      ptr (record { address = cond (eqb size 0) 1 (register at); provenance = no_provenance })
+
+  abbrev size_of : Arg → ℕ
+  size_of (Arg.input bytes) = length bytes
+  size_of (Arg.output size) = size
+  size_of _ = 1
+
+  abbrev operand : Param → (at : ℕ) → Arg → Value
+  operand int _ (value it) = number u32 (pos it)
+  operand stacked _ (value it) = number u32 (pos it)
+  operand stacked _ null = number u32 (pos 0)
+  operand _ _ (value it) = number u64 (pos it)
+  operand _ _ null = ptr (record { address = 0; provenance = no_provenance })
+  operand _ at it = pointer at (size_of it)
+
+  abbrev operands_from : (at : ℕ) → List Param → List Arg → List Value
+  operands_from at (param ∷ params) (it ∷ args) =
+      operand param at it ∷ operands_from (suc at) params args
+  operands_from _ _ _ = []
+
+  abbrev path_sizes : List Arg → List Value
+  path_sizes (string bytes ∷ args) = number u64 (pos (length bytes + 1)) ∷ path_sizes args
+  path_sizes (_ ∷ args) = path_sizes args
+  path_sizes [] = []
+
+  abbrev low : ℕ → ℕ
+  low it = it % 2 ^ 32
+
+  abbrev with_list : (options : List Value) → List Value
+  with_list options =
+      [ number u32 (pos (low (register 0))), pointer 1 1, number u32 (pos (low (register 2))) ]
+      ++ options
+
+  abbrev operands : Function → List Value
+  operands readv = with_list []
+  operands writev = with_list []
+  operands preadv = with_list [ number u64 (pos (register 3)) ]
+  operands pwritev = with_list [ number u64 (pos (register 3)) ]
+  operands sendmsg = with_list []
+  operands recvmsg = with_list []
+  operands function = elim (row_of function) [
+    | some row ↦ operands_from 0 row.params seen.asked.arguments ++ path_sizes seen.asked.arguments
+    | none ↦ []
+  ]
+
+  abbrev bytes_at : List Area → Buffer → Bytes
+  bytes_at [] _ _ = uninit
+  bytes_at (area ∷ areas) it offset =
+      cond
+        (leb area.start it.start.address
+          && leb (it.start.address + it.size) (area.start + length area.bytes))
+        (byte (get_or area.bytes (it.start.address - area.start + offset) 0) no_provenance)
+        (bytes_at areas it offset)
+
+  abbrev same : List ℕ → List ℕ → Bool
+  same [] [] = true
+  same (a ∷ left) (b ∷ right) = eqb a b && same left right
+  same _ _ = false
+
+  abbrev sizes : List Buffer → List ℕ
+  sizes = map λ (it : Buffer). it.size
+
+  abbrev compare : SystemCall → Exchange → Footprint → Answer
+  compare call shown it =
+      cond (same it.arguments shown.request.arguments)
+        (cond (same (sizes it.sent) (map (λ (bytes : List ℕ). length bytes) shown.request.sent))
+          (cond (call.accepts shown.request.sent)
+            (cond (same (sizes it.filled) (rooms seen.asked.arguments))
+              (cond (call.allows [] shown) agrees (wrong 4)) (wrong 3))
+            not_made)
+          (wrong 2))
+        (wrong 1)
+
+  abbrev pub answer : Answer
+  answer =
+      let shown = exchange_of seen.asked seen.reply in
+      let values = operands seen.asked.function in
+      elim (darwin_calls shown.request.name) [
+        | some call ↦
+            let header = bytes_at seen.before (call.header values) in
+            let list = bytes_at seen.before (call.list header values) in
+            elim (call.footprint header list values) [
+              | some it ↦ compare call shown it
+              | none ↦ not_made
+            ]
+        | none ↦ not_made
+      ]
+
+-- 0 if they agree, 1 if MIR has no such call, and else a number above that.
+abbrev pub code : Seen → ℕ
+code seen = elim (answer seen) [ agrees ↦ 0 | not_made ↦ 1 | wrong what ↦ 1 + what ]
+
+-- 1 if the model's row allows the reply.
+abbrev pub is_allowed : Seen → ℕ
+is_allowed seen = elim (row_of seen.asked.function) [
+  | some row ↦ cond (allows row seen.asked.arguments seen.reply) 1 0
+  | none ↦ 0
+]

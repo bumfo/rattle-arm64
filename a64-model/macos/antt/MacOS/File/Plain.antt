@@ -1,0 +1,411 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The one form of executable file that this model can start: a Mach-O file for arm64 whose only library
+-- is libSystem, with an ad-hoc signature. `encode` gives each file of the form, byte by byte, so nothing
+-- has to be said of a file that is almost so.
+--
+-- From mach-o/loader.h, mach-o/fixup-chains.h, and kern/cs_blobs.h of Apple's kernel. Numbers in a
+-- signature have their highest byte first.
+
+from MacOS.Bytes use are_bytes, are_same, big_bytes_of, bytes_of, has_zero, padded_to, repeat, text
+from MacOS.File.Sha256 use sha256
+from MacOS.Function use Function, symbol
+from MacOS.Machine.Environment use Rights
+from MacOS.Numbers use page_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## What a file says
+
+pub record Segment : Type 0 where
+  pub name : List ℕ
+  pub rights : Rights
+  -- Whole pages.
+  pub content : List ℕ
+
+pub record Plain : Type 0 where
+  -- The first segment has the file's header, zeros up to `constants_at`, and the program's constants up
+  -- to the end of a page.
+  pub constants_at : ℕ
+  pub constants : List ℕ
+  -- The rest follow each other in the file, and in memory too.
+  pub segments : List Segment
+  -- Only the last of them may have more pages in memory than in the file, and only if it has no code.
+  -- Those are zeros.
+  pub zero_pages : ℕ
+  -- dyld writes the addresses of these functions to the first bytes of that segment, 8 bytes each. The
+  -- file has other bytes there than `content` says.
+  pub imports : List Function
+  pub slots_in : ℕ
+  -- The distance from the start of the file.
+  pub entry : ℕ
+  -- The size of the first thread's stack, or 0 for the usual 8 MiB. The program's arguments and
+  -- variables are in it too, and may take 1 MiB (ARG_MAX), so it has at least 2.
+  pub stack_bytes : ℕ
+  pub uuid : List ℕ
+  -- What the signature calls the program.
+  pub identifier : List ℕ
+  -- The signature has a hash of each 2 ^ `hash_bits` bytes.
+  pub hash_bits : ℕ
+
+-- ## Layout
+
+abbrev pub base_address : ℕ
+base_address = 2 ^ 32
+
+abbrev pub head_bytes : Plain → ℕ
+head_bytes it = it.constants_at + length it.constants
+
+abbrev pub content_bytes : List Segment → ℕ
+content_bytes [] = 0
+content_bytes (first ∷ rest) = length first.content + content_bytes rest
+
+-- Where the segments end in the file, and so where the last one starts, which is dyld's and the
+-- signature's.
+abbrev pub link_at : Plain → ℕ
+link_at it = head_bytes it + content_bytes it.segments
+
+abbrev pub segment_at : Plain → (index : ℕ) → ℕ
+segment_at it index = head_bytes it + content_bytes (take index it.segments)
+
+abbrev pub round_up : (unit size : ℕ) → ℕ
+round_up unit size = (size + (unit - 1)) / unit * unit
+
+abbrev pub filled_up : (unit : ℕ) → List ℕ → List ℕ
+filled_up unit bytes = padded_to (round_up unit (length bytes)) bytes
+
+abbrev pub join : List (List ℕ) → List ℕ
+join [] = []
+join (first ∷ rest) = first ++ join rest
+
+abbrev pub words : List ℕ → List ℕ
+words numbers = join (map (bytes_of 4) numbers)
+
+abbrev pub longs : List ℕ → List ℕ
+longs numbers = join (map (bytes_of 8) numbers)
+
+-- ## Slots (mach-o/fixup-chains.h)
+
+-- `struct dyld_chained_ptr_64_bind`: a 1, the distance to the next slot in units of 4 bytes, and the
+-- number of the import.
+abbrev pub slot_pointers : (index : ℕ) → List Function → List ℕ
+slot_pointers _ [] = []
+slot_pointers index [ _ ] = bytes_of 8 (2 ^ 63 + index)
+slot_pointers index (_ ∷ rest) =
+    bytes_of 8 (2 ^ 63 + 2 * 2 ^ 51 + index) ++ slot_pointers (suc index) rest
+
+abbrev pub segment_count : Plain → ℕ
+segment_count it = 3 + length it.segments
+
+-- `struct dyld_chained_starts_in_image`, and `dyld_chained_starts_in_segment` for the one segment with
+-- slots, whose first page has them.
+abbrev pub info_at : Plain → ℕ
+info_at it = round_up 8 (4 + 4 * segment_count it)
+
+abbrev pub starts : Plain → List ℕ
+starts it =
+    let slots_number = 2 + it.slots_in in
+    padded_to (info_at it)
+      (bytes_of 4 (segment_count it) ++ repeat (4 * slots_number) 0 ++ bytes_of 4 (info_at it))
+    ++ bytes_of 4 24
+    ++ bytes_of 2 page_bytes
+    ++ bytes_of 2 6
+    ++ bytes_of 8 (segment_at it it.slots_in)
+    ++ bytes_of 4 0
+    ++ bytes_of 2 1
+    ++ bytes_of 2 0
+
+abbrev pub symbols : List Function → List (List ℕ)
+symbols functions = map (λ (it : Function). text (symbol it) ++ [ 0 ]) functions
+
+-- `struct dyld_chained_import`: the library's number, which is 1, and where the name starts.
+abbrev pub import_entries : (name_at : ℕ) → List (List ℕ) → List ℕ
+import_entries _ [] = []
+import_entries name_at (name ∷ names) =
+    bytes_of 4 (1 + name_at * 2 ^ 9) ++ import_entries (name_at + length name) names
+
+-- `struct dyld_chained_fixups_header` and what it leads to.
+abbrev pub fixups : Plain → List ℕ
+fixups it =
+    let imports_at = 32 + length (starts it) in
+    let count = length it.imports in
+    filled_up 16 (
+      words [ 0, 32, imports_at, imports_at + 4 * count, count, 1, 0, 0 ]
+      ++ starts it
+      ++ import_entries 1 (symbols it.imports)
+      ++ 0 ∷ join (symbols it.imports))
+
+-- ## Commands (mach-o/loader.h)
+
+abbrev pub command : (number : ℕ) (body : List ℕ) → List ℕ
+command number body = let whole = filled_up 8 body in words [ number, 8 + length whole ] ++ whole
+
+abbrev pub bit : Bool → (value : ℕ) → ℕ
+bit is_set value = cond is_set value 0
+
+-- VM_PROT_READ, VM_PROT_WRITE and VM_PROT_EXECUTE in mach/vm_prot.h
+abbrev pub protection : Rights → ℕ
+protection it = bit it.readable 1 + bit it.writable 2 + bit it.executable 4
+
+-- LC_SEGMENT_64, without sections. The most rights that it can have are those that it has.
+abbrev pub segment_command :
+    (name : List ℕ) (address memory_bytes file_at file_bytes : ℕ) → Rights → List ℕ
+segment_command name address memory_bytes file_at file_bytes rights = command 0x19 (
+    padded_to 16 name
+    ++ (longs [ address, memory_bytes, file_at, file_bytes ]
+        ++ words [ protection rights, protection rights, 0, 0 ]))
+
+abbrev pub nothing_allowed : Rights
+nothing_allowed = record { readable = false; writable = false; executable = false }
+
+abbrev pub only_reading : Rights
+only_reading = record { readable = true; writable = false; executable = false }
+
+abbrev pub read_execute : Rights
+read_execute = record { readable = true; writable = false; executable = true }
+
+abbrev pub segment_commands : (at zero_pages : ℕ) → List Segment → List (List ℕ)
+segment_commands _ _ [] = []
+segment_commands at zero_pages [ last ] =
+    let size = length last.content in
+    [ segment_command last.name (base_address + at) (size + zero_pages * page_bytes) at size
+        last.rights ]
+segment_commands at zero_pages (first ∷ rest) =
+    let size = length first.content in
+    segment_command first.name (base_address + at) size at size first.rights
+    ∷ segment_commands (at + size) zero_pages rest
+
+-- 14.4
+abbrev pub version : ℕ
+version = 0x000e0400
+
+mod _ (it : Plain) where
+  abbrev pub signature_at : ℕ
+  signature_at = link_at it + length (fixups it)
+
+  abbrev pub hash_count : ℕ
+  hash_count = round_up (2 ^ it.hash_bits) signature_at / 2 ^ it.hash_bits
+
+  abbrev pub directory_bytes : ℕ
+  directory_bytes = 88 + (length it.identifier + 1) + 32 * hash_count
+
+  abbrev pub signature_bytes : ℕ
+  signature_bytes = round_up 16 (20 + directory_bytes)
+
+  abbrev pub link_command : List ℕ
+  link_command =
+      let size = length (fixups it) + signature_bytes in
+      segment_command (text "__LINKEDIT") (base_address + link_at it + it.zero_pages * page_bytes)
+        (round_up page_bytes size) (link_at it) size only_reading
+
+  abbrev pub commands : List (List ℕ)
+  commands =
+      [ segment_command (text "__PAGEZERO") 0 base_address 0 0 nothing_allowed,
+        segment_command (text "__TEXT") base_address (head_bytes it) 0 (head_bytes it)
+          read_execute ]
+      ++ segment_commands (head_bytes it) it.zero_pages it.segments
+      ++ [
+        link_command,
+        -- LC_DYLD_CHAINED_FIXUPS, LC_SYMTAB and LC_DYSYMTAB: no symbols
+        command 0x80000034 (words [ link_at it, length (fixups it) ]),
+        command 0x2 (repeat 16 0),
+        command 0xb (repeat 72 0),
+        -- LC_LOAD_DYLINKER
+        command 0xe (bytes_of 4 12 ++ text "/usr/lib/dyld" ++ [ 0 ]),
+        -- LC_UUID
+        command 0x1b it.uuid,
+        -- LC_BUILD_VERSION, for macOS
+        command 0x32 (words [ 1, version, version, 0 ]),
+        -- LC_MAIN
+        command 0x80000028 (longs [ it.entry, it.stack_bytes ]),
+        -- LC_LOAD_DYLIB
+        command 0xc
+            (words [ 24, 2, 0x05000000, 0x00010000 ] ++ text "/usr/lib/libSystem.B.dylib" ++ [ 0 ]),
+        -- LC_CODE_SIGNATURE
+        command 0x1d (words [ signature_at, signature_bytes ]),
+      ]
+
+  -- `struct mach_header_64`: MH_EXECUTE, with MH_NOUNDEFS, MH_DYLDLINK, MH_TWOLEVEL and MH_PIE.
+  abbrev pub header : List ℕ
+  header =
+      let all = join commands in
+      words [ 0xfeedfacf, 0x0100000c, 0, 2, length commands, length all, 0x200085, 0 ] ++ all
+
+  -- ## All but the signature
+
+  abbrev pub segment_contents : (index : ℕ) → List Segment → List (List ℕ)
+  segment_contents _ [] = []
+  segment_contents index (first ∷ rest) =
+      cond (eqb index it.slots_in)
+        (slot_pointers 0 it.imports ++ drop (8 * length it.imports) first.content) first.content
+      ∷ segment_contents (suc index) rest
+
+  abbrev pub unsigned : List ℕ
+  unsigned =
+      padded_to it.constants_at header
+      ++ it.constants
+      ++ join (segment_contents 0 it.segments)
+      ++ fixups it
+
+  -- ## The signature (kern/cs_blobs.h)
+
+  abbrev pub bigs : List ℕ → List ℕ
+  bigs numbers = join (map (big_bytes_of 4) numbers)
+
+  abbrev pub big_longs : List ℕ → List ℕ
+  big_longs numbers = join (map (big_bytes_of 8) numbers)
+
+  -- One for each piece of the file, of which the last may be short.
+  unfoldable pub hashes : (count : ℕ) → List ℕ → List ℕ
+  hashes zero _ = []
+  hashes (suc count) bytes =
+      sha256 (take (2 ^ it.hash_bits) bytes) ++ hashes count (drop (2 ^ it.hash_bits) bytes)
+
+  -- CS_ADHOC, and CS_RUNTIME, with which dyld ignores DYLD_INSERT_LIBRARIES.
+  abbrev pub signature_flags : ℕ
+  signature_flags = 0x10002
+
+  -- `CS_CodeDirectory` of version 0x20400, with SHA-256.
+  abbrev pub directory : List ℕ
+  directory =
+      let name_end = 88 + (length it.identifier + 1) in
+      bigs [ 0xfade0c02, directory_bytes, 0x20400, signature_flags, name_end, 88, 0, hash_count,
+        signature_at ]
+      ++ [ 32, 2, 0, it.hash_bits ]
+      ++ bigs [ 0, 0, 0, 0 ]
+      -- Where the first segment is, and that it is a main program's: CS_EXECSEG_MAIN_BINARY.
+      ++ big_longs [ 0, 0, head_bytes it, 1 ]
+      ++ it.identifier
+      ++ 0 ∷ hashes hash_count unsigned
+
+  -- `CS_SuperBlob`, which has only the directory.
+  abbrev pub signature : List ℕ
+  signature =
+      padded_to signature_bytes (bigs [ 0xfade0cc0, 20 + directory_bytes, 1, 0, 20 ] ++ directory)
+
+  abbrev pub encode : List ℕ
+  encode = unsigned ++ signature
+
+  -- ## What makes sense
+
+  -- The file has segments with these names already, and dyld refuses a second `__TEXT`.
+  abbrev pub is_taken : List ℕ → Bool
+  is_taken name =
+      are_same name (text "__TEXT")
+      || are_same name (text "__PAGEZERO")
+      || are_same name (text "__LINKEDIT")
+
+  abbrev pub is_name : List ℕ → Bool
+  is_name name =
+      ltb 0 (length name)
+      && leb (length name) 16
+      && are_bytes name
+      && not (has_zero name)
+      && not (is_taken name)
+
+  abbrev pub are_rights : Rights → Bool
+  are_rights rights = rights.readable && not (rights.writable && rights.executable)
+
+  abbrev pub is_segment : Segment → Bool
+  is_segment segment =
+      is_name segment.name
+      && are_rights segment.rights
+      && are_bytes segment.content
+      && ltb 0 (length segment.content)
+      && eqb (length segment.content % page_bytes) 0
+
+  abbrev pub are_segments : List Segment → Bool
+  are_segments [] = true
+  are_segments (first ∷ rest) = is_segment first && are_segments rest
+
+  abbrev pub is_in_code : (at : ℕ) → List Segment → Bool
+  is_in_code _ [] = false
+  is_in_code at (first ∷ rest) =
+      let next = at + length first.content in
+      first.rights.executable && leb at it.entry && ltb it.entry next || is_in_code next rest
+
+  -- The slots' segment may be written, or dyld couldn't fill them.
+  abbrev pub has_slots : List Segment → Bool
+  has_slots (segment ∷ _) =
+      segment.rights.writable && leb (8 * length it.imports) (length segment.content)
+  has_slots [] = false
+
+  -- No page of a segment with code may lack a hash: the kernel kills a process that reads one.
+  abbrev pub may_have_zeros : List Segment → Bool
+  may_have_zeros [] = false
+  may_have_zeros [ last ] = eqb it.zero_pages 0 || not last.rights.executable
+  may_have_zeros (_ ∷ rest) = may_have_zeros rest
+
+  abbrev pub is_valid : Bool
+  is_valid =
+      may_have_zeros it.segments
+      && are_bytes it.constants
+      && leb (length header) it.constants_at
+      && eqb (head_bytes it % page_bytes) 0
+      && are_segments it.segments
+      && ltb 0 (length it.imports)
+      && leb (length it.imports) (page_bytes / 8)
+      && has_slots (drop it.slots_in it.segments)
+      && eqb (it.entry % 4) 0
+      && (ltb it.entry (head_bytes it) || is_in_code (head_bytes it) it.segments)
+      && eqb (it.stack_bytes % page_bytes) 0
+      && (eqb it.stack_bytes 0 || leb (2 ^ 21) it.stack_bytes && leb it.stack_bytes (2 ^ 28))
+      && eqb (length it.uuid) 16
+      && are_bytes it.uuid
+      && ltb 0 (length it.identifier)
+      && are_bytes it.identifier
+      && not (has_zero it.identifier)
+      && (eqb it.hash_bits 12 || eqb it.hash_bits 14)
+      && ltb (link_at it + (length (fixups it) + signature_bytes) + it.zero_pages * page_bytes)
+          (2 ^ 31)
+
+pub record IsPlainMachO (file : List ℕ) : Type 0 where
+  pub plain : Plain
+  pub has_bytes : file ≡ encode plain
+  pub is_valid : MacOS.File.Plain.is_valid plain ≡ true
+
+-- ## What a loader uses
+
+pub record Shape : Type 0 where
+  -- In the file.
+  pub size : ℕ
+  pub rights : Rights
+
+-- All that `Start` needs of a file besides its bytes. `../Proofs/Reading` shows that a file has only one.
+pub record Layout : Type 0 where
+  pub head_size : ℕ
+  pub segments : List Shape
+  pub zero_pages : ℕ
+  pub imports : List Function
+  pub slots_in : ℕ
+  pub entry : ℕ
+
+abbrev pub shapes : List Segment → List Shape
+shapes [] = []
+shapes (first ∷ rest) = record { size = length first.content; rights = first.rights } ∷ shapes rest
+
+abbrev pub layout_of : Plain → Layout
+layout_of it = record {
+  head_size = head_bytes it;
+  segments = shapes it.segments;
+  zero_pages = it.zero_pages;
+  imports = it.imports;
+  slots_in = it.slots_in;
+  entry = it.entry;
+}
+
+abbrev pub size_of : List Shape → ℕ
+size_of [] = 0
+size_of (first ∷ rest) = first.size + size_of rest
+
+-- Where the program's segments end, and where the slots are, from the file's start.
+abbrev pub end_of : Layout → ℕ
+end_of it = it.head_size + size_of it.segments
+
+abbrev pub slots_of : Layout → ℕ
+slots_of it = it.head_size + size_of (take it.slots_in it.segments)
