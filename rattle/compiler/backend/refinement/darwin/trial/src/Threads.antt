@@ -1,0 +1,469 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread's start and its end through the third link. libpthread gives a new thread a stack, on which
+-- it saves C's registers, and the thread library's machine doesn't know that stack. So stores to it have
+-- nothing beside them.
+
+from MacOS.Machine.Environment use
+    Environment, Owner, Page, change as change_at, free_thread, is_in, of_thread, page_of,
+    without_thread
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Interface use ThreadId, noticed, thread_ended, thread_started
+from MacOS.Machine.Process use Process, ended, ready
+from MacOS.Machine.Service use spawn
+from MacOS.Machine.Step use Birth, Serves, with_thread
+from MacOS.Numbers use page_bytes
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Budget use Resource, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Observe use ledger_of, trace_of
+from RattleDarwinLemmas.Kernel use AreEqual, charges, thread_charges
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use IsWithin, Store, assigned, seen_by, through
+from RattleThreads.Kernel use ends_thread, starts_thread
+use RattleThreads.Machine as Middle
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleTrial.Buffers use Fills, buffers, fills, loose
+from RattleTrial.Writes use at_own, elsewhere, trace_ends
+from native.Bool use eqb, leb
+from native.Decide use ℕ_discrete
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## With the interface to memory as it is, a machine with store buffers starts no thread
+-- `spawn` fills the new stack for the thread that calls, and then asks that this thread's buffer is
+-- empty. So the new thread has to fill it, or it has to be in memory before.
+
+is_empty : List Store → Bool
+is_empty [] = true
+is_empty _ = false
+
+ends_in_one : (before : List Store) (it : Store) → ¬ (before ++ [ it ] ≡ [])
+unfolding is_empty
+ends_in_one [] _ never = false≢true (ap is_empty never)
+ends_in_one (_ ∷ _) _ never = false≢true (ap is_empty never)
+
+pub starts_no_thread :
+    {now : Process buffers} {id : ThreadId} {start argument : ℕ} {event : Option Mac.Event}
+    {after : Process buffers}
+    → ¬ (Serves now id (spawn start argument) true event after)
+starts_no_thread {now} {id} (Serves.spawn _ _ it releases) = by_fills it releases
+  where
+    by_fills : {address : ℕ} {bytes : List ℕ} {memory : ℕ → ℕ} {view : List Store}
+        → Fills now.memory (now.views id) address bytes memory view
+        → ¬ (view ≡ [])
+    by_fills fills = ends_in_one _ _
+
+-- ## What only the Mac has
+
+abbrev pub is_private_page : Option Page → Bool
+is_private_page (some it) = elim it.owner [ of_thread id ↦ leb 1 id | _ ↦ false ]
+is_private_page none = false
+
+-- What libpthread made for this thread. Its own stores there have nothing beside them.
+abbrev pub is_own_page : ThreadId → Option Page → Bool
+is_own_page id (some it) = elim it.owner [ of_thread it ↦ leb 1 it && eqb it id | _ ↦ false ]
+is_own_page _ none = false
+
+abbrev pub is_own : Environment → ThreadId → (address : ℕ) → Bool
+is_own now id address = is_own_page id (now.pages (page_of address))
+
+own_is_private : (id : ThreadId) (page : Option Page)
+    → is_private_page page ≡ false
+    → is_own_page id page ≡ false
+own_is_private id (some (record { owner = of_thread it; rights = _; opened_by = _ })) is =
+    ap (λ test. test && eqb it id) is
+own_is_private _ (some (record { owner = Owner.file; rights = _; opened_by = _ })) _ = refl
+own_is_private _ (some (record { owner = Owner.ours; rights = _; opened_by = _ })) _ = refl
+own_is_private _ none _ = refl
+
+-- The buffer of a thread on the Mac, and here.
+pub data Matches (own : ℕ → Bool) : List Store → List Store → Type 0 where
+  nothing : Matches own [] []
+  both : {it : Store} {there here : List Store}
+      → Matches own there here
+      → Matches own (it ∷ there) (it ∷ here)
+  only_there : {it : Store} {there here : List Store}
+      → IsWithin it.patch own
+      → Matches own there here
+      → Matches own (it ∷ there) here
+
+mod _ (own : ℕ → Bool) where
+  through_same : {there here : List Store} {one other : ℕ → ℕ} (address : ℕ)
+      → Matches own there here
+      → own address ≡ false
+      → one address ≡ other address
+      → through here one address ≡ through there other address
+  through_same _ nothing _ same = same
+  through_same address (both {it} rest) isnt_own same =
+      through_same address rest isnt_own
+        (ap (λ old. elim (it.patch address) [ some n ↦ n | none ↦ old ]) same)
+  through_same {one} {other} address (only_there {it} within rest) isnt_own same =
+      through_same address rest isnt_own (same ∙ sym (untouched (it.patch address) refl))
+    where
+      untouched : (found : Option ℕ)
+          → it.patch address ≡ found
+          → elim found [ some n ↦ n | none ↦ other address ] ≡ other address
+      untouched none _ = refl
+      untouched (some _) is = absurd (false≢true (sym isnt_own ∙ within address (ap is_some is)))
+
+  more_own : {larger : ℕ → Bool} {there here : List Store}
+      → ((address : ℕ) → own address ≡ true → larger address ≡ true)
+      → Matches own there here
+      → Matches larger there here
+  more_own _ nothing = nothing
+  more_own more (both rest) = both (more_own more rest)
+  more_own more (only_there within rest) =
+      only_there (λ address is. more address (within address is)) (more_own more rest)
+
+  -- Where the Mac has nothing in a buffer, there is nothing here.
+  none_here : {there here : List Store} → Matches own there here → there ≡ [] → here ≡ []
+  unfolding is_empty
+  none_here nothing _ = refl
+  none_here (both _) never = absurd (false≢true (ap is_empty never))
+  none_here (only_there _ _) never = absurd (false≢true (ap is_empty never))
+
+  ends_there : {there here : List Store} {it : Store}
+      → Matches own there here
+      → IsWithin it.patch own
+      → Matches own (there ++ [ it ]) here
+  ends_there nothing within = only_there within nothing
+  ends_there (both rest) within = both (ends_there rest within)
+  ends_there (only_there first rest) within = only_there first (ends_there rest within)
+
+mod _ {P : Processor} (host : Middle.Host P) where
+  abbrev is_visible : Middle.Process P → (address : ℕ) → Bool
+  is_visible beside address = host.is_loaded address || beside.mapped address
+
+  pub record Same (now : Process buffers) (beside : Middle.Process P) : Type 0 where
+    pub count : beside.task_count ≡ now.thread_count
+    pub trace : beside.trace ≡ trace_of now.trace
+    pub ledger : AreEqual (ledger_of now.trace) beside.ledger
+    -- Each page of the program is one on the Mac, and none that libpthread made.
+    pub has_page : (address : ℕ)
+        → is_visible beside address ≡ true
+        → (page : Page) × (now.environment.pages (page_of address) ≡ some page)
+          × (is_private_page (some page) ≡ false)
+    pub ram : (address : ℕ)
+        → is_visible beside address ≡ true
+        → beside.memory.ram address ≡ now.memory address
+    pub stores : (id : ThreadId)
+        → Matches (is_own now.environment id) (now.views id) (beside.memory.buffers id)
+
+  mod _ {now : Process buffers} {beside : Middle.Process P} (same : Same now beside) where
+    pub sees_same : (id : ThreadId) (address : ℕ)
+        → is_visible beside address ≡ true
+        → seen_by beside.memory id address ≡ through (now.views id) now.memory address
+    sees_same id address shown =
+        let (page, is_there, isnt_own) = same.has_page address shown in
+        through_same (is_own now.environment id) address (same.stores id)
+          (ap (is_own_page id) is_there ∙ own_is_private id (some page) isnt_own)
+          (same.ram address shown)
+
+    -- ## Saving C's registers
+
+    -- A thread's store to the stack that libpthread gave it has no step beside it.
+    pub saves : (id : ThreadId) (it : Store)
+        → IsWithin it.patch (is_own now.environment id)
+        → Same (record now { views = change_at now.views id (now.views id ++ [ it ]) }) beside
+    saves id it within = record {
+      count = same.count;
+      trace = same.trace;
+      ledger = same.ledger;
+      has_page = same.has_page;
+      ram = same.ram;
+      stores = λ other. buffers_of other (ℕ_discrete other id);
+    }
+      where
+        buffers_of : (other : ThreadId)
+            → Dec (other ≡ id)
+            → Matches
+                (is_own now.environment other)
+                (change_at now.views id (now.views id ++ [ it ]) other)
+                (beside.memory.buffers other)
+        buffers_of other (no apart) =
+            subst⁻¹
+              (λ view. Matches (is_own now.environment other) view (beside.memory.buffers other))
+              (elsewhere now.views id (now.views id ++ [ it ]) apart) (same.stores other)
+        buffers_of other (yes is) =
+            subst⁻¹
+              (λ that.
+                Matches (is_own now.environment that)
+                  (change_at now.views id (now.views id ++ [ it ]) that)
+                  (beside.memory.buffers that))
+              is
+              (subst⁻¹ (λ view. Matches (is_own now.environment id) view (beside.memory.buffers id))
+                (at_own now.views id (now.views id ++ [ it ]))
+                (ends_there (is_own now.environment id) (same.stores id) within))
+
+    -- ## The start
+
+    mod _ {start argument : ℕ} (birth : Birth now.environment start argument) (bytes : List ℕ)
+        (id : ThreadId) where
+      abbrev new : ThreadId
+      new = now.thread_count
+
+      -- The process after `spawn`, as the memory theorem will have it: the new thread stores what is on
+      -- its stack.
+      abbrev pub spawned : Process buffers
+      spawned = record now {
+        threads = change_at now.threads new (ready birth.registers);
+        thread_count = suc new;
+        environment = with_thread new birth;
+        views = change_at now.views new [ loose (birth.first_page * page_bytes) bytes ];
+        trace = now.trace ++ [ noticed id (thread_started new) ];
+      }
+
+      -- The new pages were nobody's.
+      stays_there : (address : ℕ) (page : Page)
+          → now.environment.pages (page_of address) ≡ some page
+          → spawned.environment.pages (page_of address) ≡ some page
+      stays_there address page is_there =
+          by_case (is_in birth.first_page birth.page_count (page_of address)) refl
+        where
+          by_case : (test : Bool)
+              → is_in birth.first_page birth.page_count (page_of address) ≡ test
+              → spawned.environment.pages (page_of address) ≡ some page
+          by_case true is =
+              absurd (none-ne-some _ (sym (birth.is_free.2 (page_of address) is) ∙ is_there))
+          by_case false isnt = rw isnt is_there
+
+      grows : (other : ThreadId) (address : ℕ)
+          → is_own now.environment other address ≡ true
+          → is_own spawned.environment other address ≡ true
+      grows other address is = by_page (now.environment.pages (page_of address)) refl
+        where
+          by_page : (found : Option Page)
+              → now.environment.pages (page_of address) ≡ found
+              → is_own spawned.environment other address ≡ true
+          by_page none is_none = absurd (false≢true (sym (ap (is_own_page other) is_none) ∙ is))
+          by_page (some page) is_there =
+              ap (is_own_page other) (stays_there address page is_there)
+              ∙ sym (ap (is_own_page other) is_there)
+              ∙ is
+
+      on_own_stack :
+          1 ≤ new
+          → length bytes ≡ birth.page_count * page_bytes
+          → IsWithin
+              (loose (birth.first_page * page_bytes) bytes).patch
+              (is_own spawned.environment new)
+      on_own_stack later enough address is =
+          by_case (in_range (range (birth.first_page * page_bytes) (length bytes)) address) refl is
+        where
+          bounds :
+              in_range (range (birth.first_page * page_bytes) (length bytes)) address ≡ true
+              → (birth.first_page ≤ page_of address)
+                × (page_of address < birth.first_page + birth.page_count)
+          bounds within =
+              let low : birth.first_page * page_bytes ≤ address = grind only within in
+              let high : address < birth.first_page * page_bytes + length bytes =
+                grind only within in
+              (omega only low, omega only (high, enough))
+
+          by_case : (test : Bool)
+              → in_range (range (birth.first_page * page_bytes) (length bytes)) address ≡ test
+              → is_some (
+                  cond test
+                    (some (get_or bytes (address - birth.first_page * page_bytes) 0 % 256))
+                    none)
+                ≡ true
+              → is_own spawned.environment new address ≡ true
+          by_case false _ never = absurd (false≢true never)
+          by_case true within _ =
+              let (low, high) = bounds within in
+              let there : is_in birth.first_page birth.page_count (page_of address) ≡ true =
+                grind only (low, high) in
+              let started : leb 1 new ≡ true = grind only later in
+              let self : eqb new new ≡ true = grind in rw (there, started, self) refl
+
+      abbrev with_child : P.Registers → ThreadId → Middle.Task P
+      with_child child = assigned beside.tasks beside.task_count (Middle.ready child)
+
+      pub thread_starts : {registers child : P.Registers} (number : ℕ)
+          → 1 ≤ new
+          → ¬ (id ≡ new)
+          → beside.ended ≡ none
+          → beside.tasks id ≡ Middle.in_kernel registers starts_thread Middle.entered
+          -- `spawn` is a step with a place in memory's order, for which the buffer is empty.
+          → now.views id ≡ []
+          -- No thread has the next number.
+          → now.views new ≡ []
+          → host.kernel.Forks registers child
+          → length bytes ≡ birth.page_count * page_bytes
+          → (last : Middle.Process P) × ProcessSteps host beside [ Middle.other_step ] last
+            × Same spawned last
+            × (last.tasks id
+                ≡ Middle.in_kernel registers starts_thread (Middle.answered (pos (suc number))))
+            × (last.tasks new ≡ Middle.ready child)
+            × ((other : ThreadId)
+                → ¬ (other ≡ id)
+                → ¬ (other ≡ new)
+                → last.tasks other ≡ beside.tasks other)
+      thread_starts {registers} {child} number later differs runs there is_empty new_empty forks
+            enough =
+          (Middle.with_task
+              (record (Middle.with_task beside beside.task_count (Middle.ready child)) {
+                task_count = suc beside.task_count;
+                ledger = Middle.charged beside.ledger starts_thread;
+              })
+              id (Middle.in_kernel registers starts_thread (Middle.answered (pos (suc number)))),
+            then_steps id runs
+              (Middle.by_kernel there (
+                Middle.grants_thread child number
+                  (none_here (is_own now.environment id) (same.stores id) is_empty) forks))
+              stays,
+            record {
+              count = ap suc same.count;
+              trace =
+                  same.trace
+                  ∙ sym (
+                      trace_ends now.trace (noticed id (thread_started new))
+                      ∙ append-nil (trace_of now.trace));
+              ledger =
+                  let (asked, maps_, threads) = thread_charges now.trace id new in
+                  (λ resource.
+                      asked resource
+                      ∙ ap (λ n. n + Middle.cost starts_thread resource) (same.ledger.0 resource),
+                    λ has_size. maps_ has_size ∙ same.ledger.1 has_size, threads ∙ same.ledger.2);
+              has_page = λ address shown.
+                  let (page, is_there, isnt_own) = same.has_page address shown in
+                  (page, stays_there address page is_there, isnt_own);
+              ram = same.ram;
+              stores = λ other. buffers_of other (ℕ_discrete other new);
+            },
+            at_own (with_child child) id _,
+            elsewhere (with_child child) id _ (λ is. differs (sym is))
+              ∙ ap (λ next. assigned beside.tasks next (Middle.ready child) new) same.count
+              ∙ at_own beside.tasks new (Middle.ready child),
+            λ other first second.
+              elsewhere (with_child child) id _ first
+              ∙ ap (λ next. assigned beside.tasks next (Middle.ready child) other) same.count
+              ∙ elsewhere beside.tasks new (Middle.ready child) second)
+        where
+          buffers_of : (other : ThreadId)
+              → Dec (other ≡ new)
+              → Matches
+                  (is_own spawned.environment other)
+                  (change_at now.views new [ loose (birth.first_page * page_bytes) bytes ] other)
+                  (beside.memory.buffers other)
+          buffers_of other (no apart) =
+              subst⁻¹
+                (λ view.
+                  Matches (is_own spawned.environment other) view (beside.memory.buffers other))
+                (elsewhere now.views new _ apart)
+                (more_own (is_own now.environment other) (grows other) (same.stores other))
+          buffers_of other (yes is) =
+              subst⁻¹
+                (λ it.
+                  Matches (is_own spawned.environment it)
+                    (change_at now.views new [ loose (birth.first_page * page_bytes) bytes ] it)
+                    (beside.memory.buffers it))
+                is
+                (subst⁻¹
+                  (λ view.
+                    Matches (is_own spawned.environment new) view (beside.memory.buffers new))
+                  (at_own now.views new _)
+                  (subst⁻¹
+                    (Matches (is_own spawned.environment new)
+                      [ loose (birth.first_page * page_bytes) bytes ])
+                    (none_here (is_own now.environment new) (same.stores new) new_empty)
+                    (only_there (on_own_stack later enough) nothing)))
+
+    -- ## The end
+
+    mod _ (id : ThreadId) where
+      abbrev freed : Process buffers
+      freed = record now {
+        threads = change_at now.threads id ended;
+        environment = free_thread id now.environment;
+        trace = now.trace ++ [ noticed id thread_ended ];
+      }
+
+      nothing_asked :
+          (resource : Resource) → (ledger_of [ noticed id thread_ended ]).asked resource ≡ 0
+      nothing_asked mapped_bytes = refl
+      nothing_asked unmappings = refl
+      nothing_asked new_threads = refl
+
+      -- Only this thread's own pages go.
+      others_stay :
+          1 ≤ id
+          → (page : Page) → is_private_page (some page) ≡ false
+          → without_thread id (some page) ≡ some page
+      others_stay later (record { owner = of_thread it; rights = _; opened_by = _ }) isnt_own =
+          rw (let other : eqb it id ≡ false = grind only (later, isnt_own) in other) refl
+      others_stay _ (record { owner = Owner.file; rights = _; opened_by = _ }) _ = refl
+      others_stay _ (record { owner = Owner.ours; rights = _; opened_by = _ }) _ = refl
+
+      keeps_own : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → (found : Option Page) → is_own_page other found ≡ true
+          → is_own_page other (without_thread id found) ≡ true
+      keeps_own other differs (some (record { owner = of_thread it; rights = _; opened_by = _ }))
+            is =
+          rw (let apart : eqb it id ≡ false = grind only (differs, is) in apart) is
+      keeps_own _ _ (some (record { owner = Owner.file; rights = _; opened_by = _ })) never =
+          absurd (false≢true never)
+      keeps_own _ _ (some (record { owner = Owner.ours; rights = _; opened_by = _ })) never =
+          absurd (false≢true never)
+      keeps_own _ _ none never = absurd (false≢true never)
+
+      pub thread_ends : {registers : P.Registers}
+          → 1 ≤ id
+          → beside.ended ≡ none
+          → beside.tasks id ≡ Middle.in_kernel registers ends_thread Middle.entered
+          -- A thread's end needs a place in memory's order too: its stores to its stack have landed.
+          → now.views id ≡ []
+          → (last : Middle.Process P) × ProcessSteps host beside [ Middle.other_step ] last
+            × Same freed last
+            × (last.tasks id ≡ Middle.absent)
+            × ((other : ThreadId) → ¬ (other ≡ id) → last.tasks other ≡ beside.tasks other)
+      thread_ends later runs there is_empty = (Middle.with_task beside id Middle.absent,
+          then_steps id runs (Middle.by_user there Middle.leaves) stays,
+          record {
+            count = same.count;
+            trace =
+                same.trace
+                ∙ sym (
+                    trace_ends now.trace (noticed id thread_ended)
+                    ∙ append-nil (trace_of now.trace));
+            ledger =
+                let (asked, maps_, threads) = charges now.trace id thread_ended in
+                (λ resource. omega (asked resource, nothing_asked resource, same.ledger.0 resource),
+                  λ has_size. omega (maps_ has_size, same.ledger.1 has_size),
+                  omega (threads, same.ledger.2));
+            has_page = λ address shown.
+                let (page, is_there, isnt_own) = same.has_page address shown in
+                (page, ap (without_thread id) is_there ∙ others_stay later page isnt_own, isnt_own);
+            ram = same.ram;
+            stores = λ other. buffers_of other (ℕ_discrete other id);
+          },
+          at_own beside.tasks id Middle.absent,
+          λ other differs. elsewhere beside.tasks id Middle.absent differs)
+        where
+          buffers_of : (other : ThreadId)
+              → Dec (other ≡ id)
+              → Matches
+                  (is_own freed.environment other)
+                  (now.views other)
+                  (beside.memory.buffers other)
+          buffers_of other (no differs) =
+              more_own (is_own now.environment other)
+                (λ address. keeps_own other differs (now.environment.pages (page_of address)))
+                (same.stores other)
+          buffers_of other (yes is) =
+              let is_empty_too : now.views other ≡ [] = ap now.views is ∙ is_empty in
+              subst⁻¹
+                (λ view.
+                  Matches (is_own freed.environment other) view (beside.memory.buffers other))
+                is_empty_too
+                (subst⁻¹ (Matches (is_own freed.environment other) [])
+                  (none_here (is_own now.environment other) (same.stores other) is_empty_too)
+                  nothing)
