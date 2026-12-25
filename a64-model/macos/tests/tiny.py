@@ -143,7 +143,8 @@ def runs(data):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or sys.argv[2:] and sys.argv[2] not in PROGRAMS:
+    is_option = sys.argv[1:] and sys.argv[1].startswith("-") and sys.argv[1] != "--antt"
+    if len(sys.argv) not in (2, 3) or is_option or sys.argv[2:] and sys.argv[2] not in PROGRAMS:
         sys.exit(__doc__)
     bytes_of_it = program((sys.argv[2:] or ["tiny"])[0])
     if sys.argv[1] == "--antt":
