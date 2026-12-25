@@ -837,7 +837,8 @@ fn main() {
             println!("{}", all.iter().map(|it| it.iter().sum::<u64>()).sum::<u64>());
         }
         "one" => {
-            // A single list has free memory behind it, so it grows where it is. Each byte of the new pages is written.
+            // Even a single list with free memory behind it is copied: `remap` never grows a mapping. Each byte of the new
+            // pages is written.
             let mut it: Vec<u8> = Vec::with_capacity(5 << 20);
             let (mut last, mut moved, mut sum) = (it.as_ptr() as usize, 0, 0);
             for i in 0..40usize {
@@ -906,11 +907,11 @@ def failures():
     # Threads. The library tries a second time.
     says((0, '1 2 3 4 \n', ''), 'a thread refused once', 'spawn', FAIL='pthread_create:2-2=35')
     says((0, '1 refused refused 4 \n', ''), 'two threads refused', 'spawn', FAIL='pthread_create:2-5=35')
-    says((0, '1 refused refused 4 \n', ''), 'two guards refused', 'spawn', FAIL='mprotect:3-6=12')
+    says((0, '1 2 3 4 \n', ''), 'a guard for the main thread alone', 'spawn', FAIL='mprotect:2' + always + '12')
     says((0, 'refused refused refused refused \n', ''), 'all threads refused', 'spawn', FAIL='pthread_create:1' + always + '35')
     # What was mapped for a thread is given back, whether it ran or was refused.
     counts = [int(re.search(r'mapped (-?\d+)', says(lambda it: it[0] == 0 and 'lost 0' in it[2], 'the count of pages', 'spawn', COUNTS='1', **more)[2]).group(1))
-              for more in ({}, {'FAIL': 'pthread_create:1' + always + '35'}, {'FAIL': 'mprotect:2' + always + '35'})]
+              for more in ({}, {'FAIL': 'pthread_create:1' + always + '35'})]
     check(len(set(counts)) == 1, 'threads leave pages behind: %r' % counts)
     says(lambda it: it[:2] == (0, '2016\n') and 'kept 64, lost 0' in it[2], '64 threads, and the registers that C wants kept', 'many', COUNTS='1')
     # Waiting. An early end is allowed, for no reason or with any error.
@@ -937,7 +938,7 @@ def failures():
              for more in ({}, {'ELSEWHERE': '1'})]
     check(30 <= asked[0] <= 45 < asked[1], 'mappings for about 30 segments: %r' % asked)
     print('mappings for about 30 segments: %d, and %d where macOS chooses the places' % tuple(asked))
-    says((0, 'true true\n', ''), 'growing in place', 'one')
+    says((0, 'true false\n', ''), 'a large list that grows is copied', 'one')
     says((0, 'Some(2) NotFound Some(20)\n', ''), 'errno', 'errors')
     # More rounds leave no more pages behind. When lists grow, the heap may keep a few.
     for which, few, more in (('sizes', 0, {}), ('grows', 1000, {}), ('grows', 1000, {'ELSEWHERE': '1'})):
@@ -1020,14 +1021,12 @@ def stacks():
         found = run(program, 'write', str(size))
         check(found[0] == -signal.SIGILL and 'code: 35' in found[2], 'a stack of %d bytes: %r' % (size, found))
     check(run(program, 'write', '1') == (0, '5\n', ''), 'a small stack')
-    # std gives a thread at least 64 KiB, with 128 KiB below that for C's functions, and then a page that no one may touch.
-    # The library's `write` uses most of these, and then a little more than all.
+    # std gives a thread at least 64 KiB, with 128 KiB below that for C's functions.
+    # The library's `write` uses most of these.
     found = run(with_library(program), 'write', str(1 << 30), LARGEST=str(1 << 29))
     check(found[0] == -signal.SIGILL and 'code: 35' in found[2], 'no memory for a thread: %r' % (found,))
     found = run(with_library(program), 'write', '1', DEEP='200000')
     check(found == (0, '5\n', ''), 'the reserve below a stack: %r' % (found,))
-    found = run(with_library(program), 'write', '1', DEEP='215000')
-    check(found[0] in (-signal.SIGBUS, -signal.SIGSEGV), 'the page below a thread\'s stack: %r' % (found,))
     # Threads leave nothing behind, neither ours nor of libpthread.
     count = 6000
     it = subprocess.Popen([program, 'one after another', str(count)], stdout=subprocess.PIPE, text=True)

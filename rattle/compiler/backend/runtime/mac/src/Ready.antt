@@ -1,0 +1,193 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a call of a routine needs, and how the routine finds out why a function of libSystem failed.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function, errno_address
+from MacOS.Machine.Environment use Environment, open_pages
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Service use Errno
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, ◌▹◌
+from Rattle.assembler.specs.Follows use Allows
+from Rattle.assembler.specs.Instructions use Rax, Rcx, Rsp
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, Flags, immediate_word, load, negate, set_flags
+from Rattle.runtime.specs.Mac use TakesError
+from Rattle.runtime.types use system_library-Slots as Slots
+from RattleFunction.Processor use reads
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleRuntimeMac.Frame use
+    HasStack, IsApart, IsBound, calls_slot, has_room, slot_at, stays_bound
+from RattleRuntimeMac.Inside use Inside, returns_inside, sets_flags, sets_low
+from RattleRuntimeMac.Rules use
+    Performs, Task, branches, compares, does_nothing, labeled_first, last, later, loads_part,
+    passes, regroups, sets, subtracts, within, ◌◁◌
+from RattleRuntimeMac.Runs use HasRoom, HoldsErrno, rights_in
+from RattleRuntimeMac.World use Does, SameGift, World, added, gives, gives≢exits, same_gift
+from std.Bool use Bool, false
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The thread calls a routine in `s`. It isn't in a call of libSystem.
+pub record IsReady (task : Task) (now : Environment) (s : Core) : Type 0 where
+  pub stack : HasStack now (s.register Rsp)
+  pub returns : IsUserAddress s.link
+  pub errno_is_apart : IsApart (s.register Rsp) (now.errno_at task.id) 4
+  pub errno_is_low : IsUserAddress (now.errno_at task.id + 4)
+  pub is_between_calls : open_pages task.id now ≡ now
+
+-- The slot holds the function's address, and neither the routine's stack nor `errno` lies there.
+pub record HasSlot (task : Task) (now : Environment) (s : Core) (slot : ℕ) (function : Function)
+    : Type 0 where
+  pub bound : IsBound now task.id s.bytes (slot_at task slot) function
+  pub is_apart : IsApart (s.register Rsp) (slot_at task slot) 8
+  pub is_not_errno :
+      (slot_at task slot + 8 ≤ now.errno_at task.id)
+      ⊎ (now.errno_at task.id + 4 ≤ slot_at task slot)
+
+pub still_bound :
+    {task : Task} {now : Environment} {s here : Core} {room slot : ℕ} {function : Function}
+    → HasSlot task now s slot function
+    → Inside room (now.errno_at task.id) s here
+    → IsBound now task.id here.bytes (slot_at task slot) function
+still_bound {task} {now} {s} {here} {slot} has inside = stays_bound has.bound (
+    load_cong 8 (slot_at task slot) (slot_at task slot) s.bytes here.bytes λ i is_inside.
+      ap (◌% 256) (
+        inside.memory (slot_at task slot + i)
+          (elim has.is_apart [
+            | inl below ↦ inl (omega only (below, is_inside))
+            | inr above ↦ inr (omega only above)
+          ])
+          λ is_in. omega only (is_in, is_inside, has.is_not_errno)))
+
+-- ## `__error`
+
+record FindsErrno (id : ThreadId) (trace trace_after : List Event) (now after : World)
+    (is_int : Bool) (result : ℕ) (kept : Errno) : Type 0 where
+  gift : SameGift is_int false result (now.environment.errno_at id) kept Errno.as_before
+  same_trace : trace_after ≡ trace
+  same_world : after ≡ now
+
+finds_errno :
+    {id : ThreadId} {t : State} {trace trace_after : List Event} {now after : World} {is_int : Bool}
+    {result : ℕ} {kept : Errno}
+    → open_pages id now.environment ≡ now.environment
+    → Does id (contract errno_address id t) trace now (gives is_int result kept) trace_after after
+    → FindsErrno id trace trace_after now after is_int result kept
+finds_errno {id} {trace} {now} between (_, _, _, (is_now, is_quiet, is_same), (gift, ends, stays)) =
+    record {
+      gift =
+          subst (λ e. SameGift _ false _ (e.errno_at id) _ Errno.as_before) is_now (same_gift gift);
+      same_trace = ends ∙ ap (added trace) is_quiet;
+      same_world =
+          stays
+          ∙ ap (λ (w : World). record w { environment = open_pages id w.environment }) is_same
+          ∙ ap (λ e. record now { environment = e }) between;
+    }
+
+-- ## A call from inside a routine
+
+pub room_inside : {task : Task} {now : Environment} {s here : Core} {room errno_at : ℕ}
+    → IsReady task now s
+    → room ≤ 4096
+    → room % 16 ≡ 0
+    → Inside room errno_at s here
+    → HasRoom now here
+room_inside {task} {here} ready is_small is_even inside =
+    has_room ready.stack task.id here
+      (rw inside.stack
+        (omega only (ready.stack.is_aligned, ready.stack.is_deep, is_even, is_small)))
+      (rw inside.stack (omega only (ready.stack.is_deep, is_small))) (rw inside.stack omega)
+
+-- `errno` may be read, by the thread itself.
+pub may_read_errno : {task : Task} {now : Environment} {s : Core}
+    → IsReady task now s
+    → Allows (rights_in now task.id) (some (reads (range (now.errno_at task.id) 4)))
+may_read_errno ready = record {
+  each = λ a from to. grind_qf only (from, to);
+  is_low = ready.errno_is_low;
+}
+
+pub continues :
+    {task : Task} {trace trace_after : List Event} {now environment : Environment} {Rest : Fragment}
+    {s : Core}
+    → trace_after ≡ trace
+    → environment ≡ now
+    → Performs task trace now Rest s
+    → Performs task trace_after environment Rest s
+continues same_trace same_environment next = rw (same_trace, same_environment) next
+
+mod _ {task : Task} {trace : List Event} {now : Environment} {s here : Core} {Rest : Fragment}
+    {room : ℕ} where
+  abbrev Goes : Fragment → Core → Type 0
+  Goes = Performs task trace now
+
+  -- Where `failure` is the result, `errno` says why, and the routine gives that number negated.
+  pub takes_error : (failure : ℤ)
+      → IsReady task now s
+      → HasSlot task now s 0 errno_address
+      → room ≤ 4096
+      → room % 16 ≡ 0
+      → Inside room (now.errno_at task.id) s here
+      → (¬ (here.register Rax ≡ immediate_word failure)
+          → (flags : Flags) → Goes Rest (set_flags flags here))
+      → (here.register Rax ≡ immediate_word failure
+          → (after : Core) → Inside room (now.errno_at task.id) s after
+          → after.register Rax ≡ negate (load 4 (now.errno_at task.id) here.bytes)
+          → Goes Rest after)
+      → Goes (TakesError Slots.Page 0 failure ▹ Rest) here
+  takes_error failure ready slot is_small is_even inside succeeds fails = labeled_first λ succeeded.
+      regroups
+      ◁ compares refl
+      ◁ regroups
+      ◁ branches (within (later (later (later (later last))))) refl
+          (λ is_other. does_nothing (succeeds (λ same. absurd (grind_qf only (is_other, same))) _))
+          λ is_equal.
+            let same : here.register Rax ≡ immediate_word failure = grind_qf only is_equal in
+            regroups
+            ◁ calls_slot 0 errno_address (still_bound slot inside)
+                (room_inside ready is_small is_even (sets_flags inside))
+                (λ _ _. (tt, λ _ _ _ _. tt))
+                (λ _ _ _ _ _ (_, _, _, _, (gift, _, _)). absurd (gives≢exits (sym gift)))
+                λ t is_int result errno trace_after world after holds does back.
+                  let found = finds_errno {t = t} ready.is_between_calls does in
+                  let at_errno : after.register Rax ≡ now.errno_at task.id =
+                    grind_qf only (back.gives, found.gift.same_kind, found.gift.same_result) in
+                  let same_word : load 4 (now.errno_at task.id) after.bytes
+                      ≡ load 4 (now.errno_at task.id) here.bytes =
+                    subst
+                      (λ (w : World).
+                        load 4 (w.environment.errno_at task.id) after.bytes
+                        ≡ load 4 (w.environment.errno_at task.id) w.bytes)
+                      found.same_world
+                      (subst
+                        (λ k.
+                          HoldsErrno k (world.environment.errno_at task.id) world.bytes after.bytes)
+                        found.gift.same_errno back.errno) in
+                  continues found.same_trace (ap (λ w. w.environment) found.same_world)
+                  ◁ regroups
+                  ◁ loads_part (now.errno_at task.id) (rw at_errno (omega only ready.errno_is_low))
+                      (may_read_errno ready) refl
+                  ◁ regroups
+                  ◁ sets
+                  ◁ regroups
+                  ◁ subtracts _ refl refl λ flags.
+                    passes
+                    ◁ fails same _
+                        (sets_flags
+                          ◁ sets_low Rax omega
+                          ◁ sets_low Rax omega
+                          ◁ sets_low Rcx omega
+                          ◁ returns_inside s.bytes (sets_flags inside)
+                              (ap (λ w. w.environment.errno_at task.id) found.same_world)
+                              ready.stack.is_deep is_small ready.errno_is_apart
+                              (rw found.same_world inside.memory) (rw found.same_world inside.link)
+                              back)
+                        (rw same_word omega)

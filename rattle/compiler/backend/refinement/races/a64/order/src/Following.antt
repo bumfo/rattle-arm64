@@ -1,0 +1,462 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A linked program keeps to the table of `Facts.antt`, on the machine with store buffers: whatever a thread comes to
+-- there, it comes to on the thread machine too, whose chip runs an instruction only after one that lets it
+-- (`arrives` and `is_followed` of `MayRun`).
+
+from A64.Machine.Program use
+    Answer, Program, Request, ask, barrier, bind, exit, load, misaligned, ret, store, stuck,
+    unpredictable, update
+use A64.Machine.State as Machine
+from A64.Machine.State use State, get_sp, next
+from A64.Meaning.Instruction use step
+from A64.Meaning.Memory use
+    address_in, are_equal, is_aligned_base, is_same, memory_step, move_one, pair_access, with_base,
+    write_back, writes_back
+from A64.Syntax.Instruction use Instruction, memory
+from A64.Syntax.Memory use Mode, ldp_x, ldr_x, pair, scaled
+from A64.Syntax.Operand use Reg, RegSp, reg, reg_sp, x64, zr
+from A64.Word use truncate
+use A64Order.Buffers as Order
+from A64Order.Buffers use Buffered
+from A64Order.Code use Call, Code, Item, Phase, calls, inside, item_at, needs, ready, runs, went_on
+from A64Order.Proofs.Knowing use Fact, leaves_known, waits_well
+from A64Order.Proofs.Waiting use Follows, Leads, Table, WaitsWell, leaves
+from ByteOrder.Language use Event, set
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Aarch64.Chip use
+    HasLinkWait, Registers, a64_chip, code_only, instruction_at
+from Rattle.assembler.specs.Aarch64.Waiting use awaits, is_link_wait, leads, loads_link
+from Rattle.assembler.specs.Running use Abi
+from RattleFunction.Processor use Image
+from RattleInstances.Behavior use IsSafe, Source
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleRaces.Proofs.Landing use steps_of
+from RattleRacesA64.Beside use ending_goes
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Places use no_thread_is_lost
+from RattleRacesA64.Requests use IsAt
+from RattleRacesA64.Steps use code_at, has_word, is_found
+use RattleRacesA64.Together as Together
+from RattleRacesA64.Together use Runs, Stands, between, is_in, is_out, is_ready, within
+from RattleRacesOrder.Facts use facts, well
+from RattleRacesOrder.Giving use comes, known_after_call, known_for, known_for_call, may_come, usual
+from RattleRacesOrder.Premise use CallsKeepUp, IsCodeOf, outside_of, programs_follow
+from RattleRacesOrder.Same use phase_of, there
+use RattleThreads.Machine as Threads
+from RattleThreads.Machine use Host, Label, Process, Task
+from RattleThreads.Proofs.Steps.Moves use assigned_here
+from RattleThreads.Runs use ProcessSteps
+from RattleThreads.Start use IsStart, Layouts
+from RattleThreads.Theorem use IsLinked
+from native.Bool use all_below, eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What is known at an item, whichever one it is.
+abbrev pub known_at : Option Item → List Fact
+known_at none = []
+known_at (some (runs i)) = facts i
+known_at (some (calls _)) = usual
+
+abbrev pub known_in : Code → Table
+known_in code id pc = known_at (item_at code id pc)
+
+-- Tests of one call: what it uses isn't younger than what `sp` and x30 rest on, and it leaves these two alone.
+abbrev pub is_plain_call : Call → Bool
+is_plain_call it =
+    waits_well usual (needs (calls it)) && leaves_known usual (needs (calls it)) usual
+
+-- Each call is at an address where the image has no code, such as one of a function of the system.
+pub record HasPlainCalls (image : Image) (code : Code) : Type 0 where
+  pub is_outside : (id : ThreadId) (pc : ℕ) (it : Call)
+      → item_at code id pc ≡ some (calls it)
+      → code_at image pc ≡ none
+  pub is_plain : (id : ThreadId) (pc : ℕ) (it : Call)
+      → item_at code id pc ≡ some (calls it)
+      → is_plain_call it ≡ true
+
+pub waits_well_in :
+    (image : Image) (code : Code) → HasPlainCalls image code → WaitsWell code (known_in code)
+waits_well_in _ code plain id pc it is_item = go it is_item
+  where
+    go : (it : Item)
+        → item_at code id pc ≡ some it
+        → waits_well (known_at (item_at code id pc)) (needs it) ≡ true
+    go (runs i) here = ap (λ found. waits_well (known_at found) (needs (runs i))) here ∙ well i
+    go (calls it) here =
+        ap (λ found. waits_well (known_at found) (needs (calls it))) here
+        ∙ grind_qf (plain.is_plain id pc it here)
+
+either_leads : (Good : State → Type 0) (b : Bool) (one two : Program State)
+    → Leads Good one
+    → Leads Good two
+    → Leads Good (cond b one two)
+either_leads _ true _ _ this _ = this
+either_leads _ false _ _ _ that = that
+
+same_pc : (r : Reg) (value : ℕ) (s : State) → (Machine.set x64 r value s).pc ≡ s.pc
+same_pc zr _ _ = refl
+same_pc (reg _) _ _ = refl
+
+-- After `ldr x30` it goes to the next address.
+goes_next : (i : Instruction) (s : State)
+    → loads_link i ≡ true
+    → Leads (λ last. last.pc ≡ truncate 64 (s.pc + 4)) (step i s)
+unfolding Leads step memory_step with_base move_one bind
+goes_next (memory (scaled ldr_x (reg n) base units)) s _ =
+    either_leads (λ last. last.pc ≡ truncate 64 (s.pc + 4)) (is_aligned_base base s) _ _
+      (λ answer. refl) tt
+goes_next (memory (pair ldp_x mode t u base units)) s _ =
+    let good = λ (last : State). last.pc ≡ truncate 64 (s.pc + 4) in
+    let from = get_sp s x64 base in
+    let place = address_in mode from (units * 8) in
+    let loads_both : Program State =
+      bind (move_one (pair_access ldp_x) t place s (write_back mode base from (units * 8) (next s)))
+        (move_one (pair_access ldp_x) u (truncate 64 (place + 8)) s) in
+    let stops = are_equal t u || (writes_back mode && (is_same base t || is_same base u)) in
+    either_leads good stops (exit (stuck unpredictable))
+      (cond (is_aligned_base base s) loads_both (exit (stuck misaligned))) tt
+      (either_leads good (is_aligned_base base s) loads_both (exit (stuck misaligned))
+        (λ one two.
+          same_pc u (truncate 64 two) _
+          ∙ same_pc t (truncate 64 one) _
+          ∙ by_mode mode base from (units * 8) s)
+        tt)
+  where
+    by_mode : (mode : Mode) (base : RegSp) (from bytes : ℕ) (s : State)
+        → (write_back mode base from bytes (next s)).pc ≡ truncate 64 (s.pc + 4)
+    by_mode Mode.offset _ _ _ _ = refl
+    by_mode Mode.after RegSp.sp _ _ _ = refl
+    by_mode Mode.after (reg_sp _) _ _ _ = refl
+    by_mode Mode.before RegSp.sp _ _ _ = refl
+    by_mode Mode.before (reg_sp _) _ _ _ = refl
+goes_next _ _ never = absurd (cc only never)
+
+isnt_missing : (image : Image) (pc : ℕ) → HasLinkWait image pc → code_at image pc ≡ none → ⊥
+unfolding all_below
+isnt_missing image pc wait outside =
+    let is_one = λ (i : ℕ) (inside : i < 4). wait.is_code i inside in
+    let all_there : has_word image pc ≡ true =
+      grind_qf (is_one 0 omega, is_one 1 omega, is_one 2 omega, is_one 3 omega) in
+    let is_none : instruction_at image pc ≡ none =
+      ap (λ b. cond b (instruction_at image pc) none) (sym all_there) ∙ outside in
+    absurd (
+      cc only (
+        ap (λ found. elim found [ some next ↦ is_link_wait next | none ↦ false ]) (sym is_none)
+        ∙ wait.is_wait))
+
+mod _ (abi : Abi a64_chip) (host : Host (a64 abi)) (source : Source) (layouts : Layouts host source)
+    (first : Process (a64 abi)) (code : Code)
+    (Waits : List Event → ThreadId → Task (a64 abi) → State → Type 0)
+    (HasBegun : List Event → ThreadId → Type 0) (Agrees : Process (a64 abi) → List Event → Type 0)
+    (linked : (place : layouts.Place) → IsLinked (layouts.build place))
+    (begin : IsStart host layouts first) (is_safe : IsSafe source)
+    (is_code : IsCodeOf host code Waits HasBegun Agrees first begin.registers)
+    (keep_up : CallsKeepUp host code Waits HasBegun Agrees first)
+    (plain : HasPlainCalls host.image code) where
+  -- What the chip says of an instruction that a thread is at.
+  record IsLetIn (registers : Registers) (i : Instruction) : Type 0 where
+    arrives : leads registers.last i ≡ true
+    is_followed :
+        loads_link i ≡ true → HasLinkWait host.image (truncate 64 (registers.state.pc + 4))
+
+  is_let_in : {labels : List Label} {now : Process (a64 abi)}
+      → ProcessSteps host first labels now
+      → now.ended ≡ none
+      → (id : ThreadId) (registers : Registers) → now.tasks id ≡ Threads.ready registers
+      → (i : Instruction) → Runs host registers.state i
+      → IsLetIn registers i
+  is_let_in {labels} {now} steps goes_on id registers is_task i here =
+      elim (no_thread_is_lost abi host source layouts first linked begin is_safe labels now steps
+        goes_on id registers is_task) [
+          | inl (service, is_service) ↦ absurd (cc only (here.isnt_call registers refl, is_service))
+          | inr it ↦
+              let same : it.instruction ≡ i =
+                cc only (it.is_there, is_found host.image registers.state.pc i here.is_there) in
+              record {
+                arrives = subst (λ i. leads registers.last i ≡ true) same it.arrives;
+                is_followed =
+                    λ loads. it.is_followed (subst (λ i. loads_link i ≡ true) (sym same) loads);
+              }
+        ]
+
+  -- ## What holds inside an instruction
+
+  record IsWithin (i : Instruction) (pc : ℕ) (rest : Program State) : Type 0 where
+    comes_there : may_come (awaits i) ≡ true
+    is_followed : loads_link i ≡ true → HasLinkWait host.image (truncate 64 (pc + 4))
+    goes_there : loads_link i ≡ true → Leads (λ last. last.pc ≡ truncate 64 (pc + 4)) rest
+
+  abbrev HasBegunWell : ThreadId → Phase → Type 0
+  HasBegunWell _ (ready _) = Unit
+  HasBegunWell id (inside start _ _ rest) =
+      (i : Instruction) → item_at code id start.pc ≡ some (runs i) → IsWithin i start.pc rest
+
+  begins_well :
+      {now : Buffered} (reached : Order.Reaches code now) (id : ThreadId) {s : State}
+      {i : Instruction}
+      → now.threads id ≡ ready s
+      → item_at code id s.pc ≡ some (runs i)
+      → HasBegunWell id (inside s 0 0 (step i s))
+  begins_well {now} reached id {s} {i} is_ready_there is_item = λ j is_j.
+      subst (λ j. IsWithin j s.pc (step i s)) {x = i} (cc only (is_item, is_j))
+        (record { comes_there = let_in.0; is_followed = let_in.1; goes_there = goes_next i s })
+    where
+      let_in :
+          (may_come (awaits i) ≡ true)
+          × (loads_link i ≡ true → HasLinkWait host.image (truncate 64 (s.pc + 4)))
+      let_in =
+          let it =
+            (programs_follow abi host source layouts first code Waits HasBegun Agrees begin is_code
+              keep_up now reached).1 in
+          go it.steps it.runs (it.together.stands id) (ap phase_of is_ready_there)
+        where
+          here : Runs host s i
+          here = is_code.runs_here id s i is_item
+
+          go : {labels : List Label} {process : Process (a64 abi)} {phase : _}
+              → ProcessSteps host first labels process
+              → process.ended ≡ none
+              → Stands host (outside_of host code Waits HasBegun Agrees) process now.trace id phase
+              → phase ≡ between s
+              → (may_come (awaits i) ≡ true)
+                × (loads_link i ≡ true → HasLinkWait host.image (truncate 64 (s.pc + 4)))
+          go steps goes_on (is_ready registers _ is_task) same =
+              let is_s : registers.state ≡ s = cc only same in
+              let it =
+                is_let_in steps goes_on id registers is_task i
+                  (subst (λ s. Runs host s i) (sym is_s) here) in
+              (comes registers.last i it.arrives,
+                subst
+                  (λ (s : State).
+                    loads_link i ≡ true → HasLinkWait host.image (truncate 64 (s.pc + 4)))
+                  is_s it.is_followed)
+          go _ _ (is_in _ _ _) same = absurd (cc only same)
+          go _ _ (is_out _ isnt_there) same =
+              absurd (isnt_there i (subst (λ s. Runs host s i) (sym (cc only same)) here))
+
+  goes_on_well :
+      (id : ThreadId) (start : State) (l k : ℕ) (asked : Request)
+      (rest : Answer asked → Program State) (answer : ℕ)
+      → HasBegunWell id (inside start l k (ask asked rest))
+      → HasBegunWell id (went_on start l k (ask asked rest) answer)
+  unfolding Leads
+  goes_on_well _ _ _ _ (load _ _ _) _ answer well = λ i here.
+      let it = well i here in
+      record {
+        comes_there = it.comes_there;
+        is_followed = it.is_followed;
+        goes_there = λ loads. it.goes_there loads answer;
+      }
+  goes_on_well _ _ _ _ (store _ _ _ _) _ _ well = λ i here.
+      let it = well i here in
+      record {
+        comes_there = it.comes_there;
+        is_followed = it.is_followed;
+        goes_there = λ loads. it.goes_there loads tt;
+      }
+  goes_on_well _ _ _ _ (update _ _ _) _ answer well = λ i here.
+      let it = well i here in
+      record {
+        comes_there = it.comes_there;
+        is_followed = it.is_followed;
+        goes_there = λ loads. it.goes_there loads answer;
+      }
+  goes_on_well _ _ _ _ (barrier _) _ _ well = λ i here.
+      let it = well i here in
+      record {
+        comes_there = it.comes_there;
+        is_followed = it.is_followed;
+        goes_there = λ loads. it.goes_there loads tt;
+      }
+
+  with_one : (threads : ThreadId → Phase) (who : ThreadId) (phase : Phase)
+      → HasBegunWell who phase
+      → ((id : ThreadId) → HasBegunWell id (threads id))
+      → (id : ThreadId) → HasBegunWell id (set threads who phase id)
+  with_one threads who phase this others id = go (eqb id who) refl
+    where
+      go : (same : Bool) → eqb id who ≡ same → HasBegunWell id (cond same phase (threads id))
+      go false _ = others id
+      go true same = subst (λ id. HasBegunWell id phase) {x = who} {y = id} grind_qf this
+
+  all_begun_well :
+      {now : Buffered} → Order.Reaches code now → (id : ThreadId) → HasBegunWell id (now.threads id)
+  all_begun_well Order.starts = λ _. tt
+  all_begun_well (Order.then_step {id} {before = now} before goes) = go goes (all_begun_well before)
+    where
+      go : {after : Buffered}
+          → Order.StepOf code id now after
+          → ((id : ThreadId) → HasBegunWell id (now.threads id))
+          → (other : ThreadId) → HasBegunWell other (after.threads other)
+      go (Order.begins {s} {i} is_ready_there is_item) others =
+          with_one now.threads id (inside s 0 0 (step i s))
+            (begins_well before id is_ready_there is_item) others
+      go (Order.asks {start} {loaded} {stored} {asked} {rest} is_there _) others =
+          let answer = Order.found asked (Order.seen_by now id) in
+          with_one now.threads id (went_on start loaded stored (ask asked rest) answer)
+            (goes_on_well id start loaded stored asked rest answer
+              (subst (HasBegunWell id) is_there (others id)))
+            others
+      go (Order.ends {after} _) others = with_one now.threads id (ready after) tt others
+      go (Order.calls_out {s} {it} answer _ is_item _ _) others =
+          with_one now.threads id _ (λ i is_i. absurd (cc only (is_item, is_i))) others
+      go (Order.lands _ _ _ _ _) others = others
+
+  -- ## Where a thread goes
+
+  -- The thread has ended what it began at `pc`.
+  record HasEnded (id : ThreadId) (pc : ℕ) (after : State) : Type 0 where
+    process : Process (a64 abi)
+    labels : List Label
+    steps : ProcessSteps host first labels process
+    goes_on : process.ended ≡ none
+    registers : Registers
+    is_task : process.tasks id ≡ Threads.ready registers
+    same_state : registers.state ≡ after
+    same_last : registers.last ≡ code_at host.image pc
+
+  has_ended :
+      {now : Buffered} (reached : Order.Reaches code now) (id : ThreadId) {start after : State}
+      {l k : ℕ}
+      → now.threads id ≡ inside start l k (ret after)
+      → HasEnded id start.pc after
+  has_ended {now} reached id {start} {after} is_there =
+      let it =
+        (programs_follow abi host source layouts first code Waits HasBegun Agrees begin is_code
+          keep_up now reached).1 in
+      go it (it.together.stands id) (ap phase_of is_there)
+    where
+      go :
+          {phase : _}
+          (it : Together.Follows host
+            (outside_of host code Waits HasBegun Agrees)
+            first
+            (there now))
+          → Stands host (outside_of host code Waits HasBegun Agrees) it.now now.trace id phase
+          → phase ≡ within start (ret after)
+          → HasEnded id start.pc after
+      go _ (is_ready _ _ _) same = absurd (cc only same)
+      go _ (is_out _ _) same = absurd (cc only same)
+      go it (is_in {start = registers} {rest} _ place is_at) same =
+          let (last, same_state, same_last, labels, steps) =
+            ending_goes host id it.runs after (there now).ram ((there now).buffers id) (record {
+              is_at = subst (IsAt host it.now id registers) (cc only same) is_at;
+              same_ram = it.together.same_ram;
+              same_buffer = it.together.same_buffers id;
+            }) in
+          record {
+            process = _;
+            labels = it.labels ++ labels;
+            steps =
+                Together.follow_on host (outside_of host code Waits HasBegun Agrees) first it.steps
+                  (steps_of steps);
+            goes_on = it.runs;
+            registers = last;
+            is_task = assigned_here it.now.tasks id (Threads.ready last);
+            same_state = same_state;
+            same_last = same_last ∙ ap (code_at host.image) (place ∙ cc only same);
+          }
+
+  arrives_at : {id : ThreadId} {pc : ℕ} {after : State}
+      → HasEnded id pc after
+      → (next : Instruction) → item_at code id after.pc ≡ some (runs next)
+      → leads (code_at host.image pc) next ≡ true
+  arrives_at {id} {after} it next is_next =
+      let let_in = is_let_in it.steps it.goes_on id it.registers it.is_task next (
+        subst (λ s. Runs host s next) (sym it.same_state)
+          (is_code.runs_here id after next is_next)) in
+      ap (λ last. leads last next) (sym it.same_last) ∙ let_in.arrives
+
+  pub follows_table : (now : Buffered)
+      → Order.Reaches code now
+      → (id : ThreadId) → Follows (known_in code) code id (now.threads id)
+  unfolding Leads leaves_known
+  follows_table now reached id = by_phase (now.threads id) refl
+    where
+      -- From an instruction.
+      from_word : {start after : State} (i : Instruction)
+          → IsWithin i start.pc (ret after)
+          → item_at code id start.pc ≡ some (runs i)
+          → HasEnded id start.pc after
+          → (found : Option Item) → item_at code id after.pc ≡ found
+          → leaves_known (facts i) (needs (runs i)) (known_at found) ≡ true
+      from_word _ _ _ _ none _ = refl
+      from_word {start} {after} i it here ended (some (runs next)) is_next =
+          let is_here : code_at host.image start.pc ≡ some i =
+            (is_code.runs_here id start i here).is_there in
+          let is_there : code_at host.image after.pc ≡ some next =
+            (is_code.runs_here id after next is_next).is_there in
+          known_for i next (record {
+            comes_there = it.comes_there;
+            leads_on = ap (λ last. leads last next) (sym is_here) ∙ arrives_at ended next is_next;
+            link_waits = λ loads.
+                let place : after.pc ≡ truncate 64 (start.pc + 4) = it.goes_there loads in
+                ap (λ found. elim found [ some next ↦ is_link_wait next | none ↦ false ])
+                  (sym (
+                    ap (instruction_at host.image) (sym place)
+                    ∙ is_found host.image after.pc next is_there))
+                ∙ (it.is_followed loads).is_wait;
+          })
+      from_word {start} {after} i it here ended (some (calls call)) is_next =
+          known_for_call i it.comes_there (loads_none (loads_link i) refl)
+        where
+          loads_none : (b : Bool) → loads_link i ≡ b → loads_link i ≡ false
+          loads_none false same = same
+          loads_none true loads =
+              let place : after.pc ≡ truncate 64 (start.pc + 4) = it.goes_there loads in
+              absurd (
+                isnt_missing host.image (truncate 64 (start.pc + 4)) (it.is_followed loads)
+                  (ap (code_at host.image) (sym place) ∙ plain.is_outside id after.pc call is_next))
+
+      from_call : {start after : State} (it : Call)
+          → item_at code id start.pc ≡ some (calls it)
+          → HasEnded id start.pc after
+          → (found : Option Item) → item_at code id after.pc ≡ found
+          → leaves_known usual (needs (calls it)) (known_at found) ≡ true
+      from_call _ _ _ none _ = refl
+      from_call {start} it here ended (some (runs next)) is_next =
+          known_after_call (needs (calls it)) next (grind_qf (plain.is_plain id start.pc it here)) (
+            ap (λ last. leads last next) (sym (plain.is_outside id start.pc it here))
+            ∙ arrives_at ended next is_next)
+      from_call {start} it here _ (some (calls _)) _ = grind_qf (plain.is_plain id start.pc it here)
+
+      by_phase : (phase : Phase) → now.threads id ≡ phase → Follows (known_in code) code id phase
+      by_phase (ready _) _ = tt
+      by_phase (inside _ _ _ (ask _ _)) _ = tt
+      by_phase (inside _ _ _ (exit _)) _ = tt
+      by_phase (inside start l k (ret after)) is_there = by_item (item_at code id start.pc) refl
+        where
+          by_item : (found : Option Item) → item_at code id start.pc ≡ found → elim found [
+            | some it ↦
+                leaves_known
+                  (known_at (item_at code id start.pc))
+                  (needs it)
+                  (known_at (item_at code id after.pc))
+                ≡ true
+            | none ↦ Unit
+          ]
+          by_item none _ = tt
+          by_item (some (runs i)) here =
+              ap
+                (λ found.
+                  leaves_known (known_at found) (needs (runs i))
+                    (known_at (item_at code id after.pc)))
+                here
+              ∙ from_word {start = start} i
+                  (subst (HasBegunWell id) is_there (all_begun_well reached id) i here) here
+                  (has_ended reached id is_there) (item_at code id after.pc) refl
+          by_item (some (calls it)) here =
+              ap
+                (λ found.
+                  leaves_known (known_at found) (needs (calls it))
+                    (known_at (item_at code id after.pc)))
+                here
+              ∙ from_call {start = start} it here (has_ended reached id is_there)
+                  (item_at code id after.pc) refl

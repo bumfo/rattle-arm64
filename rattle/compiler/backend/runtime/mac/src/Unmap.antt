@@ -1,0 +1,314 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime's `unmap` does: the pages are gone, or macOS refused and nothing has changed. A size of 0 asks for
+-- nothing. `remap` never asks for anything.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use munmap
+from MacOS.Machine.Environment use
+    Environment, Rights, allows_byte, is_in, open_pages, opened, page_of, unmap_pages
+from MacOS.Machine.Interface use Event, ThreadId, noticed, unmapped
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Errno, Service, anything, ask, give, notify
+from MacOS.Numbers use is_error, page_bytes, pages_for
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Rax, Rdi, Rsi, Rsp
+from Rattle.assembler.specs.Machine use Core, Flags
+from Rattle.runtime.specs.Mac use RemapCode, UnmapCode
+from RattleRuntimeMac.Frame use
+    HasStack, IsApart, Passes, begins, begun, calls_slot, deep, passed, passes_arguments, world_of
+from RattleRuntimeMac.Inside use
+    Returned, is_inside, leaves, passes_inside, returns_inside, sets_flags, sets_low
+from RattleRuntimeMac.Ready use HasSlot, IsReady, continues, room_inside, still_bound
+from RattleRuntimeMac.Rules use
+    Performs, Task, branches, compares, here, labeled, later, passes, regroups, sets, ◌◁◌
+from RattleRuntimeMac.World use
+    AreOwn, Does, IsDefined, IsOutsideRoom, World, added, exits, gives, gives≢exits
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What `munmap` does
+
+-- What the caller must have seen to: whole pages from `mmap`, away from the stack that is in use.
+pub record MayGo (now : Environment) (s : Core) : Type 0 where
+  pub is_aligned : s.register Rdi % page_bytes ≡ 0
+  pub are_own : AreOwn (world_of now s) (s.register Rdi / page_bytes) (pages_for (s.register Rsi))
+  pub are_apart :
+      IsApart (s.register Rsp) (s.register Rdi) (pages_for (s.register Rsi) * page_bytes)
+
+-- Nothing, or the pages are gone.
+data Unmaps (id : ThreadId) (first count : ℕ) (trace trace_after : List Event) (now after : World)
+    : Type 0 where
+  refuses :
+      trace_after ≡ trace
+      → after ≡ record now { environment = open_pages id now.environment }
+      → Unmaps id first count trace trace_after now after
+  takes_pages :
+      trace_after ≡ trace ++ [ noticed id unmapped ]
+      → after ≡ record now { environment = open_pages id (unmap_pages first count now.environment) }
+      → Unmaps id first count trace trace_after now after
+
+abbrev gives_back : (first count : ℕ) → Service
+gives_back first count =
+    ask (Service.choose λ refusal. eqb refusal 0 || is_error refusal) λ refusal.
+      cond (eqb refusal 0)
+        (ask (Service.unmap first count) λ _. ask (notify unmapped) λ _. give true 0 anything)
+        (give true (2 ^ 32 - 1) (Errno.holds refusal))
+
+unmaps_what :
+    {id : ThreadId} {first count : ℕ} {trace trace_after : List Event} {now after : World}
+    {is_int : Bool} {result : ℕ} {kept : Errno}
+    → Does id (gives_back first count) trace now (gives is_int result kept) trace_after after
+    → Unmaps id first count trace trace_after now after
+unmaps_what {id} {first} {count} {trace} {trace_after} {now} {after} {is_int} {result} {kept}
+      (refusal, event, middle, (_, is_quiet, same), does) =
+    go (eqb refusal 0) does
+  where
+    go : (b : Bool)
+        → Does id
+            (cond b
+              (ask (Service.unmap first count) λ _. ask (notify unmapped) λ _. give true 0 anything)
+              (give true (2 ^ 32 - 1) (Errno.holds refusal)))
+            (added trace event)
+            middle
+            (gives is_int result kept)
+            trace_after after
+        → Unmaps id first count trace trace_after now after
+    go true (_, _, _, (no_event, gone), (_, _, _, (is_noticed, still_same), (_, traced, ended))) =
+        takes_pages (rw (traced, is_quiet, no_event, is_noticed) refl)
+          (rw (ended, still_same, gone, same) refl)
+    go false (_, traced, ended) = refuses (rw (traced, is_quiet) refl) (rw (ended, same) refl)
+
+never_ends :
+    {id : ThreadId} {first count code : ℕ} {trace trace_after : List Event} {now after : World}
+    → ¬ Does id (gives_back first count) trace now (exits code) trace_after after
+never_ends {id} {first} {count} {code} {trace_after = trace_after} {after = after}
+      (refusal, event, middle, _, does) =
+    go (eqb refusal 0) does
+  where
+    go : (b : Bool) {trace : List Event}
+        → ¬ Does id
+            (cond b
+              (ask (Service.unmap first count) λ _. ask (notify unmapped) λ _. give true 0 anything)
+              (give true (2 ^ 32 - 1) (Errno.holds refusal)))
+            trace middle
+            (exits code)
+            trace_after after
+    go true (_, _, _, _, (_, _, _, _, (gift, _, _))) = gives≢exits (sym gift)
+    go false (gift, _, _) = gives≢exits (sym gift)
+
+is_defined : {id : ThreadId} {sp first count : ℕ} {now : World}
+    → AreOwn now first count
+    → IsOutsideRoom id sp (first * page_bytes) (count * page_bytes)
+    → IsDefined id sp (gives_back first count) now
+is_defined {id} {sp} {first} {count} {now} are_own is_outside =
+    (tt, λ refusal _ after went. rw went.2 (go refusal (eqb refusal 0)))
+  where
+    go : (refusal : ℕ) (b : Bool)
+        → IsDefined id sp
+            (cond b
+              (ask (Service.unmap first count) λ _. ask (notify unmapped) λ _. give true 0 anything)
+              (give true (2 ^ 32 - 1) (Errno.holds refusal)))
+            now
+    go _ true = ((are_own, is_outside), λ _ _ _ _. (tt, λ _ _ _ _. tt))
+    go _ false = tt
+
+record HasUnmapArguments (t : State) (address size : ℕ) : Type 0 where
+  x0 : t.x 0 ≡ address
+  x1 : t.x 1 ≡ size
+  is_aligned : address % page_bytes ≡ 0
+  is_some : 0 < size
+
+-- The same of the contract itself.
+mod _ {id : ThreadId} {t : State} {address size : ℕ}
+    (arguments : HasUnmapArguments t address size) where
+  asks_to_unmap : contract munmap id t ≡ gives_back (address / page_bytes) (pages_for size)
+  asks_to_unmap =
+      let is_positive : ltb 0 size ≡ true = grind_qf only arguments.is_some in
+      rw (arguments.x0, arguments.x1, arguments.is_aligned, is_positive) refl
+
+  call_is_defined : {sp : ℕ} {now : World}
+      → AreOwn now (address / page_bytes) (pages_for size)
+      → IsOutsideRoom id sp (address / page_bytes * page_bytes) (pages_for size * page_bytes)
+      → IsDefined id sp (contract munmap id t) now
+  call_is_defined are_own is_outside = rw asks_to_unmap (is_defined are_own is_outside)
+
+  call_never_ends : {code : ℕ} {trace trace_after : List Event} {now after : World}
+      → ¬ Does id (contract munmap id t) trace now (exits code) trace_after after
+  call_never_ends = rw asks_to_unmap never_ends
+
+  call_unmaps :
+      {trace trace_after : List Event} {now after : World} {is_int : Bool} {result : ℕ}
+      {kept : Errno}
+      → Does id (contract munmap id t) trace now (gives is_int result kept) trace_after after
+      → Unmaps id (address / page_bytes) (pages_for size) trace trace_after now after
+  call_unmaps = rw asks_to_unmap unmaps_what
+
+-- ## Pages that go
+
+mod _ {now : Environment} {first count : ℕ} where
+  isnt_there : {top a : ℕ}
+      → IsApart top (first * page_bytes) (count * page_bytes)
+      → top - deep ≤ a
+      → a < top
+      → (b : Bool) → is_in first count (page_of a) ≡ b
+      → is_in first count (page_of a) ≡ false
+  isnt_there _ _ _ false is = is
+  isnt_there {a} is_apart above below true is =
+      let from_there : first ≤ a / page_bytes = grind_qf only is in
+      let to_there : a / page_bytes < first + count = grind_qf only is in
+      absurd (omega only (from_there, to_there, is_apart, above, below))
+
+  still_allowed : {top : ℕ} (wanted : Rights → Bool) (a : ℕ)
+      → IsApart top (first * page_bytes) (count * page_bytes)
+      → top - deep ≤ a
+      → a < top
+      → allows_byte now wanted a ≡ true
+      → allows_byte (unmap_pages first count now) wanted a ≡ true
+  still_allowed wanted a is_apart above below allowed =
+      grind_qf only (isnt_there is_apart above below (is_in first count (page_of a)) refl, allowed)
+
+  stack_stays : {top : ℕ}
+      → IsApart top (first * page_bytes) (count * page_bytes)
+      → HasStack now top
+      → HasStack (unmap_pages first count now) top
+  stack_stays is_apart stack = record {
+    is_aligned = stack.is_aligned;
+    is_deep = stack.is_deep;
+    is_low = stack.is_low;
+    may_read = λ a above below.
+        still_allowed (λ it. it.readable) a is_apart above below (stack.may_read a above below);
+    may_write = λ a above below.
+        still_allowed (λ it. it.writable) a is_apart above below (stack.may_write a above below);
+  }
+
+settles : {now : Environment} {id : ThreadId} (first count : ℕ)
+    → open_pages id now ≡ now
+    → open_pages id (unmap_pages first count now) ≡ unmap_pages first count now
+settles {now} {id} first count between =
+    ap (λ pages. record now { pages = pages }) (fun_ext λ page. go page (is_in first count page))
+  where
+    go : (page : ℕ) (b : Bool)
+        → opened id (cond b none (now.pages page)) ≡ cond b none (now.pages page)
+    go page false = ap (λ (e : Environment). e.pages page) between
+    go page true = refl
+
+-- ## The routine
+
+mod _ {task : Task} {trace : List Event} {now : Environment} {s : Core} where
+  abbrev e : ℕ
+  e = now.errno_at task.id
+
+  -- Nothing was asked for, or macOS refused.
+  abbrev Stayed : Type 0
+  Stayed = (after : Core) → Returned e s after → task.Then trace now s.link after
+
+  abbrev Gone : Type 0
+  Gone =
+      (after : Core)
+      → Returned e s after
+      → task.Then (trace ++ [ noticed task.id unmapped ])
+          (unmap_pages (s.register Rdi / page_bytes) (pages_for (s.register Rsi)) now) s.link after
+
+  arguments : {t : State} (flags : Flags)
+      → Passes t (passed (begun 0 flags s))
+      → s.register Rdi % page_bytes ≡ 0
+      → 0 < s.register Rsi
+      → HasUnmapArguments t (s.register Rdi) (s.register Rsi)
+  arguments _ holds is_aligned is_some = record {
+    x0 = holds.x0;
+    x1 = holds.x1;
+    is_aligned = is_aligned;
+    is_some = is_some;
+  }
+
+  pub unmaps_pages :
+      IsReady task now s
+      → HasSlot task now s 3 munmap
+      → (0 < s.register Rsi → MayGo now s)
+      → Stayed
+      → (0 < s.register Rsi → Gone)
+      → Performs task trace now UnmapCode s
+  unmaps_pages ready has may stayed gone = labeled λ done. begins 0 ready.stack omega λ flags.
+      let inside = is_inside {s = s} 0 e flags ready.stack ready.returns in
+      compares refl
+      ◁ branches (later here) refl
+          (λ _.
+            leaves 0 (sets_flags inside) ready.stack ready.returns omega
+              λ after returned _ _. stayed after returned)
+          λ is_other.
+            let is_some : 0 < s.register Rsi = grind_qf only is_other in
+            let go = may is_some in
+            let first = s.register Rdi / page_bytes in
+            let count = pages_for (s.register Rsi) in
+            let same_start : first * page_bytes ≡ s.register Rdi = omega only go.is_aligned in
+            let before_call = passes_inside (sets_flags inside) in
+            let is_outside : IsOutsideRoom task.id (s.register Rsp - 16 - 0) (first * page_bytes)
+                (count * page_bytes) =
+              rw same_start (
+                inr (elim go.are_apart [
+                  | inl below ↦ inl (omega only (below, ready.stack.is_deep))
+                  | inr above ↦ inr (omega only above)
+                ])) in
+            regroups
+            ◁ passes_arguments
+            ◁ calls_slot 3 munmap (still_bound has before_call)
+                (room_inside ready omega refl before_call)
+                (λ _ holds.
+                  call_is_defined (arguments flags holds go.is_aligned is_some) go.are_own
+                    is_outside)
+                (λ _ _ _ _ holds does.
+                  absurd (call_never_ends (arguments flags holds go.is_aligned is_some) does))
+                λ t is_int result errno trace_after world after holds does back.
+                  let what : Unmaps task.id first count trace trace_after
+                      (world_of now (begun 0 flags s)) world =
+                    call_unmaps (arguments flags holds go.is_aligned is_some) does in
+                  elim what [
+                    | refuses traced ended ↦
+                        let same_environment : world.environment ≡ now =
+                          ap (λ w. w.environment) ended ∙ ready.is_between_calls in
+                        let same_memory = ap (λ w. w.bytes) ended in
+                        continues traced same_environment
+                        ◁ passes
+                        ◁ leaves 0
+                            (returns_inside s.bytes before_call
+                              (ap (λ w. w.errno_at task.id) same_environment) ready.stack.is_deep
+                              omega ready.errno_is_apart (rw same_memory before_call.memory)
+                              (rw same_memory before_call.link) back)
+                            ready.stack ready.returns omega
+                            λ ended returned _ _. stayed ended returned
+                    | takes_pages traced ended ↦
+                        let same_environment : world.environment ≡ unmap_pages first count now =
+                          ap (λ w. w.environment) ended
+                          ∙ settles first count ready.is_between_calls in
+                        let same_memory = ap (λ w. w.bytes) ended in
+                        continues traced same_environment
+                        ◁ passes
+                        ◁ leaves 0
+                            (returns_inside s.bytes before_call
+                              (ap (λ w. w.errno_at task.id) same_environment) ready.stack.is_deep
+                              omega ready.errno_is_apart (rw same_memory before_call.memory)
+                              (rw same_memory before_call.link) back)
+                            (stack_stays (rw same_start go.are_apart) ready.stack) ready.returns
+                            omega λ ended returned _ _. gone is_some ended returned
+                  ]
+
+  -- `remap` grows nothing, so the heap makes a new mapping and copies.
+  pub grows_nothing :
+      IsReady task now s
+      → ((after : Core)
+          → Returned e s after
+          → after.register Rax ≡ 0
+          → task.Then trace now s.link after)
+      → Performs task trace now RemapCode s
+  grows_nothing ready next = begins 0 ready.stack omega λ flags.
+      sets
+      ◁ leaves 0 (sets_low Rax omega (is_inside {s = s} 0 e flags ready.stack ready.returns))
+          ready.stack ready.returns omega
+          λ after returned same _. next after returned (same Rax omega)

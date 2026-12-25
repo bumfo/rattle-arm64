@@ -1,0 +1,274 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a routine has when it is called, and the pieces that all routines share: how they begin, how they call a
+-- function of libSystem through its slot, and how they return.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Environment, Rights, allows_byte, allows_first, may_read, may_write
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Service use Errno
+from MacOS.Numbers use room
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Registers use x_number
+from Rattle.assembler.specs.Assembler use Fragment, ◌▹◌
+from Rattle.assembler.specs.Follows use Allows
+from Rattle.assembler.specs.Instructions use R11, R8, R9, Rax, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.assembler.specs.Lemmas.Aarch64.World use same_register
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, Flags, load, push, set_flags, set_register
+from Rattle.object.types use symbol-Marker as Markers, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Mac use CallsSlot, Enters, PassesArguments
+from Rattle.runtime.types use system_library-Slots as Slots
+from RattleFunction.Processor use reads, writes
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleRuntimeMac.Rules use
+    Performs, Task, asks, enters, loads, moves, regroups, subtracts, takes_address, ◌◁◌
+from RattleRuntimeMac.Runs use HasRoom, Holds, IsBack, rights_in
+from RattleRuntimeMac.World use Does, IsDefined, World, exits, gives
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## Rights
+
+mod _ (now : Environment) (wanted : Rights → Bool) where
+  pub each_byte : (address size : ℕ)
+      → ((a : ℕ) → address ≤ a → a < address + size → allows_byte now wanted a ≡ true)
+      → allows_first now wanted address size ≡ true
+  each_byte _ zero _ = refl
+  each_byte address (suc size) allowed = grind_qf only (allowed (address + size) omega omega,
+      each_byte address size λ a above below. allowed a above omega)
+
+-- The part of its stack that a routine and the functions which it calls may use.
+abbrev pub deep : ℕ
+deep = 2 ^ 17
+
+-- The thread may read and write each byte of its stack.
+pub record HasStack (now : Environment) (top : ℕ) : Type 0 where
+  pub is_aligned : top % 16 ≡ 0
+  pub is_deep : deep ≤ top
+  pub is_low : top < 2 ^ 47
+  pub may_read : (a : ℕ) → top - deep ≤ a → a < top → allows_byte now (λ it. it.readable) a ≡ true
+  pub may_write : (a : ℕ) → top - deep ≤ a → a < top → allows_byte now (λ it. it.writable) a ≡ true
+
+mod _ {now : Environment} {top : ℕ} (stack : HasStack now top) (id : ThreadId) where
+  reads_byte : (a : ℕ) → top - deep ≤ a → a < top → may_read now id a 1 ≡ true
+  reads_byte a above below = grind_qf only (stack.may_read a above below)
+
+  writes_byte : (a : ℕ) → top - deep ≤ a → a < top → may_write now a 1 ≡ true
+  writes_byte a above below = grind_qf only (stack.may_write a above below)
+
+  pub may_load : (address size : ℕ)
+      → top - deep ≤ address
+      → address + size ≤ top
+      → Allows (rights_in now id) (some (reads (range address size)))
+  may_load address size above below = record {
+    each = λ a from to. reads_byte a omega omega;
+    is_low = omega only (below, stack.is_low);
+  }
+
+  pub may_store : (address size : ℕ)
+      → top - deep ≤ address
+      → address + size ≤ top
+      → Allows (rights_in now id) (some (writes (range address size)))
+  may_store address size above below = record {
+    each = λ a from to. writes_byte a omega omega;
+    is_low = omega only (below, stack.is_low);
+  }
+
+  -- A function of libSystem has its room below this `sp`.
+  pub has_room : (s : Core)
+      → s.register Rsp % 16 ≡ 0
+      → top - deep + room ≤ s.register Rsp
+      → s.register Rsp ≤ top
+      → HasRoom now s
+  has_room s is_aligned above below = record {
+    is_aligned = is_aligned;
+    has_room = omega only above;
+    is_low = omega only (below, stack.is_low);
+    may_use =
+        each_byte now (λ it. it.writable) (s.register Rsp - room) room
+          λ a from to. stack.may_write a omega omega;
+  }
+
+-- ## The pieces
+
+-- dyld has put the address of this function there.
+pub record IsBound (now : Environment) (id : ThreadId) (bytes : ℕ → ℕ) (slot : ℕ)
+    (function : Function) : Type 0 where
+  pub may_read : Allows (rights_in now id) (some (reads (range slot 8)))
+  pub is_entry : now.entries (load 8 slot bytes) ≡ some function
+  pub is_low : IsUserAddress (load 8 slot bytes)
+
+-- It stays there where nothing changes these eight bytes.
+pub stays_bound :
+    {now : Environment} {id : ThreadId} {bytes after : ℕ → ℕ} {slot : ℕ} {function : Function}
+    → IsBound now id bytes slot function
+    → load 8 slot after ≡ load 8 slot bytes
+    → IsBound now id after slot function
+stays_bound bound same = record {
+  may_read = bound.may_read;
+  is_entry = rw same bound.is_entry;
+  is_low = rw same bound.is_low;
+}
+
+-- Where the linker puts a slot, on the page after the first.
+abbrev pub slot_at : Task → (slot : ℕ) → ℕ
+slot_at task slot = task.at.image.address (Symbols.Marker Markers.LoadAddress) + (16384 + 8 * slot)
+
+-- The arguments of a function, and its caller's `sp`.
+pub record HasArguments (t : State) (a0 a1 a2 a3 a4 a5 stack : ℕ) : Type 0 where
+  pub x0 : t.x 0 ≡ a0
+  pub x1 : t.x 1 ≡ a1
+  pub x2 : t.x 2 ≡ a2
+  pub x3 : t.x 3 ≡ a3
+  pub x4 : t.x 4 ≡ a4
+  pub x5 : t.x 5 ≡ a5
+  pub sp : t.sp ≡ stack
+
+abbrev pub Passes : State → Core → Type 0
+Passes t s =
+    HasArguments t (s.register Rax) (s.register Rcx) (s.register Rdx) (s.register Rsi)
+      (s.register Rdi) (s.register R8) (s.register Rsp)
+
+-- The slot's address and then the function's are in x8.
+abbrev called : (first second : ℕ) → Core → Core
+called first second s = set_register R11 second (set_register R11 first s)
+
+in_order : {t : State} (first second : ℕ) (s : Core)
+    → Holds t (called first second s).register
+    → Passes t s
+in_order _ _ s holds = record {
+  x0 = holds.registers Rax omega;
+  x1 = holds.registers Rcx omega;
+  x2 = holds.registers Rdx omega;
+  x3 = holds.registers Rsi omega;
+  x4 = holds.registers Rdi omega;
+  x5 = holds.registers R8 omega;
+  sp = holds.stack;
+}
+
+-- Another register keeps its value.
+pub other_register : (r changed : Register) (word : ℕ) (s : Core)
+    → ¬ (x_number r ≡ x_number changed)
+    → (set_register changed word s).register r ≡ s.register r
+other_register r changed _ _ differs = grind_qf only (same_register r changed, differs)
+
+abbrev pub world_of : Environment → Core → World
+world_of now s = record { environment = now; bytes = s.bytes }
+
+-- The registers and memory once a routine with this much room has begun.
+abbrev pub begun : (room : ℕ) → Flags → Core → Core
+begun room flags s = set_flags flags (set_register Rsp (s.register Rsp - 16 - room) (push s.link s))
+
+-- The registers once the first six arguments are where Apple's functions want them.
+abbrev pub passed : Core → Core
+passed s = set_register R8 (s.register R9) (
+    set_register Rdi (s.register R8) (
+      set_register Rax (s.register Rdi) (
+        set_register Rcx (s.register Rsi)
+          (set_register Rsi (s.register Rcx) (set_register R11 (s.register Rsi) s)))))
+
+mod _ {task : Task} {trace : List Event} {now : Environment} {Rest : Fragment} {s : Core} where
+  abbrev top : ℕ
+  top = s.register Rsp
+
+  pub begins : (room : ℕ)
+      → HasStack now (s.register Rsp)
+      → room ≤ 4096
+      → ((flags : Flags) → Performs task trace now Rest (begun room flags s))
+      → Performs task trace now (Enters (pos room) ▹ Rest) s
+  begins room stack is_small next =
+      regroups
+      ◁ enters (omega only stack.is_deep) (may_store stack task.id _ 8 omega omega)
+      ◁ subtracts (s.register Rsp - 16 - room) refl
+          (omega only (stack.is_deep, stack.is_low, is_small)) next
+
+  pub passes_arguments :
+      Performs task trace now Rest (passed s) → Performs task trace now (PassesArguments ▹ Rest) s
+  passes_arguments next =
+      regroups
+      ◁ moves
+      ◁ regroups
+      ◁ moves
+      ◁ regroups
+      ◁ moves
+      ◁ regroups
+      ◁ moves
+      ◁ regroups
+      ◁ moves
+      ◁ moves next
+
+  pub calls_slot : (slot : ℕ) (function : Function)
+      → IsBound now task.id s.bytes (slot_at task slot) function
+      → HasRoom now s
+      → ((t : State)
+          → Passes t s
+          → IsDefined task.id (s.register Rsp) (contract function task.id t) (world_of now s))
+      → ((t : State) (code : ℕ) (trace_after : List Event) (after : World)
+          → Passes t s
+          → Does task.id
+              (contract function task.id t)
+              trace
+              (world_of now s)
+              (exits code)
+              trace_after after
+          → task.Ends trace_after code)
+      → ((t : State) (is_int : Bool) (result : ℕ) (errno : Errno) (trace_after : List Event)
+            (world : World) (after : Core)
+          → Passes t s
+          → Does task.id
+              (contract function task.id t)
+              trace
+              (world_of now s)
+              (gives is_int result errno)
+              trace_after world
+          → IsBack s world task.id is_int result errno after
+          → Performs task trace_after world.environment Rest after)
+      → Performs task trace now (CallsSlot Slots.Page slot ▹ Rest) s
+  calls_slot slot function bound room is_defined ends next =
+      let page = task.at.image.address (Symbols.Marker Markers.LoadAddress) in
+      regroups
+      ◁ takes_address
+      ◁ regroups
+      ◁ loads (slot_at task slot) (omega only bound.may_read.is_low) bound.may_read refl
+      ◁ asks function bound.is_entry bound.is_low
+          (record {
+            is_aligned = room.is_aligned;
+            has_room = room.has_room;
+            is_low = room.is_low;
+            may_use = room.may_use;
+          })
+          (λ t holds. is_defined t (in_order page (load 8 (slot_at task slot) s.bytes) s holds))
+          (λ t code trace_after after holds.
+            ends t code trace_after after
+              (in_order page (load 8 (slot_at task slot) s.bytes) s holds))
+          λ t is_int result errno trace_after world after holds does back.
+            next t is_int result errno trace_after world after
+              (in_order page (load 8 (slot_at task slot) s.bytes) s holds) does
+              (record {
+                gives = back.gives;
+                keeps = λ r high.
+                    back.keeps r high
+                    ∙ other_register r R11 (load 8 (slot_at task slot) s.bytes)
+                        (set_register R11 page s) omega
+                    ∙ other_register r R11 page s omega;
+                keeps_unnamed = back.keeps_unnamed;
+                memory = back.memory;
+                errno = back.errno;
+                are_words = back.are_words;
+                are_bytes = back.are_bytes;
+              })
+
+-- ## What stays while a routine runs
+
+-- These eight bytes aren't in the part of the stack that the routine uses.
+abbrev pub IsApart : (top address size : ℕ) → Type 0
+IsApart top address size = (address + size ≤ top - deep) ⊎ (top ≤ address)

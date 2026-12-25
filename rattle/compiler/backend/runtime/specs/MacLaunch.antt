@@ -1,0 +1,177 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that starts a process and a thread on macOS. Some of its words are given as A64's own.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.aarch64.specs.Words use pair, with_number
+from Rattle.assembler.specs.Assembler use
+    Binds, ForEach, Fragment, Is, IsWord, Label, RefersToLabel, RefersToSymbol, WithLabel, ◌▹◌
+from Rattle.assembler.types use
+    Add, Alu, Bits64, Bits8, Call, CallIndirect, Cmov, Cmp, Equal, Imm, Jump, JumpIf, Lea,
+    LoadAddress, Mem, Mov, MovAbs, NotEqual, R10, R12, R13, R14, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg,
+    Rsi, Rsp, Store, Sub, ZeroExtend
+from Rattle.object.types use
+    IgnoreAction, Overflow, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Inputs use RecordsBounds
+from Rattle.runtime.specs.Launch use RecordsSettings
+from Rattle.runtime.specs.Mac use
+    CallsFunction, CopiesStrings, Enters, EntersFirstRegion, JumpsIfError, Leaves, LeavesRecord,
+    LoadsAttributes, Maps, PreparesThreads, RoundsUpToPages
+from Rattle.runtime.specs.Routines use
+    EntersRegion, FillsInPointers, FindsRegionSize, LoadsLocalsSize, LoadsStackSize, offset_from
+from Rattle.runtime.types use macos-library-Function as Function
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from std.Bool use false
+
+-- ## Threads
+
+-- `stp` and `ldp` of x19 to x30 at `sp`, and of v8 to v15 above them.
+abbrev pub stores_x : (i : ℕ) → ℕ
+stores_x i = pair 0xA900_0000 (19 + 2 * i) (20 + 2 * i) 31 + 2 * i * 2 ^ 15
+
+abbrev pub loads_x : (i : ℕ) → ℕ
+loads_x i = pair 0xA940_0000 (19 + 2 * i) (20 + 2 * i) 31 + 2 * i * 2 ^ 15
+
+abbrev pub stores_v : (i : ℕ) → ℕ
+stores_v i = pair 0xAD00_0000 (8 + 2 * i) (9 + 2 * i) 31 + (6 + 2 * i) * 2 ^ 15
+
+abbrev pub loads_v : (i : ℕ) → ℕ
+loads_v i = pair 0xAD40_0000 (8 + 2 * i) (9 + 2 * i) 31 + (6 + 2 * i) * 2 ^ 15
+
+-- `sub sp, sp, #224`, then x19 to x30 and v8 to v15 in pairs, then `mov x24, sp`.
+abbrev pub SavesC : Fragment
+SavesC =
+    IsWord (with_number 0xD100_0000 31 31 224 false)
+    ▹ ForEach 6 (λ i. IsWord (stores_x i))
+    ▹ ForEach 4 (λ i. IsWord (stores_v i))
+    ▹ IsWord (with_number 0x9100_0000 24 31 0 false)
+
+-- `cbz x24, +4`, `mov sp, x24`, the pairs, `cbz x30, +4`, `add sp, sp, #224`, `ret`.
+abbrev pub RestoresC : Fragment
+RestoresC =
+    IsWord (0xB400_0020 + 24)
+    ▹ IsWord (with_number 0x9100_0000 31 24 0 false)
+    ▹ ForEach 4 (λ i. IsWord (loads_v i))
+    ▹ ForEach 6 (λ i. IsWord (loads_x i))
+    ▹ IsWord (0xB400_0020 + 30)
+    ▹ IsWord (with_number 0x9100_0000 31 31 224 false)
+    ▹ IsWord 0xD65F_03C0
+
+-- Back on C's stack, it unmaps the region at Rbx.
+abbrev pub LeavesChild : Fragment
+LeavesChild =
+    Is (Mov Rsi (Reg Rsp))
+    ▹ IsWord (0xB400_0020 + 24)
+    ▹ IsWord (with_number 0x9100_0000 31 24 0 false)
+    ▹ Is (Mov Rdi (Reg Rbx))
+    ▹ LoadsLocalsSize
+    ▹ Is (Alu Add Rsi (Reg Rcx))
+    ▹ Is (Alu Sub Rsi (Reg Rdi))
+    ▹ CallsFunction Function.Unmap
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ RestoresC
+
+-- Rax has the address of what `LeavesRecord` leaves.
+abbrev pub RunsChild : (reserve : ℤ) → Fragment
+RunsChild reserve =
+    SavesC
+    ▹ Is (Mov R10 (Mem (offset_from Rax (pos 0))))
+    ▹ Is (Mov Rdi (Mem (offset_from Rax (pos 8))))
+    ▹ Is (Mov Rbx (Mem (offset_from Rax (pos 16))))
+    ▹ Is (Lea Rsi (offset_from Rax (pos 32)))
+    ▹ EntersRegion reserve
+    ▹ Is (Mov Rax (Mem (offset_from R10 (negsuc 7))))
+    ▹ Is (CallIndirect Rax)
+    ▹ LeavesChild
+
+-- The size of the region, from the wish in Rdx, and the region.
+abbrev pub MapsRegion : (reserve : ℤ) (failed : Label) → Fragment
+MapsRegion reserve failed =
+    LoadsStackSize Rax
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ Is (Cmov Equal Rdx Rax)
+    ▹ Is (Mov Rsi (Reg Rdx))
+    ▹ FindsRegionSize reserve
+    ▹ RoundsUpToPages
+    ▹ Is (Store Bits64 (offset_from Rsp (pos 16)) Rsi)
+    ▹ Maps
+    ▹ Is (Alu Cmp Rax (Imm (negsuc 0)))
+    ▹ RefersToLabel (JumpIf Equal) failed
+    ▹ Is (Store Bits64 (offset_from Rsp (pos 24)) Rax)
+
+abbrev pub CreatesThread : (child refused : Label) → Fragment
+CreatesThread child refused =
+    LeavesRecord
+    ▹ Is (Lea Rdi (offset_from Rsp (pos 32)))
+    ▹ Is (Lea Rcx (offset_from Rsi (negsuc 31)))
+    ▹ LoadsAttributes Rsi
+    ▹ RefersToLabel (LoadAddress Rdx) child
+    ▹ CallsFunction Function.CreateThread
+    ▹ JumpsIfError refused
+
+abbrev pub SpawnCode : (reserve : ℤ) → Fragment
+SpawnCode reserve = WithLabel λ child. WithLabel λ refused. WithLabel λ failed.
+    Enters (pos 48)
+    ▹ Is (Store Bits64 (offset_from Rsp (pos 0)) Rdi)
+    ▹ Is (Store Bits64 (offset_from Rsp (pos 8)) Rsi)
+    ▹ MapsRegion reserve failed
+    ▹ CreatesThread child refused
+    ▹ Is (Mov Rax (Imm (pos 1)))
+    ▹ Leaves (pos 48)
+    ▹ Binds refused
+    ▹ Is (Mov Rdi (Mem (offset_from Rsp (pos 24))))
+    ▹ Is (Mov Rsi (Mem (offset_from Rsp (pos 16))))
+    ▹ CallsFunction Function.Unmap
+    ▹ Binds failed
+    ▹ Is (Mov Rax (Imm (pos 0)))
+    ▹ Leaves (pos 48)
+    ▹ Binds child
+    ▹ RunsChild reserve
+
+-- ## The process
+
+-- `dmb ish` first. The signal is SIGPIPE.
+abbrev pub IgnoresBrokenPipes : Fragment
+IgnoresBrokenPipes =
+    IsWord 0xD503_3BBF
+    ▹ Is (Mov Rdi (Imm (pos 13)))
+    ▹ RefersToSymbol (LoadAddress Rsi) (Symbols.Runtime IgnoreAction)
+    ▹ Is (Mov Rdx (Imm (pos 0)))
+    ▹ CallsFunction Function.SetAction
+
+-- It asks for the size of pages.
+abbrev pub ChecksPages : (failed : Label) → Fragment
+ChecksPages failed =
+    Is (Mov Rdi (Imm (pos 29)))
+    ▹ CallsFunction Function.Configuration
+    ▹ Is (Alu Cmp Rax (Imm (pos 16384)))
+    ▹ RefersToLabel (JumpIf NotEqual) failed
+
+abbrev pub RunsMain : (main : Symbol) → Fragment
+RunsMain main =
+    RefersToSymbol Call main
+    ▹ Is (Mov Rdi (Reg Rax))
+    ▹ Is (ZeroExtend Rdi Bits8)
+    ▹ CallsFunction Function.Exit
+
+abbrev pub StartCode :
+    (main : Symbol) (stack tables : ℕ) (reserve : ℤ) (Fills : Fragment) → Fragment
+StartCode main stack tables reserve Fills = WithLabel λ failed.
+    Is (Mov R12 (Reg Rcx))
+    ▹ Is (Mov R13 (Reg Rdx))
+    ▹ ChecksPages failed
+    ▹ FillsInPointers
+    ▹ EntersFirstRegion reserve failed
+    ▹ CopiesStrings
+    ▹ RecordsBounds
+    ▹ Is (MovAbs R12 stack)
+    ▹ RecordsSettings tables
+    ▹ PreparesThreads failed
+    ▹ Is (Mov Rbp (Imm (pos 0)))
+    ▹ Is (Mov R14 (Imm (pos 0)))
+    ▹ Fills
+    ▹ IgnoresBrokenPipes
+    ▹ RunsMain main
+    ▹ Binds failed
+    ▹ RefersToSymbol Jump (Symbols.Runtime Overflow)

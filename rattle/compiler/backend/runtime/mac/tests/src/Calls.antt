@@ -1,0 +1,456 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread in a small process calls the routines of `Small.antt`, so the premises of the theorems hold together.
+
+from MacOS.Function use
+    Function, errno_address, exit, mmap, munmap, sched_yield, wait_on, wait_on_with_timeout,
+    wake_all, wake_any, write
+from MacOS.Machine.Environment use
+    Environment, Page, Sleeper, any_sleeper, is_asleep_at, is_in, is_sleeper, open_pages, opened,
+    ours
+from MacOS.Machine.Interface use
+    Event, Reply, ThreadId, map_refused, mapped, noticed, replied, requested, unmapped
+from MacOS.Numbers use page_bytes
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use Allows
+from Rattle.assembler.specs.Instructions use Rax, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, load, stored, unknown_flags
+from RattleFunction.Processor use reads
+from RattleLanguage.Bytes use range
+from RattleRuntimeMac.Exit use ends_process
+from RattleRuntimeMac.Frame use HasStack
+from RattleRuntimeMac.Map use gets_pages
+from RattleRuntimeMac.Pages use own_page
+from RattleRuntimeMac.Ready use HasSlot, IsReady
+from RattleRuntimeMac.Rules use RunsFrom, Task
+from RattleRuntimeMac.Runs use rights_in
+from RattleRuntimeMac.Unmap use grows_nothing, unmaps_pages
+from RattleRuntimeMac.Wait use waits_there
+from RattleRuntimeMac.Wake use wakes_sleepers
+from RattleRuntimeMac.World use Wakes, waking
+from RattleRuntimeMac.Write use answer_is_small, writes_out, written
+from RattleRuntimeMacTests.Small use
+    at, exits, has_code, image, load_address, map_at, maps, remaps, unmaps, waits, wakes, writes
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, ◌≡◌
+
+-- ## The process
+
+-- The page of slots, which nobody may write.
+abbrev slots_page : Page
+slots_page = record {
+  owner = ours;
+  rights = record { readable = true; writable = false; executable = false };
+  opened_by = none;
+}
+
+abbrev stack_page : ℕ
+stack_page = 2 ^ 21
+
+abbrev top : ℕ
+top = (stack_page + 12) * page_bytes
+
+-- Where dyld has put the functions.
+abbrev waiting_of : (address : ℕ) → Option Function
+waiting_of address = cond (eqb address (2 ^ 40 + 20)) (some wait_on) (
+    cond (eqb address (2 ^ 40 + 24)) (some wait_on_with_timeout) (
+      cond (eqb address (2 ^ 40 + 28)) (some wake_any) (
+        cond (eqb address (2 ^ 40 + 32)) (some wake_all)
+          (cond (eqb address (2 ^ 40 + 36)) (some sched_yield) none))))
+
+abbrev entry_of : (address : ℕ) → Option Function
+entry_of address = cond (eqb address (2 ^ 40)) (some errno_address) (
+    cond (eqb address (2 ^ 40 + 4)) (some exit) (
+      cond (eqb address (2 ^ 40 + 8)) (some mmap) (
+        cond (eqb address (2 ^ 40 + 12)) (some write)
+          (cond (eqb address (2 ^ 40 + 16)) (some munmap) (waiting_of address)))))
+
+-- Two other threads sleep at one word.
+abbrev word_at : ℕ
+word_at = top + 64
+
+abbrev sleeper : (thread : ℕ) (is_woken : Bool) → Sleeper
+sleeper thread is_woken = record { thread = thread; address = word_at; is_woken = is_woken }
+
+abbrev now : Environment
+now = record {
+  pages = λ page.
+      cond (eqb page (load_address / page_bytes + 1)) (some slots_page)
+        (cond (is_in stack_page 16 page) (some own_page) none);
+  code = λ _. 0;
+  entries = entry_of;
+  first_registers = λ _. record {
+    x = λ _. 0;
+    sp = top;
+    pc = 0;
+    flags = record { n = false; z = false; c = false; v = false };
+    v = λ _. 0;
+    fpcr = 0;
+    fpsr = 0;
+  };
+  stack_from = λ _. stack_page * page_bytes;
+  errno_at = λ _. 2 ^ 36;
+  is_input = λ _. false;
+  sleepers = [ sleeper 3 false, sleeper 4 false ];
+  attributes = λ _. none;
+  is_open = λ descriptor. ltb descriptor 3;
+  is_deadly = λ _. true;
+}
+
+abbrev slot : ℕ → ℕ
+slot number = load_address + (16384 + 8 * number)
+
+unfoldable pub waiting_slots : (ℕ → ℕ) → ℕ → ℕ
+waiting_slots old = stored 8 (slot 8) (2 ^ 40 + 20) (
+    stored 8 (slot 9) (2 ^ 40 + 24) (
+      stored 8 (slot 10) (2 ^ 40 + 28)
+        (stored 8 (slot 11) (2 ^ 40 + 32) (stored 8 (slot 12) (2 ^ 40 + 36) old))))
+
+-- The slots, and two bytes of the caller's above `top`.
+unfoldable pub memory : ℕ → ℕ
+memory = stored 8 (slot 0) (2 ^ 40) (
+    stored 8 (slot 1) (2 ^ 40 + 4) (
+      stored 8 (slot 2) (2 ^ 40 + 8) (
+        stored 8 (slot 3) (2 ^ 40 + 16) (
+          stored 8 (slot 15) (2 ^ 40 + 12)
+            (waiting_slots (stored 2 (top + 64) (49 + 256 * 10) λ _. 0))))))
+
+-- The thread is about to run a routine with these arguments.
+abbrev caller : (rdi rsi rdx : ℕ) → Core
+caller rdi rsi rdx = record {
+  register = λ (r : Register). elim r [ Rsp ↦ top | Rdi ↦ rdi | Rsi ↦ rsi | Rdx ↦ rdx | _ ↦ 0 ];
+  xmm = λ _. 0;
+  wide = 0;
+  link = 0x100010100;
+  unnamed = λ _. 0;
+  flags = unknown_flags;
+  bytes = memory;
+}
+
+on_stack : (a : ℕ)
+    → stack_page * page_bytes ≤ a
+    → a < (stack_page + 16) * page_bytes
+    → now.pages (a / page_bytes) ≡ some own_page
+on_stack a above below =
+    let from : stack_page ≤ a / page_bytes = omega only above in
+    let to : a / page_bytes < stack_page + 16 = omega only below in
+    let other : ¬ (a / page_bytes ≡ load_address / page_bytes + 1) = omega only above in
+    grind_qf only (from, to, other)
+
+on_slots : (a : ℕ)
+    → load_address + page_bytes ≤ a
+    → a < load_address + 2 * page_bytes
+    → now.pages (a / page_bytes) ≡ some slots_page
+on_slots a above below =
+    let same : a / page_bytes ≡ load_address / page_bytes + 1 = omega only (above, below) in
+    grind_qf only same
+
+has_stack : HasStack now top
+has_stack = record {
+  is_aligned = refl;
+  is_deep = omega;
+  is_low = omega;
+  may_read = λ a above below. rw (on_stack a (omega only above) (omega only below)) refl;
+  may_write = λ a above below. rw (on_stack a (omega only above) (omega only below)) refl;
+}
+
+between : open_pages 0 now ≡ now
+between =
+    ap (λ pages. record now { pages = pages })
+      (fun_ext
+        λ page. go page (eqb page (load_address / page_bytes + 1)) (is_in stack_page 16 page))
+  where
+    go : (page : ℕ) (is_slots is_stack : Bool)
+        → opened 0 (cond is_slots (some slots_page) (cond is_stack (some own_page) none))
+          ≡ cond is_slots (some slots_page) (cond is_stack (some own_page) none)
+    go _ true _ = refl
+    go _ false true = refl
+    go _ false false = refl
+
+may_read_slot :
+    (number : ℕ) → number < 100 → Allows (rights_in now 0) (some (reads (range (slot number) 8)))
+may_read_slot number is_low = record {
+  each = λ a from to.
+      let page = on_slots a (omega only from) (omega only (to, is_low)) in grind_qf only page;
+  is_low = omega only is_low;
+}
+
+mod _ (rdi rsi rdx : ℕ) (Then : (trace : List Event) (now : Environment) (pc : ℕ) → Core → Type 0)
+    (Ends : (trace : List Event) (code : ℕ) → Type 0) where
+  abbrev task : Task
+  task = record { image = image; at = at; has_code = has_code; id = 0; Then = Then; Ends = Ends }
+
+  ready : IsReady task now (caller rdi rsi rdx)
+  ready = record {
+    stack = has_stack;
+    returns = omega;
+    errno_is_apart = inr omega;
+    errno_is_low = omega;
+    is_between_calls = between;
+  }
+
+  has_slot : (number : ℕ) (function : Function)
+      → number < 100
+      → entry_of (load 8 (slot number) memory) ≡ some function
+      → IsUserAddress (load 8 (slot number) memory)
+      → HasSlot task now (caller rdi rsi rdx) number function
+  has_slot number _ is_low is_entry in_range = record {
+    bound = record {
+      may_read = may_read_slot number is_low;
+      is_entry = is_entry;
+      is_low = in_range;
+    };
+    is_apart = inl (omega only is_low);
+    is_not_errno = inl (omega only is_low);
+  }
+
+  has_errno : HasSlot task now (caller rdi rsi rdx) 0 errno_address
+  unfolding memory waiting_slots load stored
+  has_errno = has_slot 0 errno_address omega refl omega
+
+  has_exit : HasSlot task now (caller rdi rsi rdx) 1 exit
+  unfolding memory waiting_slots load stored
+  has_exit = has_slot 1 exit omega refl omega
+
+  has_mmap : HasSlot task now (caller rdi rsi rdx) 2 mmap
+  unfolding memory waiting_slots load stored
+  has_mmap = has_slot 2 mmap omega refl omega
+
+  has_munmap : HasSlot task now (caller rdi rsi rdx) 3 munmap
+  unfolding memory waiting_slots load stored
+  has_munmap = has_slot 3 munmap omega refl omega
+
+  has_wait : HasSlot task now (caller rdi rsi rdx) 8 wait_on
+  unfolding memory waiting_slots load stored
+  has_wait = has_slot 8 wait_on omega refl omega
+
+  has_wait_with_timeout : HasSlot task now (caller rdi rsi rdx) 9 wait_on_with_timeout
+  unfolding memory waiting_slots load stored
+  has_wait_with_timeout = has_slot 9 wait_on_with_timeout omega refl omega
+
+  has_wake_any : HasSlot task now (caller rdi rsi rdx) 10 wake_any
+  unfolding memory waiting_slots load stored
+  has_wake_any = has_slot 10 wake_any omega refl omega
+
+  has_wake_all : HasSlot task now (caller rdi rsi rdx) 11 wake_all
+  unfolding memory waiting_slots load stored
+  has_wake_all = has_slot 11 wake_all omega refl omega
+
+  has_yield : HasSlot task now (caller rdi rsi rdx) 12 sched_yield
+  unfolding memory waiting_slots load stored
+  has_yield = has_slot 12 sched_yield omega refl omega
+
+  has_write : HasSlot task now (caller rdi rsi rdx) 15 write
+  unfolding memory waiting_slots load stored
+  has_write = has_slot 15 write omega refl omega
+
+-- `_exit(300)` ends the process with status 44, and nothing else happens.
+pub exits_with_44 :
+    RunsFrom
+      (task 300 0 0 (λ _ _ _ _. ⊥) λ trace code. (trace ≡ []) × (code ≡ 44))
+      [] now 0x10004cdd0
+      (caller 300 0 0)
+exits_with_44 = (ends_process 1 (ready 300 0 0 _ _) (has_exit 300 0 0 _ _) (refl, refl)).from exits
+
+-- `write(1, "1\n", 2)`: the outside sees the two bytes, and the program finds how many it took, or an error's number
+-- negated.
+pub writes_a_line :
+    RunsFrom
+      (task 1
+        (top + 64)
+        2
+        (λ trace after pc s.
+          (reply : Reply) × (trace ≡ [ requested 0 (written 1 0 [ 49, 10 ]),
+              replied 0 (written 1 0 [ 49, 10 ]) reply ])
+          × (after ≡ now)
+          × (pc ≡ 0x100010100)
+          × (s.register Rsp ≡ top)
+          × ((s.register Rax ≤ 2) ⊎ ((2 ^ 64 - 4095 ≤ s.register Rax) × (s.register Rax < 2 ^ 64))))
+        λ _ _. ⊥)
+      [] now 0x10004cd40
+      (caller 1 (top + 64) 2)
+unfolding memory waiting_slots stored
+writes_a_line =
+    (writes_out {task = task 1 (top + 64) 2 _ _} {trace = []} {s = caller 1 (top + 64) 2} 15
+        (ready 1 (top + 64) 2 _ _) (has_write 1 (top + 64) 2 _ _) (has_errno 1 (top + 64) 2 _ _)
+        (inr (omega, refl, inr omega))
+        λ reply after allowed returned result. (reply, refl, refl, refl, returned.keeps Rsp omega,
+          rw result (
+            answer_is_small {descriptor = 1} {mark = 0} {bytes = [ 49, 10 ]} {reply = reply}
+              allowed))).from
+      writes
+
+-- `map(1)` gives a null pointer or a free page that holds zeros.
+pub maps_a_page :
+    RunsFrom
+      (task 1 0 0
+        (λ trace after pc s.
+          (pc ≡ 0x100010100)
+          × (s.register Rsp ≡ top)
+          × (((s.register Rax ≡ 0) × (after ≡ now) × (trace ≡ [ noticed 0 (map_refused 1) ]))
+              ⊎ ((first : ℕ) × (s.register Rax ≡ first * page_bytes)
+                  × (now.pages first ≡ none)
+                  × (after.pages first ≡ some own_page)
+                  × (trace ≡ [ noticed 0 (mapped 1) ]))))
+        λ _ _. ⊥)
+      [] now map_at
+      (caller 1 0 0)
+maps_a_page =
+    (gets_pages {task = task 1 0 0 _ _} {trace = []} {s = caller 1 0 0} (ready 1 0 0 _ _)
+        (has_mmap 1 0 0 _ _)
+        (λ after returned is_null. (refl, returned.keeps Rsp omega, inl (is_null, refl, refl)))
+        λ first after is_free returned at_address.
+          let is_new : is_in first 1 first ≡ true = grind_qf in
+          (refl, returned.keeps Rsp omega,
+            inr (first, at_address, is_free.2 first is_new, rw is_new refl, refl))).from
+      maps
+
+-- `unmap` of the two highest pages of the 16 that the thread has, away from the stack in use. They are gone, or macOS
+-- refused.
+pub unmaps_two_pages :
+    RunsFrom
+      (task
+        ((stack_page + 14) * page_bytes)
+        (page_bytes + 1)
+        0
+        (λ trace after pc s.
+          (pc ≡ 0x100010100)
+          × (s.register Rsp ≡ top)
+          × (((after ≡ now) × (trace ≡ []))
+              ⊎ ((after.pages (stack_page + 14) ≡ none)
+                  × (after.pages (stack_page + 15) ≡ none)
+                  × (after.pages (stack_page + 13) ≡ some own_page)
+                  × (trace ≡ [ noticed 0 unmapped ]))))
+        λ _ _. ⊥)
+      [] now 0x10004c750
+      (caller ((stack_page + 14) * page_bytes) (page_bytes + 1) 0)
+unmaps_two_pages =
+    let first = (stack_page + 14) * page_bytes in
+    let size = page_bytes + 1 in
+    (unmaps_pages {task = task first size 0 _ _} {trace = []} {s = caller first size 0}
+        (ready first size 0 _ _) (has_munmap first size 0 _ _)
+        (λ _. record {
+          is_aligned = refl;
+          are_own = λ page above below.
+              let on_page = on_stack (page * page_bytes) (omega only above) (omega only below) in
+              grind_qf only on_page;
+          are_apart = inr omega;
+        })
+        (λ _ returned. (refl, returned.keeps Rsp omega, inl (refl, refl)))
+        λ _ _ returned. (refl, returned.keeps Rsp omega, inr (refl, refl, refl, refl))).from
+      unmaps
+
+-- A size of 0 asks for nothing, whatever the address is.
+pub unmaps_nothing :
+    RunsFrom
+      (task 7 0 0 (λ trace after pc s. (pc ≡ 0x100010100) × (after ≡ now) × (trace ≡ [])) λ _ _. ⊥)
+      [] now 0x10004c750
+      (caller 7 0 0)
+unmaps_nothing =
+    (unmaps_pages {task = task 7 0 0 _ _} {trace = []} {s = caller 7 0 0} (ready 7 0 0 _ _)
+        (has_munmap 7 0 0 _ _) (λ never. absurd (omega only never)) (λ _ _. (refl, refl, refl))
+        λ never. absurd (omega only never)).from
+      unmaps
+
+pub remap_is_null :
+    RunsFrom
+      (task map_at 1 2
+        (λ trace after pc s.
+          (pc ≡ 0x100010100) × (s.register Rax ≡ 0) × (after ≡ now) × (trace ≡ []))
+        λ _ _. ⊥)
+      [] now 0x10004c7c0
+      (caller map_at 1 2)
+remap_is_null =
+    (grows_nothing {task = task map_at 1 2 _ _} {trace = []} {s = caller map_at 1 2}
+        (ready map_at 1 2 _ _) λ _ _ is_null. (refl, is_null, refl, refl)).from
+      remaps
+
+-- `wake` for more than one thread wakes both that sleep there.
+pub wakes_both :
+    RunsFrom
+      (task word_at 2 0
+        (λ trace after pc s.
+          (pc ≡ 0x100010100) × (after.sleepers ≡ [ sleeper 3 true, sleeper 4 true ]) × (trace ≡ []))
+        λ _ _. ⊥)
+      [] now 0x10004cc70
+      (caller word_at 2 0)
+wakes_both =
+    (wakes_sleepers {task = task word_at 2 0 _ _} {trace = []} {s = caller word_at 2 0}
+        (ready word_at 2 0 _ _) (has_wake_any word_at 2 0 _ _) (has_wake_all word_at 2 0 _ _) refl
+        λ _ _ _ woke _. (refl, both woke, refl)).from
+      wakes
+  where
+    both : {was_any : Bool} {after : Environment}
+        → Wakes word_at true was_any now after
+        → after.sleepers ≡ [ sleeper 3 true, sleeper 4 true ]
+    both Wakes.each = refl
+
+-- For one thread it wakes one of them, and nobody says which.
+pub wakes_only_one :
+    RunsFrom
+      (task word_at 1 0
+        (λ trace after pc s.
+          (pc ≡ 0x100010100)
+          × ((after.sleepers ≡ [ sleeper 3 true, sleeper 4 false ])
+              ⊎ (after.sleepers ≡ [ sleeper 3 false, sleeper 4 true ]))
+          × (trace ≡ []))
+        λ _ _. ⊥)
+      [] now 0x10004cc70
+      (caller word_at 1 0)
+wakes_only_one =
+    (wakes_sleepers {task = task word_at 1 0 _ _} {trace = []} {s = caller word_at 1 0}
+        (ready word_at 1 0 _ _) (has_wake_any word_at 1 0 _ _) (has_wake_all word_at 1 0 _ _) refl
+        λ _ _ _ woke _. (refl, either woke, refl)).from
+      wakes
+  where
+    OneIs : List Sleeper → Type 0
+    OneIs sleepers =
+        (sleepers ≡ [ sleeper 3 true, sleeper 4 false ])
+        ⊎ (sleepers ≡ [ sleeper 3 false, sleeper 4 true ])
+
+    after_one : ThreadId → List Sleeper
+    after_one other = (waking (λ it. is_asleep_at word_at it && is_sleeper other it) now).sleepers
+
+    which : (other : ThreadId) (b : Bool)
+        → eqb other 3 ≡ b
+        → any_sleeper (λ it. is_asleep_at word_at it && is_sleeper other it) now.sleepers ≡ true
+        → OneIs (after_one other)
+    which other true is_three _ =
+        subst (λ (other : ThreadId). OneIs (after_one other)) {x = 3} (grind_qf only is_three)
+          (inl refl)
+    which other false isnt_three found =
+        subst (λ (other : ThreadId). OneIs (after_one other)) {x = 4}
+          (grind_qf only (found, isnt_three)) (inr refl)
+
+    either : {was_any : Bool} {after : Environment}
+        → Wakes word_at false was_any now after
+        → OneIs after.sleepers
+    either (Wakes.one other found) = which other (eqb other 3) refl found
+    either (Wakes.nobody never) = absurd (cc only never)
+
+-- `wait` with no time limit, while the word has the value: it comes back at some time, and the other two threads still
+-- sleep.
+pub waits_for_a_word :
+    RunsFrom
+      (task word_at
+        (49 + 256 * 10)
+        0
+        (λ trace after pc s.
+          (pc ≡ 0x100010100) × (s.register Rsp ≡ top) × (after ≡ now) × (trace ≡ []))
+        λ _ _. ⊥)
+      [] now 0x10004cb70
+      (caller word_at (49 + 256 * 10) 0)
+waits_for_a_word =
+    let value = 49 + 256 * 10 in
+    (waits_there {task = task word_at value 0 _ _} {trace = []} {s = caller word_at value 0}
+        (ready word_at value 0 _ _)
+        (record { is_word = refl; is_low = omega; may_read = refl; is_apart = inr omega }) refl
+        (λ _ returned. (refl, returned.keeps Rsp omega, refl, refl)) (has_wait word_at value 0 _ _)
+        (has_wait_with_timeout word_at value 0 _ _) (has_yield word_at value 0 _ _)).from
+      waits

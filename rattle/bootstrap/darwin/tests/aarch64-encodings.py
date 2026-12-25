@@ -22,7 +22,7 @@ import os, re, subprocess, sys, tempfile
 # makes room for a far jump.
 cases = [
  ("asm.emit(Mov(Rax, Reg(Rcx)));", "mov x0, x1"),
- ("asm.emit(Mov(Rsp, Reg(Rax)));", "mov sp, x0"),
+ ("asm.emit(Mov(Rsp, Reg(Rax)));", "cbz x0, .+4\n mov sp, x0"),
  ("asm.emit(Mov(Rax, Reg(Rsp)));", "mov x0, sp"),
  ("asm.emit(Mov(Rbp, Mem(at(Rbp, 0))));", "ldr x29, [x29]"),
  ("asm.emit(Mov(R11, Mem(at(Rbp, -16))));", "ldur x8, [x29, #-16]"),
@@ -32,14 +32,14 @@ cases = [
  ("asm.emit(Mov(Rax, Imm(42)));", "mov x0, #42"),
  ("asm.emit(Mov(Rax, Imm(-1)));", "movn x0, #0"),
  ("asm.emit(Mov(Rax, Imm(-42)));", "movn x0, #41"),
- ("asm.emit(Mov(Rsp, Mem(at(Rbp, -8))));", "ldur x16, [x29, #-8]\n mov sp, x16"),
+ ("asm.emit(Mov(Rsp, Mem(at(Rbp, -8))));", "ldur x16, [x29, #-8]\n cbz x16, .+4\n mov sp, x16"),
  ("asm.emit(MovAbs(Rdx, 0x123456789abcdef0));",
   "movz x2, #0xdef0\n movk x2, #0x9abc, lsl 16\n movk x2, #0x5678, lsl 32\n movk x2, #0x1234, lsl 48"),
  ("asm.emit(MovAbs(Rdx, 0xffff0000ffff1234));", "movn x2, #0xedcb\n movk x2, #0, lsl 32"),
  ("asm.emit(MovAbs(Rdx, 0x10000));", "movz x2, #1, lsl 16"),
  ("asm.emit(Lea(Rax, at(Rsp, -24)));", "sub x0, sp, #24"),
  ("asm.emit(Lea(Rbp, at(Rsp, -8)));", "sub x29, sp, #8"),
- ("asm.emit(Lea(Rsp, at(Rbp, 8)));", "add sp, x29, #8"),
+ ("asm.emit(Lea(Rsp, at(Rbp, 8)));", "cbz x29, .+4\n add sp, x29, #8"),
  ("asm.emit(Lea(Rax, at(Rsp, -100001)));", "sub x0, sp, #24, lsl 12\n sub x0, x0, #1697"),
  ("asm.emit(Lea(Rax, at(Rsp, 0)));", "mov x0, sp"),
  ("asm.emit(Lea(Rsp, at(Rsp, -32768)));", "sub sp, sp, #8, lsl 12"),
@@ -79,8 +79,8 @@ cases = [
  ("asm.emit(Alu(AluOp::Add, Rax, Mem(at(Rbp, -32))));", "ldur x17, [x29, #-32]\n adds x0, x0, x17"),
  ("asm.emit(Alu(AluOp::Sub, Rsp, Imm(8)));", "subs x16, sp, #8\n mov sp, x16"),
  ("asm.emit(Alu(AluOp::Add, Rsp, Imm(8)));", "adds x16, sp, #8\n mov sp, x16"),
- ("asm.emit(Alu(AluOp::Sub, Rsp, Reg(Rax)));", "mov x16, sp\n subs x16, x16, x0\n mov sp, x16"),
- ("asm.emit(Alu(AluOp::And, Rsp, Imm(-16)));", "mov x16, sp\n movn x17, #15\n ands x16, x16, x17\n mov sp, x16"),
+ ("asm.emit(Alu(AluOp::Sub, Rsp, Reg(Rax)));", "mov x16, sp\n subs x16, x16, x0\n cbz x16, .+4\n mov sp, x16"),
+ ("asm.emit(Alu(AluOp::And, Rsp, Imm(-16)));", "mov x16, sp\n movn x17, #15\n ands x16, x16, x17\n cbz x16, .+4\n mov sp, x16"),
  ("asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.emit(Alu(AluOp::Sbb, Rdx, Reg(R8)));",
   "cmp x0, x1\n sbcs x2, x2, x5"),
  ("asm.emit(Alu(AluOp::Add, Rax, Reg(Rcx))); asm.emit(Alu(AluOp::Adc, Rdx, Reg(R8)));",
@@ -169,9 +169,9 @@ cases = [
   " add x16, x16, x17, lsl #1\n mov x17, v29.d[0]\n add x16, x16, x17, lsl #2\n mov x17, v29.d[1]\n"
   " add x0, x16, x17, lsl #3"),
  ("asm.emit(SpreadWide(Xmm2));", "dup v30.2d, v2.d[0]\n mov v31.16b, v30.16b"),
- ("asm.emit(CallIndirect(Rax));", "blr x0"),
- ("asm.emit(JumpIndirect(R11));", "br x8"),
- ("asm.emit(Ret);", "mov x17, sp\n ldr x17, [x17]\n add sp, sp, #8\n ret x17"),
+ ("asm.emit(CallIndirect(Rax));", "cbz x0, .+4\n blr x0"),
+ ("asm.emit(JumpIndirect(R11));", "cbz x8, .+4\n br x8"),
+ ("asm.emit(Ret);", "mov x17, sp\n ldr x17, [x17]\n add sp, sp, #8\n cbz x17, .+4\n ret x17"),
  ("asm.emit(Ud2);", "udf #0"),
  ("asm.emit(Pause);", "isb"),
  ("asm.emit_ordered(Mov(Rax, Mem(at(Rdi, 0))));", "ldar x0, [x4]"),
@@ -188,16 +188,16 @@ cases = [
   " dmb ish"),
  ("asm.add_borrow(Rdx);", "add x16, x2, #1\n csel x2, x16, x2, lo"),
  ("asm.enter();", "sub sp, sp, #8\n mov x16, sp\n str x30, [x16]"),
- ("asm.prepare_jump();", "mov x16, sp\n ldr x30, [x16]\n add sp, sp, #8"),
+ ("asm.prepare_jump();", "mov x16, sp\n ldr x30, [x16]\n cbz x30, .+4\n add sp, sp, #8"),
  # Functions keep their return address on the stack.
  ("asm.enter(); asm.emit(Mov(Rax, Mem(at(Rsp, -8)))); asm.emit(Store(Bits64, at(Rsp, -16), Rcx));"
   " asm.emit(Alu(AluOp::Sub, Rsp, Imm(104))); asm.emit(Alu(AluOp::Add, Rsp, Imm(104))); asm.emit(Ret);",
   "sub sp, sp, #8\n mov x16, sp\n str x30, [x16]\n sub x17, sp, #8\n ldr x0, [x17]\n sub x17, sp, #16\n"
   " str x1, [x17]\n subs x16, sp, #104\n mov sp, x16\n adds x16, sp, #104\n mov sp, x16\n mov x17, sp\n"
-  " ldr x17, [x17]\n add sp, sp, #8\n ret x17"),
+  " ldr x17, [x17]\n add sp, sp, #8\n cbz x17, .+4\n ret x17"),
  # A jump to a function takes it back first.
  ("asm.enter(); asm.prepare_jump(); asm.refer(RelativeOp::Jump, Symbol::Runtime(Runtime::Overflow));",
-  "sub sp, sp, #8\n mov x16, sp\n str x30, [x16]\n mov x16, sp\n ldr x30, [x16]\n add sp, sp, #8\n nop\n nop\n nop"),
+  "sub sp, sp, #8\n mov x16, sp\n str x30, [x16]\n mov x16, sp\n ldr x30, [x16]\n cbz x30, .+4\n add sp, sp, #8\n nop\n nop\n nop"),
  ("asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx))); asm.refer(RelativeOp::JumpIf(Condition::Equal),"
   " Symbol::Runtime(Runtime::Overflow));",
   "cmp x0, x1\n b.ne 1f\n nop\n nop\n nop\n1:"),

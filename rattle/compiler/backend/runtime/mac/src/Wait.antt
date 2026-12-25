@@ -1,0 +1,438 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime's `wait` does for its own thread: it comes back, at some time and for any reason, and has changed
+-- nothing. It asks macOS for nothing that is undefined. That it only sleeps while the word has the expected value is
+-- `os_sync_wait_on_address`'s contract. What other threads do while this one sleeps isn't here.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function, sched_yield, wait_on, wait_on_with_timeout
+from MacOS.Machine.Environment use Environment, any_sleeper, is_sleeper, may_read, open_pages
+from MacOS.Machine.Interface use Event, ThreadId
+use MacOS.Machine.Service
+from MacOS.Machine.Service use Errno, Service, anything, ask, choose, give
+from MacOS.Numbers use is_error, room, tagged_from
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Label, ◌▹◌
+from Rattle.assembler.specs.Instructions use R8, R9, Rcx, Rdi, Rdx, Rsi, Rsp
+from Rattle.assembler.specs.Machine use Core
+from Rattle.runtime.specs.Mac use CallsSlot, Leaves, SleepsUntilWoken, WaitCode
+from Rattle.runtime.types use system_library-Slots as Slots
+from RattleIntegers.Integer use pos
+from RattleRuntimeMac.Frame use
+    IsApart, Passes, begins, calls_slot, deep, passed, passes_arguments, world_of
+from RattleRuntimeMac.Inside use
+    Inside, Returned, is_inside, leaves, passes_inside, returns_inside, sets_flags, sets_low
+from RattleRuntimeMac.Ready use HasSlot, IsReady, continues, room_inside, still_bound
+use RattleRuntimeMac.Rules
+from RattleRuntimeMac.Rules use
+    Performs, Task, branches, compares, cuts, jumps, labeled, moves, passes, regroups, sets, ◌◁◌
+from RattleRuntimeMac.Sleepers use sleeps_and_goes
+from RattleRuntimeMac.World use Does, IsDefined, World, asleep_at, exits, gives, gives≢exits
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What the functions do
+
+abbrev done : Service
+done = ask (choose λ left. ltb left (2 ^ 31)) λ left. give true left anything
+
+abbrev fails : (error : ℕ) → Service
+fails error = give true (2 ^ 32 - 1) (Errno.holds error)
+
+abbrev wakes_up : (was_woken : Bool) → Service
+wakes_up was_woken = cond was_woken done (
+    ask (choose λ error. eqb error 0 || is_error error)
+      λ error. cond (eqb error 0) done (fails error))
+
+abbrev sleeps : (has_limit is_asleep : Bool) → Service
+sleeps has_limit is_asleep = cond is_asleep (ask (Service.wait has_limit) wakes_up) done
+
+abbrev waits : (has_limit : Bool) (address value : ℕ) → Service
+waits has_limit address value = ask (choose λ refusal. eqb refusal 0 || is_error refusal) λ refusal.
+    cond (eqb refusal 0) (ask (Service.sleep address value) (sleeps has_limit)) (fails refusal)
+
+-- Nothing has changed.
+record Stays (id : ThreadId) (trace trace_after : List Event) (now after : World) : Type 0 where
+  same_trace : trace_after ≡ trace
+  same_world : after ≡ record now { environment = open_pages id now.environment }
+
+mod _ {id : ThreadId} {trace trace_after : List Event} {after : World} where
+  -- Each step before the end leaves the trace and the world.
+  after_step : {now middle : World} {later_trace : List Event}
+      → later_trace ≡ trace
+      → middle ≡ now
+      → Stays id later_trace trace_after middle after
+      → Stays id trace trace_after now after
+  after_step same_trace same_world stays = record {
+    same_trace = stays.same_trace ∙ same_trace;
+    same_world = rw (stays.same_world, same_world) refl;
+  }
+
+done_stays :
+    {id : ThreadId} {trace trace_after : List Event} {now after : World} {is_int : Bool}
+    {result : ℕ} {kept : Errno}
+    → Does id done trace now (gives is_int result kept) trace_after after
+    → Stays id trace trace_after now after
+done_stays (_, _, _, (_, no_event, same), (_, traced, ended)) = record {
+  same_trace = rw (traced, no_event) refl;
+  same_world = rw (ended, same) refl;
+}
+
+wakes_up_stays :
+    {id : ThreadId} {trace trace_after : List Event} {now after : World} {is_int : Bool}
+    {result : ℕ} {kept : Errno} (was_woken : Bool)
+    → Does id (wakes_up was_woken) trace now (gives is_int result kept) trace_after after
+    → Stays id trace trace_after now after
+wakes_up_stays true does = done_stays does
+wakes_up_stays {id} {trace} {trace_after} {now} {after} {is_int} {result} {kept} false
+      (error, event, middle, (_, no_event, same), does) =
+    after_step (rw no_event refl) same (go (eqb error 0) does)
+  where
+    go : (b : Bool) {trace : List Event}
+        → Does id
+            (cond b done (fails error))
+            trace middle
+            (gives is_int result kept)
+            trace_after after
+        → Stays id trace trace_after middle after
+    go true does = done_stays does
+    go false (_, traced, ended) = record { same_trace = traced; same_world = ended }
+
+waits_stays :
+    {id : ThreadId} {trace trace_after : List Event} {now after : World} {is_int : Bool}
+    {result : ℕ} {kept : Errno} {has_limit : Bool} {address value : ℕ}
+    → any_sleeper (is_sleeper id) now.environment.sleepers ≡ false
+    → Does id (waits has_limit address value) trace now (gives is_int result kept) trace_after after
+    → Stays id trace trace_after now after
+waits_stays {id} {trace} {trace_after} {now} {after} {is_int} {result} {kept} {has_limit} {address}
+      {value} isnt_asleep (refusal, event, middle, (_, no_event, same), does) =
+    after_step (rw no_event refl) same (go (eqb refusal 0) (rw same isnt_asleep) does)
+  where
+    asleep_or_not : (is_asleep : Bool) {trace : List Event} {now slept : World}
+        → any_sleeper (is_sleeper id) now.environment.sleepers ≡ false
+        → slept ≡ record now {
+          environment = cond is_asleep (asleep_at id address now.environment) now.environment;
+        }
+        → Does id
+            (sleeps has_limit is_asleep)
+            trace slept
+            (gives is_int result kept)
+            trace_after after
+        → Stays id trace trace_after now after
+    asleep_or_not false _ same does = after_step refl same (done_stays does)
+    asleep_or_not true {now = now} isnt_asleep same (was_woken, _, _, (no_event, woke), does) =
+        after_step (rw no_event refl)
+          (rw (woke, same)
+            (ap (λ e. record now { environment = e })
+              (sleeps_and_goes {id = id} address isnt_asleep)))
+          (wakes_up_stays was_woken does)
+
+    go : (b : Bool) {trace : List Event}
+        → any_sleeper (is_sleeper id) middle.environment.sleepers ≡ false
+        → Does id
+            (cond b (ask (Service.sleep address value) (sleeps has_limit)) (fails refusal))
+            trace middle
+            (gives is_int result kept)
+            trace_after after
+        → Stays id trace trace_after middle after
+    go false _ (_, traced, ended) = record { same_trace = traced; same_world = ended }
+    go true isnt_asleep (is_asleep, _, _, (_, no_event, slept), does) =
+        after_step (rw no_event refl) refl (asleep_or_not is_asleep isnt_asleep slept does)
+
+mod _ {id : ThreadId} {code : ℕ} {trace_after : List Event} {after : World} where
+  abbrev Ends : Service → List Event → World → Type 0
+  Ends service trace now = Does id service trace now (exits code) trace_after after
+
+  done_never_ends : {trace : List Event} {now : World} → ¬ Ends done trace now
+  done_never_ends (_, _, _, _, (gift, _, _)) = gives≢exits (sym gift)
+
+  fails_or_is_done : (b : Bool) {error : ℕ} {trace : List Event} {now : World}
+      → ¬ Ends (cond b done (fails error)) trace now
+  fails_or_is_done true does = done_never_ends does
+  fails_or_is_done false (gift, _, _) = gives≢exits (sym gift)
+
+  sleeps_never_ends : (has_limit is_asleep : Bool) {trace : List Event} {now : World}
+      → ¬ Ends (sleeps has_limit is_asleep) trace now
+  sleeps_never_ends _ false does = done_never_ends does
+  sleeps_never_ends _ true (true, _, _, _, does) = done_never_ends does
+  sleeps_never_ends _ true (false, _, _, _, (error, _, _, _, does)) =
+      fails_or_is_done (eqb error 0) does
+
+  waits_never_ends : {has_limit : Bool} {address value : ℕ} {trace : List Event} {now : World}
+      → ¬ Ends (waits has_limit address value) trace now
+  waits_never_ends {has_limit} {address} {value} (refusal, _, _, _, does) = go (eqb refusal 0) does
+    where
+      go : (b : Bool) {trace : List Event} {now : World}
+          → ¬ Ends
+              (cond b (ask (Service.sleep address value) (sleeps has_limit)) (fails refusal))
+              trace now
+      go false (gift, _, _) = gives≢exits (sym gift)
+      go true (is_asleep, _, _, _, does) = sleeps_never_ends has_limit is_asleep does
+
+-- The thread may read the word, and it isn't on the part of the stack that the routine uses.
+pub record HasWord (now : Environment) (id : ThreadId) (top address : ℕ) : Type 0 where
+  pub is_word : address % 4 ≡ 0
+  pub is_low : address + 4 ≤ tagged_from
+  pub may_read : may_read now id address 4 ≡ true
+  pub is_apart : IsApart top address 4
+
+waits_is_defined : {id : ThreadId} {has_limit : Bool} {top sp address value : ℕ} {now : World}
+    → HasWord now.environment id top address
+    → top - deep + room ≤ sp
+    → sp ≤ top
+    → IsDefined id sp (waits has_limit address value) now
+waits_is_defined {id} {has_limit} {top} {sp} {address} {value} {now} word above below =
+    (tt, λ refusal _ after went. rw went.2 (go refusal (eqb refusal 0)))
+  where
+    done_is_defined : {now : World} → IsDefined id sp done now
+    done_is_defined = (tt, λ _ _ _ _. tt)
+
+    or_fails :
+        (b : Bool) {error : ℕ} {now : World} → IsDefined id sp (cond b done (fails error)) now
+    or_fails true = done_is_defined
+    or_fails false = tt
+
+    after_sleep :
+        (is_asleep : Bool) {now : World} → IsDefined id sp (sleeps has_limit is_asleep) now
+    after_sleep false = done_is_defined
+    after_sleep true = (tt, λ was_woken _ after _. woke was_woken after)
+      where
+        woke : (was_woken : Bool) (after : World) → IsDefined id sp (wakes_up was_woken) after
+        woke true _ = done_is_defined
+        woke false _ = (tt, λ error _ _ _. or_fails (eqb error 0))
+
+    go : (refusal : ℕ) (b : Bool)
+        → IsDefined id sp
+            (cond b (ask (Service.sleep address value) (sleeps has_limit)) (fails refusal))
+            now
+    go _ false = tt
+    go _ true = ((inr (word.is_low, word.may_read),
+          inr (elim word.is_apart [
+            | inl before ↦ inl (omega only (before, above))
+            | inr after ↦ inr (omega only (after, below))
+          ])),
+        λ is_asleep _ _ _. after_sleep is_asleep)
+
+-- `sched_yield` gives any number, and nothing happens.
+abbrev yields : Service
+yields = ask (choose λ result. ltb result (2 ^ 32)) λ result. give true result anything
+
+yields_stays :
+    {id : ThreadId} {trace trace_after : List Event} {now after : World} {is_int : Bool}
+    {result : ℕ} {kept : Errno}
+    → Does id yields trace now (gives is_int result kept) trace_after after
+    → Stays id trace trace_after now after
+yields_stays (_, _, _, (_, no_event, same), (_, traced, ended)) = record {
+  same_trace = rw (traced, no_event) refl;
+  same_world = rw (ended, same) refl;
+}
+
+-- ## The contracts
+
+abbrev waiter : (has_limit : Bool) → Function
+waiter has_limit = cond has_limit wait_on_with_timeout wait_on
+
+record HasWaitArguments (t : State) (has_limit : Bool) (address value : ℕ) : Type 0 where
+  x0 : t.x 0 ≡ address
+  x1 : t.x 1 ≡ value
+  x2 : t.x 2 ≡ 4
+  x3 : t.x 3 ≡ 0
+  x4 : has_limit ≡ true → t.x 4 ≡ 32
+  x5 : has_limit ≡ true → 0 < t.x 5
+  is_word : address % 4 ≡ 0
+  is_small : value < 2 ^ 32
+
+asks_to_wait : {id : ThreadId} {t : State} {address value : ℕ} (has_limit : Bool)
+    → HasWaitArguments t has_limit address value
+    → contract (waiter has_limit) id t ≡ waits has_limit address value
+asks_to_wait {t = t} {value = value} true arguments =
+    let is_small : ltb value (2 ^ 32) ≡ true = grind_qf only arguments.is_small in
+    let is_some : ltb 0 (t.x 5) ≡ true = grind_qf only (arguments.x5 refl) in
+    rw (arguments.x0, arguments.x1, arguments.x2, arguments.x3, arguments.x4 refl,
+        arguments.is_word, is_small, is_some)
+      refl
+asks_to_wait {value = value} false arguments =
+    let is_small : ltb value (2 ^ 32) ≡ true = grind_qf only arguments.is_small in
+    rw (arguments.x0, arguments.x1, arguments.x2, arguments.x3, arguments.is_word, is_small) refl
+
+-- ## The routine
+
+mod _ {task : Task} {trace : List Event} {now : Environment} {s : Core} where
+  abbrev e : ℕ
+  e = now.errno_at task.id
+
+  abbrev Back : Type 0
+  Back = (after : Core) → Returned e s after → task.Then trace now s.link after
+
+  -- How the rest of the routine goes on to its end.
+  abbrev Leads : Fragment → Type 0
+  Leads Rest =
+      (after : Core)
+      → Performs task trace now (Leaves (pos 0)) after
+      → Performs task trace now Rest after
+
+  -- A function that changes nothing, and the end after it.
+  calls_quiet : {before : Core} {Rest : Fragment} (slot : ℕ) (function : Function)
+      → IsReady task now s
+      → HasSlot task now s slot function
+      → Inside 0 e s before
+      → ((t : State)
+          → Passes t (passed before)
+          → IsDefined task.id
+              (before.register Rsp)
+              (contract function task.id t)
+              (world_of now before))
+      → ((t : State) (code : ℕ) (trace_after : List Event) (after : World)
+          → Passes t (passed before)
+          → ¬ Does task.id
+              (contract function task.id t)
+              trace
+              (world_of now before)
+              (exits code)
+              trace_after after)
+      → ((t : State) (is_int : Bool) (result : ℕ) (errno : Errno) (trace_after : List Event)
+            (after : World)
+          → Passes t (passed before)
+          → Does task.id
+              (contract function task.id t)
+              trace
+              (world_of now before)
+              (gives is_int result errno)
+              trace_after after
+          → Stays task.id trace trace_after (world_of now before) after)
+      → Leads Rest
+      → Back
+      → Performs task trace now (CallsSlot Slots.Page slot ▹ Rest) (passed before)
+  calls_quiet slot function ready has inside is_defined never_ends stays ending next =
+      let before_call = passes_inside inside in
+      calls_slot slot function (still_bound has before_call)
+        (room_inside ready omega refl before_call) is_defined
+        (λ t code trace_after after holds does.
+          absurd (never_ends t code trace_after after holds does))
+        λ t is_int result errno trace_after world after holds does back.
+          let what = stays t is_int result errno trace_after world holds does in
+          let same_environment : world.environment ≡ now =
+            ap (λ w. w.environment) what.same_world ∙ ready.is_between_calls in
+          let same_memory = ap (λ w. w.bytes) what.same_world in
+          continues what.same_trace same_environment
+          ◁ ending _
+          ◁ leaves 0
+              (returns_inside s.bytes before_call (ap (λ w. w.errno_at task.id) same_environment)
+                ready.stack.is_deep omega ready.errno_is_apart (rw same_memory before_call.memory)
+                (rw same_memory before_call.link) back)
+              ready.stack ready.returns omega λ ended returned _ _. next ended returned
+
+  mod _ (ready : IsReady task now s) (word : HasWord now task.id (s.register Rsp) (s.register Rdi))
+      (isnt_asleep : any_sleeper (is_sleeper task.id) now.sleepers ≡ false) (next : Back) where
+    -- One of the two calls that wait.
+    calls_waiter : {before : Core} {Rest : Fragment} (has_limit : Bool) (slot : ℕ)
+        → HasSlot task now s slot (waiter has_limit)
+        → Inside 0 e s before
+        → before.register Rdi ≡ s.register Rdi
+        → before.register Rsi < 2 ^ 32
+        → before.register Rdx ≡ 4
+        → before.register Rcx ≡ 0
+        → (has_limit ≡ true → (before.register R8 ≡ 32) × (0 < before.register R9))
+        → Leads Rest
+        → Performs task trace now (CallsSlot Slots.Page slot ▹ Rest) (passed before)
+    calls_waiter {before} has_limit slot has inside at_address is_small is_four is_zero limit
+          ending =
+        calls_quiet slot (waiter has_limit) ready has inside
+          (λ t holds. rw (asks_to_wait has_limit (arguments holds)) (
+            waits_is_defined word (rw inside.stack (omega only ready.stack.is_deep))
+              (rw inside.stack omega)))
+          (λ t _ _ _ holds. rw (asks_to_wait has_limit (arguments holds)) waits_never_ends)
+          (λ t _ _ _ _ _ holds.
+            rw (asks_to_wait has_limit (arguments holds)) (waits_stays isnt_asleep))
+          ending next
+      where
+        arguments : {t : State}
+            → Passes t (passed before)
+            → HasWaitArguments t has_limit (s.register Rdi) (before.register Rsi)
+        arguments holds = record {
+          x0 = holds.x0 ∙ at_address;
+          x1 = holds.x1;
+          x2 = holds.x2 ∙ is_four;
+          x3 = holds.x3 ∙ is_zero;
+          x4 = λ has. holds.x4 ∙ (limit has).0;
+          x5 = λ has. rw holds.x5 (limit has).1;
+          is_word = word.is_word;
+          is_small = is_small;
+        }
+
+    sleeps_there : {here : Core} (forever done : Label)
+        → HasSlot task now s 8 wait_on
+        → HasSlot task now s 9 wait_on_with_timeout
+        → Inside 0 e s here
+        → here.register Rdi ≡ s.register Rdi
+        → (here.register Rdx ≡ 0) ⊎ (0 < here.register Rcx)
+        → Performs task trace now (SleepsUntilWoken forever done) here
+    sleeps_there {here} forever done has_wait has_limit inside at_address either =
+        let set =
+          sets_low Rdx omega
+          ◁ sets_flags
+          ◁ sets_low Rcx omega
+          ◁ sets_low R9 omega
+          ◁ sets_low Rsi omega inside in
+        cuts
+        ◁ moves
+        ◁ sets
+        ◁ compares refl
+        ◁ sets
+        ◁ branches (Rules.later (Rules.later (Rules.later Rules.here))) refl
+            (λ _.
+              regroups
+              ◁ passes_arguments
+              ◁ calls_waiter false 8 has_wait set at_address omega refl refl
+                  (λ never. absurd (cc only never)) λ _ rest. passes rest)
+            λ isnt_equal.
+              let is_some : 0 < here.register Rcx = elim either [
+                | inl is_none ↦ absurd (grind_qf only (isnt_equal, is_none))
+                | inr is_some ↦ is_some
+              ] in
+              sets
+              ◁ regroups
+              ◁ passes_arguments
+              ◁ calls_waiter true 9 has_limit (sets_low R8 omega set) at_address omega refl refl
+                  (λ _. (refl, is_some)) λ _ rest. jumps (Rules.later (Rules.later Rules.here)) rest
+
+    pub waits_there :
+        HasSlot task now s 8 wait_on
+        → HasSlot task now s 9 wait_on_with_timeout
+        → HasSlot task now s 12 sched_yield
+        → Performs task trace now WaitCode s
+    waits_there has_wait has_limit has_yield = labeled λ prepared. labeled λ forever.
+        labeled λ done. begins 0 ready.stack omega λ flags.
+          let inside = is_inside {s = s} 0 e flags ready.stack ready.returns in
+          let cut = sets_flags (sets_low Rdx omega inside) in
+          cuts
+          ◁ compares refl
+          ◁ branches (Rules.later (Rules.later (Rules.later (Rules.later Rules.here)))) refl
+              (λ is_equal.
+                sleeps_there forever done has_wait has_limit cut refl
+                  (inl (grind_qf only is_equal)))
+              λ _.
+                compares refl
+                ◁ branches (Rules.later (Rules.later Rules.here)) refl
+                    (λ is_other.
+                      sleeps_there forever done has_wait has_limit (sets_flags cut) refl
+                        (inr (grind_qf only is_other)))
+                    λ _.
+                      regroups
+                      ◁ passes_arguments
+                      ◁ calls_quiet 12 sched_yield ready has_yield (sets_flags cut)
+                          (λ _ _. (tt, λ _ _ _ _. tt))
+                          (λ _ _ _ _ _ (_, _, _, _, (gift, _, _)). gives≢exits (sym gift))
+                          (λ _ _ _ _ _ _ _ does. yields_stays does)
+                          (λ _ rest.
+                            jumps
+                              (Rules.later (Rules.later (Rules.later (Rules.later (Rules.later (
+                                Rules.later (Rules.later (Rules.later (Rules.later (Rules.later (
+                                Rules.later (Rules.later Rules.here))))))))))))
+                              rest)
+                          next

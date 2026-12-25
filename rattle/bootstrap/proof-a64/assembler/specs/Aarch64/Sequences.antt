@@ -13,7 +13,7 @@ from A64.Syntax.Float use
 from A64.Syntax.Instruction use Instruction as Word, float, integer, memory, vector
 from A64.Syntax.Integer use
     add_carry, add_extended, add_number, add_shifted, address, adds_extended, adds_number, ands,
-    asrv, barrier, bfm, bitfield, blr, br, branch, branch_if, clz, csel, csinc, eor, extract,
+    asrv, barrier, bfm, bitfield, blr, br, branch, branch_if, clz, compare_branch, csel, csinc, eor, extract,
     instructions, inverted, jump, kept, logic_shifted, lslv, lsrv, move_piece, multiply_add,
     multiply_high, nop, one_source, orr, rbit, ret, sbfm, sdiv, select, two_sources, ubfm, udiv,
     undefined, zeroed
@@ -125,6 +125,11 @@ abbrev pub move_by : (takes : Bool) (d n : Spot) (number : ℕ) (shifted : Bool)
 move_by takes d n number shifted =
     integer (add_number x64 (add_or_take takes) (at_spot_or_sp d) (at_spot_or_sp n) number shifted)
 
+-- A branch to the next word, both ways. On Arm later accesses wait for the loads that decide a branch, but not for
+-- those that the address of RET, BR or BLR came from, nor for those that `sp` came from.
+abbrev pub wait_for : (t : XReg) → Word
+wait_for t = integer (compare_branch x64 false t 4)
+
 -- `d = n + offset`, by x17 if the offset is long. The flags stay.
 unfoldable pub add_offset : (d n : Spot) → ℤ → List Word
 add_offset d n by =
@@ -209,8 +214,11 @@ copy d n = integer (logic_shifted x64 orr d zr n lsl 0)
 abbrev pub from_sp : (scratch : ℕ) → Word
 from_sp scratch = move_by false (spare scratch) (named Rsp) 0 false
 
-abbrev pub to_sp : (scratch : ℕ) → Word
-to_sp scratch = move_by false (named Rsp) (spare scratch) 0 false
+abbrev pub put_sp : (scratch : ℕ) → Word
+put_sp scratch = move_by false (named Rsp) (spare scratch) 0 false
+
+abbrev pub to_sp : (scratch : ℕ) → List Word
+to_sp scratch = [ wait_for (reg scratch), put_sp scratch ]
 
 -- A register's value, in one that isn't `sp`.
 abbrev pub reading : Register → (scratch : ℕ) → (Spot → List Word) → List Word
@@ -222,9 +230,22 @@ with_operand (Reg r) scratch rest = reading r scratch rest
 with_operand (Imm n) scratch rest = materialize (spare scratch) (word_of n) ++ rest (spare scratch)
 with_operand (Mem a) scratch rest = accessing 3 ldr_x (reg scratch) a (rest (spare scratch))
 
--- What `write` leaves in `d`, where it must not write `sp`.
+-- What `write` leaves in `d`, where it must not write `sp`. `last` puts x16 there.
+abbrev pub writing_by : (last : List Word) → Register → (Spot → List Word) → List Word
+writing_by last r write = cond (is_sp r) (write (spare 16) ++ last) (write (named r))
+
 abbrev pub writing : Register → (Spot → List Word) → List Word
-writing r write = cond (is_sp r) (write (spare 16) ++ [ to_sp 16 ]) (write (named r))
+writing = writing_by (to_sp 16)
+
+abbrev pub is_long : ℤ → Bool
+is_long by = not (ltb (size_of by) (2 ^ 24))
+
+-- `r = base + by`.
+abbrev pub pointing : (r base : Register) → ℤ → List Word
+pointing r base by =
+    cond (is_sp r && is_long by) (add_offset (spare 17) (named base) by ++ to_sp 17) (
+      cond (is_sp r && not (is_sp base)) [ wait_for (reg (x_number base)) ] []
+      ++ add_offset (named r) (named base) by)
 
 -- ## Arithmetic
 
@@ -261,11 +282,16 @@ sum_number subtracts d n number = integer (
     adds_number x64 (add_or_take (not (same_as subtracts (is_below_zero number)))) d
       (at_spot_or_sp n) (twelve_bits number) (is_shifted number))
 
+-- `sp` plus a number needs no `wait_for`: `sp` rests on nothing that hasn't been waited for.
+abbrev pub adding : (subtracts : Bool) → Register → ℤ → List Word
+adding subtracts r n =
+    writing_by [ put_sp 16 ] r λ d. [ sum_number subtracts (at_spot d) (named r) n ]
+
 -- The result goes to `r`, and for `rsp` first to x16.
 abbrev pub alu_with : AluOp → Register → Source → List Word
 alu_with op r from =
     cond (is_sp r)
-      (from_sp 16 ∷ with_operand from 17 λ m. alu_words op (spare 16) m ++ [ to_sp 16 ])
+      (from_sp 16 ∷ with_operand from 17 λ m. alu_words op (spare 16) m ++ to_sp 16)
       (with_operand from 17 (alu_words op (named r)))
 
 abbrev pub if_small : Source → (ℤ → List Word) → List Word → List Word
@@ -277,10 +303,10 @@ compare_sp m = integer (adds_extended x64 sub zr sp (at_spot m) uxtx 0)
 
 abbrev pub alu : AluOp → Register → Source → List Word
 alu Add r from =
-    if_small from (λ n. writing r λ d. [ sum_number false (at_spot d) (named r) n ])
+    if_small from (λ n. adding false r n)
       (alu_with Add r from)
 alu Sub r from =
-    if_small from (λ n. writing r λ d. [ sum_number true (at_spot d) (named r) n ])
+    if_small from (λ n. adding true r n)
       (alu_with Sub r from)
 alu Cmp r from =
     if_small from (λ n. [ sum_number true zr (named r) n ])
@@ -533,17 +559,16 @@ x r = reg (x_number r)
 
 abbrev pub loading : Register → (log : ℕ) → Move → Address → List Word
 loading r log move a =
-    cond (is_sp r) (accessing log move (reg 16) a [ to_sp 16 ]) (accessing log move (x r) a [])
+    cond (is_sp r) (accessing log move (reg 16) a (to_sp 16)) (accessing log move (x r) a [])
 
 abbrev pub words_of : Instruction → List Word
 words_of (Mov r (Reg from)) =
-    cond (is_sp r || is_sp from) [ move_by false (named r) (named from) 0 false ]
-      [ copy (x r) (x from) ]
+    cond (is_sp r || is_sp from) (pointing r from (pos 0)) [ copy (x r) (x from) ]
 words_of (Mov r (Mem a)) = loading r 3 ldr_x a
 words_of (Mov r (Imm n)) = writing r λ d. materialize d (word_of n)
 words_of (MovAbs r n) = writing r λ d. materialize d n
-words_of (Lea r a) = add_offset (named r) (named a.base) a.offset
-words_of (LeaWide r n) = add_offset (named r) (named r) (signed_32 n)
+words_of (Lea r a) = pointing r a.base a.offset
+words_of (LeaWide r n) = pointing r r (signed_32 n)
 words_of (Load r w a) = loading r (byte_log w) (loads w) a
 words_of (Store w a r) = reading r 16 λ t. accessing (byte_log w) (stores w) (at_spot t) a []
 words_of (ZeroExtend r w) = [ zero_extend w (x r) ]
@@ -593,10 +618,10 @@ words_of (SpreadWide n) = [ vector (repeat_lane d64 (vec 30) (v n) 0),
     vector (bitwise orr_bits (vec 31) (vec 30) (vec 30)) ]
 words_of ClearHighHalves = [ integer nop ]
 words_of (Relative op distance) = relative op distance
-words_of (CallIndirect r) = [ integer (jump blr (x r)) ]
-words_of (JumpIndirect r) = [ integer (jump br (x r)) ]
+words_of (CallIndirect r) = [ wait_for (x r), integer (jump blr (x r)) ]
+words_of (JumpIndirect r) = [ wait_for (x r), integer (jump br (x r)) ]
 words_of Ret = [ from_sp 17, memory (scaled ldr_x (reg 17) (reg_sp 17) 0),
-    move_by false (named Rsp) (named Rsp) 8 false, integer (jump ret (reg 17)) ]
+    move_by false (named Rsp) (named Rsp) 8 false, wait_for (reg 17), integer (jump ret (reg 17)) ]
 words_of Ud2 = [ integer (undefined 0) ]
 -- No A64 code calls the system by itself: the runtime calls the C library.
 words_of Syscall = [ integer (undefined 2) ]

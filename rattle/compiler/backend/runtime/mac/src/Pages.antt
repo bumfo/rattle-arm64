@@ -1,0 +1,117 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- New pages: what stays as it was when `mmap` gives some.
+
+from MacOS.Bytes use repeat
+from MacOS.Machine.Environment use
+    Environment, IsFree, Page, Rights, allows_byte, is_in, map_pages, open_pages, opened, ours,
+    page_of, read_write
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Step use new_page
+from MacOS.Numbers use page_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Machine use load
+from RattleRuntimeMac.Frame use HasStack, deep
+from RattleRuntimeMac.World use filled_at
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- ## Bytes
+
+pub filled_same : (address : ℕ) (bytes : List ℕ) {old new : ℕ → ℕ} (a : ℕ)
+    → new a ≡ old a
+    → filled_at address bytes new a ≡ filled_at address bytes old a
+filled_same _ [] _ same = same
+filled_same address (first ∷ rest) {old} {new} a same =
+    filled_same (suc address) rest a (rw same refl)
+
+pub filled_outside : (address : ℕ) (bytes : List ℕ) (old : ℕ → ℕ) (a : ℕ)
+    → (a < address) ⊎ (address + length bytes ≤ a)
+    → filled_at address bytes old a ≡ old a
+filled_outside _ [] _ _ _ = refl
+filled_outside address (first ∷ rest) old a is_outside =
+    filled_outside (suc address) rest (λ other. cond (eqb other address) first (old other)) a
+      (omega only is_outside)
+    ∙ grind_qf only is_outside
+
+pub length_repeat : (count byte : ℕ) → length (repeat count byte) ≡ count
+length_repeat zero _ = refl
+length_repeat (suc count) byte = ap suc (length_repeat count byte)
+
+-- Memory where so many pages from this one on are zeros.
+abbrev pub zeroed : (first count : ℕ) (old : ℕ → ℕ) → ℕ → ℕ
+zeroed first count = filled_at (first * page_bytes) (repeat (count * page_bytes) 0)
+
+-- ## Pages
+
+-- What `mmap` gives, once its call is done.
+abbrev pub own_page : Page
+own_page = record { owner = ours; rights = read_write; opened_by = none }
+
+abbrev pub with_pages : (first count : ℕ) → Environment → Environment
+with_pages first count = map_pages first count own_page
+
+mod _ {now : Environment} {first count : ℕ} (is_free : IsFree now first count) where
+  not_new : (wanted : Rights → Bool) (a : ℕ)
+      → allows_byte now wanted a ≡ true
+      → is_in first count (page_of a) ≡ false
+  not_new wanted a allowed = go (is_in first count (page_of a)) refl
+    where
+      go : (b : Bool) → is_in first count (page_of a) ≡ b → is_in first count (page_of a) ≡ false
+      go false is = is
+      go true is = absurd (grind_qf only (is_free.2 (page_of a) is, allowed))
+
+  still_allowed : (wanted : Rights → Bool) (a : ℕ)
+      → allows_byte now wanted a ≡ true
+      → allows_byte (with_pages first count now) wanted a ≡ true
+  still_allowed wanted a allowed = grind_qf only (not_new wanted a allowed, allowed)
+
+  -- The thread's stack is on none of them.
+  pub is_no_new_page : {top a : ℕ}
+      → HasStack now top
+      → top - deep ≤ a
+      → a < top
+      → (a < first * page_bytes) ⊎ ((first + count) * page_bytes ≤ a)
+  is_no_new_page {a} stack above below =
+      grind_qf only (not_new (λ it. it.readable) a (stack.may_read a above below))
+
+  -- So the return address there stays too.
+  pub loads_same : {top : ℕ}
+      → HasStack now top
+      → (bytes : ℕ → ℕ) → load 8 (top - 8) (zeroed first count bytes) ≡ load 8 (top - 8) bytes
+  loads_same {top} stack bytes =
+      load_cong 8 (top - 8) (top - 8) bytes (zeroed first count bytes) λ i is_inside. ap (◌% 256) (
+        filled_outside (first * page_bytes) (repeat (count * page_bytes) 0) bytes (top - 8 + i) (
+          rw (length_repeat (count * page_bytes) 0) (
+            omega only (
+              is_no_new_page {a = top - 8 + i} stack (omega only (stack.is_deep, is_inside))
+                (omega only (stack.is_deep, is_inside))))))
+
+  pub stack_stays : {top : ℕ} → HasStack now top → HasStack (with_pages first count now) top
+  stack_stays stack = record {
+    is_aligned = stack.is_aligned;
+    is_deep = stack.is_deep;
+    is_low = stack.is_low;
+    may_read = λ a above below. still_allowed (λ it. it.readable) a (stack.may_read a above below);
+    may_write =
+        λ a above below. still_allowed (λ it. it.writable) a (stack.may_write a above below);
+  }
+
+pub settles : {now : Environment} {id : ThreadId} (first count : ℕ)
+    → open_pages id now ≡ now
+    → open_pages id (map_pages first count (new_page id) now) ≡ with_pages first count now
+settles {now} {id} first count between =
+    ap (λ pages. record now { pages = pages }) (fun_ext λ page. go page (is_in first count page))
+  where
+    go : (page : ℕ) (b : Bool)
+        → opened id (cond b (some (new_page id)) (now.pages page))
+          ≡ cond b (some own_page) (now.pages page)
+    go page false = ap (λ (e : Environment). e.pages page) between
+    go page true = grind_qf

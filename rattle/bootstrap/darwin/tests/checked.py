@@ -56,12 +56,12 @@ for i, (what, code, wanted) in enumerate(cases):
         print('%s: %s gives status %d, not %d: %s' % (what, code, status, wanted, (ran.stdout + ran.stderr).strip()))
 
 # x8 is where a large result goes. The code first moves it to another register, which nothing else may change, and at the
-# end moves it back and jumps.
+# end moves it back, waits for the address, and jumps.
 printed = subprocess.run([folder + '/program', 'import'], capture_output=True, text=True).stdout
 words = [int(word, 16) for word in printed.split()]
 keeper = words[0] & 31 if words else None
-if len(words) < 8 or words[0] != 0xAA0803E0 | keeper or words[-2] != 0xAA0003E8 | keeper << 16 or \
-        any(word & 31 == keeper for word in words[1:-2]):
+if len(words) < 9 or words[0] != 0xAA0803E0 | keeper or words[-3] != 0xAA0003E8 | keeper << 16 or \
+        any(word & 31 == keeper for word in words[1:-3]):
     failed += 1
     print('the call of a far import loses x8: ' + printed)
 
