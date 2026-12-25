@@ -254,7 +254,7 @@ def by_herd(herd, path, options, shown=None):
         return None
     states = set()
     for line in done.stdout.splitlines():
-        if re.match(r"(\d+:X\d+|\[\w+\])=", line):
+        if re.match(r"(\d+:X\d+|\[\w+\]|\w+\[\d+\])=", line):
             state = [it.strip().split("=") for it in line.split(";") if it.strip()]
             state = [(re.sub(r"^\[(\w+)\]$", r"\1", name), value) for name, value in state]
             # Tests by `bytes litmus` have registers and an `x` of 8 bytes.

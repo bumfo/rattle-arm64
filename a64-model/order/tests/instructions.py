@@ -94,6 +94,8 @@ class Thread:
         self.small_values = set()  # registers with a number below 256
         self.bases = {20: (self.fresh(0), 0)}  # x20 is the start of memory. The second number is the offset.
         self.labels = 0
+        # herd7 can't read some instructions. It stores more bytes than STR and STP of B, H and S
+        # registers do, and LD1R leaves the upper half of its register at 0 there.
         self.for_herd = True
         self.is_misaligned = False
 
@@ -467,6 +469,7 @@ class Thread:
         self.store_vector(size, base, offset, halves)
         behind()
         self.line(f"str {FLOAT_LETTER[size]}{v}, {text}")
+        self.for_herd &= size >= 8
 
     def load_pair(self, misaligned):
         size = self.r.choice([4, 4, 8])
@@ -509,6 +512,7 @@ class Thread:
             self.store_vector(size, base, offset + size, two, 1)
             behind()
             self.line(f"stp {letter}{v}, {letter}{w}, {text}")
+            self.for_herd &= size >= 8
 
     def lane(self, misaligned):
         """LD1, ST1 and LD1R with lanes of 8 bytes."""
@@ -527,6 +531,7 @@ class Thread:
             self.add(LOAD, PLAIN, low, 8, base, offset)
             self.vectors[v] = low, low
             self.line(f"ld1r {{v{v}.2d}}, {text}")
+            self.for_herd = False
             return
         v, halves = self.number_vector()
         text, base, offset, _ = self.place(at, 8, True)
