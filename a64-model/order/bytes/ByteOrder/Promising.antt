@@ -13,15 +13,17 @@
 -- first, if only just before it is made. Steps that lead to a promise that can never be kept are
 -- allowed here, and a run counts only once all promises are kept. The load of an atomic operation
 -- waits for its address only, as in herd7's `aarch64.cat`. The source lets it wait for all registers
--- of the instruction, and so allows less. An access that isn't whole is one access for each byte.
+-- of the instruction, and so allows less. The same goes for CSEL: the source lets a load wait for what
+-- decided the choice of its address, and here, as in `aarch64.cat`, only stores do. An access that isn't
+-- whole is one access for each byte.
 --
 -- A CASAL that fails may also write back what it has read. That is left out: whoever reads such a
 -- store could read the one before it instead.
 
 from ByteOrder.Language use
     Instruction, LoadKind, Program, Thread, ThreadId, Write, acquires, acquires_pc, all_of, byte,
-    compute, covers, fence, full, in_part, instruction_at, is_acquire, is_release, is_whole, jump,
-    load, loads, number, parts, plain, set, store, stores, update, value_of
+    choose, compute, covers, fence, full, in_part, instruction_at, is_acquire, is_release, is_whole,
+    jump, load, loads, number, parts, plain, set, store, stores, update, value_of
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌-◌, ◌≤◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -61,15 +63,17 @@ seen memory (suc time) address =
 pub record Views : Type 0 where
   pub own : Thread
   pub known : (register : ℕ) → ℕ  -- the view of what each register holds
+  pub rests : (register : ℕ) → ℕ  -- the same together with what decided a CSEL's choice
   pub coherent : (address : ℕ) → ℕ  -- the latest store there that it has read or made [coh]
   pub read : ℕ  -- the latest view of a load [vrd]
   pub written : ℕ  -- and time of a store [vwr]
-  pub control : ℕ  -- of all addresses and branches [vcap]
+  pub control : ℕ  -- of all addresses and branches, and of what an acquired value rests on [vcap]
   pub acquired : ℕ  -- of loads that acquire, and of what stands before a barrier [vacq, vdmb]
   pub released : ℕ  -- of stores that release [vrel]
   pub stored : ℕ  -- of what stands before a barrier for stores [vdmbst]
   pub forward_time : (address : ℕ) → ℕ  -- its own last store there [fwdb]
-  pub forward_view : (address : ℕ) → ℕ
+  pub forward_view : (address : ℕ) → ℕ  -- the view of its address and data
+  pub forward_rests : (address : ℕ) → ℕ
   pub made : (time : ℕ) → Bool  -- which promises it has kept [the rest of its own stores: prom]
 
 -- Whether something holds for each byte of an access, and the largest number of its bytes.
@@ -91,10 +95,11 @@ goes_to s pc = record s { own.pc = pc }
 abbrev pub goes_on : Views → Views
 goes_on s = goes_to s (suc s.own.pc)
 
-abbrev pub puts : Views → (register value view : ℕ) → Views
-puts s register value view = record s {
+abbrev pub puts : Views → (register value view rests : ℕ) → Views
+puts s register value view rests = record s {
   own.registers = set s.own.registers register value;
   known = set s.known register view;
+  rests = set s.rests register rests;
 }
 
 -- What a load and a store have to come after.
@@ -103,9 +108,9 @@ before_load s plain needs = max needs s.acquired
 before_load s acquires needs = max needs (max s.acquired s.released)
 before_load s acquires_pc needs = max needs s.acquired
 
-abbrev pub before_store : Views → (is_release : Bool) (needs : ℕ) → ℕ
-before_store s is_release needs =
-    max needs
+abbrev pub before_store : Views → (is_release : Bool) (rests : ℕ) → ℕ
+before_store s is_release rests =
+    max rests
       (max s.control (max s.acquired (max s.stored (cond is_release (max s.read s.written) 0))))
 
 -- A load reads each byte as of some time. But a thread may read what it has stored before others see it.
@@ -135,16 +140,27 @@ mod _ (memory : Memory) where
   abbrev pub read_view : Views → (before bytes at : ℕ) (time : ℕ → ℕ) → ℕ
   read_view s before bytes at time = max before (most_in bytes at (byte_view s time))
 
+  abbrev pub byte_rests : Views → (time : ℕ → ℕ) (address : ℕ) → ℕ
+  byte_rests s time address =
+      let stamp = taken s time address in
+      cond (eqb stamp (s.forward_time address)) (s.forward_rests address) stamp
+
+  -- What the value rests on. `rests` is that of the address.
+  abbrev pub read_rests : Views → (rests before bytes at : ℕ) (time : ℕ → ℕ) → ℕ
+  read_rests s rests before bytes at time =
+      max rests (max (read_view s before bytes at time) (most_in bytes at (byte_rests s time)))
+
   abbrev pub after_read :
-      Views → (does_acquire : Bool) (into bytes at needs before : ℕ) (time : ℕ → ℕ) → Views
-  after_read s does_acquire into bytes at needs before time =
+      Views → (does_acquire : Bool) (into bytes at rests before : ℕ) (time : ℕ → ℕ) → Views
+  after_read s does_acquire into bytes at rests before time =
       let view = read_view s before bytes at time in
-      record (puts s into (number bytes at (found s time)) view) {
+      let all = read_rests s rests before bytes at time in
+      record (puts s into (number bytes at (found s time)) view all) {
         coherent = λ address.
             cond (in_part at bytes address) (max (taken s time address) (s.coherent address))
               (s.coherent address);
         read = max view s.read;
-        control = max needs s.control;
+        control = max (cond does_acquire all rests) s.control;
         acquired = cond does_acquire (max view s.acquired) s.acquired;
       }
 
@@ -162,24 +178,27 @@ mod _ (memory : Memory) (id : ThreadId) where
       && ltb before time
       && all_in write.bytes write.at λ address. ltb (s.coherent address) time
 
-  abbrev pub after_write : Views → (is_release : Bool) → Write → (needs time : ℕ) → Views
-  after_write s is_release write needs time = record s {
+  abbrev pub after_write : Views → (is_release : Bool) → Write → (needs rests time : ℕ) → Views
+  after_write s is_release write needs rests time = record s {
     coherent = λ address. cond (covers write address) time (s.coherent address);
     written = max time s.written;
     released = cond is_release (max time s.released) s.released;
     forward_time = λ address. cond (covers write address) time (s.forward_time address);
     forward_view = λ address. cond (covers write address) needs (s.forward_view address);
+    forward_rests = λ address. cond (covers write address) rests (s.forward_rests address);
     made = set s.made time true;
   }
 
   -- The parts of one store. The k-th keeps the promise that `choice` gives for it.
   unfoldable pub make_all :
-      List Write → (is_release : Bool) (before needs : ℕ) (choice : ℕ → ℕ) → Views → Option Views
-  make_all [] _ _ _ _ s = some s
-  make_all (write ∷ rest) is_release before needs choice s =
+      List Write
+      → (is_release : Bool) (before needs rests : ℕ) (choice : ℕ → ℕ) → Views
+      → Option Views
+  make_all [] _ _ _ _ _ s = some s
+  make_all (write ∷ rest) is_release before needs rests choice s =
       cond (may_write s before write (choice 0))
-        (make_all rest is_release before needs (λ n. choice (suc n))
-          (after_write s is_release write needs (choice 0)))
+        (make_all rest is_release before needs rests (λ n. choice (suc n))
+          (after_write s is_release write needs rests (choice 0)))
         none
 
   -- No other thread stores to the byte between the two times.
@@ -199,8 +218,9 @@ mod _ (memory : Memory) (id : ThreadId) where
       let time : ℕ → ℕ =
         λ place. choice (cond (is_acquire kind || is_whole bytes address) 0 (place - address)) in
       cond (may_read memory s before bytes address time)
-        (some (goes_on
-            (after_read memory s (is_acquire kind) into bytes address needs before time)))
+        (some (goes_on (
+            after_read memory s (is_acquire kind) into bytes address (view_of at.uses s.rests)
+              before time)))
         none
   execute s (store kind bytes at value) choice =
       let write : Write = record {
@@ -208,11 +228,12 @@ mod _ (memory : Memory) (id : ThreadId) where
         bytes = bytes;
         value = value_of value s.own.registers;
       } in
-      let address_needs = view_of at.uses s.known in
-      let needs = max address_needs (view_of value.uses s.known) in
-      elim (make_all (parts kind write) (is_release kind) (before_store s (is_release kind) needs)
-        needs choice s) [
-          | some made ↦ some (goes_on (record made { control = max address_needs s.control }))
+      let needs = max (view_of at.uses s.known) (view_of value.uses s.known) in
+      let address_rests = view_of at.uses s.rests in
+      let rests = max address_rests (view_of value.uses s.rests) in
+      elim (make_all (parts kind write) (is_release kind) (before_store s (is_release kind) rests)
+        needs rests choice s) [
+          | some made ↦ some (goes_on (record made { control = max address_rests s.control }))
           | none ↦ none
         ]
   -- The load waits for the address, and the store for all registers and the load. Between them no
@@ -221,9 +242,10 @@ mod _ (memory : Memory) (id : ThreadId) where
   execute s (update into bytes at uses new) choice =
       let address = value_of at s.own.registers in
       let address_needs = view_of at.uses s.known in
+      let address_rests = view_of at.uses s.rests in
       let before = before_load s acquires address_needs in
       let time : ℕ → ℕ = λ _. choice 0 in
-      let read = after_read memory s true into bytes address address_needs before time in
+      let read = after_read memory s true into bytes address address_rests before time in
       cond (may_read memory s before bytes address time)
         (elim (new (number bytes address (found memory s time)) (all_of uses s.own.registers)) [
           | none ↦ some (goes_on read)
@@ -232,9 +254,12 @@ mod _ (memory : Memory) (id : ThreadId) where
               let needs =
                 max address_needs
                   (max (view_of uses s.known) (read_view memory s before bytes address time)) in
-              let made = after_write read true write needs (choice 1) in
+              let rests =
+                max (view_of uses s.rests)
+                  (read_rests memory s address_rests before bytes address time) in
+              let made = after_write read true write needs rests (choice 1) in
               cond
-                (may_write read (before_store read true needs) write (choice 1)
+                (may_write read (before_store read true rests) write (choice 1)
                   && all_in bytes address
                       λ place. is_quiet place (taken memory s time place) (choice 1))
                 (some (goes_on (record made { acquired = max (choice 1) read.acquired }))) none
@@ -244,10 +269,16 @@ mod _ (memory : Memory) (id : ThreadId) where
       some (goes_on (record s { acquired = max s.acquired (max s.read s.written) }))
   execute s (fence loads) _ = some (goes_on (record s { acquired = max s.acquired s.read }))
   execute s (fence stores) _ = some (goes_on (record s { stored = max s.stored s.written }))
-  execute s (compute into it) _ =
-      some (goes_on (puts s into (value_of it s.own.registers) (view_of it.uses s.known)))
+  execute s (compute into it) _ = some (goes_on (
+        puts s into (value_of it s.own.registers) (view_of it.uses s.known)
+          (view_of it.uses s.rests)))
+  execute s (choose into by from) _ =
+      let it = from (value_of by s.own.registers) in
+      some (goes_on (
+        puts s into (value_of it s.own.registers) (view_of it.uses s.known)
+          (max (view_of by.uses s.rests) (view_of it.uses s.rests))))
   execute s (jump to) _ = some (
-      goes_to (record s { control = max (view_of to.uses s.known) s.control })
+      goes_to (record s { control = max (view_of to.uses s.rests) s.control })
         (value_of to s.own.registers))
 
 pub record Arm : Type 0 where
@@ -258,6 +289,7 @@ abbrev pub first_views : Program → ThreadId → Views
 first_views program id = record {
   own = record { pc = 0; registers = program.registers id };
   known = λ _. 0;
+  rests = λ _. 0;
   coherent = λ _. 0;
   read = 0;
   written = 0;
@@ -267,6 +299,7 @@ first_views program id = record {
   stored = 0;
   forward_time = λ _. 0;
   forward_view = λ _. 0;
+  forward_rests = λ _. 0;
   made = λ _. false;
 }
 
