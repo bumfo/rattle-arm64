@@ -1,0 +1,675 @@
+--- a/rattle/compiler/backend/refinement/darwin/trial/src/Buffers.antt
++++ b/rattle/compiler/backend/refinement/darwin/trial/src/Buffers.antt
+@@ -15,7 +15,7 @@
+ from RattleLanguage.Bytes use in_range, range
+ from RattleThreads.Buffers use Patch, Store, patched, through
+ from native.List use get_or, length
+-from std.Bool use cond, false, true
++from std.Bool use Bool, cond, false, true
+ from std.List use List, [], ◌++◌, ◌∷◌
+ from std.Option use Option, none, some
+ from std.Path use ◌≡◌
+@@ -90,25 +90,37 @@
+     : Bytes → List Store → Type 0 where
+   fills : Fills memory view address bytes memory (view ++ [ loose address bytes ])
+ 
++-- A step on what all threads share. Some of them need all that the thread has stored.
++pub data Calls (is_drained : Bool) (memory : Bytes) (view : List Store)
++    : Bytes → List Store → Type 0 where
++  takes_place : (is_drained ≡ true → view ≡ []) → Calls is_drained memory view memory view
++
++pub data Compares (memory : Bytes) (view : List Store) (address : ℕ)
++    : ℕ → Bytes → List Store → Type 0 where
++  compares :
++      Compares memory view address
++        (number_of (bytes_at (through view memory) address 4))
++        memory view
++
+ abbrev pub buffers : MemoryModel
+ buffers = record {
+   Memory = Bytes;
+   View = List Store;
+-  Knowledge = Unit;
+   first_memory = λ byte. byte;
+   first_view = [];
+-  first_knowledge = tt;
+   begins = λ _ _ view. view;
+   Serves = λ _ memory view asked given after seen. Serves memory view asked given after seen;
+   ends = λ _ view. view;
+   Moves = Moves;
++  changes = λ view. view;
++  enters = λ view. view;
+   Reads = λ _. Reads;
+   Fills = λ _. Fills;
+-  returns = λ _ view. view;
+-  Releases = λ _ _ view _. view ≡ [];
+-  learns = λ _ view. view;
+-  joins = λ _ _. tt;
++  returns = λ view. view;
++  Calls = λ is_drained _. Calls is_drained;
++  Compares = λ _. Compares;
+   IsReal = λ _ _ _. Unit;
++  IsSettled = λ _ _. Unit;
+   IsFair = λ _ views.
+       (id : ThreadId) (time : ℕ) → ∥ ((later : ℕ) × (time ≤ later) × (views later id ≡ [])) ∥₁;
+ }
+--- a/rattle/compiler/backend/refinement/darwin/trial/src/Lib.antt
++++ b/rattle/compiler/backend/refinement/darwin/trial/src/Lib.antt
+@@ -13,3 +13,4 @@
+ mod Writes
+ mod Threads
+ mod Refused
++mod Sleeps
+--- a/rattle/compiler/backend/refinement/darwin/trial/src/Links.antt
++++ b/rattle/compiler/backend/refinement/darwin/trial/src/Links.antt
+@@ -61,10 +61,10 @@
+     → RunsSafely (plain_source source) may_hang start
+     → RunsAs source may_hang start
+ runs_as {source} safe follows it = record {
+-  is_defined = λ now reached. (it.is_safe now reached).is_defined;
+-  keeps_to_subset = λ now reached. (it.is_safe now reached).keeps_to_subset;
+-  has_rights = λ now reached. (it.is_safe now reached).has_rights;
+-  waits_for_return = λ now reached. (it.is_safe now reached).waits_for_return;
++  is_defined = λ now reached _. (it.is_safe now reached).is_defined;
++  keeps_to_subset = λ now reached _. (it.is_safe now reached).keeps_to_subset;
++  has_rights = λ now reached _. (it.is_safe now reached).has_rights;
++  waits_for_return = λ now reached _. (it.is_safe now reached).waits_for_return;
+   follows_table = follows;
+   is_explained = λ now reached.
+       ∥∥₁_elim (it.is_explained now reached) ∥∥₁_prop λ (run, time, starts, explains).
+--- /dev/null
++++ b/rattle/compiler/backend/refinement/darwin/trial/src/Sleeps.antt
+@@ -0,0 +1,162 @@
++-- Copyright 2026 The rattle-arm64 authors
++-- SPDX-License-Identifier: Apache-2.0
++
++-- Waiting on a word and waking through the third link. A thread that falls asleep may have stores in its buffer:
++-- nothing that Apple documents says otherwise. The thread library's machine let it sleep only with an empty one.
++-- Now that machine compares what the thread sees, and asks for no more.
++
++from MacOS.Bytes use number_of
++from MacOS.Machine.Environment use Sleeper, any_sleeper
++use MacOS.Machine.Interface as Mac
++from MacOS.Machine.Interface use ThreadId
++from MacOS.Machine.Process use Process, Thread
++from MacOS.Machine.Service use sleep, wake
++from MacOS.Machine.Step use Serves, add_event, set_thread
++from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
++from RattleDarwinLemmas.Kernel use Agree, agree_asleep, may_sleep, may_wake, woken_tasks
++from RattleDarwinLemmas.Sleepers use is_there, times_asleep
++from RattleFunction.Processor use Processor
++from RattleIntegers.Integer use ℤ
++from RattleLanguage.Bytes use Range, in_range, range
++from RattleThreads.Buffers use assigned
++from RattleThreads.Kernel use waits, wakes
++use RattleThreads.Machine as Middle
++from RattleThreads.Runs use ProcessSteps, stays, then_steps
++from RattleTrial.Buffers use buffers, compares, takes_place
++from RattleTrial.Threads use Same, is_own, is_visible, none_here, same_bytes, still_same
++from RattleTrial.Writes use at_own, elsewhere, unchanged
++from native.Bool use eqb
++from native.Decide use ℕ_discrete
++from std.Bool use Bool, cond, false, true
++from std.List use List, [], ◌∷◌
++from std.Option use Option, none, some
++from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
++
++-- `Same` says nothing of what the threads run.
++with_tasks :
++    {P : Processor} {host : Middle.Host P} {now : Process buffers} {beside : Middle.Process P}
++    {tasks : ThreadId → Middle.Task P}
++    → Same host now beside
++    → Same host now (record beside { tasks = tasks })
++with_tasks same = record {
++  count = same.count;
++  trace = same.trace;
++  ledger = same.ledger;
++  has_page = same.has_page;
++  ram = same.ram;
++  stores = same.stores;
++}
++
++mod _ {P : Processor} (host : Middle.Host P) {now : Process buffers} {beside : Middle.Process P}
++    (same : Same host now beside) (agree : Agree beside.tasks now.environment.sleepers)
++    (id : ThreadId) where
++  -- The word that the system compares is the one that this thread sees, on both sides.
++  pub falls_asleep :
++      {address value : ℕ} {is_equal : Bool} {event : Option Mac.Event} {after : Process buffers}
++      {thread : Thread} {registers : P.Registers} {timeout : Option Range}
++      → Serves now id (sleep address value) is_equal event after
++      → is_equal ≡ true
++      → ((place : ℕ)
++          → in_range (range address 4) place ≡ true
++          → is_visible host beside place ≡ true)
++      → times_asleep id now.environment.sleepers ≡ 0
++      → beside.ended ≡ none
++      → beside.tasks id ≡ Middle.in_kernel registers (waits address value timeout) Middle.entered
++      → (last : Middle.Process P) × ProcessSteps host beside [ Middle.other_step ] last
++        × Same host (add_event event (set_thread after id thread)) last
++        × Agree last.tasks after.environment.sleepers
++        × (last.tasks id
++            ≡ Middle.in_kernel registers (waits address value timeout) (Middle.asleep true))
++  falls_asleep {address} {value} {thread} {registers} {timeout}
++        (Serves.sleep (takes_place _) compares (takes_place _)) is_equal shown is_awake runs there =
++      let task = Middle.in_kernel registers (waits address value timeout) (Middle.asleep true) in
++      rw is_equal (Middle.with_task beside id task,
++        then_steps id runs
++          (Middle.by_kernel there (
++            may_sleep host beside id registers (
++              ap (λ bytes. eqb (number_of bytes) value) (same_bytes host same id address 4 shown)
++              ∙ is_equal)))
++          stays,
++        with_tasks (still_same host same _ _ _ (unchanged now.views id) refl),
++        agree_asleep agree id registers is_awake, at_own beside.tasks id task)
++
++  -- Who wakes others has an empty buffer.
++  pub wakes_others :
++      {address : ℕ} {all was_any : Bool} {event : Option Mac.Event} {after : Process buffers}
++      {thread : Thread} {registers : P.Registers} (result : ℤ)
++      → Serves now id (wake address all) was_any event after
++      → ((other : ThreadId) → times_asleep other now.environment.sleepers ≤ 1)
++      → ((other : ThreadId)
++          → Middle.sleeps_at address (beside.tasks other) ≡ true
++          → other < beside.task_count)
++      → beside.ended ≡ none
++      → beside.tasks id
++        ≡ Middle.in_kernel registers (wakes address (cond all none (some 1))) Middle.entered
++      → (last : Middle.Process P) × ProcessSteps host beside [ Middle.other_step ] last
++        × Same host (add_event event (set_thread after id thread)) last
++        × Agree last.tasks after.environment.sleepers
++        × (last.tasks id
++            ≡ Middle.in_kernel registers
++                (wakes address (cond all none (some 1)))
++                (Middle.answered result))
++  wakes_others {address} {all} {thread} {registers} result serves is_once are_low runs there =
++      let (is_woken, steps, later) =
++        may_wake host beside id registers serves agree is_once are_low
++          (none_here (is_own now.environment id) (same.stores id) (is_drained serves)) in
++      let own =
++        Middle.in_kernel registers (wakes address (cond all none (some 1)))
++          (Middle.answered result) in
++      (_, then_steps id runs (Middle.by_kernel there (steps result)) stays, same_after serves _,
++        still_agree (woken_tasks is_woken beside.tasks) own later (own_task is_woken) λ _. refl,
++        at_own (woken_tasks is_woken beside.tasks) id own)
++    where
++      is_drained : {all was_any : Bool} {event : Option Mac.Event} {after : Process buffers}
++          → Serves now id (wake address all) was_any event after
++          → now.views id ≡ []
++      is_drained (Serves.wake_all (takes_place drained)) = drained refl
++      is_drained (Serves.wake_one _ (takes_place drained) _) = drained refl
++      is_drained (Serves.wake_nobody (takes_place drained) _) = drained refl
++
++      same_after : {all was_any : Bool} {event : Option Mac.Event} {after : Process buffers}
++          → Serves now id (wake address all) was_any event after
++          → (tasks : ThreadId → Middle.Task P)
++          → Same host
++              (add_event event (set_thread after id thread))
++              (record beside { tasks = tasks })
++      same_after (Serves.wake_all (takes_place _)) _ =
++          with_tasks (still_same host same _ _ _ (unchanged now.views id) refl)
++      same_after (Serves.wake_one _ (takes_place _) _) _ =
++          with_tasks (still_same host same _ _ _ (unchanged now.views id) refl)
++      same_after (Serves.wake_nobody (takes_place _) _) _ =
++          with_tasks (still_same host same _ _ _ (unchanged now.views id) refl)
++
++      own_task : (is_woken : ThreadId → Bool) (place : ℕ)
++          → Middle.sleeps_at place (woken_tasks is_woken beside.tasks id) ≡ false
++      own_task is_woken place = by_test (is_woken id) refl
++        where
++          by_test : (test : Bool)
++              → is_woken id ≡ test
++              → Middle.sleeps_at place (woken_tasks is_woken beside.tasks id) ≡ false
++          by_test true is = rw (is, there) refl
++          by_test false isnt = rw (isnt, there) refl
++
++      still_agree :
++          (tasks : ThreadId → Middle.Task P) (own : Middle.Task P) {sleepers : List Sleeper}
++          → Agree tasks sleepers
++          → ((place : ℕ) → Middle.sleeps_at place (tasks id) ≡ false)
++          → ((place : ℕ) → Middle.sleeps_at place own ≡ false)
++          → Agree (assigned tasks id own) sleepers
++      still_agree tasks own agree awake is_done place other = elim (ℕ_discrete other id) [
++        | yes is ↦
++            subst⁻¹
++              (λ it.
++                Middle.sleeps_at place (assigned tasks id own it)
++                ≡ any_sleeper (is_there place it) _)
++              is
++              (ap (Middle.sleeps_at place) (at_own tasks id own)
++                ∙ is_done place
++                ∙ sym (awake place)
++                ∙ agree place id)
++        | no differs ↦
++            ap (Middle.sleeps_at place) (elsewhere tasks id own differs) ∙ agree place other
++      ]
+--- a/rattle/compiler/backend/refinement/darwin/trial/src/Threads.antt
++++ b/rattle/compiler/backend/refinement/darwin/trial/src/Threads.antt
+@@ -5,16 +5,17 @@
+ -- it saves C's registers, and the thread library's machine doesn't know that stack. So stores to it have
+ -- nothing beside them.
+ 
++from MacOS.Bytes use bytes_at
+ from MacOS.Machine.Environment use
+     Environment, Owner, Page, change as change_at, free_thread, is_in, of_thread, page_of,
+     without_thread
+ use MacOS.Machine.Interface as Mac
+ from MacOS.Machine.Interface use ThreadId, noticed, thread_ended, thread_started
+-from MacOS.Machine.Process use Process, ended, ready
++from MacOS.Machine.Process use Process, Thread, ended, ready
+ from MacOS.Machine.Service use spawn
+-from MacOS.Machine.Step use Birth, Serves, with_thread
++from MacOS.Machine.Step use Birth, Serves, add_event, set_all, set_thread, with_thread
+ from MacOS.Numbers use page_bytes
+-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
++from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+ from RattleBehavior.Budget use Resource, mapped_bytes, new_threads, unmappings
+ from RattleDarwin.Observe use ledger_of, trace_of
+ from RattleDarwinLemmas.Kernel use AreEqual, charges, thread_charges
+@@ -23,11 +24,11 @@
+ from RattleLanguage.Bytes use in_range, range
+ from RattleLanguage.Options use is_some
+ from RattleThreads.Buffers use IsWithin, Store, assigned, seen_by, through
+-from RattleThreads.Kernel use ends_thread, starts_thread
++from RattleThreads.Kernel use bytes_in, ends_thread, starts_thread
+ use RattleThreads.Machine as Middle
+ from RattleThreads.Runs use ProcessSteps, stays, then_steps
+-from RattleTrial.Buffers use Fills, buffers, fills, loose
+-from RattleTrial.Writes use at_own, elsewhere, trace_ends
++from RattleTrial.Buffers use Fills, buffers, fills, loose, takes_place
++from RattleTrial.Writes use at_own, elsewhere, trace_ends, unchanged
+ from native.Bool use eqb, leb
+ from native.Decide use ℕ_discrete
+ from native.List use get_or, length
+@@ -36,30 +37,10 @@
+ from std.Option use Option, none, none-ne-some, some
+ from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+ 
+--- ## With the interface to memory as it is, a machine with store buffers starts no thread
+--- `spawn` fills the new stack for the thread that calls, and then asks that this thread's buffer is
+--- empty. So the new thread has to fill it, or it has to be in memory before.
+-
+ is_empty : List Store → Bool
+ is_empty [] = true
+ is_empty _ = false
+ 
+-ends_in_one : (before : List Store) (it : Store) → ¬ (before ++ [ it ] ≡ [])
+-unfolding is_empty
+-ends_in_one [] _ never = false≢true (ap is_empty never)
+-ends_in_one (_ ∷ _) _ never = false≢true (ap is_empty never)
+-
+-pub starts_no_thread :
+-    {now : Process buffers} {id : ThreadId} {start argument : ℕ} {event : Option Mac.Event}
+-    {after : Process buffers}
+-    → ¬ (Serves now id (spawn start argument) true event after)
+-starts_no_thread {now} {id} (Serves.spawn _ _ it releases) = by_fills it releases
+-  where
+-    by_fills : {address : ℕ} {bytes : List ℕ} {memory : ℕ → ℕ} {view : List Store}
+-        → Fills now.memory (now.views id) address bytes memory view
+-        → ¬ (view ≡ [])
+-    by_fills fills = ends_in_one _ _
+-
+ -- ## What only the Mac has
+ 
+ abbrev pub is_private_page : Option Page → Bool
+@@ -123,7 +104,7 @@
+       only_there (λ address is. more address (within address is)) (more_own more rest)
+ 
+   -- Where the Mac has nothing in a buffer, there is nothing here.
+-  none_here : {there here : List Store} → Matches own there here → there ≡ [] → here ≡ []
++  pub none_here : {there here : List Store} → Matches own there here → there ≡ [] → here ≡ []
+   unfolding is_empty
+   none_here nothing _ = refl
+   none_here (both _) never = absurd (false≢true (ap is_empty never))
+@@ -138,7 +119,7 @@
+   ends_there (only_there first rest) within = only_there first (ends_there rest within)
+ 
+ mod _ {P : Processor} (host : Middle.Host P) where
+-  abbrev is_visible : Middle.Process P → (address : ℕ) → Bool
++  abbrev pub is_visible : Middle.Process P → (address : ℕ) → Bool
+   is_visible beside address = host.is_loaded address || beside.mapped address
+ 
+   pub record Same (now : Process buffers) (beside : Middle.Process P) : Type 0 where
+@@ -202,6 +183,43 @@
+                 (at_own now.views id (now.views id ++ [ it ]))
+                 (ends_there (is_own now.environment id) (same.stores id) within))
+ 
++    -- `Same` says nothing of what the threads run, and of the environment only which pages there are. The views may
++    -- be given in another way.
++    pub still_same :
++        (threads : ThreadId → Thread) (views : ThreadId → List Store) (environment : Environment)
++        → ((id : ThreadId) → views id ≡ now.views id)
++        → environment.pages ≡ now.environment.pages
++        → Same (record now { threads = threads; views = views; environment = environment }) beside
++    still_same _ views environment is pages = record {
++      count = same.count;
++      trace = same.trace;
++      ledger = same.ledger;
++      has_page = λ address shown.
++          let (page, is_there, isnt_own) = same.has_page address shown in
++          (page, ap (λ (table : ℕ → Option Page). table (page_of address)) pages ∙ is_there,
++            isnt_own);
++      ram = same.ram;
++      stores = λ id.
++          subst⁻¹
++            (λ (table : ℕ → Option Page).
++              Matches (λ address. is_own_page id (table (page_of address))) (views id)
++                (beside.memory.buffers id))
++            pages
++            (subst⁻¹ (λ view. Matches (is_own now.environment id) view (beside.memory.buffers id))
++              (is id) (same.stores id));
++    }
++
++    pub same_bytes : (id : ThreadId) (start size : ℕ)
++        → ((address : ℕ)
++            → in_range (range start size) address ≡ true
++            → is_visible beside address ≡ true)
++        → bytes_in (seen_by beside.memory id) start size
++          ≡ bytes_at (through (now.views id) now.memory) start size
++    same_bytes _ _ zero _ = refl
++    same_bytes id start (suc size) shown = λ i.
++        sees_same id start (shown start grind) i
++        ∷ same_bytes id (suc start) size (λ address is. shown address (grind only is)) i
++
+     -- ## The start
+ 
+     mod _ {start argument : ℕ} (birth : Birth now.environment start argument) (bytes : List ℕ)
+@@ -467,3 +485,101 @@
+                 (subst⁻¹ (Matches (is_own freed.environment other) [])
+                   (none_here (is_own now.environment other) (same.stores other) is_empty_too)
+                   nothing)
++
++-- ## The model's own steps
++
++mod _ {P : Processor} (host : Middle.Host P) {now : Process buffers} {beside : Middle.Process P}
++    (same : Same host now beside) (id : ThreadId) where
++  -- One step beside, after which the thread's task and the new thread's are these.
++  abbrev Starts : Process buffers → (task born : Middle.Task P) → Type 0
++  Starts after task born =
++      (last : Middle.Process P) × ProcessSteps host beside [ Middle.other_step ] last
++      × Same host after last
++      × (last.tasks id ≡ task)
++      × (last.tasks now.thread_count ≡ born)
++
++  -- `pthread_create` starts a thread.
++  pub spawns :
++      {start argument : ℕ} {event : Option Mac.Event} {after : Process buffers} {thread : Thread}
++      {registers child : P.Registers} (number : ℕ)
++      → Serves now id (spawn start argument) true event after
++      → 1 ≤ now.thread_count
++      → ¬ (id ≡ now.thread_count)
++      → beside.ended ≡ none
++      → beside.tasks id ≡ Middle.in_kernel registers starts_thread Middle.entered
++      -- No thread has the next number.
++      → now.views now.thread_count ≡ []
++      → host.kernel.Forks registers child
++      → Starts
++          (add_event event (set_thread after id thread))
++          (Middle.in_kernel registers starts_thread (Middle.answered (pos (suc number))))
++          (Middle.ready child)
++  spawns {thread} {registers} {child} number
++        (Serves.spawn birth {bytes} (takes_place drained) (takes_place _) enough it) later differs
++        runs there new_empty forks =
++      by_fills it
++    where
++      stack : List Store
++      stack = [ loose (birth.first_page * page_bytes) bytes ]
++
++      views_there : (other : ThreadId)
++          → Dec (other ≡ now.thread_count)
++          → change_at (change_at now.views id (now.views id)) now.thread_count stack other
++            ≡ change_at now.views now.thread_count stack other
++      views_there other (yes is) =
++          subst⁻¹
++            (λ it.
++              change_at (change_at now.views id (now.views id)) now.thread_count stack it
++              ≡ change_at now.views now.thread_count stack it)
++            is
++            (at_own (change_at now.views id (now.views id)) now.thread_count stack
++              ∙ sym (at_own now.views now.thread_count stack))
++      views_there other (no apart) =
++          elsewhere (change_at now.views id (now.views id)) now.thread_count stack apart
++          ∙ unchanged now.views id other
++          ∙ sym (elsewhere now.views now.thread_count stack apart)
++
++      by_fills : {memory : ℕ → ℕ} {view : List Store}
++          → Fills now.memory [] (birth.first_page * page_bytes) bytes memory view
++          → Starts
++              (add_event (some (noticed id (thread_started now.thread_count))) (
++                set_thread
++                  (record now {
++                    threads = change_at now.threads now.thread_count (ready birth.registers);
++                    thread_count = suc now.thread_count;
++                    environment = with_thread now.thread_count birth;
++                    memory = memory;
++                    views = change_at (change_at now.views id (now.views id)) now.thread_count view;
++                  })
++                  id thread))
++              (Middle.in_kernel registers starts_thread (Middle.answered (pos (suc number))))
++              (Middle.ready child)
++      by_fills fills =
++          let (last, steps, after, parent, born, _) =
++            thread_starts host same birth bytes id number later differs runs there (drained refl)
++              new_empty forks enough in
++          (last, steps,
++            still_same host after
++              (change_at (change_at now.threads now.thread_count (ready birth.registers)) id thread)
++              (change_at (change_at now.views id (now.views id)) now.thread_count stack)
++              (with_thread now.thread_count birth)
++              (λ other. views_there other (ℕ_discrete other now.thread_count)) refl,
++            parent, born)
++
++  -- The thread returns to libpthread.
++  pub finishes : {memory : ℕ → ℕ} {view : List Store} {registers : P.Registers}
++      → buffers.Calls true id now.memory (now.views id) memory view
++      → 1 ≤ id
++      → beside.ended ≡ none
++      → beside.tasks id ≡ Middle.in_kernel registers ends_thread Middle.entered
++      → (last : Middle.Process P) × ProcessSteps host beside [ Middle.other_step ] last
++        × Same host
++            (add_event (some (noticed id thread_ended)) (record (set_all now id ended memory view) {
++              environment = free_thread id now.environment;
++            }))
++            last
++        × (last.tasks id ≡ Middle.absent)
++  finishes (takes_place drained) later runs there =
++      let (last, steps, after, gone, _) =
++        thread_ends host same id later runs there (drained refl) in
++      (last, steps, still_same host after _ _ _ (unchanged now.views id) refl, gone)
+--- a/rattle/compiler/backend/refinement/darwin/trial/src/Trap.antt
++++ b/rattle/compiler/backend/refinement/darwin/trial/src/Trap.antt
+@@ -545,7 +545,7 @@
+             absurd (false≢true (sym (ap is_code_at (code_there same is_call))))
+         moves_on (RawStep.serve same _) _ = absurd (no_other 4 same refl omega)
+         moves_on (RawStep.leave same _ _ _ _) _ = absurd (no_other 4 same refl omega)
+-        moves_on (RawStep.finish same ends) _ =
++        moves_on (RawStep.finish same ends _) _ =
+             absurd (false≢true (sym (ap is_code_at (code_there same ends))))
+         moves_on (RawStep.exit _) never = absurd (none-ne-some _ (sym never))
+         moves_on (RawStep.lose_x18 {id} {s} same _) _ =
+@@ -589,7 +589,7 @@
+         stops (RawStep.enter _ _) runs never _ = absurd (false≢true (sym (ap is_some runs) ∙ never))
+         stops (RawStep.serve same _) _ _ _ = absurd (no_other 4 same refl omega)
+         stops (RawStep.leave same _ _ _ _) _ _ _ = absurd (no_other 4 same refl omega)
+-        stops (RawStep.finish same ends) _ _ _ =
++        stops (RawStep.finish same ends _) _ _ _ =
+             absurd (false≢true (sym (ap is_code_at (code_there same ends))))
+         stops (RawStep.exit same) _ _ _ = absurd (no_other 4 same refl omega)
+         stops (RawStep.lose_x18 _ _) runs never _ =
+--- a/rattle/compiler/backend/refinement/darwin/trial/src/Writes.antt
++++ b/rattle/compiler/backend/refinement/darwin/trial/src/Writes.antt
+@@ -13,10 +13,10 @@
+ from MacOS.Contracts.Param use Param, int, items, long, used
+ from MacOS.Contracts.Table use Row
+ from MacOS.Function use Function, write
+-from MacOS.Machine.Environment use Environment, open_pages
++from MacOS.Machine.Environment use Environment
+ use MacOS.Machine.Interface as Mac
+ from MacOS.Machine.Interface use Reply, ThreadId, input, value
+-from MacOS.Machine.Process use IsKept, Pin, Process, Thread, calling, ready
++from MacOS.Machine.Process use IsKept, Pin, Process, Thread, arguments, calling, ready
+ from MacOS.Machine.Service use Ask, Errno, Gives, Service, answer, ask, give, read, request, show
+ from MacOS.Machine.Step use
+     IsReturn, MayAnswer, Serves, SetsErrno, add_event, pins_after, set_all, set_thread
+@@ -41,7 +41,7 @@
+ from RattleThreads.Kernel use Kernel, Transfer, bytes_in, filled_with, transfers
+ use RattleThreads.Machine as Middle
+ from RattleThreads.Runs use ProcessSteps, stays, then_steps
+-from RattleTrial.Buffers use Fills, buffers, fills, loose, patch_of, reads
++from RattleTrial.Buffers use Fills, buffers, fills, loose, patch_of, reads, takes_place
+ from RattleTrial.Chip use Extra, with_extra
+ from native.Bool use eqb, leb, ltb
+ from native.Decide use ℕ_discrete
+@@ -73,7 +73,8 @@
+   to_request bytes = ask (request (asked bytes)) λ _. to_answer bytes
+ 
+   -- What the contract is for this function.
+-  is_contract : (id : ThreadId) → contract write id s ≡ ask (read (s.x 1) (s.x 2 * 1)) to_request
++  is_contract :
++      (id : ThreadId) → contract write id (arguments s) ≡ ask (read (s.x 1) (s.x 2 * 1)) to_request
+   is_contract _ = refl
+ 
+ -- The bytes that are sent don't decide the name, nor the other arguments.
+@@ -225,7 +226,7 @@
+     rw (let apart : eqb other id ≡ false = grind only differs in apart) refl
+ 
+ -- A thread whose buffer stays as it is.
+-unchanged : {A : Type 0} (table : ThreadId → A) (id other : ThreadId)
++pub unchanged : {A : Type 0} (table : ThreadId → A) (id other : ThreadId)
+     → assigned table id (table id) other ≡ table other
+ unchanged table id other = elim (ℕ_discrete other id) [
+   | yes is ↦
+@@ -309,7 +310,7 @@
+ 
+ data Writing (s : State) : Thread → Middle.Phase → Type 0 where
+   has_entered : {pins : List Pin} {id : ThreadId}
+-      → Writing s (calling write s pins (contract write id s)) Middle.entered
++      → Writing s (calling write s pins (contract write id (arguments s))) Middle.entered
+   has_read : {pins : List Pin} (bytes : List ℕ)
+       → length bytes ≡ s.x 2
+       → Writing s (calling write s pins (to_request s bytes)) (Middle.holding [ bytes ])
+@@ -575,11 +576,12 @@
+           })
+           (subst⁻¹ (λ thread. Writing s thread (Middle.holding [ bytes ])) (at_own now.threads id _)
+             (has_read bytes (enough ∙ let e : s.x 2 * 1 ≡ s.x 2 = omega in e)))
+-    serves called (has_read bytes enough) there _ Serves.request _ =
++    serves called (has_read bytes enough) there _ (Serves.request (takes_place _)) _ =
+         by_one there Middle.sends refl is_running
+           (record {
+             ram = same.ram;
+-            stores = same.stores;
++            stores = λ other.
++                same.stores other ∙ ap (map (masked hidden)) (sym (unchanged now.views id other));
+             trace =
+                 (λ i. same.trace i ++ [ requested id (same_request s bytes i) ])
+                 ∙ sym (trace_ends now.trace (Mac.Event.requested id (asked s bytes)));
+@@ -587,12 +589,18 @@
+           (subst⁻¹ (λ thread. Writing s thread (Middle.asking [ bytes ])) (at_own now.threads id _)
+             (has_asked bytes enough))
+     -- Nothing happens beside the outside's answer.
+-    serves {pins} called (has_asked bytes enough) there _ (Serves.answer {reply} answers) _ =
++    serves {pins} called (has_asked bytes enough) there _
++          (Serves.answer {reply} answers (takes_place _)) _ =
+         record {
+           labels = [];
+           last = beside;
+           steps = stays;
+-          same = record { ram = same.ram; stores = same.stores; trace = same.trace };
++          same = record {
++            ram = same.ram;
++            stores = λ other.
++                same.stores other ∙ ap (map (masked hidden)) (sym (unchanged now.views id other));
++            trace = same.trace;
++          };
+           there =
+               subst⁻¹ (λ thread. InCall thread (beside.tasks id)) (at_own now.threads id _)
+                 (subst⁻¹ (InCall _) there (
+@@ -602,7 +610,8 @@
+           others = λ _ _. refl;
+           is_running = is_running;
+         }
+-    serves called (has_answer bytes reply enough error) there _ Serves.show right =
++    serves called (has_answer bytes reply enough error) there _ (Serves.show (takes_place _))
++          right =
+         let allowed_ = right bytes reply refl in
+         by_one there
+           (may_reply host beside id registers {asked = asked s bytes} refl (same_request s bytes)
+@@ -610,7 +619,8 @@
+           refl is_running
+           (record {
+             ram = same.ram;
+-            stores = same.stores;
++            stores = λ other.
++                same.stores other ∙ ap (map (masked hidden)) (sym (unchanged now.views id other));
+             trace =
+                 ap (λ trace. trace ++ [ replied id (exchange_of (asked s bytes) reply) ]) same.trace
+                 ∙ sym (trace_ends now.trace (Mac.Event.replied id (asked s bytes) reply));
+@@ -652,9 +662,7 @@
+       view_after = view_before ++ [ in_errno_there ]
+ 
+       abbrev after : Process buffers
+-      after = record (set_all now id (ready ends) now.memory view_after) {
+-        environment = open_pages id now.environment;
+-      }
++      after = set_all now id (ready ends) now.memory view_after
+ 
+       abbrev result : ℤ
+       result = (exchange_of (asked s bytes) reply).result
+@@ -878,9 +886,7 @@
+         → ((address : ℕ)
+             → in_range (range (now.environment.errno_at id) 4) address ≡ true
+             → hidden address ≡ true)
+-        → let after = record (set_all now id (ready ends) with_errno (buffers.returns ends seen)) {
+-          environment = open_pages id now.environment;
+-        } in
++        → let after = set_all now id (ready ends) with_errno (buffers.returns seen) in
+           Carries id after beside (IsBack after)
+     leaves {ends} {left} {with_errno} {seen} at_there (has_shown {wanted} bytes reply _ error) there
+           back enough fills sets is_hidden =
+@@ -901,13 +907,9 @@
+                 (now.environment.errno_at id)
+                 stored after seen
+             → Carries id
+-                (record (set_all now id (ready ends) after seen) {
+-                  environment = open_pages id now.environment;
+-                })
++                (set_all now id (ready ends) after seen)
+                 beside
+-                (IsBack (record (set_all now id (ready ends) after seen) {
+-                  environment = open_pages id now.environment;
+-                }))
++                (IsBack (set_all now id (ready ends) after seen))
+         by_fills stored is_four is_error_ fills =
+             comes_home wanted bytes left stored reply back at_there error there enough is_four
+               is_error_ is_hidden
+@@ -921,13 +923,9 @@
+                 (cond test (Errno.holds reply.error) Errno.anything)
+                 after seen
+             → Carries id
+-                (record (set_all now id (ready ends) after seen) {
+-                  environment = open_pages id now.environment;
+-                })
++                (set_all now id (ready ends) after seen)
+                 beside
+-                (IsBack (record (set_all now id (ready ends) after seen) {
+-                  environment = open_pages id now.environment;
+-                }))
++                (IsBack (set_all now id (ready ends) after seen))
+         by_errno true _ (SetsErrno.holds it) = by_fills _ refl (λ _. refl) it
+         by_errno false same (SetsErrno.anything is_four it) =
+             by_fills _ is_four (λ never. absurd (false≢true (sym same ∙ never))) it
+@@ -935,13 +933,9 @@
+         by_test : (test : Bool)
+             → eqb reply.result (2 ^ 64 - 1) ≡ test
+             → Carries id
+-                (record (set_all now id (ready ends) with_errno seen) {
+-                  environment = open_pages id now.environment;
+-                })
++                (set_all now id (ready ends) with_errno seen)
+                 beside
+-                (IsBack (record (set_all now id (ready ends) with_errno seen) {
+-                  environment = open_pages id now.environment;
+-                }))
++                (IsBack (set_all now id (ready ends) with_errno seen))
+         by_test test same = by_errno test same (
+             subst
+               (λ errno.
