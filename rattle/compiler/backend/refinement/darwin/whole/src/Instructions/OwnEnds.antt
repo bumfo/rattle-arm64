@@ -1,0 +1,406 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Beginning`, `Ending` and `LoadingErrno` are such code. And how the first and the last of these end: a new thread
+-- comes to the program's code, and beside, the chip's one step for `__error` and the load of `errno` ends.
+
+from A64.Machine.Program use Program, ret
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+use ByteOrder.Buffers as Small
+from MacOS.Function use Function, mmap
+from MacOS.Machine.Environment use allows_first
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use
+    IsKept, Next as Fetched, Process, Thread, calling, finish, instruction, is_kept, next_at, ready, running
+from MacOS.Machine.Service use Ask
+use MacOS.Machine.Service.{Service as MacService}
+from MacOS.Machine.Step use progress, set_all
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, Registers, but_x18
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, bind, is_some
+from RattleThreads.Buffers use Log
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use executing
+from RattleThreads.Runs use is_advance_of
+from RattleWhole.Alike use Alike, HasLeft, comes_to, inside, is_done, most, runs_alone
+from RattleWhole.Calling.Quieting use goes_from
+from RattleWhole.Going use has_asked_as, its_own, nothing_beside, turns, turns_own, world_with
+from RattleWhole.Host use Loading, PlaceOf, saved_bytes
+from RattleWhole.Instructions.Beside use same_x18
+from RattleWhole.Instructions.ByItself use ends_here
+from RattleWhole.Instructions.OwnCode use MovedTo, kept_too, still_begins, still_ends, still_loads
+from RattleWhole.Instructions.OwnSteps use InOwnCode
+from RattleWhole.Instructions.Starting use is_an_instruction
+from RattleWhole.Instructions.Still use behind_same
+from RattleWhole.Libsystem use
+    Doing, Ghost, Home, OthersAreWords, Quiet, comes_back, exits, finds_errno, in_code, is_at_code, is_over, mac_chip, may_call,
+    none_yet, of_other_thread, quiet_at, quiet_call, returns
+from RattleWhole.Memory use is_live, is_own, no_store, stored_behind
+from RattleWhole.Own use errno_is_own, saved_is_own
+from RattleWhole.Positions use Beginning, Ending, InCode, LoadingErrno, Position
+from RattleWhole.Sides use Next, has_gone
+from RattleWhole.Stage use HaveBytes, Stage, has_asked, mac_relation, owes
+from RattleWhole.World use AttributeFits, HomeFits, IsUsual, Owns, World, world_of
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- An instruction that is left is counted.
+is_counted : (count : ℕ) (s : State) → is_done count (ready s) ≡ false → (more : ℕ) × (count ≡ suc more)
+is_counted zero _ never = absurd (false≢true (sym never))
+is_counted (suc more) _ _ = (more, refl)
+
+-- Outside of `mmap` the note of the region says whether the start has asked for it.
+abbrev has_region_noted : Home → Bool
+has_region_noted home = elim home [ none_yet ↦ false | _ ↦ true ]
+
+is_noted : (after : Thread) (ghost : Ghost) → has_asked after ghost ≡ false → has_region_noted ghost.home ≡ false
+is_noted (calling mmap _ _ (MacService.ask (Ask.map _ _) _)) _ is = is
+is_noted (calling mmap _ _ (MacService.ask (Ask.notify _) _)) _ is = is
+is_noted (calling mmap _ _ _) _ never = absurd (false≢true (sym never))
+is_noted _ _ is = is
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) {thread : Thread}
+    {registers : Registers} {ghost : Ghost} (is_there : now.threads id ≡ thread)
+    (lives : is_live thread ≡ true) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  live_now : is_live (now.threads id) ≡ true
+  live_now = ap is_live is_there ∙ lives
+
+  other_home : {c_stack : ℕ} {sees : ℕ → ℕ} (home : Home)
+      → home ≡ of_other_thread
+      → HomeFits loading.fixed.attribute_at place.start id (record w { sees = sees }) c_stack home
+      → HomeFits loading.fixed.attribute_at place.start id (record w { sees = sees }) c_stack of_other_thread
+  other_home {c_stack} {sees} home is fits =
+      subst (HomeFits loading.fixed.attribute_at place.start id (record w { sees = sees }) c_stack) is fits
+
+  pub begins_there :
+      beside.tasks id ≡ Middle.ready (registers, ghost)
+      → Beginning loading.fixed place.start id w (old.left id) thread registers ghost
+      → InOwnCode loading abi old id thread
+  begins_there is_beside at =
+      let home = other_home ghost.home at.is_other at.usual.owns.home in
+      record {
+        part = range ghost.c_stack saved_bytes;
+        is_own_part = saved_is_own loading abi old id live_now home.0 home.2.stack;
+        count = at.count;
+        has_left = at.has_left;
+        last = at.last;
+        ends_in = at.ends_in;
+        is_more = λ s is _ _.
+            is_counted at.count s (subst (λ thread. is_done at.count thread ≡ false) is at.isnt_done);
+        has_asked_too = λ _ first _. absurd (home.0 first);
+        is_ending = false;
+        isnt_done = λ _. at.isnt_done;
+        goes_on = λ {after} {left} view moved isnt_done.
+            subst⁻¹
+              (Position loading.fixed abi place.start id (world_with loading abi old id id view) left after)
+              is_beside
+              (Position.beginning
+                (still_begins loading.fixed place.start id w (Small.through view now.memory) view at moved
+                  (isnt_done refl)));
+      }
+
+  -- After the last one the thread is at the address to which it gives itself back.
+  ends_at : {s : State} {i : Instruction} {last : Outcome} (count : ℕ)
+      → comes_to (range ghost.c_stack saved_bytes) loading.fixed.image count (ready s)
+          (Small.through (now.views id) now.memory)
+        ≡ some last
+      → last.state.pc ≡ w.first_registers.x 30
+      → next_at now.environment id s.pc ≡ instruction i
+      → (more : ℕ) × (count ≡ suc more)
+  unfolding runs_alone
+  ends_at (suc more) _ _ _ = (more, refl)
+  ends_at {s} zero comes goes_back fetched =
+      let is_end : s.pc ≡ w.first_registers.x 30 =
+        ap (λ (it : Outcome). it.state.pc) (some-injective _ _ comes) ∙ goes_back in
+      absurd (false≢true (
+          sym (by_end (eqb s.pc ((now.environment.first_registers id).x 30)) (grind only is_end))
+          ∙ ap is_an_instruction fetched))
+    where
+      by_end : (test : Bool) {other : Fetched} → test ≡ true → is_an_instruction (cond test finish other) ≡ false
+      by_end true _ = refl
+      by_end false never = absurd (false≢true never)
+
+  pub ends_there :
+      beside.tasks id ≡ Middle.ready (registers, ghost)
+      → Ending loading.fixed place.start id w (old.left id) thread registers ghost
+      → InOwnCode loading abi old id thread
+  ends_there is_beside at = record {
+    part = range ghost.c_stack saved_bytes;
+    is_own_part = saved_is_own loading abi old id live_now at.isnt_first at.stack;
+    count = at.count;
+    has_left = at.has_left;
+    last = at.last;
+    ends_in = at.ends_in;
+    is_more = λ s is i fetched.
+        ends_at at.count
+          (subst
+            (λ thread.
+              comes_to (range ghost.c_stack saved_bytes) loading.fixed.image at.count thread
+                (Small.through (now.views id) now.memory)
+              ≡ some at.last)
+            is at.ends_in)
+          at.goes_back fetched;
+    has_asked_too = λ _ first _. absurd (at.isnt_first first);
+    is_ending = true;
+    isnt_done = λ never. absurd (false≢true (sym never));
+    goes_on = λ {after} {left} view moved _.
+        subst⁻¹
+          (Position loading.fixed abi place.start id (world_with loading abi old id id view) left after)
+          is_beside
+          (Position.ending
+            (still_ends loading.fixed place.start id w (Small.through view now.memory) view at moved));
+  }
+
+  pub loads_there : {log : Log}
+      → has_asked thread ghost ≡ has_region_noted ghost.home
+      → beside.tasks id ≡ executing (registers, ghost) log
+      → LoadingErrno loading.fixed place.start id w (old.left id) thread registers ghost log
+      → InOwnCode loading abi old id thread
+  loads_there {log} is_no_call is_beside at = record {
+    part = range w.errno_at 4;
+    is_own_part = errno_is_own loading abi old id live_now;
+    count = at.count;
+    has_left = at.has_left;
+    last = at.last;
+    ends_in = at.ends_in;
+    is_more = λ s is _ _.
+        is_counted at.count s (subst (λ thread. is_done at.count thread ≡ false) is at.isnt_done);
+    has_asked_too = λ after _ early.
+        subst⁻¹ (λ task. has_asked_as loading abi old id thread task ≡ false) is_beside (
+          is_no_call
+          ∙ is_noted after ghost (subst (λ task. has_asked_as loading abi old id after task ≡ false) is_beside early));
+    is_ending = false;
+    isnt_done = λ _. at.isnt_done;
+    goes_on = λ {after} {left} view moved isnt_done.
+        subst⁻¹
+          (Position loading.fixed abi place.start id (world_with loading abi old id id view) left after)
+          is_beside
+          (Position.loading_errno
+            (still_loads loading.fixed place.start id w (Small.through view now.memory) view at moved
+              (isnt_done refl)));
+  }
+
+-- ## The code ends
+
+-- Alike goes both ways.
+alike_back : {one other : State} → Alike one other → Alike other one
+alike_back {one} {other} (value, same) =
+    subst⁻¹ (λ one. Alike other one) same (other.x 18, same_x18 other ∙ sym (twice other))
+  where
+    twice : (s : State) → but_x18 (s.x 18) (but_x18 value s) ≡ but_x18 (s.x 18) s
+    twice s = ap (λ (x : ℕ → ℕ). record s { x = x }) (fun_ext λ n. at n (eqb n 18))
+      where
+        at : (n : ℕ) (test : Bool)
+            → cond test (s.x 18) (cond test value (s.x n)) ≡ cond test (s.x 18) (s.x n)
+        at _ true = refl
+        at _ false = refl
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) {s after : State}
+    {registers : Registers} {ghost : Ghost} (is_running : now.threads id ≡ running s (ret after))
+    (some_place : PlaceOf loading)
+    (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+    (may_hang : HangingCalls) where
+  abbrev world : World
+  world = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev Goes : Type 0
+  Goes =
+      Next
+        (mac_relation loading abi start_takes some_place first)
+        may_hang old
+        (record { activity = progress id; event = none })
+        (set_all now id (ready after) now.memory (now.views id))
+        none
+
+  lives : is_live (now.threads id) ≡ true
+  lives = ap is_live is_running
+
+  enough_left : {count left : ℕ} → HasLeft count left (running s (ret after)) → most < left
+  enough_left (inside _ enough) = omega only enough
+
+  -- A new thread has saved C's registers and comes to its first instruction of the program.
+  pub begins_program :
+      beside.tasks id ≡ Middle.ready (registers, ghost)
+      → (at : Beginning loading.fixed place.start id world (old.left id) (running s (ret after)) registers ghost)
+      → at.count ≡ 0
+      → Goes
+  begins_program is_beside at is_last =
+      let same : record { state = after; memory = Small.through (now.views id) now.memory } ≡ at.last =
+        ends_here (range ghost.c_stack saved_bytes) loading.fixed.image {s = s}
+          (subst
+            (λ count.
+              comes_to (range ghost.c_stack saved_bytes) loading.fixed.image count (running s (ret after))
+                (Small.through (now.views id) now.memory)
+              ≡ some at.last)
+            is_last at.ends_in) in
+      let usual : IsUsual loading.fixed.attribute_at place.start id world ghost =
+        subst⁻¹
+          (λ (it : Outcome).
+            IsUsual loading.fixed.attribute_at place.start id (record world { sees = it.memory }) ghost)
+          same at.usual in
+      let isnt_first : ¬ (id ≡ 0) =
+        (other_home loading abi old id {registers = registers} {ghost = ghost} is_running refl ghost.home at.is_other at.usual.owns.home).0 in
+      turns loading abi old id beside.stable old.stable {left = most} some_place first may_hang lives refl
+        (sym (ap owes is_running)) (λ is_first _. absurd (isnt_first is_first))
+        (Position.in_code (record {
+          alike = subst⁻¹ (λ (it : Outcome). Alike it.state registers.state) same at.alike;
+          runs = at.runs;
+          usual = usual;
+          has_left = omega;
+        }))
+        (nothing_beside loading abi old id is_beside) (its_own loading abi old id)
+        (inr (enough_left at.has_left))
+
+  -- Only at the function's own first address, in code, does the chip do this.
+  asks_in_code : quiet_at loading.fixed registers.state ghost ≡ some finds_errno → ghost.doing ≡ in_code
+  asks_in_code is = by_function (loading.fixed.entries registers.state.pc) refl is
+    where
+      is_find : Quiet → Bool
+      is_find finds_errno = true
+      is_find _ = false
+
+      by_doing : (function : Function) (doing : Doing)
+          → elim doing [
+            | in_code ↦
+                cond (may_call registers.state) (quiet_call loading.fixed registers.state ghost function) none
+            | returns result ↦ some (comes_back function result)
+            | exits ↦ none
+            | is_over ↦ none
+          ]
+            ≡ some finds_errno
+          → doing ≡ in_code
+      by_doing _ in_code _ = refl
+      by_doing _ (returns _) never = absurd (false≢true (ap is_find (some-injective _ _ never)))
+      by_doing _ exits never = absurd (none-ne-some _ never)
+      by_doing _ is_over never = absurd (none-ne-some _ never)
+
+      by_function : (found : Option Function)
+          → loading.fixed.entries registers.state.pc ≡ found
+          → quiet_at loading.fixed registers.state ghost ≡ some finds_errno
+          → ghost.doing ≡ in_code
+      by_function none is never = absurd (none-ne-some _ (sym (rw is refl) ∙ never))
+      by_function (some function) is it = by_doing function ghost.doing (sym (rw is refl) ∙ it)
+
+  at_function : quiet_at loading.fixed registers.state ghost ≡ some finds_errno
+      → is_at_code loading.fixed.image registers ≡ false
+  at_function is = by_function (loading.fixed.entries registers.state.pc) refl
+    where
+      by_function : (found : Option Function)
+          → loading.fixed.entries registers.state.pc ≡ found
+          → is_at_code loading.fixed.image registers ≡ false
+      by_function none none_there = absurd (none-ne-some _ (sym (rw none_there refl) ∙ is))
+      by_function (some function) there = ap is_some (old.pages.functions registers.state.pc function there)
+
+  -- `errno` is loaded. Beside, the chip's step has only to end.
+  pub loads_errno : {log : Log}
+      → beside.tasks id ≡ executing (registers, ghost) log
+      → (at : LoadingErrno loading.fixed place.start id world (old.left id) (running s (ret after)) registers
+          ghost log)
+      → at.count ≡ 0
+      → Goes
+  loads_errno {log} is_beside at is_last =
+      let same : record { state = after; memory = Small.through (now.views id) now.memory } ≡ at.last =
+        ends_here (range world.errno_at 4) loading.fixed.image {s = s}
+          (subst
+            (λ count.
+              comes_to (range world.errno_at 4) loading.fixed.image count (running s (ret after))
+                (Small.through (now.views id) now.memory)
+              ≡ some at.last)
+            is_last at.ends_in) in
+      let same_state : at.last.state ≡ after = ap (λ (it : Outcome). it.state) (sym same) in
+      let kept : IsKept registers.state after = subst (IsKept registers.state) same_state at.keeps in
+      let ends : Registers = record {
+        state = but_x18 0 after;
+        is_usual = kept.fpcr ∙ registers.is_usual;
+        last = none;
+      } in
+      let ghost_after : Ghost = record ghost { is_clean = false } in
+      let words : OthersAreWords (but_x18 0 after) =
+        λ n low isnt_kept. elim (ℕ_discrete n 18) [
+          | yes is ↦ let own : eqb n 18 ≡ true = grind only is in rw own (omega only)
+          | no isnt ↦
+              let other : eqb n 18 ≡ false = grind only isnt in
+              rw other (subst (λ (it : State). it.x n < 2 ^ 64) same_state (at.are_words n low isnt_kept isnt))
+        ] in
+      let gone =
+        goes_from loading abi place id registers ghost at.is_quiet (at_function at.is_quiet) [] no_store beside log
+          at.has_stored old.runs is_beside {ends = ends} {later = ghost_after}
+          (sym (ap (λ (it : State). it.pc) same_state) ∙ at.at_next, kept_too (0, refl) kept, words, refl,
+            sym (ap (λ (it : State). it.x 1) same_state) ∙ at.loads, refl) in
+      let owns = subst⁻¹
+          (λ (it : Outcome).
+            Owns loading.fixed.attribute_at place.start id (record world { sees = it.memory }) ghost false [])
+          same at.owns in
+      let attribute = subst⁻¹
+          (λ (it : Outcome).
+            AttributeFits loading.fixed.attribute_at place.start id (record world { sees = it.memory })
+              ghost.attribute)
+          same at.attribute in
+      let position : InCode loading.fixed place.start id world most after ends ghost_after = record {
+        alike = alike_back (0, refl);
+        runs = asks_in_code at.is_quiet;
+        usual = record {
+          owns = record { errno = owns.errno; home = owns.home; place = owns.place; sleeps = owns.sleeps };
+          attribute = attribute;
+          is_clean = λ never. absurd (false≢true never);
+        };
+        has_left = omega;
+      } in
+      subst
+        (λ (view : Buffer).
+          Next
+            (mac_relation loading abi start_takes some_place first)
+            may_hang old
+            (record { activity = progress id; event = none })
+            (set_all now id (ready after) now.memory view)
+            none)
+        (append-nil (now.views id))
+        (turns_own loading abi old id beside.stable old.stable {left = most} some_place first may_hang lives refl
+          (sym (ap owes is_running))
+          (λ is_first early. old.ledger.starts (
+            subst (λ who. has_asked_as loading abi old id (now.threads who) (beside.tasks who) ≡ false) is_first
+              (subst⁻¹ (λ thread. has_asked_as loading abi old id thread (beside.tasks id) ≡ false) is_running
+                (subst⁻¹ (λ task. has_asked_as loading abi old id (running s (ret after)) task ≡ false) is_beside
+                  early))))
+          (subst⁻¹ (HaveBytes loading abi) (append-nil (now.views id)) (old.have_bytes id))
+          (stored_behind [] (old.memory.stores id))
+          (subst⁻¹
+            (λ (view : Buffer).
+              Position loading.fixed abi place.start id (world_with loading abi old id id view) most (ready after)
+                (Middle.ready (ends, ghost_after)))
+            (append-nil (now.views id)) (Position.in_code position))
+          gone.steps (its_own loading abi old id) (inl (has_advanced gone.labels))
+          (inr (behind_same loading abi [] (old.memory.stores id))) ([], refl))
+    where
+      has_advanced : (labels : List Middle.Label)
+          → has_gone may_hang beside (labels ++ [ Middle.advancing id ]) id ≡ true
+      has_advanced labels = rw (old.runs, advances labels) refl
+        where
+          advances : (labels : List Middle.Label)
+              → any (is_advance_of id) (labels ++ [ Middle.advancing id ]) ≡ true
+          advances [] = let own : eqb id id ≡ true = grind in rw own refl
+          advances (first ∷ rest) = by_first (is_advance_of id first) (advances rest)
+            where
+              by_first : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
+              by_first true _ = refl
+              by_first false is = is
