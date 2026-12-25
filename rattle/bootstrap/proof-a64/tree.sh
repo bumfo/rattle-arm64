@@ -55,9 +55,9 @@ only('codegen/common/interface', *('specs/' + it for it in ('Lib', 'Direct', 'Co
 edit('compiler/backend/codegen/common/interface/specs/Compiled.antt', ('use IsVersion3, X86, host_of', 'use X86, host_of'))
 only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills', 'Lemmas/Foreign')),
     *('lemmas/' + it for it in ('Optimized', 'Optimized/Compiling', 'Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions', 'Holes', 'Values', 'CompiledStatics')))
-# The crate with the theorem about compiled functions, and a program that uses it.
-for folder in ('', '/example'):
-    folder = 'bootstrap/proof-a64/functions' + folder
+# The crate with the theorem about compiled functions, a program that uses it, and the example of a linked program.
+for folder in ('functions', 'functions/example', 'program', 'program/run'):
+    folder = 'bootstrap/proof-a64/' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
 # The words of A64 may be refused, and then the compiler doesn't end.
 for it in (a, 'compiler/backend/abi/tables', 'compiler/backend/abi/ffi/hosted'):
