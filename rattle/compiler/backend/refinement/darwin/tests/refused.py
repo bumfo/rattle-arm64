@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Changes the statement in one place and expects that an example in src then fails. Then it changes the
 statement or the model of macOS so that MIR would not allow all that the model does, and expects that a
-lemma in ../lemmas fails.
+lemma in ../lemmas fails. And it changes the MIR of the examples that write or map memory, and expects that
+their files are no longer shown to be compiled from it.
 
     refused.py FOLDER [NAME]
 
-FOLDER gets a changed copy of ../specs, of src, and for a lemma of ../lemmas and of the model. Run
+FOLDER gets a changed copy of ../specs, ../lemmas and src, and of the model if the change is there. Run
 ../check.py first, which writes what they need. ANTT names the `antt` program. With NAME only that change is
 tried."""
 
@@ -66,6 +67,9 @@ CHANGES = {
     "an impossible size excuses a thread": ("Observe", "cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0", "cond (has_size (bytes_for size)) 1 0"),
     "any flags of a message may pass": ("Messages", "only_if (may_pass flags && all ", "only_if (all "),
     "main gives anything": ("Executable", "(f.result ≡ Ty.int u8)", "(f.result ≡ f.result)"),
+    "what main ensures is left out": ("Claim", "  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁\n", ""),
+    "every status is main's": ("Claim", "(code : ℕ) → seen.status ≡ exited code → ∥", "(code : ℕ) → ∥"),
+    "a claim about unloaded starts": ("Claim", "      → Loaded (layout_of form.plain) file launch start\n", ""),
 }
 
 # The same for ../lemmas. A path that starts with MacOS is a file of the model.
@@ -86,6 +90,18 @@ FOR_LEMMAS = {
 }
 
 
+# Other programs, which the files of MacOS.Proofs.Hello and MacOS.Proofs.Maps are no executables of. The file
+# is one of src.
+FOR_PROGRAMS = {
+    "it writes another text": ("src/Hello", "letters = [ 104, 105, 33, 10 ]", "letters = [ 104, 105, 63, 10 ]"),
+    "it writes to descriptor 2": ("src/Hello", "[ int u32 (pos 1), ptr buffer", "[ int u32 (pos 2), ptr buffer"),
+    "it writes three bytes": ("src/Hello", "int u64 (pos 4) ]", "int u64 (pos 3) ]"),
+    "it returns 254 if write fails": ("src/Hello", "code_of (negsuc _) = 255", "code_of (negsuc _) = 254"),
+    "it stores 43": ("src/Maps", "(cond (eqb n 0) 42 0)", "(cond (eqb n 0) 43 0)"),
+    "it returns 254 without a page": ("src/Maps", "with_page none = gives 255", "with_page none = gives 254"),
+}
+
+
 def failure(folder, file):
     """Which declaration AnTT refuses, or nothing. A change that is no AnTT any more counts as nothing."""
     env = dict(os.environ)
@@ -97,6 +113,8 @@ def failure(folder, file):
     broken = file != "." and any("/model/" in path for path, *_ in failed)
     if result.returncode and (not failed or broken or re.search(r"\.antt:\d+:\d+: (Scope|Parse)", shown)):
         sys.exit(shown[-3000:])
+    # An example says more than a lemma whose proof merely has to change.
+    failed.sort(key=lambda it: "lemmas/" in it[0])
     return f"{failed[0][3]} of {failed[0][1]} fails" if result.returncode else ""
 
 
@@ -108,7 +126,10 @@ def copy_changed(copy, file, old, new, parts):
         project = json.loads((DARWIN / part / "antt-project.json").read_text())
         for library, path in project["mounts"].items():
             real = (DARWIN / part / path).resolve()
-            real = copy if real == DARWIN else copy / "model" if in_model and real == MACOS else real
+            if real in (DARWIN, DARWIN / "lemmas"):
+                real = copy / real.relative_to(DARWIN)
+            elif in_model and real == MACOS:
+                real = copy / "model"
             project["mounts"][library] = str(real)
         source = Path(part, project["src"])
         shutil.copytree(DARWIN / source, copy / source)
@@ -119,7 +140,7 @@ def copy_changed(copy, file, old, new, parts):
         for library, path in project["mounts"].items():
             project["mounts"][library] = str((MACOS / path).resolve())
         (copy / "model/antt-project.json").write_text(json.dumps(project))
-    target = copy / ("model" if in_model else "specs") / f"{file}.antt"
+    target = copy / ("model" if in_model else "tests" if file.startswith("src/") else "specs") / f"{file}.antt"
     text = target.read_text()
     if text.count(old) != 1:
         sys.exit(f"{file} has {text.count(old)} times {old}")
@@ -128,11 +149,11 @@ def copy_changed(copy, file, old, new, parts):
 
 def main(folder, only):
     copy, accepted = folder.resolve() / "changed", 0
-    for changes, part in ((CHANGES, "tests"), (FOR_LEMMAS, "lemmas")):
+    for changes, part in ((CHANGES, "tests"), (FOR_PROGRAMS, "tests"), (FOR_LEMMAS, "lemmas")):
         for name, change in changes.items():
             if only not in (None, name):
                 continue
-            copy_changed(copy, *change, (".", part))
+            copy_changed(copy, *change, (".", "lemmas", "tests"))
             if part == "lemmas":
                 # These two use all others. A check of the folder would also try the model's own examples.
                 how = failure(copy / part, "src/Kernel.antt") or failure(copy / part, "src/Signals.antt")
