@@ -76,10 +76,15 @@ CHANGES = {
     "panic's text goes to 1": ("Observe", "eqb descriptor 2 && eqb mark 1", "eqb descriptor 1 && eqb mark 1"),
     "read has no bound": ("RattleDarwinCalls/Calls", "kind_of (output extent) = Kind.output (extent_of extent) true", "kind_of (output extent) = Kind.output (extent_of extent) false"),
     "O_ASYNC may pass": ("RattleDarwinCalls/Calls", "(has_bit flags O_CREAT || eqb mode 0) && not (has_bit flags O_ASYNC)", "(has_bit flags O_CREAT || eqb mode 0)"),
+    "_exit takes a whole int": ("RattleDarwinCalls/Calls", "exit_operands [ int u8 (pos code) ]", "exit_operands [ int i32 (pos code) ]"),
+    "fcntl may have another command": ("RattleDarwinCalls/Calls", "eqb command own\n", "true\n"),
+    "a failure of close has any number": ("RattleDarwinCalls/Calls", "allows_failure _ error = ltb error 4095", "allows_failure _ _ = true"),
+    "writev may fill": ("RattleDarwinCalls/Calls", "meaning (_, writev) = some (with_list false at_cursor)", "meaning (_, writev) = some (with_list true at_cursor)"),
+    "fsync isn't there": ("RattleDarwinCalls/Calls", "  (\"fsync\", fsync),\n", ""),
     "_exit isn't there": ("RattleDarwinCalls/Calls", "  (\"_exit\", exit),\n", ""),
     "follows_table left out": ("Executable", "    pub follows_table : (now : Process M)\n        → Reachable start now\n        → IsRunFrom start.environment.is_open (snapshot now).trace\n", ""),
     "an impossible size excuses a thread": ("Observe", "cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0", "cond (has_size (bytes_for size)) 1 0"),
-    "any flags of a message may pass": ("Messages", "only_if (may_pass flags && all ", "only_if (all "),
+    "any flags of a message may pass": ("RattleDarwinCalls/Messages", "only_if (may_pass flags && all ", "only_if (all "),
     "main gives anything": ("Executable", "(f.result ≡ Ty.int u8)", "(f.result ≡ f.result)"),
     "what main ensures is left out": ("Claim", "  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁\n", ""),
     "every status is main's": ("Claim", "(code : ℕ) → seen.status ≡ exited code → ∥", "(code : ℕ) → ∥"),
@@ -108,7 +113,7 @@ FOR_LEMMAS = {
     "a thread stays among the sleepers": ("MacOS/Machine/Step", "sleepers = change_sleepers (is_sleeper id) gone now.environment.sleepers;", "sleepers = now.environment.sleepers;"),
     "a sleeper returns without its wait": ("MacOS/Contracts/Contract", "(ask (wait has_limit) λ was_woken. cond was_woken done (", "(ask (choose λ _. true) λ number. cond (eqb number 0) done ("),
     "a wake wakes nobody": ("MacOS/Machine/Environment", "woken it = [ record it { is_woken = true } ]", "woken it = [ it ]"),
-    "a wake of one thread wakes all": ("MacOS/Machine/Step", "                  (λ it. is_asleep_at address it && is_sleeper other it)\n                  woken", "                  (is_asleep_at address)\n                  woken"),
+    "a wake of one thread wakes all": ("MacOS/Machine/Step", "                    (λ it. is_asleep_at address it && is_sleeper other it)\n                    woken", "                    (is_asleep_at address)\n                    woken"),
 }
 
 # The same for ../verdicts: what a verdict names is no longer what the statement asks for.
