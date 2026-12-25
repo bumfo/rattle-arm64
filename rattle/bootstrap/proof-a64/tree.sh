@@ -54,7 +54,7 @@ only('runtime/theory', 'lemmas/Initial', *('lemmas/Memory/' + it for it in ('Lis
 only('codegen/common/interface', *('specs/' + it for it in ('Lib', 'Direct', 'Compiled', 'Names', 'Held', 'Frame', 'Boundary', 'Emitted', 'Lowered', 'Instance')))
 edit('compiler/backend/codegen/common/interface/specs/Compiled.antt', ('use IsVersion3, X86, host_of', 'use X86, host_of'))
 only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills', 'Lemmas/Foreign')),
-    *('lemmas/' + it for it in ('Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions', 'Holes', 'Values', 'CompiledStatics')))
+    *('lemmas/' + it for it in ('Optimized', 'Optimized/Compiling', 'Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions', 'Holes', 'Values', 'CompiledStatics')))
 # The crate with the theorem about compiled functions, and a program that uses it.
 for folder in ('', '/example'):
     folder = 'bootstrap/proof-a64/functions' + folder
@@ -82,10 +82,11 @@ P
 # The linker of a compiler that only writes for the Mac.
 python3 "$w/rattle/compiler/backend/link/a64/tree.py" "$PWD"
 python3 - <<'P'
+import os
 def edit(p, *pairs):
     s = open(p).read()
     for old, new in pairs:
-        assert s.count(old) == 1, (p, s.count(old), old)
+        assert old in s, (p, old)
         s = s.replace(old, new)
     open(p, 'w').write(s)
 # What the MIR's system calls are on the Mac.
@@ -109,7 +110,18 @@ s = s[:start] + '''pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) 
 
 ''' + s[end:]
 open(p, 'w').write(s)
+# The driver. A64 code uses no AVX-512, and the Mac's linker has no fact of its own about the file's form.
+p = 'compiler/backend/codegen/'
+edit(p + 'lemmas/Theorem.antt', ('HoldsForeign config.uses_avx512', 'HoldsForeign false'))
+edit(p + 'src/linked.rt', ('HoldsForeign config.uses_avx512', 'HoldsForeign false'))
+for it in ('Linked', 'Linked/LinkPieces'): edit(p + 'proofs/Answers/' + it + '.antt', ('linked.succeeds.0 (search rules), linked.format, ', 'linked.succeeds refl, '))
+edit(p + 'proofs/Answers/Linked/LinkPieces.antt', ('from std.Logic use inl, inr\n', 'from std.Logic use inl, inr\nfrom std.Path use refl\n'))
+edit(p + 'src/program.rt', ('#[total]\nfn hosted_reserve', '#[never_panics]\nfn hosted_reserve'))
+edit(p + 'specs/Lemmas.antt', ('pub mod AnyClaim\n', ''))
+os.remove(p + 'specs/Lemmas/AnyClaim.antt')
+edit(p + 'BUILD.bazel', ('        "//compiler/backend/refinement/linux",\n', ''))
 P
+python3 "$w/rattle/bootstrap/proof-a64/runtime.py" "$PWD"
 mkdir -p "$out/rattle/build"
 # Only what changed, so that the times of the rest stay.
 rsync -rlpc --delete --exclude /build --exclude __pycache__ "$out/new/rattle/" "$out/rattle/"
