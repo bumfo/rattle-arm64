@@ -51,15 +51,33 @@ def renamed(text):
         text = re.sub(r'\b%s\.(?=[A-Z])' % project, 'Rattle.%s.specs.' % crate, text)
     return text
 
-for folder, crate in CRATES.values():
-    at, named = 'bootstrap/proof-a64/' + crate, set()
+def modules(project, folder):
+    """The text of each module by its name. A crate's file can't have another named module in it, as some examples do.
+    Those stay out, and so do the modules that import them."""
+    found = {}
     for below, _, files in os.walk(folder):
         for file in files:
             if file.endswith('.antt'):
                 path = os.path.join(below, file)
-                text = renamed(open(path).read())
-                named.update(re.findall(r'\bRattle\.([a-z0-9_]+)\.(?:specs|types)\b', text))
-                write(at + '/specs/' + os.path.relpath(path, folder), text)
+                found[os.path.relpath(path, folder)[:-5].replace('/', '.')] = open(path).read()
+    out = {name for name, text in found.items() if re.search(r'^ *(?:pub )?mod [A-Z]\w*\b.*\bwhere$', text, re.M)}
+    while True:
+        more = {name for name, text in found.items() if name not in out
+                and any(re.search(r'^(?:pub )?(?:from|use) %s\.%s\b(?!\.)' % (project, re.escape(it)), text, re.M) for it in out)}
+        if not more:
+            break
+        out |= more
+    for name in out:
+        above, _, last = name.rpartition('.')
+        found[above or 'Lib'] = re.sub(r'^pub mod %s\n' % last, '', found[above or 'Lib'], flags=re.M)
+    return {name: text for name, text in found.items() if name not in out}
+
+for project, (folder, crate) in CRATES.items():
+    at, named = 'bootstrap/proof-a64/' + crate, set()
+    for name, text in modules(project, folder).items():
+        text = renamed(text)
+        named.update(re.findall(r'^(?:pub )?(?:from|use) Rattle\.([a-z0-9_]+)\.', text, re.M))
+        write('%s/specs/%s.antt' % (at, name.replace('.', '/')), text)
     slashes = HEAD.replace('#', '//')
     write(at + '/src/lib.rt', slashes + '//! The proofs of %s as a crate, which bootstrap/proof-a64/whole.py makes. It has no Rattle code.\n' % folder)
     write(at + '/proofs/Lib.antt', HEAD.replace('#', '--') + 'pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n')
