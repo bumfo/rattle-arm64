@@ -9,7 +9,9 @@ The instruction is one of the two or stands between them: an earlier load or sto
 registers computed from what was loaded, and then a load or store whose address or branch rests on one of its results.
 herd7 must forbid the other order where the lists and the kinds of the requests give an order by Arm's rules
 (axioms.py). If it allows it, `uses` lists a dependency that Arm doesn't have, and a memory order would allow too little:
-that is an error. If it forbids more than the lists do, the script names the instruction.
+that is an error. If it forbids more than the lists do, that is one too, but for the orders in MORE.
+
+For each form, there are N words that name each register once, and up to N that name one twice or the zero register.
 
 Loads and stores that acquire or release are also tested without that, as LDR, STR, CAS, SWP or LDADD, since otherwise
 their own order hides the dependencies. Each test that must be forbidden is run again without the axiom that forbids it,
@@ -25,6 +27,7 @@ import axioms
 import forms
 import hardware
 import litmus
+import reading
 import uses as lists
 import words
 from axioms import ACQUIRE, ACQUIRE_PC, FAILED, LOAD, RELAXED, RELAXED_FAILED, RELEASE, STORE, UPDATE
@@ -36,6 +39,10 @@ WITHOUT_ORDER = {ACQUIRE: LOAD, ACQUIRE_PC: LOAD, RELEASE: STORE, UPDATE: RELAXE
 # What loads find that must come after another processor's store, a later one that must come before it, what is in memory
 # where another processor loads before a store, and what the instruction stores.
 NEW, OLD, FIRST, STORED = 5, 0, 1, 3
+# What herd7 7.59 orders and `uses` doesn't list: a source, a result and the instructions. ANDS and BICS set C and V to 0,
+# and no stored number is part of the written-back address. Without them, the model allows more.
+MORE = {("general", "flag_c"): {"ANDS", "BICS"}, ("general", "flag_v"): {"ANDS", "BICS"},
+        ("vector", "general"): {"STR"}}
 
 
 def as_herd_writes(text, term):
@@ -55,6 +62,23 @@ def as_herd_writes(text, term):
 def without_order(text):
     text = re.sub(r"^(CAS|SWP|LD[A-Z]{2,4})AL([BH]?) ", r"\1\2 ", text)
     return re.sub(r"^ST?LR", "STR", re.sub(r"^LDAP?R", "LDR", text))
+
+
+def is_plain(term):
+    """Whether the instruction names no register twice, and not the zero register."""
+    named = [x for x in term[1:] if isinstance(x, tuple) and x[0] in ("reg", "reg_sp", "vec", "zr")]
+    if term[:2] == ("bitwise", ("orr",)):
+        named.pop()  # herd7 has this only as MOV, with one source.
+    return len({x[1:] for x in named}) == len(named) and ("zr",) not in named
+
+
+def with_few_registers(r, word, bits):
+    """The word with registers that may be the same, or the zero register, where it doesn't fix them."""
+    some = [31, r.randrange(18), r.randrange(18)]
+    for low in (0, 5, 10, 16):
+        if not bits >> low & 31:
+            word = word & ~(31 << low) | r.choice(some) << low
+    return word
 
 
 def name_of(register):
@@ -86,15 +110,21 @@ class Word:
         if any(x[0].startswith("flag_") for x in read) or not requests:
             self.sources.append("flags")
         self.sources = list(dict.fromkeys(self.sources))
+        self.is_branch = term[0] in ("branch_if", "compare_branch", "test_branch", "jump")
         self.base = next((x for x in named if x[0] == "reg_sp"), ("sp",) if ("sp",) in named else None)
+        # Whether the words' registers differ, and whether memory keeps the number that it has: then no other processor
+        # can tell whether the store is done.
+        self.is_plain = is_plain(term)
+        self.stores_the_same = (term[0] == "fetch" and term[3] == ("zr",)
+                                or term[0] == "compare_swap" and term[2] == term[3])
 
     def lists(self):
         address, stored, results, target = self.uses
         return [address, target, *(part for d in stored for part in d), *(part for w in results for part in w[1:3])]
 
-    def is_distinct(self):
-        named = [x for x in self.term[1:] if isinstance(x, tuple) and x[0] in ("reg", "reg_sp", "vec", "zr")]
-        return len({x[1:] for x in named}) == len(named)
+    def shows(self, request):
+        """Whether a register has what the instruction's request has loaded."""
+        return any(request in loads for _, _, _, loads in self.uses[2])
 
     def offset(self):
         """The distance of the first access from the base."""
@@ -149,7 +179,7 @@ class Test:
         self.prepare(source)
         self.code.append(word.text)
         # The line after a branch.
-        self.branch = len(self.code) if "L0" in word.text or word.uses[3] else None
+        self.branch = len(self.code) if "L0" in word.text or word.is_branch else None
         instruction = len(self.steps)
         self.steps.append(None)
         if request is None:
@@ -326,27 +356,28 @@ def tests_of(word):
     requests, kinds = range(len(word.requests)), [axioms.KINDS[kind] for kind, _ in word.requests]
     sources, results = word.sources, [None, *word.results]
     if word.term[0] in ("near_vector", "pair_vector"):
-        # herd7 7.59 loses an SP that these write back, and the base of a pair of Q registers: then no execution is left.
-        results = [x for x in results if x is None or x[0] == "vector" or x[0] == "general" and len(requests) < 4]
+        # herd7 7.59 loses an SP that these write back: it stops, or no execution is left.
+        results = [x for x in results if x != ("sp",)]
     for j in requests:
         for source in (None, *sources):
-            yield (False, None), ("own", j), source, None
+            if word.shows(j) or not kinds[j].reads:
+                yield (False, None), ("own", j), source, None
             if source and kinds[j].writes:
                 yield (False, None), ("load from it", j), source, None
-        yield (True, None), ("own", j), None, None
+        if word.shows(j) or not kinds[j].reads:
+            yield (True, None), ("own", j), None, None
         for sees_store in (False, True):
-            if not (kinds[j].writes if sees_store else kinds[j].reads):
+            if not (kinds[j].writes and not word.stores_the_same if sees_store else kinds[j].reads and word.shows(j)):
                 continue
             for i in requests:
-                if i != j:
+                if i != j and (word.shows(i) or not kinds[i].reads):
                     yield (sees_store, j), ("own", i), None, None
             for result in results:
                 yield (sees_store, j), ("store", None), None, result
                 if result is None or result[0] not in BRANCHES:
                     yield (sees_store, j), ("load", None), None, result
-    is_branch = bool(word.uses[3])
     for source in sources:
-        for result in results if requests or is_branch else results[1:]:
+        for result in results if requests or word.is_branch else results[1:]:
             yield (False, None), ("store", None), source, result
             if result is None or result[0] not in BRANCHES:
                 yield (False, None), ("load", None), source, result
@@ -396,30 +427,37 @@ def changed_lists(word):
 
 
 def any_words(folder, r, each):
-    """For each form, words that herd7 may read. They don't name the zero register, and those that access memory name no
-    register twice."""
+    """For each form, words that herd7 may read."""
     drawn = []
     for form, allowed, bits, value in forms.read(folder):
-        for _ in range(20 * each if allowed else 0):
+        for i in range(28 * each if allowed else 0):
             word = hardware.any_code(r, value, bits)
+            if i % 4 == 3:
+                word = with_few_registers(r, word, bits)
             if form == "vector (bitwise orr)":
                 word = word & ~(31 << 16) | (word >> 5 & 31) << 16
             drawn.append((form, word))
-    have, count = collections.Counter(), collections.Counter(form for form, _ in drawn)
+    have, count = collections.Counter(), {form: None for form, _ in drawn}
     found = zip(drawn, words.decode(folder, [(w, 0) for _, w in drawn]), lists.uses_of(folder, [(w, FLAGS) for _, w in drawn]))
     for (form, word), decoded, uses in found:
-        if decoded is None or have[form] == each:
+        if decoded is None or have[form, is_plain(decoded[3])] == each:
             continue
         _, _, text, term = decoded
         requests, uses = hardware.requests(word), lists.plain(uses)
         named = [x[1] for x in term[1:] if isinstance(x, tuple) and x[0] in ("reg", "reg_sp")]
         # kinds.py tests barriers, and the model is silent where the kind is None.
-        if 18 in named or 30 in named or ("zr",) in term or any(kind not in axioms.KINDS for kind, _ in requests):
+        if 18 in named or 30 in named or reading.is_unpredictable(term):
+            continue
+        if any(kind not in axioms.KINDS for kind, _ in requests):
             continue
         one = Word(form, as_herd_writes(text, term), term, requests, uses)
-        if requests and not one.is_distinct() or re.search(r"\bWSP|#\d{19,}", one.text):
+        # An address can't be the index too, nor a number to compute or to compare with.
+        number = {"indexed": 4, "indexed_vector": 4, "fetch": 3, "compare_swap": 2}.get(term[0])
+        if number and one.base == ("reg_sp", *term[number][1:]):
             continue
-        have[form] += 1
+        if re.search(r"\bWSP|#\d{19,}", one.text):
+            continue
+        have[form, one.is_plain] += 1
         yield one
         if term[0] == "compare_swap":
             yield Word(form, one.text, term, requests, uses, fails=True)
@@ -428,8 +466,8 @@ def any_words(folder, r, each):
             for fails in (False, True)[:1 + (term[0] == "compare_swap")]:
                 yield Word(form, relaxed, term, requests, uses, WITHOUT_ORDER, fails)
     for form in count:
-        if have[form] < each and "barrier" not in form:
-            print(f"  only {have[form]} words of {form}")
+        if have[form, True] < each and "barrier" not in form:
+            print(f"  only {have[form, True]} words of {form}")
 
 
 def main():
@@ -452,7 +490,8 @@ def main():
             wrong += 1
             print(f"  {word.text}: herd7 allows what {test} forbids\n{texts[name]}")
         elif is_forbidden and not is_ordered:
-            more[test.source[0], test.result[0]].add(word.text.split()[0])
+            names = (x if isinstance(x, str) else x[0] if x else "nothing" for x in (test.source, test.result))
+            more[tuple(names)].add(word.text.split()[0])
     free = litmus.run(herd7, folder, {n: texts[n] for n, is_forbidden in seen.items() if is_forbidden}, "-skipcheck",
                       "external")
     never = [n for n, x in free.items() if litmus.observation(x) == "Never"]
@@ -463,12 +502,16 @@ def main():
     print(f"{len(seen)} tests of {len(known)} instructions of {len(forms_known)} forms: {counts[True]} with an order by the "
           f"model, of which herd7 allows {wrong}, and {counts[False]} without. herd7 failed in {len(texts) - len(seen)}")
     for (source, to), names in sorted(more.items()):
-        print(f"  herd7 also has an order from a {source} register to {to} in {', '.join(sorted(names))}")
+        new = names - MORE.get((source, to), set())
+        wrong += len(new)
+        print(f"  herd7 also has an order from {source} to {to} in {', '.join(sorted(names))}"
+              + (f". Not known: {', '.join(sorted(new))}" if new else ""))
     # The same word with and without order.
     answered = collections.defaultdict(list)
     for name in seen:
         word = named[name].word
-        answered[word.form, str(word.term)].append(named[name])
+        if word.is_plain:
+            answered[word.form, str(word.term)].append(named[name])
     noticed, missed = 0, collections.defaultdict(set)
     for some_tests in answered.values():
         for part, what, uses in changed_lists(some_tests[0].word):
@@ -479,11 +522,12 @@ def main():
     print(f"{noticed} changes of one entry in the lists would be noticed, and {sum(map(len, missed.values()))} not:")
     for what, names in sorted(missed.items()):
         print(f"  {what}: {'; '.join(sorted(names))}")
+    with_tests = {word.form for word, of_word in zip(some, tests) if of_word}
     left = collections.Counter(form if form.startswith(("integer", "memory")) else " ".join(form.split()[:2]).strip("(")
-                               for form in {word.form for word in some} - forms_known - {word.form for word, of_word in zip(some, tests) if not of_word})
+                               for form in with_tests - forms_known)
     print(f"herd7 can't read {sum(left.values())} forms: "
           + ", ".join(f"{form.replace('(', '').replace(')', '')}: {n}" for form, n in sorted(left.items())))
-    print("Nothing to test for " + ", ".join(sorted({word.form for word, of_word in zip(some, tests) if not of_word})))
+    print("Nothing to test for " + ", ".join(sorted({word.form for word in some} - with_tests)))
     return 1 if wrong else 0
 
 
