@@ -1,0 +1,289 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a thread is on both machines at the same time.
+
+from A64.Machine.Program use Exit, Program, exit, ret, trap, undefined
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.Function use Function, create_thread
+from MacOS.Machine.Environment use Sleeper
+from MacOS.Machine.Interface use ThreadId
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use IsKept, Pin, Thread, calling, ended, running
+from MacOS.Machine.Service use Service as MacService
+from MacOS.Numbers use attribute_bytes
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, Registers, instruction_at
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use Status, overflowed, panicked
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleRacesA64.Loads use Leaves
+from RattleThreads.Buffers use Action, Log, Store, stores
+use RattleThreads.Kernel.{Service}
+from RattleThreads.Kernel use
+    Service, ends_process, finds_transfer, kernel_reads, transfers
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, Task, executing, in_kernel
+from RattleWhole.Alike use Alike, HasLeft, IsToWait, Takes, Twins, comes_to, most
+from RattleWhole.Calls use IsGoing, IsQuiet, IsRightAfter, IsServed, PinsFit, writes_in
+from RattleWhole.Host use call_service, service_at
+from RattleWhole.Libsystem use
+    Attribute, Fixed, Ghost, Quiet, comes_back, detached, exits, finds_errno, in_code, is_over, keeps_clean,
+    low, mac_chip, may_call, may_change, quiet_at, quiet_call, returns, unmade
+from RattleWhole.World use AttributeFits, IsUsual, Owns, World
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Parts of a position
+
+-- The instruction has only stored, and only there.
+abbrev pub StoresWithin : (part : ℕ → Bool) → Log → Type 0
+StoresWithin _ [] = Unit
+StoresWithin part (stores it ∷ log) =
+    ((address : ℕ) → is_some (it.patch address) ≡ true → part address ≡ true)
+    × StoresWithin part log
+StoresWithin _ _ = ⊥
+
+-- The service that the kernel beside does for one that a call asks for. `Calls` says which transfer it is.
+abbrev pub IsAsked : (asked service : Service) → Type 0
+IsAsked (finds_transfer _) (transfers _) = Unit
+IsAsked (finds_transfer _) _ = ⊥
+IsAsked asked service = service ≡ asked
+
+-- How an instruction ends the process, and what the model of the program says then.
+abbrev pub EndsAs : Exit → Status → Type 0
+EndsAs (trap _) status = status ≡ overflowed
+EndsAs (undefined _) status = status ≡ panicked
+EndsAs _ _ = ⊥
+
+mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
+  abbrev IsUsual_ : Ghost → Type 0
+  IsUsual_ = IsUsual fixed.attribute_at region_start id w
+
+  abbrev Owns_ : Ghost → (has_place : Bool) → List Sleeper → Type 0
+  Owns_ = Owns fixed.attribute_at region_start id w
+
+  abbrev Attribute_ : Attribute → Type 0
+  Attribute_ = AttributeFits fixed.attribute_at region_start id w
+
+  -- ## In code
+
+  -- Between two instructions, or at the first of a function.
+  pub record InCode (left : ℕ) (s : State) (registers : Registers) (ghost : Ghost) : Type 0 where
+    pub alike : Alike s registers.state
+    pub runs : ghost.doing ≡ in_code
+    pub usual : IsUsual_ ghost
+    pub has_left : most ≤ left
+
+  pub record InInstruction (left : ℕ) (rest : Program State) (registers : Registers) (ghost : Ghost)
+      (log : Log) : Type 0 where
+    pub instruction : Instruction
+    pub is_there : instruction_at fixed.image registers.state.pc ≡ some instruction
+    pub runs : ghost.doing ≡ in_code
+    -- What is left of the instruction beside the Mac.
+    pub tree : Program State
+    pub has_made : Leaves (step instruction registers.state) log tree
+    pub twins : Twins rest tree
+    pub has_left : Takes left rest
+    pub owns : Owns_ ghost false []
+    pub attribute : Attribute_ ghost.attribute
+    -- After a `dmb ish`, or if the note stays: nothing is in the buffer, or the barrier is yet to come.
+    pub is_clean : keeps_clean instruction ghost.is_clean ≡ true
+        → (w.stores ≡ []) ⊎ IsToWait rest
+
+  -- An ordered access is the last action of an instruction, so beside the Mac it is over by then.
+  pub record AfterInstruction (left : ℕ) (after : State) (registers : Registers) (ghost : Ghost)
+      : Type 0 where
+    pub alike : Alike after registers.state
+    pub runs : ghost.doing ≡ in_code
+    pub usual : IsUsual_ ghost
+    pub has_left : suc most ≤ left
+
+  -- The next step ends the process.
+  pub record AtTrap (why : Exit) (registers : Registers) (ghost : Ghost) : Type 0 where
+    pub status : Status
+    pub service : service_at fixed region_start registers.state ghost ≡ some (ends_process status)
+    pub ends_as : EndsAs why status
+    pub owns : Owns_ ghost false []
+
+  -- ## In a function
+
+  pub record InFunction (function : Function) (s : State) (registers : Registers) : Type 0 where
+    pub alike : Alike s registers.state
+    pub is_there : fixed.entries registers.state.pc ≡ some function
+    pub may_call : RattleWhole.Libsystem.may_call registers.state ≡ true
+
+  pub record InCall (left : ℕ) (function : Function) (s : State) (pins : List Pin)
+      (rest : MacService) (registers : Registers) (ghost : Ghost) (service : Service)
+      (phase : Phase) : Type 0 where
+    pub in_function : InFunction function s registers
+    pub runs : ghost.doing ≡ in_code
+    pub asked : Service
+    pub asks : call_service fixed region_start registers.state ghost function ≡ some asked
+    pub is_asked : IsAsked asked service
+    pub pins_fit :
+        PinsFit fixed registers.state (kernel_reads service)
+          (writes_in fixed registers.state function service)
+          pins
+    pub has_place : Bool
+    pub asleep : List Sleeper
+    pub is_served :
+        IsServed fixed region_start id w ghost s registers.state function left has_place asleep rest
+          service phase
+    pub owns : Owns_ ghost has_place asleep
+    pub attribute : Attribute_ ghost.attribute
+
+  -- The machine beside is still at the function's first address.
+  pub record InQuietCall (left : ℕ) (function : Function) (s : State) (pins : List Pin)
+      (rest : MacService) (registers : Registers) (ghost : Ghost) : Type 0 where
+    pub in_function : InFunction function s registers
+    pub runs : ghost.doing ≡ in_code
+    pub what : Quiet
+    pub is_quiet : quiet_call fixed registers.state ghost function ≡ some what
+    pub pins_fit : PinsFit fixed registers.state (λ _. false) (λ _. false) pins
+    pub keeps_attribute : Bool
+    pub goes_on :
+        IsQuiet fixed region_start id w ghost s registers.state function left keeps_attribute rest
+    pub owns : Owns_ ghost false []
+    -- `unmade` says only that no other thread is there.
+    pub attribute : Attribute_ (cond keeps_attribute ghost.attribute unmade)
+
+  -- `pthread_create` has stored the thread's name. Beside, only the step back to the caller stores that.
+  pub record ComingBack (left : ℕ) (function : Function) (s : State) (pins : List Pin)
+      (rest : MacService) (registers : Registers) (ghost : Ghost) (log : Log) : Type 0 where
+    pub in_function : InFunction function s registers
+    pub result : ℤ
+    pub returns_it : ghost.doing ≡ returns result
+    pub pins_fit :
+        PinsFit fixed registers.state (λ _. false)
+          (may_change (comes_back function result) registers.state)
+          pins
+    pub has_stored : StoresWithin (may_change (comes_back function result) registers.state) log
+    pub steps : ℕ
+    pub goes_on : IsGoing ghost.errno (IsRightAfter function registers.state ghost.doing) steps rest
+    pub has_left : suc steps ≤ left
+    pub owns : Owns_ ghost false []
+    pub attribute : Attribute_ ghost.attribute
+
+  pub record Exiting (code : ℕ) (s : State) (pins : List Pin) (registers : Registers) (ghost : Ghost)
+      : Type 0 where
+    pub in_function : InFunction Function.exit s registers
+    pub runs : ghost.doing ≡ exits
+    pub is_code : code ≡ low (registers.state.x 0) % 256
+    pub pins_fit : PinsFit fixed registers.state (λ _. false) (λ _. false) pins
+    pub owns : Owns_ ghost false []
+
+  -- `__error` has returned, and the load after it is the next instruction, or under way. Beside, both are one step,
+  -- which has stored into the room by now.
+  pub record LoadingErrno (left : ℕ) (thread : Thread) (registers : Registers) (ghost : Ghost)
+      (log : Log) : Type 0 where
+    pub may_call : RattleWhole.Libsystem.may_call registers.state ≡ true
+    pub is_quiet : quiet_at fixed registers.state ghost ≡ some finds_errno
+    pub has_stored : StoresWithin (may_change finds_errno registers.state) log
+    pub count : ℕ
+    pub has_left : HasLeft count left thread
+    pub last : State
+    pub ends_in : comes_to fixed.image count thread w.sees ≡ some (record {
+      state = last;
+      memory = w.sees;
+    })
+    -- As `Goes finds_errno` says.
+    pub at_next : last.pc ≡ registers.state.x 30 + 4
+    pub keeps : IsKept registers.state last
+    pub loads : last.x 1 ≡ ghost.errno
+    pub owns : Owns_ ghost false []
+    pub attribute : Attribute_ ghost.attribute
+
+  -- ## A thread's first and last instructions
+
+  -- What the thread will see when they are done.
+  abbrev pub later : (sees : ℕ → ℕ) → World
+  later sees = record w { sees = sees }
+
+  -- In `save_c`, which the machine beside takes as done.
+  pub record Beginning (left : ℕ) (thread : Thread) (registers : Registers) (ghost : Ghost)
+      : Type 0 where
+    pub count : ℕ
+    pub has_left : HasLeft count left thread
+    pub last : Outcome
+    pub ends_in : comes_to fixed.image count thread w.sees ≡ some last
+    pub alike : Alike last.state registers.state
+    pub runs : ghost.doing ≡ in_code
+    pub may_be_unclean : ghost.is_clean ≡ false
+    pub usual : IsUsual fixed.attribute_at region_start id (later last.memory) ghost
+
+  -- After its last `munmap`. The machine beside has a thread that does nothing more.
+  pub record Ending (left : ℕ) (thread : Thread) (ghost : Ghost) : Type 0 where
+    pub runs : ghost.doing ≡ is_over
+    pub isnt_first : ¬ (id ≡ 0)
+    pub count : ℕ
+    pub has_left : HasLeft count left thread
+    pub last : Outcome
+    pub ends_in : comes_to fixed.image count thread w.sees ≡ some last
+    pub goes_back : last.state.pc ≡ w.first_registers.x 30
+    pub keeps : IsKept w.first_registers last.state
+    pub awake : w.sleepers ≡ []
+
+-- ## All positions
+
+mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed)) (region_start : ℕ) (id : ThreadId)
+    (w : World) where
+  pub data Position : (left : ℕ) → Thread → Task (processor_of (mac_chip fixed) abi) → Type 0 where
+    isnt_there : {left : ℕ} → w.sleepers ≡ [] → Position left Mac.absent Middle.absent
+    has_ended : {left : ℕ} → w.sleepers ≡ [] → Position left ended Middle.absent
+    in_code : {left : ℕ} {s : State} {registers : Registers} {ghost : Ghost}
+        → InCode fixed region_start id w left s registers ghost
+        → Position left (Mac.ready s) (Middle.ready (registers, ghost))
+    in_instruction :
+        {left : ℕ} {s : State} {rest : Program State} {registers : Registers} {ghost : Ghost}
+        {log : Log}
+        → InInstruction fixed region_start id w left rest registers ghost log
+        → Position left (running s rest) (executing (registers, ghost) log)
+    after_instruction :
+        {left : ℕ} {s after : State} {registers : Registers} {ghost : Ghost}
+        → AfterInstruction fixed region_start id w left after registers ghost
+        → Position left (running s (ret after)) (Middle.ready (registers, ghost))
+    at_trap : {left : ℕ} {s : State} {why : Exit} {registers : Registers} {ghost : Ghost}
+        → AtTrap fixed region_start id w why registers ghost
+        → Position left (running s (exit why)) (Middle.ready (registers, ghost))
+    in_call :
+        {left : ℕ} {function : Function} {s : State} {pins : List Pin} {rest : MacService}
+        {registers : Registers} {ghost : Ghost} {service : Service} {phase : Phase}
+        → InCall fixed region_start id w left function s pins rest registers ghost service phase
+        → Position left
+            (calling function s pins rest)
+            (in_kernel (registers, ghost) service phase)
+    in_quiet_call :
+        {left : ℕ} {function : Function} {s : State} {pins : List Pin} {rest : MacService}
+        {registers : Registers} {ghost : Ghost}
+        → InQuietCall fixed region_start id w left function s pins rest registers ghost
+        → Position left (calling function s pins rest) (Middle.ready (registers, ghost))
+    coming_back :
+        {left : ℕ} {s : State} {pins : List Pin} {rest : MacService} {registers : Registers}
+        {ghost : Ghost} {log : Log}
+        → ComingBack fixed region_start id w left create_thread s pins rest registers ghost log
+        → Position left (calling create_thread s pins rest) (executing (registers, ghost) log)
+    exiting :
+        {left code : ℕ} {s : State} {pins : List Pin} {registers : Registers} {ghost : Ghost}
+        → Exiting fixed region_start id w code s pins registers ghost
+        → Position left
+            (calling Function.exit s pins (MacService.exit code))
+            (Middle.ready (registers, ghost))
+    loading_errno :
+        {left : ℕ} {thread : Thread} {registers : Registers} {ghost : Ghost} {log : Log}
+        → LoadingErrno fixed region_start id w left thread registers ghost log
+        → Position left thread (executing (registers, ghost) log)
+    beginning : {left : ℕ} {thread : Thread} {registers : Registers} {ghost : Ghost}
+        → Beginning fixed region_start id w left thread registers ghost
+        → Position left thread (Middle.ready (registers, ghost))
+    ending : {left : ℕ} {thread : Thread} {registers : Registers} {ghost : Ghost}
+        → Ending fixed region_start id w left thread ghost
+        → Position left thread (Middle.ready (registers, ghost))

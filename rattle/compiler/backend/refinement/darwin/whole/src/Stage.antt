@@ -1,0 +1,298 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The relation between a process of the Mac, with store buffers, and one of the thread library. `Sides` says what has
+-- to be proved of it, and `Pieces` divides that by the kinds of steps.
+
+use ByteOrder.Buffers as Small
+from MacOS.Function use mmap
+from MacOS.Machine.Environment use
+    Environment, Page, allows_byte, file, is_ours, no_rights, of_thread, ours, page_of, read_write
+from MacOS.Machine.Interface use Event, ThreadId, unmapped
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Process, Thread, calling
+use MacOS.Machine.Service as MacService
+from MacOS.Machine.Service use Ask, Gives
+use MacOS.Machine.Step.{RawStep, Serves}
+from MacOS.Machine.Step use Label, RawStep, Serves, Step, takes
+from MacOS.Numbers use attribute_bytes, page_bytes, thread_stack
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use code_only
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Resource, Usage, mapped_bytes, unmappings
+from RattleDarwin.Observe use ledger_of, trace_of
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleThreads.Buffers use Store
+from RattleThreads.Kernel use whole_pages
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, count_below
+from RattleWhole.Host use Loading, Place, PlaceOf, mac_host
+from RattleWhole.Libsystem use Ghost, mac_chip, none_yet
+from RattleWhole.Memory use SameMemory, is_live
+from RattleWhole.Lands use Mirrors, both, nothing, only_here, only_there
+from RattleWhole.Positions use Position
+from RattleWhole.Sides use Relation
+from RattleWhole.World use world_of
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Pages
+
+mod _ (loading : Loading) (region_start : ℕ) (now : Environment) where
+  abbrev is_there : Page → (address : ℕ) → Type 0
+  is_there page address = now.pages (page_of address) ≡ some page
+
+  -- What macOS made for a thread that the program started.
+  pub record HasStack (id : ThreadId) : Type 0 where
+    pub pages : (address : ℕ)
+        → now.stack_from id ≤ address
+        → address < now.errno_at id + 4
+        → is_there (record { owner = of_thread id; rights = read_write; opened_by = none }) address
+    pub is_enough : now.stack_from id + thread_stack ≤ (now.first_registers id).sp
+    pub errno_is_above : (now.first_registers id).sp ≤ now.errno_at id
+
+  -- What the environment says of the bytes that the thread library's machine has, and of some that it doesn't have.
+  pub record PagesFit (threads : ThreadId → Thread) (mapped leaving : ℕ → Bool) (has_stack : Bool)
+      : Type 0 where
+    pub entries : now.entries ≡ loading.fixed.entries
+    pub code : (address byte : ℕ)
+        → (code_only loading.fixed.image).bytes address ≡ some byte
+        → (now.code address ≡ byte)
+          × (page : Page) × (now.pages (page_of address) ≡ some page)
+          × (page.owner ≡ file) × (page.rights.executable ≡ true) × (page.opened_by ≡ none)
+    pub loaded : (address : ℕ)
+        → loading.is_loaded address ≡ true
+        → allows_byte now (λ it. it.readable) address || now.is_input address ≡ true
+    pub writable : (address : ℕ)
+        → loading.is_loaded_writable address ≡ true
+        → allows_byte now (λ it. it.writable) address ≡ true
+    pub inputs : (address : ℕ)
+        → now.is_input address ≡ true
+        → is_there (record { owner = of_thread 0; rights = read_write; opened_by = none }) address
+    -- The model lets a thread read a buffer whose bytes are all inputs, or all none.
+    pub inputs_are_apart : (address : ℕ)
+        → loading.is_loaded address && loading.is_loaded (suc address) ≡ true
+        → now.is_input address ≡ now.is_input (suc address)
+    pub mapped_too : (address : ℕ)
+        → mapped address ≡ true
+        → is_there (record { owner = ours; rights = read_write; opened_by = none }) address
+    pub none_leaves : (address : ℕ) → leaving address ≡ false
+    pub attribute : (address : ℕ)
+        → in_range (range loading.fixed.attribute_at attribute_bytes) address ≡ true
+        → (loading.is_loaded address ≡ false)
+          × is_there (record { owner = file; rights = read_write; opened_by = none }) address
+    -- The page below the first thread's stack. Beside, it isn't mapped.
+    pub guard : has_stack ≡ true
+        → (page : Page) × is_there page region_start
+          × (is_ours page.owner ≡ true) × (page.opened_by ≡ none)
+          × ((address : ℕ) → page_of address ≡ page_of region_start → mapped address ≡ false)
+    pub first_errno : (address : ℕ)
+        → page_of address ≡ page_of (now.errno_at 0)
+        → is_there (record { owner = of_thread 0; rights = read_write; opened_by = none }) address
+    pub first_errno_is_aligned : now.errno_at 0 % 4 ≡ 0
+    pub stacks : (id : ThreadId) → is_live (threads id) ≡ true → ¬ (id ≡ 0) → HasStack id
+    -- A thread's first function returns to code that isn't the program's.
+    pub returns_outside : (id : ThreadId)
+        → is_live (threads id) ≡ true
+        → ((code_only loading.fixed.image).bytes ((now.first_registers id).x 30) ≡ none)
+          × (loading.fixed.entries ((now.first_registers id).x 30) ≡ none)
+
+-- ## What the program has asked for
+
+-- Beside, pages are gone and counted before the model of macOS notes it.
+abbrev pub owes : Thread → Bool
+owes (calling _ _ _ (MacService.Service.ask (Ask.notify unmapped) _)) = true
+owes _ = false
+
+abbrev pub still_owed : Process buffers → Resource → ℕ
+still_owed now unmappings = count_below now.thread_count λ id. owes (now.threads id)
+still_owed _ _ = 0
+
+-- Whether the start has asked for the first thread's region, and has got its answer.
+abbrev pub has_asked : Thread → Ghost → Bool
+has_asked (calling mmap _ _ (MacService.Service.ask (Ask.map _ _) _)) ghost =
+    elim ghost.home [ none_yet ↦ false | _ ↦ true ]
+has_asked (calling mmap _ _ (MacService.Service.ask (Ask.notify _) _)) ghost =
+    elim ghost.home [ none_yet ↦ false | _ ↦ true ]
+has_asked (calling mmap _ _ _) _ = true
+has_asked _ ghost = elim ghost.home [ none_yet ↦ false | _ ↦ true ]
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev pub ghost_of : Task P → Option Ghost
+  ghost_of (Middle.ready registers) = some registers.1
+  ghost_of (Middle.executing registers _) = some registers.1
+  ghost_of (Middle.in_kernel registers _ _) = some registers.1
+  ghost_of Middle.absent = none
+
+  -- `start_takes` is what the start may ask for besides what the program does.
+  pub record LedgerFits (start_takes : Usage) (now : Process buffers) (beside : Middle.Process P)
+      : Type 0 where
+    pub asked : (resource : Resource)
+        → (ledger_of now.trace).asked resource + still_owed now resource
+          ≤ beside.ledger.asked resource + start_takes resource
+    pub starts :
+        elim (ghost_of (beside.tasks 0)) [
+          | some ghost ↦ has_asked (now.threads 0) ghost
+          | none ↦ true
+        ]
+        ≡ false
+        → (ledger_of now.trace).asked mapped_bytes ≡ 0
+    pub refused_maps : (has_size : ℕ → Bool)
+        → beside.ledger.refused_maps has_size ≤ (ledger_of now.trace).refused_maps has_size
+    pub refused_threads : beside.ledger.refused_threads ≤ (ledger_of now.trace).refused_threads
+
+  -- ## The relation
+
+  -- No store has no bytes. So the oldest one is gone whenever the buffer has lost its first entry.
+  abbrev pub HaveBytes : Buffer → Type 0
+  HaveBytes [] = Unit
+  HaveBytes (first ∷ rest) = (1 ≤ first.write.bytes) × HaveBytes rest
+
+  pub record Stage (start_takes : Usage) (is_chosen : Bool) (place : PlaceOf loading)
+      (now : Process buffers) (beside : Middle.Process P) : Type 0 where
+    pub left : ThreadId → ℕ
+    pub positions : (id : ThreadId)
+        → Position loading.fixed abi place.start id
+            (world_of loading.fixed.attribute_at is_chosen now id)
+            (left id)
+            (now.threads id)
+            (beside.tasks id)
+    pub memory : SameMemory loading.fixed.attribute_at (mac_host loading abi place) now beside
+    pub have_bytes : (id : ThreadId) → HaveBytes (now.views id)
+    pub same_count : beside.task_count ≡ now.thread_count
+    pub none_beyond : (id : ThreadId) → now.thread_count ≤ id → now.threads id ≡ Mac.absent
+    pub runs : beside.ended ≡ none
+    pub same_trace : beside.trace ≡ trace_of now.trace
+    pub ledger : LedgerFits start_takes now beside
+    -- The first thread asks for its stack before anything else needs one.
+    pub is_early : is_chosen ≡ false → beside.has_stack ≡ false
+    pub pages :
+        PagesFit loading place.start now.environment now.threads beside.mapped beside.leaving
+          beside.has_stack
+
+  -- ## The place
+
+  abbrev pub is_free : (count start : ℕ) → Bool
+  is_free zero _ = true
+  is_free (suc count) start = not (loading.is_loaded (start + count)) && is_free count start
+
+  abbrev region_size : ℕ
+  region_size = loading.fixed.region_size
+
+  abbrev pub is_place : (start : ℕ) → Bool
+  is_place start =
+      eqb (start % page_bytes) 0
+      && leb page_bytes start
+      && leb (end_of (whole_pages (range start region_size)) + page_bytes) (2 ^ 47)
+      && is_free (whole_pages (range start region_size)).size start
+
+  and_right : (one : Bool) {other : Bool} → one && other ≡ true → other ≡ true
+  and_right true is = is
+  and_right false never = absurd (false≢true never)
+
+  is_not : (one : Bool) {other : Bool} → not one && other ≡ true → one ≡ false
+  is_not false _ = refl
+  is_not true never = absurd (false≢true never)
+
+  none_loaded : (count start address : ℕ)
+      → is_free count start ≡ true
+      → in_range (range start count) address ≡ true
+      → loading.is_loaded address ≡ false
+  none_loaded zero start address _ inside = absurd (grind only inside)
+  none_loaded (suc count) start address are inside =
+      by_test
+        (none_loaded count start address (and_right (not (loading.is_loaded (start + count))) are))
+        (eqb address (start + count)) refl
+    where
+      by_test :
+          (in_range (range start count) address ≡ true → loading.is_loaded address ≡ false)
+          → (test : Bool) → eqb address (start + count) ≡ test
+          → loading.is_loaded address ≡ false
+      by_test _ true same =
+          let is : address ≡ start + count = grind only same in
+          ap loading.is_loaded is ∙ is_not (loading.is_loaded (start + count)) are
+      by_test others false differs = others (grind only (inside, differs))
+
+  pub place_from : (start : ℕ) → is_place start ≡ true → PlaceOf loading
+  place_from start is = record {
+    start = start;
+    is_aligned = grind only is;
+    is_high = grind only is;
+    is_low = grind only is;
+    is_free = λ address inside.
+        none_loaded (whole_pages (range start region_size)).size start address (grind only is)
+          inside;
+  }
+
+  pub if_true : {A : Type 0} (test : Bool) → (test ≡ true → A) → Option A
+  if_true true it = some (it refl)
+  if_true false _ = none
+
+  abbrev pub place_at : (start : ℕ) → Option (PlaceOf loading)
+  place_at start = if_true (is_place start) (place_from start)
+
+  -- The place that this step chooses, if it is the start's `mmap`. Later ones choose nothing that counts.
+  abbrev pub served_place :
+      {now : Process buffers} {id : ThreadId} {asked : Ask} {given : Gives asked}
+      {event : Option Event} {after : Process buffers}
+      → Serves now id asked given event after
+      → Option (PlaceOf loading)
+  served_place (Serves.map {first} _ _ _) = place_at (first * page_bytes)
+  served_place _ = none
+
+  abbrev pub raw_place :
+      {now after : Process buffers} {label : Label}
+      → RawStep now label after
+      → Option (PlaceOf loading)
+  raw_place (RawStep.serve _ serves) = served_place serves
+  raw_place _ = none
+
+  abbrev pub chosen_by :
+      {now : Process buffers} {label : Label} {after : Process buffers}
+      → Step now label after
+      → Option (PlaceOf loading)
+  chosen_by (takes _ step _) = raw_place step
+
+  -- ## Stores on their way
+
+  -- How many stores that only the Mac has are before the first one that both have.
+  abbrev pub hidden_first : {own : ℕ → Bool} {is_behind : Bool} {there : Buffer} {here : List Store}
+      → Mirrors own is_behind there here
+      → ℕ
+  hidden_first nothing = 0
+  hidden_first (both _ _) = 0
+  hidden_first (only_there _ rest) = suc (hidden_first rest)
+  hidden_first (only_here _) = 0
+
+  abbrev pub Arrives : ThreadId → (now after : Process buffers) → Type 0
+  Arrives id now after =
+      (oldest : Small.Store) × (newer : Buffer) × (now.views id ≡ oldest ∷ newer)
+      × (after.views id ≡ newer)
+
+  abbrev pub HasNone : ThreadId → Process buffers → Type 0
+  HasNone id now = now.views id ≡ []
+
+  abbrev pub mac_relation : (start_takes : Usage) (some_place : PlaceOf loading)
+      (first : PlaceOf loading → Middle.Process P)
+      → Relation buffers
+  mac_relation start_takes some_place first = record {
+    processor = P;
+    Place = PlaceOf loading;
+    some_place = some_place;
+    host = mac_host loading abi;
+    first = first;
+    Stage = Stage start_takes;
+    chosen = λ step. chosen_by step;
+    left = λ stage id. stage.left id;
+    ahead = λ stage id. hidden_first (stage.memory.stores id);
+    Arrives = Arrives;
+    HasNone = HasNone;
+  }
