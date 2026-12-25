@@ -47,7 +47,8 @@ for folder in ('', '/example'):
     folder = 'bootstrap/proof-a64/functions' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
 # The words of A64 may be refused, and then the compiler doesn't end.
-edit(a + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
+for it in (a, 'compiler/backend/abi/tables'):
+    edit(it + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
 # Lemmas about x86-64's bytes.
 os.remove(a + '/specs/OneStep.antt')
 edit(a + '/specs/Lib.antt', ('pub mod OneStep\n', ''), ('pub mod Encoding\n', 'pub mod Encoding\npub mod Aarch64\n'), ('pub mod TheConstants\n', ''))
