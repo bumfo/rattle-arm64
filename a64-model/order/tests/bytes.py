@@ -57,15 +57,16 @@ from ByteOrder.Language use
 from ByteOrder.Promising use Memory, Message, Views, first_views
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
 from native.Bool use eqb
-from std.Bool use cond
+from std.Bool use cond, false
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
 
 abbrev no_message : Message
-no_message = record { by = 99; write = record { at = 0; bytes = 0; value = 0 } }
+no_message = record { by = 99; write = record { at = 0; bytes = 0; value = 0; is_call = false } }
 
 abbrev sent : (by at bytes value : ℕ) → Message
-sent by at bytes value = record { by = by; write = record { at = at; bytes = bytes; value = value } }
+sent by at bytes value =
+    record { by = by; write = record { at = at; bytes = bytes; value = value; is_call = false } }
 
 abbrev nth_message : List Message → ℕ → Message
 nth_message [] _ = no_message
@@ -103,6 +104,7 @@ try id registers those code =
       count = 9;
       code = λ _ _. none;
       memory = λ _. 0;
+      starts_at = λ _. 0;
       registers = λ _. registers;
     } in
     shown (ends memory id code 30 (first_views program id))

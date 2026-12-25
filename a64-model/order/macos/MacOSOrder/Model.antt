@@ -1,0 +1,310 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arm's order of memory as the model of memory that a process on macOS asks for. A thread's steps are
+-- those of `A64Order.Arm`: each request is an instruction of the small language, done by `execute` of
+-- `ByteOrder.Promising`. `Proofs/Same.antt` says so.
+--
+-- What this adds is what no instruction does:
+--
+-- - A function of libSystem reads or writes its bytes one by one, in any order, after all that the thread
+--   has done before.
+-- - A thread hands on the time of the last store that it has made or knows of. Whoever learns that loads
+--   nothing older afterwards.
+-- - `Calls`, which `MemoryModel` has no field for yet. It gives a step on the environment, such as a call
+--   of the outside, its place among the stores of all threads.
+
+from A64.Machine.Program use Answer, Request, barrier, load, store, update
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from A64Order.Arm use asking, beginning, ending, no_views, order_of
+from A64Order.Code use Needs, needs, runs
+from A64Order.Examples.Running use at_first
+from A64Order.Registers use answer_to
+use ByteOrder.Language as Small
+from ByteOrder.Language use Write, called, is_acquire, is_whole, set
+from ByteOrder.Promising use
+    Memory, Message, Views, after_read, all_in, before_load, before_store, execute, found, make_all,
+    may_read, with_message
+from MacOS.Bytes use bytes_at
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Memory use MemoryModel
+from Prim.Native.Nat use max, suc, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+pub record View : Type 0 where
+  pub views : Views
+  -- The instruction that the thread is in: what its parts depend on, the state before it, and how many
+  -- loads and stores it has made so far.
+  pub parts : Needs
+  pub start : State
+  pub loaded : ℕ
+  pub stored : ℕ
+  -- Steps in which the thread has loaded something, and whether the last of them took each byte as of this
+  -- time or later. Only `IsFair` looks at them.
+  pub loads : ℕ
+  pub is_late : (time : ℕ) → Bool
+
+abbrev pub nothing_needed : Needs
+nothing_needed = record { address = []; stored = []; puts = []; target = []; control = [] }
+
+abbrev pub first_view : View
+first_view = record {
+  views = no_views;
+  parts = nothing_needed;
+  start = at_first (λ _. 0) λ _. 0;
+  loaded = 0;
+  stored = 0;
+  loads = 0;
+  is_late = λ _. true;
+}
+
+abbrev pub first_memory : (byte : (address : ℕ) → ℕ) → Memory
+first_memory byte = record {
+  length = 0;
+  message = λ _. record { by = 0; write = called 0 0 };
+  start = byte;
+}
+
+-- ## Stores
+
+-- The thread's stores that others may see from now on. Each has the time after the last.
+unfoldable pub promised : ThreadId → List Write → Memory → Memory
+promised _ [] memory = memory
+promised id (write ∷ rest) memory =
+    promised id rest (with_message memory (record { by = id; write = write }))
+
+abbrev pub AreStores : List Write → Type 0
+AreStores [] = Unit
+AreStores (first ∷ rest) = (first.is_call ≡ false) × AreStores rest
+
+-- A step of a thread keeps promises that were made before, or it adds stores and makes them at once.
+pub record Adds (id : ThreadId) (memory : Memory) (new : List Write) (after : Views) : Type 0 where
+  pub are_stores : AreStores new
+  pub are_made : (time : ℕ)
+      → memory.length < time
+      → time ≤ (promised id new memory).length
+      → after.made time ≡ true
+
+-- ## Instructions
+
+-- The start and the end of an instruction don't look at memory, and nothing can forbid them.
+abbrev pub always : Small.Instruction → Views → Views
+always it s = elim (execute (first_memory λ _. 0) 0 s it λ _. 0) [ some after ↦ after | none ↦ s ]
+
+abbrev pub begins : Instruction → State → View → View
+begins i s v = record v {
+  views = always (beginning (runs i) s) v.views;
+  parts = needs (runs i);
+  start = s;
+  loaded = 0;
+  stored = 0;
+}
+
+abbrev pub ends : State → View → View
+ends after v = record v { views = always (ending v.parts v.start after) v.views }
+
+-- The answer to a request, if a load found this number.
+abbrev pub answer_of : (asked : Request) (number : ℕ) → Answer asked
+answer_of (load _ _ _) number = number
+answer_of (store _ _ _ _) _ = tt
+answer_of (update _ _ _) number = number
+answer_of (barrier _) _ = tt
+
+-- An access that isn't split has one time for all its bytes, as in `execute`.
+abbrev pub took_late : Request → (choice : ℕ → ℕ) (time : ℕ) → Bool
+took_late (load kind address bytes) choice time = all_in bytes address λ place.
+    leb time
+      (choice (cond (is_acquire (order_of kind) || is_whole bytes address) 0 (place - address)))
+took_late (update _ _ _) choice time = leb time (choice 0)
+took_late _ _ _ = true
+
+abbrev pub after_request : View → Request → (choice : ℕ → ℕ) → Views → View
+after_request v (load kind address bytes) choice after = record v {
+  views = after;
+  loaded = suc v.loaded;
+  loads = suc v.loads;
+  is_late = took_late (load kind address bytes) choice;
+}
+after_request v (store _ _ _ _) _ after = record v { views = after; stored = suc v.stored }
+after_request v (update address bytes new) choice after = record v {
+  views = after;
+  loaded = suc v.loaded;
+  stored = suc v.stored;
+  loads = suc v.loads;
+  is_late = took_late (update address bytes new) choice;
+}
+after_request v (barrier _) _ after = record v { views = after }
+
+pub data Serves (id : ThreadId) (memory : Memory) (v : View)
+    : (asked : Request) → Answer asked → Memory → View → Type 0 where
+  serves : {asked : Request} (new : List Write) (choice : ℕ → ℕ) {after : Views}
+      → execute (promised id new memory) id v.views (asking v.parts v.loaded v.stored asked) choice
+        ≡ some after
+      → Adds id memory new after
+      → Serves id memory v asked
+          (answer_of asked (after.own.registers (answer_to v.loaded)))
+          (promised id new memory)
+          (after_request v asked choice after)
+
+-- ## Steps of memory
+
+pub data Moves (memory : Memory) (views : ThreadId → View)
+    : Memory → (ThreadId → View) → Type 0 where
+  promises : (new : Message)
+      → new.write.is_call ≡ false
+      → Moves memory views (with_message memory new) views
+
+-- ## Functions of libSystem
+
+-- All that the thread has done comes before what follows.
+abbrev pub drained : Views → Views
+drained s = always (Small.fence Small.full) s
+
+-- So its loads and stores come after these.
+abbrev pub before_all : Views → ℕ
+before_all s = before_load (drained s) Small.plain 0
+
+abbrev pub before_fill : Views → ℕ
+before_fill s = before_store (drained s) false 0
+
+pub data Reads (id : ThreadId) (memory : Memory) (v : View) (address : ℕ)
+    : List ℕ → Memory → View → Type 0 where
+  reads : (size : ℕ) (time : ℕ → ℕ)
+      → may_read memory (drained v.views) (before_all v.views) size address time ≡ true
+      → Reads id memory v address
+          (bytes_at (found memory (drained v.views) time) address size)
+          memory
+          (record v {
+            views =
+                after_read memory
+                  (drained v.views)
+                  false
+                  (answer_to 0)
+                  size address 0
+                  (before_all v.views)
+                  time;
+            loads = suc v.loads;
+            is_late = λ late. all_in size address λ place. leb late (time place);
+          })
+
+abbrev pub one_by_one : (address : ℕ) → List ℕ → List Write
+one_by_one _ [] = []
+one_by_one address (first ∷ rest) =
+    record { at = address; bytes = 1; value = first; is_call = false }
+    ∷ one_by_one (suc address) rest
+
+pub data Fills (id : ThreadId) (memory : Memory) (v : View) (address : ℕ) (bytes : List ℕ)
+    : Memory → View → Type 0 where
+  fills : (new : List Write) (choice : ℕ → ℕ) {after : Views}
+      → make_all
+          (promised id new memory)
+          id
+          (one_by_one address bytes)
+          false
+          (before_fill v.views)
+          (before_fill v.views)
+          (before_fill v.views)
+          choice
+          (drained v.views)
+        ≡ some after
+      → Adds id memory new after
+      → Fills id memory v address bytes (promised id new memory) (record v { views = after })
+
+-- Whether a function leaves the number in this register as it was, by `IsKept` of `MacOS.Machine.Process`:
+-- x19 to x29, and v8 to v15 for their lower halves. `sp` rests on nothing anyway.
+abbrev pub is_kept : (register : ℕ) → Bool
+is_kept register =
+    let n = register / 4 in
+    (eqb (register % 4) 0 && leb 19 n && leb n 29) || (eqb (register % 4) 1 && leb 8 n && leb n 15)
+
+-- A register that the function keeps rests on what it did before. That is assumed of libSystem: a function
+-- leaves the register alone, or stores it on its stack and loads it from there, and Arm's order keeps the
+-- dependency then too. `Examples/Returning.antt` shows what would be lost without it. Of what the function
+-- puts into the other registers nothing is promised.
+abbrev pub returns : View → View
+returns v = record v {
+  views.known = λ register. cond (is_kept register) (v.views.known register) 0;
+  views.rests = λ register. cond (is_kept register) (v.views.rests register) 0;
+}
+
+-- ## Between threads
+
+-- The time of the last store that the thread has made or knows of.
+abbrev pub all_done : Views → ℕ
+all_done s = max s.acquired (max s.read s.written)
+
+abbrev pub learns : (known : ℕ) → View → View
+learns known v = record v { views.acquired = max known v.views.acquired }
+
+-- ## Calls
+
+-- A call of the outside, or another step on what all threads of the process share. It comes after all
+-- that the thread has done before, and before all that the thread does later.
+abbrev pub after_call : Views → (time : ℕ) → Views
+after_call s time = record (drained s) {
+  acquired = max time (drained s).acquired;
+  made = set s.made time true;
+}
+
+pub data Calls (id : ThreadId) (memory : Memory) (v : View) : Memory → View → Type 0 where
+  -- The numbers are those that `events` lists.
+  calls : (asked answer : ℕ)
+      → Calls id memory v
+          (promised id [ called asked answer ] memory)
+          (record v { views = after_call v.views (suc memory.length) })
+
+-- ## Which states and runs are real
+
+-- Alone, each thread could keep all its promises.
+abbrev pub IsReal :
+    (Alone : ThreadId → Memory → View → Type 0) → Memory → (ThreadId → View) → Type 0
+IsReal Alone _ _ =
+    (id : ThreadId)
+    → (later : Memory) × (v : View) × Alone id later v
+      × ((time : ℕ)
+          → 1 ≤ time
+          → time ≤ later.length
+          → (later.message time).by ≡ id
+          → v.views.made time ≡ true)
+
+-- For each store there is a time from which on no thread loads anything older, and each promise is kept.
+pub record IsFair (memory : (time : ℕ) → Memory) (views : (time : ℕ) → ThreadId → View)
+    : Type 0 where
+  pub arrives : (time store : ℕ)
+      → store ≤ (memory time).length
+      → (later : ℕ) × ((after : ℕ)
+          → later ≤ after
+          → (id : ThreadId) → (views (suc after) id).loads ≢ (views after id).loads
+          → (views (suc after) id).is_late store ≡ true)
+  pub keeps : (time store : ℕ)
+      → 1 ≤ store
+      → store ≤ (memory time).length
+      → (later : ℕ) × ((views later ((memory time).message store).by).views.made store ≡ true)
+
+abbrev pub arm : MemoryModel
+arm = record {
+  Memory = Memory;
+  View = View;
+  Knowledge = ℕ;
+  first_memory = first_memory;
+  first_view = first_view;
+  first_knowledge = 0;
+  begins = begins;
+  Serves = Serves;
+  ends = ends;
+  Moves = Moves;
+  Reads = Reads;
+  Fills = Fills;
+  returns = λ _. returns;
+  Releases = λ _ _ v known. known ≡ all_done v.views;
+  learns = learns;
+  joins = max;
+  IsReal = IsReal;
+  IsFair = IsFair;
+}

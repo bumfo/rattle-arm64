@@ -1,0 +1,190 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Threads written as lists of instructions, and runs on Arm computed from the list of their steps.
+
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from A64Order.Arm use
+    Arm, ArmReaches, ArmStep, IsSettled, arm_start, executes, goes_on, next, promises, starts,
+    then_step
+from A64Order.Code use Code, Item, runs
+from ByteOrder.Examples.Running use Move, choice_of, length, nth, promise, promise_call, step
+use ByteOrder.Language as Small
+from ByteOrder.Language use ThreadId, called, set
+from ByteOrder.Promising use Views, execute, with_message
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Code
+
+-- The first item is at address 0, and each takes 4 bytes.
+unfoldable pub item_in : List Item → (pc : ℕ) → Option Item
+item_in [] _ = none
+item_in (it ∷ _) zero = some it
+item_in (_ ∷ rest) (suc (suc (suc (suc pc)))) = item_in rest pc
+item_in (_ ∷ _) _ = none
+
+abbrev pub at_first : (x v : ℕ → ℕ) → State
+at_first x v = record {
+  x = x;
+  sp = 0;
+  pc = 0;
+  flags = record { n = false; z = false; c = false; v = false };
+  v = v;
+  fpcr = 0;
+  fpsr = 0;
+}
+
+-- All bytes are zero at the start. `x` gives the general registers.
+abbrev pub code_with : (x : ThreadId → ℕ → ℕ) → List (List Item) → Code
+code_with x threads = record {
+  count = length threads;
+  items = λ id pc. elim (nth threads id) [ some items ↦ item_in items pc | none ↦ none ];
+  memory = λ _. 0;
+  states = λ id. at_first (x id) λ _. 0;
+}
+
+abbrev pub of_instructions : List (List Instruction) → List (List Item)
+of_instructions = map (map runs)
+
+-- ## Runs on Arm
+
+abbrev step_with : Code → Arm → ThreadId → (ℕ → ℕ) → Small.Instruction → Option Views
+step_with _ now id choice instruction =
+    execute now.memory id (now.threads id).views instruction choice
+
+abbrev went : Code → Arm → ThreadId → Option Views → Option Arm
+went _ _ _ none = none
+went code now id (some after) =
+    some (record now { threads = set now.threads id (goes_on code id (now.threads id) after) })
+
+abbrev pub moved : Code → Arm → Move → Option Arm
+moved _ now (promise_call by asked answer) = some (record now {
+  memory = with_message now.memory (record { by = by; write = called asked answer });
+})
+moved _ now (promise by at bytes value) = some (record now {
+  memory = with_message now.memory (record {
+    by = by;
+    write = record { at = at; bytes = bytes; value = value; is_call = false };
+  });
+})
+moved code now (step id times) = elim (next code id (now.threads id).phase) [
+  | none ↦ none
+  | some instruction ↦ went code now id (step_with code now id (choice_of times) instruction)
+]
+
+unfoldable pub run_from : Code → Arm → List Move → Option Arm
+run_from _ now [] = some now
+run_from code now (move ∷ rest) = elim (moved code now move) [
+  | none ↦ none
+  | some next ↦ run_from code next rest
+]
+
+-- One whole instruction: its start, a step for each request with these times, and its end.
+unfoldable pub requests_then_end : ThreadId → List (List ℕ) → List Move → List Move
+requests_then_end id [] later = step id [] ∷ later
+requests_then_end id (times ∷ rest) later = step id times ∷ requests_then_end id rest later
+
+abbrev pub whole : ThreadId → (requests : List (List ℕ)) → List Move → List Move
+whole id requests later = step id [] ∷ requests_then_end id requests later
+
+moved_is_step : (code : Code) (now : Arm) (move : Move) {after : Arm}
+    → moved code now move ≡ some after
+    → ArmStep code now after
+moved_is_step code now (promise_call by asked answer) same =
+    subst (ArmStep code now) grind_qf (promises (record { by = by; write = called asked answer }))
+moved_is_step code now (promise by at bytes value) same = subst (ArmStep code now) grind_qf (
+    promises (record {
+      by = by;
+      write = record { at = at; bytes = bytes; value = value; is_call = false };
+    }))
+moved_is_step code now (step id times) {after} same =
+    go (next code id (now.threads id).phase) refl same
+  where
+    After : Option Small.Instruction → Option Arm
+    After none = none
+    After (some instruction) =
+        went code now id (step_with code now id (choice_of times) instruction)
+
+    go : (it : Option Small.Instruction)
+        → next code id (now.threads id).phase ≡ it
+        → After it ≡ some after
+        → ArmStep code now after
+    go none _ never = absurd grind_qf
+    go (some instruction) here same =
+        done (step_with code now id (choice_of times) instruction) refl same
+      where
+        done : (it : Option Views)
+            → step_with code now id (choice_of times) instruction ≡ it
+            → went code now id it ≡ some after
+            → ArmStep code now after
+        done none _ never = absurd grind_qf
+        done (some views) does same =
+            subst (ArmStep code now) grind_qf (executes id (choice_of times) here does)
+
+runs_from : (code : Code) (now : Arm) (moves : List Move) {last : Arm}
+    → ArmReaches code now
+    → run_from code now moves ≡ some last
+    → ArmReaches code last
+unfolding run_from
+runs_from code now [] reached ends = subst (ArmReaches code) grind_qf reached
+runs_from code now (move ∷ rest) {last} reached ends =
+    go (moved code now move) refl λ next. runs_from code next rest
+  where
+    go : (it : Option Arm)
+        → moved code now move ≡ it
+        → ((after : Arm)
+            → ArmReaches code after
+            → run_from code after rest ≡ some last
+            → ArmReaches code last)
+        → ArmReaches code last
+    go none never _ = absurd grind_qf
+    go (some after) same later =
+        later after (then_step reached (moved_is_step code now move same)) grind_qf
+
+pub arm_runs : (code : Code) (moves : List Move) {last : Arm}
+    → run_from code (arm_start code) moves ≡ some last
+    → ArmReaches code last
+arm_runs code moves ends = runs_from code (arm_start code) moves starts ends
+
+-- Whether every promise is kept.
+unfoldable pub kept_until : Arm → (time : ℕ) → Bool
+kept_until _ zero = true
+kept_until now (suc time) =
+    (now.threads (now.memory.message (suc time)).by).views.made (suc time) && kept_until now time
+
+pub all_kept : (now : Arm) → kept_until now now.memory.length ≡ true → IsSettled now
+unfolding kept_until
+all_kept now all time real past = go now.memory.length all past
+  where
+    go : (last : ℕ)
+        → kept_until now last ≡ true
+        → time ≤ last
+        → (now.threads (now.memory.message time).by).views.made time ≡ true
+    go zero _ past = absurd (omega (real, past))
+    go (suc last) kept past = by (eqb time (suc last)) refl (go last grind_qf)
+      where
+        by : (same : Bool)
+            → eqb time (suc last) ≡ same
+            → (time ≤ last → (now.threads (now.memory.message time).by).views.made time ≡ true)
+            → (now.threads (now.memory.message time).by).views.made time ≡ true
+        by true same _ =
+            ap (λ it. (now.threads (now.memory.message it).by).views.made it) {x = time}
+              {y = suc last} grind_qf
+            ∙ grind_qf
+        by false other earlier = earlier grind
+
+-- Whole instructions one after another: for each its thread, and the times of each of its requests.
+pub data Part : Type 0 where
+  promises_it : Move → Part
+  does_it : ThreadId → (requests : List (List ℕ)) → Part
+
+unfoldable pub all_moves : List Part → List Move
+all_moves [] = []
+all_moves (promises_it move ∷ rest) = move ∷ all_moves rest
+all_moves (does_it id requests ∷ rest) = whole id requests (all_moves rest)

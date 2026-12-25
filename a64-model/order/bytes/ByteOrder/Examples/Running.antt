@@ -5,12 +5,12 @@
 
 from ByteOrder.Buffers use is_some
 from ByteOrder.Language use
-    Instruction, Operand, Program, ThreadId, all_of, choose, compute, fence, instruction_at, jump,
-    load, set, store, update
+    Instruction, Operand, Program, ThreadId, all_of, call, called, choose, compute, fence, finish,
+    instruction_at, jump, load, set, store, update
 from ByteOrder.Promising use
     Arm, ArmReaches, ArmStep, IsSettled, Views, arm_start, execute, executes, promises, starts,
     then_step, view_of, with_message
-from ByteOrder.Statement use UpdateWaits, UpdatesWait
+from ByteOrder.Statement use ThreadsWait, Waits
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -70,6 +70,7 @@ program_of threads = record {
   count = length threads;
   code = λ id pc. elim (nth threads id) [ some code ↦ nth code pc | none ↦ none ];
   memory = λ _. 0;
+  starts_at = λ _. 0;
   registers = λ _ _. 0;
 }
 
@@ -77,6 +78,7 @@ program_of threads = record {
 
 pub data Move : Type 0 where
   promise : (by at bytes value : ℕ) → Move
+  promise_call : (by asked answer : ℕ) → Move
   -- The thread takes its next step, with these times.
   step : (id : ThreadId) (times : List ℕ) → Move
 
@@ -84,10 +86,14 @@ abbrev pub choice_of : List ℕ → ℕ → ℕ
 choice_of times n = elim (nth times n) [ some time ↦ time | none ↦ 0 ]
 
 abbrev pub moved : Program → Arm → Move → Option Arm
+moved _ now (promise_call by asked answer) = some (record now {
+  memory = with_message now.memory (record { by = by; write = called asked answer });
+})
 moved _ now (promise by at bytes value) = some (record now {
-  memory =
-      with_message now.memory
-        (record { by = by; write = record { at = at; bytes = bytes; value = value } });
+  memory = with_message now.memory (record {
+    by = by;
+    write = record { at = at; bytes = bytes; value = value; is_call = false };
+  });
 })
 moved program now (step id times) = elim (instruction_at program id (now.threads id).own.pc) [
   | none ↦ none
@@ -110,9 +116,14 @@ run program moves = run_from program (arm_start program) moves
 moved_is_step : (program : Program) (now : Arm) (move : Move) {next : Arm}
     → moved program now move ≡ some next
     → ArmStep program now next
-moved_is_step program now (promise by at bytes value) same =
+moved_is_step program now (promise_call by asked answer) same =
     subst (ArmStep program now) grind_qf
-      (promises (record { by = by; write = record { at = at; bytes = bytes; value = value } }))
+      (promises (record { by = by; write = called asked answer }))
+moved_is_step program now (promise by at bytes value) same = subst (ArmStep program now) grind_qf (
+    promises (record {
+      by = by;
+      write = record { at = at; bytes = bytes; value = value; is_call = false };
+    }))
 moved_is_step program now (step id times) {next} same =
     go (instruction_at program id (now.threads id).own.pc) refl same
   where
@@ -207,8 +218,9 @@ unfoldable pub all_among : List ℕ → List ℕ → Bool
 all_among [] _ = true
 all_among (register ∷ rest) those = among register those && all_among rest those
 
--- The address of each is computed from all registers that decide whether it stores. That is what a
--- generator can see to, and it is enough for `UpdatesWait`.
+-- The address of each is computed from all registers that decide whether it stores, and each jump is
+-- itself conditional on all registers that its target rests on. That is what a generator can see to, and
+-- it is enough for `ThreadsWait`.
 pub record DecidesByAddress (at : Operand) (uses : List ℕ) (new : ℕ → List ℕ → Option ℕ)
     : Type 0 where
   pub compares : List ℕ
@@ -219,6 +231,7 @@ pub record DecidesByAddress (at : Operand) (uses : List ℕ) (new : ℕ → List
 
 abbrev pub WaitsByCode : Option Instruction → Type 0
 WaitsByCode (some (update _ _ at uses new)) = DecidesByAddress at uses new
+WaitsByCode (some (finish _ to control)) = all_among to.uses control ≡ true
 WaitsByCode _ = Unit
 
 one_among : (register : ℕ) (those : List ℕ) (known : ℕ → ℕ)
@@ -246,19 +259,21 @@ view_among (register ∷ rest) those known all =
 
 pub waits_by_code : (program : Program)
     → ((id : ThreadId) (pc : ℕ) → WaitsByCode (instruction_at program id pc))
-    → UpdatesWait program
+    → ThreadsWait program
 waits_by_code program by_code arm _ id instruction here =
     go instruction (subst WaitsByCode here (by_code id (arm.threads id).own.pc))
   where
     go : (instruction : Instruction)
         → WaitsByCode (some instruction)
-        → UpdateWaits (arm.threads id) instruction
+        → Waits (arm.threads id) instruction
     go (load _ _ _ _) _ = tt
     go (store _ _ _ _) _ = tt
     go (fence _) _ = tt
     go (compute _ _) _ = tt
     go (choose _ _ _) _ = tt
     go (jump _) _ = tt
+    go (call _ _ _ _) _ = tt
+    go (finish _ to control) code = omega (view_among to.uses control (arm.threads id).rests code)
     go (update _ _ at _ _) code = record {
       compares = code.compares;
       decide = code.decide;
@@ -269,6 +284,7 @@ waits_by_code program by_code arm _ id instruction here =
 abbrev pub EachWaits : List Instruction → Type 0
 EachWaits [] = Unit
 EachWaits (update _ _ at uses new ∷ rest) = DecidesByAddress at uses new × EachWaits rest
+EachWaits (finish _ to control ∷ rest) = (all_among to.uses control ≡ true) × EachWaits rest
 EachWaits (_ ∷ rest) = EachWaits rest
 
 abbrev pub AllWait : List (List Instruction) → Type 0
@@ -276,7 +292,7 @@ AllWait [] = Unit
 AllWait (code ∷ rest) = EachWaits code × AllWait rest
 
 pub lists_wait :
-    (threads : List (List Instruction)) → AllWait threads → UpdatesWait (program_of threads)
+    (threads : List (List Instruction)) → AllWait threads → ThreadsWait (program_of threads)
 unfolding nth
 lists_wait threads all =
     waits_by_code (program_of threads) λ id pc. go id pc (ltb id (length threads))
@@ -297,6 +313,10 @@ lists_wait threads all =
     in_code (choose _ _ _ ∷ rest) (suc pc) later = in_code rest pc later
     in_code (jump _ ∷ _) zero _ = tt
     in_code (jump _ ∷ rest) (suc pc) later = in_code rest pc later
+    in_code (finish _ _ _ ∷ _) zero (here, _) = here
+    in_code (finish _ _ _ ∷ rest) (suc pc) (_, later) = in_code rest pc later
+    in_code (call _ _ _ _ ∷ _) zero _ = tt
+    in_code (call _ _ _ _ ∷ rest) (suc pc) later = in_code rest pc later
 
     in_all : (threads : List (List Instruction)) (id pc : ℕ)
         → AllWait threads

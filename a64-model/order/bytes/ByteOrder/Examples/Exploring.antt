@@ -5,10 +5,12 @@
 -- program without loops is a proof by computation.
 
 from ByteOrder.Buffers use
-    Buffered, MayLand, Reaches, StepOf, Store, changed, changes, drains, executed, executes, holds,
-    holds_unordered, landed, lands, reads, seen_by, start, starts, then_step
+    Buffered, MayLand, Reaches, StepOf, Store, answered, calls, changed, changes, drains, executed,
+    executes, holds, holds_unordered, is_call, landed, lands, reads, seen_by, start, starts,
+    then_step
 from ByteOrder.Language use
-    Instruction, Program, ThreadId, covers, instruction_at, load, plain, value_of, written
+    Event, Instruction, Operand, Program, ThreadId, call, choose, compute, covers, fence, finish,
+    instruction_at, jump, load, plain, store, update, value_of, written
 from ByteOrder.Promising use all_in
 from ByteOrder.Proofs.Bytes use all_in_each, all_in_so
 from ByteOrder.Statement use IsRaceFree, LoadsAlone, StoresAlone, Unseen
@@ -20,7 +22,7 @@ from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-abbrev is_empty : List Store → Bool
+abbrev pub is_empty : List Store → Bool
 is_empty [] = true
 is_empty (_ ∷ _) = false
 
@@ -28,15 +30,66 @@ abbrev may_execute : Buffered → ThreadId → Instruction → Bool
 may_execute now id instruction =
     not (drains instruction (seen_by now id) (now.threads id)) || is_empty (now.buffers id)
 
-abbrev may_land : (older : List Store) → Store → Bool
+abbrev pub may_land : (older : List Store) → Store → Bool
 may_land older it =
     is_empty older
     || it.is_unordered && all_in it.write.bytes it.write.at λ address. not (holds address older)
 
-mod _ (program : Program) (good : Buffered → Bool) where
+unfoldable pub below : (count : ℕ) → (ℕ → Bool) → Bool
+below zero _ = true
+below (suc count) test = test count && below count test
+
+pub each_below :
+    (count : ℕ) (test : ℕ → Bool) → below count test ≡ true → (n : ℕ) → n < count → test n ≡ true
+unfolding below
+each_below zero _ _ n before = absurd omega
+each_below (suc count) test all n before = go (eqb n count) refl (each_below count test grind_qf n)
+  where
+    go : (last : Bool) → eqb n count ≡ last → (n < count → test n ≡ true) → test n ≡ true
+    go true same _ = ap test {x = n} {y = count} grind_qf ∙ grind_qf
+    go false other earlier = earlier grind
+
+-- The search covers calls of the outside only if every answer is less than some number.
+pub record Answers (program : Program) : Type 0 where
+  pub less_than : Option ℕ
+  pub bounded : (most : ℕ)
+      → less_than ≡ some most
+      → (id pc into : ℕ) (asked : Operand) (is_drained : Bool) (allows : List Event → ℕ → ℕ → Bool)
+      → instruction_at program id pc ≡ some (call into asked is_drained allows)
+      → (before : List Event) (number answer : ℕ) → allows before number answer ≡ true
+      → answer < most
+
+pub none_is_some : {most : ℕ} → none ≡ some most → ⊥
+none_is_some never = absurd grind_qf
+
+-- Then it finds no program with calls good.
+abbrev pub no_answers : (program : Program) → Answers program
+no_answers _ = record { less_than = none; bounded = λ _ never. absurd (none_is_some never) }
+
+mod _ (program : Program) (answers : Answers program) (good : Buffered → Bool) where
   mod _ (go : Buffered → Bool) (now : Buffered) where
+    abbrev if_answered :
+        (id into : ℕ) (asked : Operand) (is_drained : Bool) (allows : List Event → ℕ → ℕ → Bool)
+        (answer : ℕ)
+        → Bool
+    if_answered id into asked is_drained allows answer =
+        let number = value_of asked (now.threads id).registers in
+        not (allows now.trace number answer)
+        || is_drained && not (is_empty (now.buffers id))
+        || go (answered now id into number answer)
+
+    abbrev if_called :
+        Option ℕ
+        → (id into : ℕ) (asked : Operand) (is_drained : Bool) (allows : List Event → ℕ → ℕ → Bool)
+        → Bool
+    if_called none _ _ _ _ _ = false
+    if_called (some most) id into asked is_drained allows =
+        below most (if_answered id into asked is_drained allows)
+
     abbrev if_executed : (id : ThreadId) → Option Instruction → Bool
     if_executed _ none = true
+    if_executed id (some (call into asked is_drained allows)) =
+        if_called answers.less_than id into asked is_drained allows
     if_executed id (some instruction) =
         not (may_execute now id instruction) || go (executed now id instruction)
 
@@ -58,10 +111,19 @@ mod _ (program : Program) (good : Buffered → Bool) where
   everywhere zero _ = false
   everywhere (suc fuel) now = good now && if_stepped (everywhere fuel) now program.count
 
-mod _ (program : Program) (good : Buffered → Bool) where
+pub may_land_too : (older : List Store) (it : Store) → MayLand older it → may_land older it ≡ true
+unfolding covers
+may_land_too older it (inl first) = ap (λ those. may_land those it) first
+may_land_too older it (inr (free, apart)) =
+    let each =
+      all_in_so it.write.bytes it.write.at (λ address. not (holds address older))
+        λ address inside. ap not (apart address inside) in
+    grind_qf
+
+mod _ (program : Program) (answers : Answers program) (good : Buffered → Bool) where
   mod _ (go : Buffered → Bool) (now : Buffered) where
     landed_there : (id : ThreadId) (older before : List Store) (it : Store) (newer : List Store)
-        → if_landed program good go now id older (before ++ it ∷ newer) ≡ true
+        → if_landed program answers good go now id older (before ++ it ∷ newer) ≡ true
         → may_land (older ++ before) it ≡ true
         → go (landed now id ((older ++ before) ++ newer) it) ≡ true
     landed_there id older [] it newer all may =
@@ -75,19 +137,21 @@ mod _ (program : Program) (good : Buffered → Bool) where
               may))
 
     at_thread : (count : ℕ) (id : ThreadId)
-        → if_stepped program good go now count ≡ true
+        → if_stepped program answers good go now count ≡ true
         → id < count
-        → (if_executed program good go now id (instruction_at program id (now.threads id).pc)
+        → (if_executed program answers good go now id
+              (instruction_at program id (now.threads id).pc)
             ≡ true)
-          × (if_landed program good go now id [] (now.buffers id) ≡ true)
+          × (if_landed program answers good go now id [] (now.buffers id) ≡ true)
     at_thread zero id _ before = absurd omega
     at_thread (suc count) id all before = go_on (eqb id count) refl (at_thread count id grind_qf)
       where
         There : ThreadId → Type 0
         There id =
-            (if_executed program good go now id (instruction_at program id (now.threads id).pc)
+            (if_executed program answers good go now id
+                (instruction_at program id (now.threads id).pc)
               ≡ true)
-            × (if_landed program good go now id [] (now.buffers id) ≡ true)
+            × (if_landed program answers good go now id [] (now.buffers id) ≡ true)
 
         go_on : (same : Bool) → eqb id count ≡ same → (id < count → There id) → There id
         go_on true same _ = subst There {x = count} grind_qf (grind_qf, grind_qf)
@@ -108,20 +172,12 @@ mod _ (program : Program) (good : Buffered → Bool) where
       go true same = let empty = ap is_empty (may same) in grind_qf empty
       go false same = grind_qf same
 
-  may_land_too : (older : List Store) (it : Store) → MayLand older it → may_land older it ≡ true
-  unfolding covers
-  may_land_too older it (inl first) = ap (λ those. may_land those it) first
-  may_land_too older it (inr (free, apart)) =
-      let each =
-        all_in_so it.write.bytes it.write.at (λ address. not (holds address older))
-          λ address inside. ap not (apart address inside) in
-      grind_qf
-
   has_code : (id : ThreadId) {now next : Buffered}
       → NoneBeyond now
       → StepOf program id now next
       → ltb id program.count ≡ true
-  has_code id empty (executes here _) = grind_qf
+  has_code id empty (executes here _ _) = grind_qf
+  has_code id empty (calls _ here _ _) = grind_qf
   has_code id {now} empty (lands older it newer buffer _) = go (ltb id program.count) refl
     where
       some_there :
@@ -133,11 +189,26 @@ mod _ (program : Program) (good : Buffered → Bool) where
       go true same = same
       go false beyond = absurd (some_there older (sym buffer ∙ empty id beyond))
 
+  not_call : {go : Buffered → Bool} {now : Buffered} {id : ThreadId} (instruction : Instruction)
+      → is_call instruction ≡ false
+      → may_execute now id instruction ≡ true
+      → if_executed program answers good go now id (some instruction) ≡ true
+      → go (executed now id instruction) ≡ true
+  not_call (call _ _ _ _) never _ _ = absurd grind_qf
+  not_call (load _ _ _ _) _ may all = grind_qf
+  not_call (store _ _ _ _) _ may all = grind_qf
+  not_call (update _ _ _ _ _) _ may all = grind_qf
+  not_call (fence _) _ may all = grind_qf
+  not_call (compute _ _) _ may all = grind_qf
+  not_call (choose _ _ _) _ may all = grind_qf
+  not_call (jump _) _ may all = grind_qf
+  not_call (finish _ _ _) _ may all = grind_qf
+
   after_step : {now next : Buffered} (fuel : ℕ) (id : ThreadId)
-      → everywhere program good (suc fuel) now ≡ true
+      → everywhere program answers good (suc fuel) now ≡ true
       → NoneBeyond now
       → StepOf program id now next
-      → (everywhere program good fuel next ≡ true) × NoneBeyond next
+      → (everywhere program answers good fuel next ≡ true) × NoneBeyond next
   unfolding everywhere
   after_step {now} fuel id all empty step = go step
     where
@@ -145,57 +216,104 @@ mod _ (program : Program) (good : Buffered → Bool) where
       code = has_code id empty step
 
       there :
-          (if_executed program good
-              (everywhere program good fuel)
+          (if_executed program answers good
+              (everywhere program answers good fuel)
               now id
               (instruction_at program id (now.threads id).pc)
             ≡ true)
-          × (if_landed program good (everywhere program good fuel) now id [] (now.buffers id)
+          × (if_landed program answers good
+                (everywhere program answers good fuel)
+                now id []
+                (now.buffers id)
               ≡ true)
-      there = at_thread (everywhere program good fuel) now program.count id grind_qf grind
+      there = at_thread (everywhere program answers good fuel) now program.count id grind_qf grind
 
       go : {next : Buffered}
           → StepOf program id now next
-          → (everywhere program good fuel next ≡ true) × NoneBeyond next
-      go (executes {instruction} here may) =
-          (grind_qf (ap (if_executed program good (everywhere program good fuel) now id) here,
-              there.0, may_execute_too now id instruction may),
+          → (everywhere program answers good fuel next ≡ true) × NoneBeyond next
+      go (executes {instruction} here no_call may) =
+          (not_call {go = everywhere program answers good fuel} {now = now} {id = id} instruction
+              no_call (may_execute_too now id instruction may)
+              (sym (
+                  ap
+                    (if_executed program answers good (everywhere program answers good fuel) now id)
+                    here)
+                ∙ there.0),
             λ other beyond. grind_qf (empty other beyond, code, beyond))
+      go (calls {into} {asked} {is_drained} {allows} answer here may allowed) =
+          (with_answer answers.less_than refl (
+              sym (
+                ap (if_executed program answers good (everywhere program answers good fuel) now id)
+                  here)
+              ∙ there.0),
+            empty)
+        where
+          is_drained_empty : (is_drained && not (is_empty (now.buffers id))) ≡ false
+          is_drained_empty = drained is_drained may
+            where
+              drained : (is_drained : Bool)
+                  → (is_drained ≡ true → now.buffers id ≡ [])
+                  → (is_drained && not (is_empty (now.buffers id))) ≡ false
+              drained true may = ap (λ those. not (is_empty those)) (may refl)
+              drained false _ = refl
+
+          with_answer : (most : Option ℕ)
+              → answers.less_than ≡ most
+              → if_called program answers good
+                  (everywhere program answers good fuel)
+                  now most id into asked is_drained allows
+                ≡ true
+              → everywhere program answers good fuel
+                  (answered now id into (value_of asked (now.threads id).registers) answer)
+                ≡ true
+          with_answer none _ never = absurd grind_qf
+          with_answer (some most) same all =
+              let less =
+                answers.bounded most same id (now.threads id).pc into asked is_drained allows here
+                  now.trace (value_of asked (now.threads id).registers) answer allowed in
+              grind_qf
+                (each_below most
+                    (if_answered program answers good (everywhere program answers good fuel) now id
+                      into asked is_drained allows)
+                    all answer less,
+                  allowed, is_drained_empty)
       go (lands older it newer buffer may) =
-          (landed_there (everywhere program good fuel) now id [] older it newer
+          (landed_there (everywhere program answers good fuel) now id [] older it newer
               (subst
                 (λ those.
-                  if_landed program good (everywhere program good fuel) now id [] those ≡ true)
+                  if_landed program answers good (everywhere program answers good fuel) now id []
+                    those
+                  ≡ true)
                 buffer there.1)
               (may_land_too older it may),
             λ other beyond. grind_qf (empty other beyond, code, beyond))
 
   covers_all : (fuel : ℕ) {now : Buffered}
-      → everywhere program good fuel (start program) ≡ true
+      → everywhere program answers good fuel (start program) ≡ true
       → Reaches program now
-      → (left : ℕ) × (everywhere program good left now ≡ true) × NoneBeyond now
+      → (left : ℕ) × (everywhere program answers good left now ≡ true) × NoneBeyond now
   unfolding everywhere
   covers_all fuel all starts = (fuel, all, λ _ _. refl)
   covers_all fuel {now} all (then_step {id} {before} reached step) =
       go (covers_all fuel all reached)
     where
       go :
-          (left : ℕ) × (everywhere program good left before ≡ true) × NoneBeyond before
-          → (left : ℕ) × (everywhere program good left now ≡ true) × NoneBeyond now
+          (left : ℕ) × (everywhere program answers good left before ≡ true) × NoneBeyond before
+          → (left : ℕ) × (everywhere program answers good left now ≡ true) × NoneBeyond now
       go (zero, never, _) = absurd grind_qf
       go (suc left, all, empty) =
           let after = after_step left id all empty step in (left, after.0, after.1)
 
   -- What the search says holds wherever the program can come to.
   pub everywhere_reached : (fuel : ℕ) {now : Buffered}
-      → everywhere program good fuel (start program) ≡ true
+      → everywhere program answers good fuel (start program) ≡ true
       → Reaches program now
       → (good now ≡ true) × NoneBeyond now
   unfolding everywhere
   everywhere_reached fuel {now} all reached = go (covers_all fuel all reached)
     where
       go :
-          (left : ℕ) × (everywhere program good left now ≡ true) × NoneBeyond now
+          (left : ℕ) × (everywhere program answers good left now ≡ true) × NoneBeyond now
           → (good now ≡ true) × NoneBeyond now
       go (zero, never, _) = absurd grind_qf
       go (suc left, all, empty) = (grind_qf, empty)
@@ -209,14 +327,14 @@ reads_next program now id address = elim (instruction_at program id (now.threads
 ]
 
 -- Nothing holds of a byte of an unordered store.
-abbrev free_of : (address_test : ℕ → Bool) → List Store → Bool
+abbrev pub free_of : (address_test : ℕ → Bool) → List Store → Bool
 free_of _ [] = true
 free_of test (it ∷ rest) =
     (not it.is_unordered || all_in it.write.bytes it.write.at λ address. not (test address))
     && free_of test rest
 
 -- What another thread could do next leaves the byte as it is.
-abbrev none_changes : List Store → (ram : ℕ → ℕ) (address : ℕ) → Bool
+abbrev pub none_changes : List Store → (ram : ℕ → ℕ) (address : ℕ) → Bool
 none_changes [] _ _ = true
 none_changes (it ∷ rest) ram address =
     eqb (written it.write ram address) (ram address) && none_changes rest ram address
@@ -237,10 +355,6 @@ loads_well program now id other (some (load plain _ bytes at)) =
     all_in bytes (value_of at (now.threads id).registers) (leaves_it program now other)
 loads_well _ _ _ _ _ = true
 
-unfoldable pub below : (count : ℕ) → (ℕ → Bool) → Bool
-below zero _ = true
-below (suc count) test = test count && below count test
-
 -- The three parts of `IsCalm`.
 unfoldable pub stores_apart : Program → Buffered → Bool
 stores_apart program now = below program.count λ id.
@@ -256,17 +370,7 @@ unfoldable pub loads_calm : Program → Buffered → Bool
 loads_calm program now = below program.count λ id. below program.count λ other.
     eqb other id || loads_well program now id other (instruction_at program id (now.threads id).pc)
 
-each_below :
-    (count : ℕ) (test : ℕ → Bool) → below count test ≡ true → (n : ℕ) → n < count → test n ≡ true
-unfolding below
-each_below zero _ _ n before = absurd omega
-each_below (suc count) test all n before = go (eqb n count) refl (each_below count test grind_qf n)
-  where
-    go : (last : Bool) → eqb n count ≡ last → (n < count → test n ≡ true) → test n ≡ true
-    go true same _ = ap test {x = n} {y = count} grind_qf ∙ grind_qf
-    go false other earlier = earlier grind
-
-free_there : (test : ℕ → Bool) (those : List Store) (address : ℕ)
+pub free_there : (test : ℕ → Bool) (those : List Store) (address : ℕ)
     → free_of test those ≡ true
     → holds_unordered address those ≡ true
     → test address ≡ false
@@ -297,7 +401,8 @@ mod _ (program : Program) (now : Buffered) where
       → leaves_it program now other address ≡ true
       → StepOf program other now next
       → next.ram address ≡ now.ram address
-  still_there other address leaves (executes {instruction} here _) = grind_qf (
+  still_there _ _ _ (calls _ _ _ _) = refl
+  still_there other address leaves (executes {instruction} here _ _) = grind_qf (
       ap
         (λ next. elim next [
           | none ↦ true
@@ -382,42 +487,43 @@ mod _ (program : Program) (now : Buffered) (empty : NoneOutside program now) whe
             ∙ both_there program
                 (λ id other.
                   loads_well program now id other (instruction_at program id (now.threads id).pc))
-                all id other differs grind_qf (has_code program (λ _. true) other empty step))
+                all id other differs grind_qf
+                (has_code program (no_answers program) (λ _. true) other empty step))
           address inside)
         step
 
 -- What a search for one part shows.
-pub stay_apart : (program : Program) (fuel : ℕ)
-    → everywhere program (stores_apart program) fuel (start program) ≡ true
+pub stay_apart : (program : Program) (answers : Answers program) (fuel : ℕ)
+    → everywhere program answers (stores_apart program) fuel (start program) ≡ true
     → (now : Buffered) → Reaches program now
     → StoresAlone program now
-stay_apart program fuel all now reached =
-    let here = everywhere_reached program (stores_apart program) fuel all reached in
+stay_apart program answers fuel all now reached =
+    let here = everywhere_reached program answers (stores_apart program) fuel all reached in
     are_apart program now here.1 here.0
 
-pub stay_unseen : (program : Program) (fuel : ℕ)
-    → everywhere program (stores_unseen program) fuel (start program) ≡ true
+pub stay_unseen : (program : Program) (answers : Answers program) (fuel : ℕ)
+    → everywhere program answers (stores_unseen program) fuel (start program) ≡ true
     → (now : Buffered) → Reaches program now
     → Unseen program now
-stay_unseen program fuel all now reached =
-    let here = everywhere_reached program (stores_unseen program) fuel all reached in
+stay_unseen program answers fuel all now reached =
+    let here = everywhere_reached program answers (stores_unseen program) fuel all reached in
     are_unseen program now here.1 here.0
 
-pub loads_stay_calm : (program : Program) (fuel : ℕ)
-    → everywhere program (loads_calm program) fuel (start program) ≡ true
+pub loads_stay_calm : (program : Program) (answers : Answers program) (fuel : ℕ)
+    → everywhere program answers (loads_calm program) fuel (start program) ≡ true
     → (now : Buffered) → Reaches program now
     → LoadsAlone program now
-loads_stay_calm program fuel all now reached =
-    let here = everywhere_reached program (loads_calm program) fuel all reached in
+loads_stay_calm program answers fuel all now reached =
+    let here = everywhere_reached program answers (loads_calm program) fuel all reached in
     loads_are_calm program now here.1 here.0
 
-pub is_race_free : (program : Program) (fuel : ℕ)
-    → everywhere program (stores_apart program) fuel (start program) ≡ true
-    → everywhere program (stores_unseen program) fuel (start program) ≡ true
-    → everywhere program (loads_calm program) fuel (start program) ≡ true
+pub is_race_free : (program : Program) (answers : Answers program) (fuel : ℕ)
+    → everywhere program answers (stores_apart program) fuel (start program) ≡ true
+    → everywhere program answers (stores_unseen program) fuel (start program) ≡ true
+    → everywhere program answers (loads_calm program) fuel (start program) ≡ true
     → IsRaceFree program
-is_race_free program fuel apart unseen loads now reached = record {
-  stores_alone = stay_apart program fuel apart now reached;
-  unseen = stay_unseen program fuel unseen now reached;
-  loads_alone = loads_stay_calm program fuel loads now reached;
+is_race_free program answers fuel apart unseen loads now reached = record {
+  stores_alone = stay_apart program answers fuel apart now reached;
+  unseen = stay_unseen program answers fuel unseen now reached;
+  loads_alone = loads_stay_calm program answers fuel loads now reached;
 }

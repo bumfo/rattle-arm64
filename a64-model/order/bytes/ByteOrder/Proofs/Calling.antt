@@ -1,0 +1,360 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call of the outside takes its place among Arm's stores. The outside of the other machine sees the
+-- same calls in the same order.
+
+from ByteOrder.Buffers use
+    Buffered, StepOf, Store, answered, brings, calls, changes, executes, executions, issues, lands,
+    seen_by, write_there
+from ByteOrder.Language use
+    Event, Instruction, Operand, Program, Thread, ThreadId, Write, all_of, call, called, choose,
+    compute, covers, each_byte, event_of, fence, finish, in_part, instruction_at, is_whole, jump,
+    load, number, plain, releases, set, store, update, value_of
+from ByteOrder.Promising use Memory, Message, Views, after_call, before_call, events, goes_on, seen
+from ByteOrder.Proofs.Following use Follows
+from ByteOrder.Proofs.Landing use Lands
+from ByteOrder.Proofs.Later use still_past
+from ByteOrder.Proofs.Pending use Pending, all_map, buffer, newest
+from ByteOrder.Proofs.Reading use CanWrite, does_call, place, rests_of
+from ByteOrder.Proofs.Stepping use value_same
+from ByteOrder.Proofs.Waiting use Forwards, Waiting, nothing_waits
+from ByteOrder.Statement use Shows, nothing_yet, silent, stored
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The outside sees the same calls
+
+-- A buffer holds only stores.
+abbrev NoCalls : List Store → Type 0
+NoCalls [] = Unit
+NoCalls (it ∷ rest) = (it.write.is_call ≡ false) × NoCalls rest
+
+none_append :
+    (first second : List Store) → NoCalls first → NoCalls second → NoCalls (first ++ second)
+none_append [] _ _ more = more
+none_append (_ ∷ first) second (here, rest) more = (here, none_append first second rest more)
+
+none_split :
+    (first second : List Store) → NoCalls (first ++ second) → NoCalls first × NoCalls second
+none_split [] _ all = (tt, all)
+none_split (_ ∷ first) second (here, rest) =
+    let (one, two) = none_split first second rest in ((here, one), two)
+
+abbrev stores_of : (is_unordered : Bool) → List Write → List Store
+stores_of is_unordered writes =
+    map (λ write. record { write = write; is_unordered = is_unordered }) writes
+
+none_bytewise : (bytes at value : ℕ) → NoCalls (stores_of true (each_byte bytes at value))
+unfolding each_byte
+none_bytewise zero _ _ = tt
+none_bytewise (suc bytes) at value = (refl, none_bytewise bytes (suc at) (value / 256))
+
+none_issued : (instruction : Instruction) (it : Thread) → NoCalls (issues instruction it)
+none_issued (load _ _ _ _) _ = tt
+none_issued (update _ _ _ _ _) _ = tt
+none_issued (fence _) _ = tt
+none_issued (compute _ _) _ = tt
+none_issued (choose _ _ _) _ = tt
+none_issued (jump _) _ = tt
+none_issued (finish _ _ _) _ = tt
+none_issued (call _ _ _ _) _ = tt
+none_issued (store releases bytes at value) it = (refl, tt)
+none_issued (store plain bytes at value) it =
+    go (value_of at it.registers) (value_of value it.registers)
+      (is_whole bytes (value_of at it.registers))
+  where
+    go : (at value : ℕ) (is_one : Bool)
+        → NoCalls (
+            stores_of true (
+              cond is_one
+                [ record { at = at; bytes = bytes; value = value; is_call = false } ]
+                (each_byte bytes at value)))
+    go _ _ true = (refl, tt)
+    go at value false = none_bytewise bytes at value
+
+no_call_at_once : (instruction : Instruction) (seen : ℕ → ℕ) (it : Thread) (write : Write)
+    → changes instruction seen it ≡ some write
+    → write.is_call ≡ false
+no_call_at_once (load _ _ _ _) _ _ _ never = absurd cc
+no_call_at_once (store _ _ _ _) _ _ _ never = absurd cc
+no_call_at_once (fence _) _ _ _ never = absurd cc
+no_call_at_once (compute _ _) _ _ _ never = absurd cc
+no_call_at_once (choose _ _ _) _ _ _ never = absurd cc
+no_call_at_once (jump _) _ _ _ never = absurd cc
+no_call_at_once (finish _ _ _) _ _ _ never = absurd cc
+no_call_at_once (call _ _ _ _) _ _ _ never = absurd cc
+no_call_at_once (update into bytes at uses new) seen it write same =
+    go (new (number bytes (value_of at it.registers) seen) (all_of uses it.registers)) same
+  where
+    go : (value : Option ℕ)
+        → write_there (value_of at it.registers) bytes value ≡ some write
+        → write.is_call ≡ false
+    go none never = absurd cc
+    go (some value) same = sym (ap (λ it. elim it [ some it ↦ it.is_call | none ↦ false ]) same)
+
+mod _ {program : Program} where
+  still_none : {id : ThreadId} {now next : Buffered}
+      → StepOf program id now next
+      → ((who : ThreadId) → NoCalls (now.buffers who))
+      → (who : ThreadId) → NoCalls (next.buffers who)
+  still_none (calls _ _ _ _) before who = before who
+  still_none {id} {now} (executes {instruction} _ _ _) before who = go (eqb who id) refl
+    where
+      go : (own : Bool)
+          → eqb who id ≡ own
+          → NoCalls (set now.buffers id (now.buffers id ++ issues instruction (now.threads id)) who)
+      go true own =
+          subst NoCalls {x = now.buffers id ++ issues instruction (now.threads id)} grind_qf (
+            none_append (now.buffers id) (issues instruction (now.threads id)) (before id)
+              (none_issued instruction (now.threads id)))
+      go false other = subst NoCalls {x = now.buffers who} grind_qf (before who)
+  still_none {id} {now} (lands older it newer whole _) before who = go (eqb who id) refl
+    where
+      left : NoCalls (older ++ newer)
+      left =
+          let split = none_split older (it ∷ newer) (subst NoCalls whole (before id)) in
+          none_append older newer split.0 split.1.1
+
+      go : (own : Bool) → eqb who id ≡ own → NoCalls (set now.buffers id (older ++ newer) who)
+      go true own = subst NoCalls {x = older ++ newer} grind_qf left
+      go false other = subst NoCalls {x = now.buffers who} grind_qf (before who)
+
+  same_calls : {memory : Memory} {n : ℕ} {now : Buffered}
+      → Shows program memory n now
+      → ((who : ThreadId) → NoCalls (now.buffers who)) × (now.trace ≡ events memory n)
+  unfolding events
+  same_calls nothing_yet = (λ _. tt, refl)
+  same_calls {memory} (silent {n} before step nothing) =
+      let was = same_calls before in (still_none step was.0, go step nothing was.1)
+    where
+      go : {id : ThreadId} {now next : Buffered} (step : StepOf program id now next)
+          → brings program step ≡ none
+          → now.trace ≡ events memory n
+          → next.trace ≡ events memory n
+      go (executes _ _ _) _ same = same
+      go (calls _ _ _ _) never _ = absurd cc
+      go (lands _ _ _ _ _) never _ = absurd cc
+  same_calls {memory} (stored {n} {before} {after} shown _ step is_store) =
+      let was = same_calls shown in (still_none step was.0, go step is_store was.0 was.1)
+    where
+      message : Message
+      message = memory.message (suc n)
+
+      no_event :
+          message.write.is_call ≡ false
+          → before.trace ≡ events memory n
+          → before.trace ≡ events memory (suc n)
+      no_event is_no same = grind_qf (is_no, same)
+
+      go : {next : Buffered} (step : StepOf program message.by before next)
+          → brings program step ≡ some message.write
+          → ((who : ThreadId) → NoCalls (before.buffers who))
+          → before.trace ≡ events memory n
+          → next.trace ≡ events memory (suc n)
+      go (executes {instruction} _ _ _) is_store _ same =
+          no_event
+            (no_call_at_once instruction (seen_by before message.by) (before.threads message.by)
+              message.write is_store)
+            same
+      go (lands older it newer whole _) is_store no_calls same =
+          no_event
+            (ap (λ it. elim it [ some it ↦ it.is_call | none ↦ false ]) (sym is_store)
+              ∙ (none_split older (it ∷ newer) (subst NoCalls whole (no_calls message.by))).1.0)
+            same
+      go (calls {asked} answer _ _ _) is_store _ same =
+          let number : ℕ = value_of asked (before.threads message.by).registers in
+          let is_it : called number answer ≡ message.write =
+            ap (λ it. elim it [ some it ↦ it | none ↦ message.write ]) is_store in
+          ap (◌++ [ event_of message.by (called number answer) ]) same
+          ∙ ap
+              (λ write.
+                cond write.is_call (events memory n ++ [ event_of message.by write ])
+                  (events memory n))
+              is_it
+
+pub shows_calls : {program : Program} {memory : Memory} {n : ℕ} {now : Buffered}
+    → Shows program memory n now
+    → now.trace ≡ events memory n
+shows_calls shown = (same_calls shown).1
+
+-- ## The step
+
+call_covers_none : (write : Write) (asked answer address : ℕ)
+    → write ≡ called asked answer
+    → covers write address ≡ false
+unfolding covers in_part
+call_covers_none write asked answer address same =
+    ap (λ it. covers it address) same ∙ nowhere (leb answer address) refl
+  where
+    nowhere : (from : Bool) → leb answer address ≡ from → in_part answer 0 address ≡ false
+    nowhere true there = grind there
+    nowhere false _ = grind_qf
+
+mod _ (memory : Memory) (id : ThreadId) where
+  -- What waits in the buffer still waits after the thread's call.
+  waits_called : {n bound : ℕ} {s : Views} {those : List Pending} (into answer : ℕ)
+      → s.made (suc n) ≡ false
+      → ((address : ℕ) → covers (memory.message (suc n)).write address ≡ false)
+      → Waiting memory id n bound s those
+      → Waiting memory id (suc n) bound (goes_on (after_call s into answer (suc n))) those
+  waits_called {n} {bound} {s} {those} into answer never nowhere waiting = record {
+    fits =
+        all_map those
+          (λ it fits. record {
+            comes = later it.time fits.comes fits.is_made (eqb it.time (suc n)) refl;
+            is_past = fits.is_past;
+            is_mine = fits.is_mine;
+            is_there = fits.is_there;
+            is_same = fits.is_same;
+            rests_less = fits.rests_less;
+            is_made = grind_qf fits.is_made;
+            is_coherent = fits.is_coherent;
+            is_written = fits.is_written;
+          })
+          waiting.fits;
+    in_order = waiting.in_order;
+    forwards = λ address. go address (newest address those) (waiting.forwards address);
+    forwards_early = waiting.forwards_early;
+    past = λ time real past mine. before time real past mine (eqb time (suc n)) refl;
+    waits = λ time comes made.
+        waiting.waits time (omega comes) (other time (eqb time (suc n)) refl comes made);
+    own_coherent = λ time address made there.
+        waiting.own_coherent time address (own time address (eqb time (suc n)) refl made there)
+          there;
+  }
+    where
+      later : (time : ℕ)
+          → n < time
+          → s.made time ≡ true
+          → (same : Bool) → eqb time (suc n) ≡ same
+          → suc n < time
+      later time _ made true same =
+          absurd (grind_qf (ap s.made {x = time} {y = suc n} grind_qf, made, never))
+      later time comes _ false differs = grind
+
+      go : (address : ℕ) (last : Option Pending)
+          → Forwards memory id n s address last
+          → Forwards memory id (suc n) (goes_on (after_call s into answer (suc n))) address last
+      go _ (some _) same = same
+      go _ none early = omega early
+
+      before : (time : ℕ)
+          → 1 ≤ time
+          → time ≤ suc n
+          → (memory.message time).by ≡ id
+          → (same : Bool) → eqb time (suc n) ≡ same
+          → set s.made (suc n) true time ≡ true
+      before time _ _ _ true same = grind_qf
+      before time real past mine false differs =
+          let made = waiting.past time real grind mine in grind_qf
+
+      other : (time : ℕ) (same : Bool)
+          → eqb time (suc n) ≡ same
+          → suc n < time
+          → set s.made (suc n) true time ≡ true
+          → s.made time ≡ true
+      other time true same comes _ = absurd grind
+      other time false differs _ made = grind_qf
+
+      own : (time address : ℕ) (same : Bool)
+          → eqb time (suc n) ≡ same
+          → set s.made (suc n) true time ≡ true
+          → covers (memory.message time).write address ≡ true
+          → s.made time ≡ true
+      own time address true same _ there = absurd (
+          grind_qf
+            (ap (λ time. covers (memory.message time).write address) {x = time} {y = suc n}
+                grind_qf,
+              there, nowhere address))
+      own time address false differs made _ = grind_qf
+
+mod _ (program : Program) (memory : Memory) (id : ThreadId) {n : ℕ} {now : Buffered} {s : Views}
+    (follows : Follows program memory id n now s)
+    (same_ram : (address : ℕ) → now.ram address ≡ seen memory n address)
+    (same_trace : now.trace ≡ events memory n) (past : suc n ≤ memory.length) {into : ℕ}
+    {asked : Operand} {is_drained : Bool} {allows : List Event → ℕ → ℕ → Bool}
+    (there : instruction_at program id s.own.pc ≡ some (call into asked is_drained allows))
+    (answer : ℕ)
+    (can : CanWrite memory id s
+      (before_call s is_drained (rests_of s asked))
+      (called (place s asked) answer)
+      (suc n))
+    (allowed : allows (events memory n) (place s asked) answer ≡ true) where
+  -- A thread that has loaded something too early makes no call, since that comes after all its loads.
+  known : memory.length < follows.bound
+  known = elim follows.fate [
+    | inl free ↦ free
+    | inr doom ↦ absurd (omega (can.after_needs, doom.read, follows.is_after))
+  ]
+
+  same_asked : value_of asked (now.threads id).registers ≡ place s asked
+  same_asked = value_same follows.agrees asked (omega (can.after_needs, known, past))
+
+  empty : (drained : Bool)
+      → CanWrite memory id s
+          (before_call s drained (rests_of s asked))
+          (called (place s asked) answer)
+          (suc n)
+      → drained ≡ true
+      → now.buffers id ≡ []
+  unfolding buffer
+  empty true can _ =
+      follows.in_buffer
+      ∙ ap buffer
+          (nothing_waits memory id follows.those follows.waiting.fits (omega can.after_needs))
+  empty false _ never = absurd grind_qf
+
+  nowhere : (address : ℕ) → covers (memory.message (suc n)).write address ≡ false
+  nowhere address =
+      call_covers_none (memory.message (suc n)).write (place s asked) answer address can.is_same
+
+  pub calls_out : Lands program memory id n now (goes_on (after_call s into answer (suc n)))
+  unfolding seen
+  calls_out = record {
+    next = answered now id into (value_of asked (now.threads id).registers) answer;
+    step =
+        calls answer (ap (instruction_at program id) follows.agrees.same_pc ∙ there)
+          (empty is_drained can)
+          (ap₂ (λ trace asked. allows trace asked answer) same_trace same_asked ∙ allowed);
+    is_store = ap (λ asked. some (called asked answer)) same_asked ∙ ap some (sym can.is_same);
+    same_ram = λ address. same_ram address ∙ grind_qf (nowhere address);
+    follows = record {
+      those = follows.those;
+      bound = follows.bound;
+      is_after = omega (past, known);
+      agrees = record {
+        same_pc = grind_qf follows.agrees.same_pc;
+        same_registers = λ register known. registers register (eqb register into) refl known;
+      };
+      waiting = waits_called memory id into answer can.is_new nowhere follows.waiting;
+      in_buffer = follows.in_buffer;
+      past =
+          still_past {instruction = call into asked is_drained allows}
+            (does_call answer (suc n) can (
+              subst (λ time. allows (events memory time) (place s asked) answer ≡ true) omega
+                allowed))
+            follows.past;
+      fate = inl known;
+    };
+  }
+    where
+      registers : (register : ℕ) (is_into : Bool)
+          → eqb register into ≡ is_into
+          → (goes_on (after_call s into answer (suc n))).rests register < follows.bound
+          → ((answered now id into (value_of asked (now.threads id).registers) answer).threads
+                id).registers
+              register
+            ≡ (goes_on (after_call s into answer (suc n))).own.registers register
+      registers register true same _ = grind_qf same
+      registers register false other known =
+          grind_qf (other, follows.agrees.same_registers register (grind_qf known))
+
+  pub calls_once : executions program calls_out.step ≡ 1
+  unfolding calls_out
+  calls_once = refl

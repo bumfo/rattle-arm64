@@ -20,6 +20,7 @@
 //   cases    writes programs, memories and the ends of each thread for bytes.py
 //   litmus   writes programs for herd7 and their ends by Axioms into the folder of the last argument
 //   read     reads programs from herd.py, one in a line, and writes their ends by Axioms
+//   threads  the same for instructions.py, with some memories and the ends of each thread by Promising
 // See `main` for the names. `change=K` makes the K-th change to Promising, which a test has to notice.
 
 #include <algorithm>
@@ -63,7 +64,10 @@ struct Instruction {
 #ifndef MEMORY_SIZE
 #define MEMORY_SIZE 8
 #endif
-const int REGISTERS = 14, MEMORY = MEMORY_SIZE, MOST_THREADS = 4;
+#ifndef REGISTER_COUNT
+#define REGISTER_COUNT 14
+#endif
+const int REGISTERS = REGISTER_COUNT, MEMORY = MEMORY_SIZE, MOST_THREADS = 4;
 typedef uint64_t Number;
 typedef vector<Instruction> Code;
 typedef vector<Number> Numbers;
@@ -74,7 +78,10 @@ typedef set<Numbers> Ends;
 Number byte_of(Number value, int place) { return value >> 8 * place & 255; }
 Number low(Number value, int bytes) { return bytes == 8 ? value : value & ((1ull << 8 * bytes) - 1); }
 
-const char* functions[] = {"first", "equal", "sum", "differ", "zero", "second", "first_after_second"};
+const char* functions[] = {"first", "equal", "sum", "differ", "zero", "second", "first_after_second", "lowest_bit",
+                           "first_alone"};
+const int LOWEST_BIT = 7;
+const int ALONE = 8;  // the value of x, but nothing that uses it depends on x
 Number computed(int f, Number x, Number y) {
   switch (f) {
     case 0: return x;
@@ -83,6 +90,7 @@ Number computed(int f, Number x, Number y) {
     case 3: return x != y;
     case 4: return 0;  // but it depends on x and y
     case 5: return y;
+    case LOWEST_BIT: return x & 1;
     default: return x;  // but it depends on y
   }
 }
@@ -340,8 +348,8 @@ struct Promising {
       go(next);
     } else if (i.kind == COMPUTE) {
       next.registers[i.into] = computed(i.f, s.registers[i.first], s.registers[i.second]);
-      next.known[i.into] = max(s.known[i.first], s.known[i.second]);
-      next.rests[i.into] = max(s.rests[i.first], s.rests[i.second]);
+      next.known[i.into] = i.f == ALONE ? 0 : max(s.known[i.first], s.known[i.second]);
+      next.rests[i.into] = i.f == ALONE ? 0 : max(s.rests[i.first], s.rests[i.second]);
       go(next);
     } else if (i.kind == CHOOSE) {
       int chosen = s.registers[i.first] ? i.second : i.base;
@@ -422,10 +430,10 @@ struct Paths {
     const Instruction& i = code[s.pc++];
     if (!i.joined) s.line++;
     if (i.kind == COMPUTE) {
-      unsigned both = s.from[i.first] | s.from[i.second];
+      unsigned both = s.from[i.first] | s.from[i.second], both_picks = s.picks[i.first] | s.picks[i.second];
       s.registers[i.into] = computed(i.f, s.registers[i.first], s.registers[i.second]);
-      s.picks[i.into] = s.picks[i.first] | s.picks[i.second];
-      s.from[i.into] = both;
+      s.picks[i.into] = i.f == ALONE ? 0 : both_picks;
+      s.from[i.into] = i.f == ALONE ? 0 : both;
       return go(s);
     }
     if (i.kind == CHOOSE) {
@@ -653,6 +661,7 @@ struct Search {
       }
     };
     function<void(int)> order = [&](int address) {
+      if (is_too_large) return;
       if (address == MEMORY) return take(0);
       auto& those = stores[address];
       sort(those.begin(), those.end());
@@ -1249,9 +1258,9 @@ bool write_litmus(const Program& program, const string& folder, int number, cons
 
 // Programs come as `name | registers | code | registers | code ...`, one register file and one code for each
 // thread. An instruction is the numbers of its fields, in their order.
-void answer(const string& line) {
+Program read_program(const string& line, string& name) {
   stringstream parts_of(line);
-  string name, text;
+  string text;
   getline(parts_of, name, '|');
   Program program = {};
   for (int t = 0; getline(parts_of, text, '|'); t++) {
@@ -1265,13 +1274,50 @@ void answer(const string& line) {
       all.push_back(i);
     program.threads.push_back(all);
   }
+  return program;
+}
+void write_ends(const Ends& ends) {
+  for (auto& end : ends)
+    for (size_t k = 0; k < end.size(); k++) printf("%s%" PRIu64, k ? "," : " ", end[k]);
+}
+void answer(const string& line) {
+  string name;
+  Program program = read_program(line, name);
   Search arm{program, {}, {}, {}};
   arm.run(true, false);
   printf("%s|", name.c_str());
   if (arm.is_too_large) printf(" too large");
-  else
-    for (auto& end : arm.by_axioms)
-      for (size_t k = 0; k < end.size(); k++) printf("%s%" PRIu64, k ? "," : " ", end[k]);
+  else write_ends(arm.by_axioms);
+  puts("");
+}
+
+// The same with more: after the ends by Axioms, whether those by Promising are the same, and then some memories
+// with the ends of each thread by Promising without the rules that `hazard` and `picks` add. Each is
+// `; thread ; messages ; ends`.
+int memories = 2;
+void answer_more(const string& line) {
+  string name;
+  Program program = read_program(line, name);
+  Search arm{program, {}, {}, {}};
+  hazard = picks = 1;
+  arm.run(true, true);
+  printf("%s|", name.c_str());
+  if (arm.is_too_large) { puts(" too large"); return; }
+  write_ends(arm.by_axioms);
+  printf("| %s |", arm.by_axioms == arm.by_promises ? "same" : "different");
+  hazard = picks = 0;
+  for (int n = 0; n < memories && !arm.tried.empty(); n++) {
+    const Messages& messages = arm.tried[below(arm.tried.size())];
+    for (int t = 0; t < (int)program.threads.size(); t++) {
+      Ends ends;
+      Promising{program, messages, t, ends}.run();
+      if (ends.empty() && below(4)) continue;
+      printf(" ; %d ;", t);
+      for (auto& it : messages) printf(" %d,%d,%d,%" PRIu64, it.by, it.write.at, it.write.bytes, it.write.value);
+      printf(" ;");
+      write_ends(ends);
+    }
+  }
   puts("");
 }
 
@@ -1295,14 +1341,14 @@ int main(int count, char** arguments) {
       {"programs", &programs}, {"seed", &seed}, {"threads", &threads}, {"accesses", &accesses},
       {"most", &most}, {"guarded", &guarded}, {"loaded", &loaded}, {"waits", &waits}, {"fenced", &fenced},
       {"misaligned", &misaligned}, {"paired", &paired}, {"words", &words}, {"shaped", &shaped}, {"shape", &shape},
-      {"chosen", &chosen}, {"picks", &picks},
+      {"chosen", &chosen}, {"picks", &picks}, {"memories", &memories},
       {"one", sizes}, {"two", sizes + 1}, {"four", sizes + 2}, {"eight", sizes + 3},
       {"most_paths", &most_paths}, {"most_candidates", &most_candidates}, {"change", &change}, {"most_cases", &most_cases}, {"hazard", &hazard}, {"lse2", &lse2}, {"ldr", weights}, {"ldar", weights + 1}, {"ldapr", weights + 2}, {"str", weights + 3},
       {"stlr", weights + 4}, {"casal", weights + 5}, {"swpal", weights + 6}, {"ldaddal", weights + 7},
       {"no_stores_alone", &no_stores_alone}, {"no_unseen", &no_unseen}, {"no_loads_alone", &no_loads_alone},
       {"failing_exchange_drains", &failing_exchange_drains}, {"in_order", &in_order}};
   bool is_known = mode == "axioms" || mode == "theorem" || mode == "cases" || mode == "litmus"
-      || mode == "read";
+      || mode == "read" || mode == "threads";
   for (int k = 2; k < count; k++) {
     string it = arguments[k];
     size_t equal = it.find('=');
@@ -1311,17 +1357,17 @@ int main(int count, char** arguments) {
     if (is_known) *names[it.substr(0, equal)] = atoi(it.c_str() + equal + 1);
   }
   if (!is_known || threads > MOST_THREADS || words > MEMORY) {
-    puts("usage: bytes axioms|theorem|cases|litmus|read [name=value ...], with at most 4 threads");
+    puts("usage: bytes axioms|theorem|cases|litmus|read|threads [name=value ...], with at most 4 threads");
     return 2;
   }
-  if (mode == "read") {
+  source_of_chance.seed(seed);
+  if (mode == "read" || mode == "threads") {
     char* line = nullptr;
     size_t size = 0;
-    while (getline(&line, &size, stdin) > 0) answer(line), fflush(stdout);
+    while (getline(&line, &size, stdin) > 0) mode == "read" ? answer(line) : answer_more(line), fflush(stdout);
     free(line);
     return 0;
   }
-  source_of_chance.seed(seed);
   if (mode == "cases") tell_apart = change, change = 0;
   int met = 0, several = 0, wrong = 0, large = 0;
   for (int k = 0; k < programs; k++) {

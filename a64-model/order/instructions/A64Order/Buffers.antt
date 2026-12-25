@@ -1,0 +1,164 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory with a buffer of stores for each thread, for threads that run instructions of A64: upstream's
+-- kind of machine. Loads run in order. A plain store may reach memory before older ones to other bytes.
+-- What the buffers do is as in `../bytes/ByteOrder/Buffers.antt`.
+
+from A64.Machine.Program use
+    Answer, Program, Request, ask, barrier, load, plain, releases, ret, store, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Integer use all
+from A64Order.Code use Call, Code, Phase, calls, inside, item_at, ready, returned, runs, went_on
+from A64Order.Registers use contents
+from ByteOrder.Buffers use MayLand, Store, changed, is_some, through, write_there
+use ByteOrder.Language as Small
+from ByteOrder.Language use Event, ThreadId, Write, called, in_part, number, parts, set, written
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Buffered : Type 0 where
+  pub threads : ThreadId → Phase
+  pub ram : (address : ℕ) → ℕ
+  pub buffers : ThreadId → List Store  -- oldest first
+  pub trace : List Event  -- oldest first
+
+abbrev pub seen_by : Buffered → ThreadId → (address : ℕ) → ℕ
+seen_by now id = through (now.buffers id) now.ram
+
+-- ## What a request does
+
+-- The bytes that it loads.
+abbrev pub loads_from : Request → (address : ℕ) → Bool
+loads_from (load _ address bytes) = in_part address bytes
+loads_from (update address bytes _) = in_part address bytes
+loads_from _ = λ _. false
+
+abbrev pub stored_whole : (address bytes value : ℕ) → Write
+stored_whole address bytes value = record {
+  at = address;
+  bytes = bytes;
+  value = value;
+  is_call = false;
+}
+
+-- What it puts into the buffer.
+abbrev pub issues : Request → List Store
+issues (store plain address bytes value) =
+    map (λ write. record { write = write; is_unordered = true })
+      (parts Small.plain (stored_whole address bytes value))
+issues (store releases address bytes value) =
+    [ record { write = stored_whole address bytes value; is_unordered = false } ]
+issues _ = []
+
+-- What it changes in memory at once. A CASAL that fails changes nothing.
+abbrev pub changes : Request → (seen : ℕ → ℕ) → Option Write
+changes (update address bytes new) seen =
+    write_there address bytes (new (number bytes address seen))
+changes _ _ = none
+
+abbrev pub found : Request → (seen : ℕ → ℕ) → ℕ
+found (load _ address bytes) seen = number bytes address seen
+found (update address bytes _) seen = number bytes address seen
+found _ _ = 0
+
+-- Whether it needs an empty buffer: DMB ISH, and what changes memory at once.
+abbrev pub drains : Request → (seen : ℕ → ℕ) → Bool
+drains (barrier all) _ = true
+drains asked seen = is_some (changes asked seen)
+
+-- ## Steps
+
+abbrev pub with_phase : Buffered → ThreadId → Phase → Buffered
+with_phase now id phase = record now { threads = set now.threads id phase }
+
+abbrev pub after_request :
+    Buffered
+    → ThreadId
+    → (start : State) (loaded stored : ℕ) (asked : Request) → (Answer asked → Program State)
+    → Buffered
+after_request now id start loaded stored asked rest =
+    let seen = seen_by now id in
+    record now {
+      threads =
+          set now.threads id (went_on start loaded stored (ask asked rest) (found asked seen));
+      ram = changed (changes asked seen) now.ram;
+      buffers = set now.buffers id (now.buffers id ++ issues asked);
+    }
+
+abbrev pub asked_for : Call → State → ℕ
+asked_for it s = it.asked (contents s it.asks)
+
+abbrev pub after_call : Buffered → ThreadId → Call → State → (answer : ℕ) → Buffered
+after_call now id it s answer = record now {
+  threads = set now.threads id (inside s 1 0 (ret (returned it s answer)));
+  trace = now.trace ++ [ record { by = id; asked = asked_for it s; answer = answer } ];
+}
+
+abbrev pub landed : Buffered → ThreadId → (left : List Store) → Store → Buffered
+landed now id left it = record now {
+  ram = written it.write now.ram;
+  buffers = set now.buffers id left;
+}
+
+abbrev pub start : Code → Buffered
+start code = record {
+  threads = λ id. ready (code.states id);
+  ram = code.memory;
+  buffers = λ _. [];
+  trace = [];
+}
+
+mod _ (code : Code) where
+  pub data StepOf (id : ThreadId) (now : Buffered) : Buffered → Type 0 where
+    begins : {s : State} {i : _}
+        → now.threads id ≡ ready s
+        → item_at code id s.pc ≡ some (runs i)
+        → StepOf id now (with_phase now id (inside s 0 0 (step i s)))
+    asks :
+        {start : State} {loaded stored : ℕ} {asked : Request} {rest : Answer asked → Program State}
+        → now.threads id ≡ inside start loaded stored (ask asked rest)
+        → (drains asked (seen_by now id) ≡ true → now.buffers id ≡ [])
+        → StepOf id now (after_request now id start loaded stored asked rest)
+    ends : {start after : State} {loaded stored : ℕ}
+        → now.threads id ≡ inside start loaded stored (ret after)
+        → StepOf id now (with_phase now id (ready after))
+    -- The outside may answer whatever `allows` lets it. The thread's stores may still be in its buffer.
+    calls_out : {s : State} {it : Call} (answer : ℕ)
+        → now.threads id ≡ ready s
+        → item_at code id s.pc ≡ some (calls it)
+        → (it.is_drained ≡ true → now.buffers id ≡ [])
+        → it.allows now.trace (asked_for it s) answer ≡ true
+        → StepOf id now (after_call now id it s answer)
+    lands : (older : List Store) (it : Store) (newer : List Store)
+        → now.buffers id ≡ older ++ it ∷ newer
+        → MayLand older it
+        → StepOf id now (landed now id (older ++ newer) it)
+
+  -- What the step stores in memory, or its call.
+  abbrev pub brings : {id : ThreadId} {now next : Buffered} → StepOf id now next → Option Write
+  brings (begins _ _) = none
+  brings {id} {now} (asks {asked = asked} _ _) = changes asked (seen_by now id)
+  brings (ends _) = none
+  brings (calls_out {s} {it} answer _ _ _ _) = some (called (asked_for it s) answer)
+  brings (lands _ it _ _ _) = some it.write
+
+  -- Whether the thread goes on by a step or a store leaves its buffer, as numbers.
+  abbrev pub executions : {id : ThreadId} {now next : Buffered} → StepOf id now next → ℕ
+  executions (lands _ _ _ _ _) = 0
+  executions _ = 1
+
+  abbrev pub landings : {id : ThreadId} {now next : Buffered} → StepOf id now next → ℕ
+  landings (lands _ _ _ _ _) = 1
+  landings _ = 0
+
+  pub data Reaches : Buffered → Type 0 where
+    starts : Reaches (start code)
+    then_step : {id : ThreadId} {before after : Buffered}
+        → Reaches before
+        → StepOf id before after
+        → Reaches after

@@ -6,6 +6,9 @@
 -- A pair or a q register is two accesses, one after the other. Registers hold numbers of any size, and
 -- there are as many as one likes, so that some can stand for flags or for what an instruction keeps
 -- between its accesses. ISB isn't there: without it the model allows more.
+--
+-- `../../instructions` runs the real instructions on this: each request to memory is an instruction here,
+-- and so is what an instruction does to the registers at its end.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
@@ -33,6 +36,18 @@ pub data StoreKind : Type 0 where
 pub data Fence : Type 0 where
   full loads stores : Fence
 
+-- What one register gets. `by` only decides which operand it is, as for `choose` below.
+pub record Result : Type 0 where
+  pub into : ℕ
+  pub by : Operand
+  pub from : (decided : ℕ) → Operand
+
+-- A call of the outside: which thread asked for what, and what the outside answered.
+pub record Event : Type 0 where
+  pub by : ThreadId
+  pub asked : ℕ
+  pub answer : ℕ
+
 pub data Instruction : Type 0 where
   load : (kind : LoadKind) (into bytes : ℕ) (at : Operand) → Instruction
   store : (kind : StoreKind) (bytes : ℕ) (at value : Operand) → Instruction
@@ -46,11 +61,23 @@ pub data Instruction : Type 0 where
   -- dependency]. So a later load may take its address from `into` before the loads that `by` rests on
   -- are done, and no later store that depends on `into` may.
   choose : (into : ℕ) (by : Operand) (from : (decided : ℕ) → Operand) → Instruction
-  jump : (to : Operand) → Instruction  -- and so each branch
+  jump : (to : Operand) → Instruction  -- and so each conditional branch
+  -- The end of an A64 instruction: some registers get their new values at once, computed from what was
+  -- there before, and the thread goes on at `to`. Later stores wait for the registers in `control` [a
+  -- control dependency], but not for the others in `to`: BR, BLR and RET order nothing.
+  finish : (results : List Result) (to : Operand) (control : List ℕ) → Instruction
+  -- The thread asks the outside for something, and `into` gets the answer. The outside sees all calls in
+  -- one order. `allows` says which answers there can be after the calls so far, oldest first. If
+  -- `is_drained`, then others see all earlier stores of the thread before the call.
+  call :
+      (into : ℕ) (asked : Operand) (is_drained : Bool)
+      (allows : (before : List Event) (asked answer : ℕ) → Bool)
+      → Instruction
 
 pub record Program : Type 0 where
   pub count : ℕ  -- of its threads
   pub code : ThreadId → (pc : ℕ) → Option Instruction
+  pub starts_at : ThreadId → ℕ  -- the PC
   pub memory : (address : ℕ) → ℕ  -- each byte at the start, and so the registers
   pub registers : ThreadId → (register : ℕ) → ℕ
 
@@ -66,6 +93,16 @@ all_of (register ∷ rest) registers = registers register ∷ all_of rest regist
 
 abbrev pub value_of : Operand → (registers : ℕ → ℕ) → ℕ
 value_of it registers = it.gives (all_of it.uses registers)
+
+-- The operand that a result is computed from.
+abbrev pub operand_of : Result → (registers : ℕ → ℕ) → Operand
+operand_of it registers = it.from (value_of it.by registers)
+
+-- The registers after `results`, whose operands have their values from `old`.
+unfoldable pub with_results : List Result → (old registers : ℕ → ℕ) → ℕ → ℕ
+with_results [] old registers = registers
+with_results (it ∷ rest) old registers =
+    with_results rest old (set registers it.into (value_of (operand_of it old) old))
 
 -- What a thread is to its own instructions, on either machine.
 pub record Thread : Type 0 where
@@ -84,10 +121,20 @@ is_release releases = true
 -- ## Bytes
 
 -- A store to the bytes from `at` on. Memory gets the lowest byte of the value first.
+--
+-- A call stands among the stores of all threads as one of no bytes, with the answer in place of the
+-- address and with what was asked for in place of the value.
 pub record Write : Type 0 where
   pub at : ℕ
   pub bytes : ℕ
   pub value : ℕ
+  pub is_call : Bool
+
+abbrev pub called : (asked answer : ℕ) → Write
+called asked answer = record { at = answer; bytes = 0; value = asked; is_call = true }
+
+abbrev pub event_of : ThreadId → Write → Event
+event_of by it = record { by = by; asked = it.value; answer = it.at }
 
 unfoldable pub in_part : (at bytes address : ℕ) → Bool
 in_part at bytes address = leb at address && ltb address (at + bytes)
@@ -114,7 +161,8 @@ is_whole bytes at = leb bytes 8 && eqb (at % bytes) 0
 unfoldable pub each_byte : (bytes at value : ℕ) → List Write
 each_byte zero _ _ = []
 each_byte (suc bytes) at value =
-    record { at = at; bytes = 1; value = value % 256 } ∷ each_byte bytes (suc at) (value / 256)
+    record { at = at; bytes = 1; value = value % 256; is_call = false }
+    ∷ each_byte bytes (suc at) (value / 256)
 
 -- What others can see of a store.
 abbrev pub parts : StoreKind → Write → List Write

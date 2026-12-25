@@ -20,10 +20,12 @@ That is a test, not a proof. Nothing is proved about any program for the Mac yet
 
 Compiler, model and proofs are meant to share the one `Instruction`.
 
-`order` is about the order between threads, for two small languages. It isn't about the real instructions yet.
+`order` is about the order between threads, for two small languages, for threads that run these instructions, and for the memory of a process on macOS.
 
 - `order/antt/A64Order` has one size of word: a model of Arm's order, and a theorem that a program without races shows nothing on it that a machine with store buffers, as in `x86-model`, doesn't show. [`Statement.antt`](order/antt/A64Order/Statement.antt) says it with its two premises.
 - `order/bytes/ByteOrder` does the same with bytes, for the kinds of access and the barriers that the compiler emits. See [below](#the-order-of-memory-with-bytes).
+- `order/instructions/A64Order` has the same theorem for threads that run the instructions of `a64`. See [below](#the-order-of-memory-for-a64s-instructions).
+- `order/macos/MacOSOrder` has Arm's order as the memory that `macos` asks for, with a proof of its laws. See [below](#the-memory-of-a-process-on-macos).
 
 ## What the model doesn't say
 
@@ -70,13 +72,13 @@ FPCR is 0 in all of this. Then Arm says:
 - An atomic operation or an ordered access that isn't aligned isn't something that the compiler emits. The model takes it as whole.
 - A `casal` that fails is a load that acquires. The load of a `casal` waits for the address, but not for the register to compare with.
 
-[`Buffers.antt`](order/bytes/ByteOrder/Buffers.antt) is a small copy of the compiler's machine with store buffers. [`Statement.antt`](order/bytes/ByteOrder/Statement.antt) has the theorem, and [`Hiding.antt`](order/bytes/ByteOrder/Proofs/Hiding.antt) its proof. If a program has no race on the machine with store buffers (`IsRaceFree`), and each of its atomic operations waits for what decides whether it stores (`UpdatesWait`), then:
+[`Buffers.antt`](order/bytes/ByteOrder/Buffers.antt) is a small copy of the compiler's machine with store buffers. [`Statement.antt`](order/bytes/ByteOrder/Statement.antt) has the theorem, and [`Hiding.antt`](order/bytes/ByteOrder/Proofs/Hiding.antt) its proof. If a program has no race on the machine with store buffers (`IsRaceFree`), and a run on Arm meets `RunWaits` (each atomic operation waits for what decides whether it stores, and later stores wait for what a jump's target rests on), then:
 
 - Whatever a finished run on Arm ends with, a run on that machine ends with, and its memory gets the same stores in the same order (`ShowsNoMore`).
 - The same holds for the stores that memory has had at any moment of a run (`ShowsNoMoreSoFar`).
 - Beside a run on Arm without an end there is one on that machine without an end (`ShowsNoMoreForEver`). It is one run: the steps from each moment to the next bring exactly Arm's next stores, in Arm's order. Memory gets each of Arm's stores, each thread executes as many instructions and is at the same places, and no store stays in a buffer for ever. The run on Arm has to meet `SeesAll`: from some time on, no thread loads anything older than a given store.
 
-`Examples/Allowed.antt` applies it to a flag and to a lock, `Examples/Fencing.antt` to two threads with `dmb ish`, and `Examples/Waiting.antt` to a loop that never ends. `Examples/Choosing.antt` has what waits for a `csel` and what doesn't. `Examples/Comparing.antt` and `Examples/Waiting.antt` show that it is false without `UpdatesWait`, without `SeesAll` and without two of the three parts of `IsRaceFree`. For the third, `StoresAlone`, no such program is known.
+`Examples/Allowed.antt` applies it to a flag and to a lock, `Examples/Fencing.antt` to two threads with `dmb ish`, and `Examples/Waiting.antt` to a loop that never ends. `Examples/Choosing.antt` has what waits for a `csel` and what doesn't, and `Examples/Jumping.antt` a jump without the second part of `RunWaits`. `Examples/Comparing.antt` and `Examples/Waiting.antt` show that it is false without the first part of `RunWaits`, without `SeesAll` and without two of the three parts of `IsRaceFree`. For the third, `StoresAlone`, no such program is known.
 
 The premises are meant to come from the invariants that the compiler's proof has for its machine with store buffers, in `rattle/compiler/backend/refinement`. Nothing of that is written yet:
 
@@ -87,14 +89,67 @@ The premises are meant to come from the invariants that the compiler's proof has
 | `unseen`, for ordered loads and atomic operations | `guarded` of `IsCoherent` |
 | `loads_alone`, for MIR's memory | `shared_has_rights`, in `Rights.antt` |
 | `loads_alone`, for the cache of tables | `stays_fixed`, in `function/src/Cache.antt`: a byte that code may read at any time never changes |
-| `UpdatesWait` | the code: the address of each `casal` is computed from the register to compare with. `waits_by_code` proves the premise from that |
+| `RunWaits` | the code: the address of each `casal` is computed from the register to compare with, and a conditional branch on the target stands before each `br`, `blr` and `ret`. `waits_by_code` in `Examples/Running.antt` proves the premise for the former. For the latter see the next section |
 | `SeesAll` | an assumption about the processor, as `to_stores` is for x86-64 |
 
 Between this and the real machine there is still more than the premises:
 
-- The threads are lists of instructions of the small language. The real ones are the trees of requests of `a64`, and one instruction can have several accesses.
 - The machine with store buffers is the small copy. In the compiler's, a compare-and-exchange that fails has to wait for an empty buffer, and here it is a load that doesn't. With that wait memory can't get the stores in Arm's order: one thread does `str x` and a `casal` on `y` that fails, the other does `stlr y`. On Arm the store to `y` can come first and the `casal` still load the old `y`. So the machine for the Mac should let a failing one go on. In random programs without races no end was lost with the wait.
-- An output is a request to the system. The theorem speaks of the stores that memory has had, so an output has to become a step in the order of memory.
+- Accesses to code aren't in it, so nothing here says when a thread sees code that another has written.
+
+## The order of memory for A64's instructions
+
+[`Code.antt`](order/instructions/A64Order/Code.antt) has threads that run A64 instructions and call the outside. An instruction isn't one step: it begins, does the requests of its tree one after another, and ends. Other threads can do something in between.
+
+[`Arm.antt`](order/instructions/A64Order/Arm.antt) says what each of these steps does on Arm. It is one instruction of the small language, and `execute` of `ByteOrder.Promising` does it. The numbers come from the tree, and what they depend on from `uses`:
+
+- An address, a stored number and a written register wait for the registers that `uses` lists for them. After CSEL, CSET, CSINC and FCSEL only the register counts that the condition chooses, and what decided comes with `picked_by`.
+- Later stores wait for `control`, never for `target`. So BR, BLR and RET order nothing.
+- `sp` carries no dependency, and neither do the flags that SETF8, SETF16 and RMIF leave alone.
+- A call of the outside is a step in the order of memory. It comes after all earlier loads of its thread, and everything after it comes later. The outside sees the calls of all threads in that order.
+
+[`Buffers.antt`](order/instructions/A64Order/Buffers.antt) is the machine with store buffers for the same threads. A CASAL that fails goes on there without an empty buffer.
+
+[`Statement.antt`](order/instructions/A64Order/Statement.antt) has the theorem, and `hides_runs` in [`Proofs/Hiding.antt`](order/instructions/A64Order/Proofs/Hiding.antt) proves it for every instruction of `Syntax`. If code has no race on the machine with store buffers (`IsRaceFree`) and a run on Arm meets `RunWaits`, then that machine shows the same: the same registers, the same memory, and the same calls with the same answers. For a run without an end it shows the same at each time, and with `SeesAll` one run there does all that the run on Arm does. In a finite run each store that others have seen must be made (`IsSettled`).
+
+`hides_stops` in [`Proofs/Cutting.antt`](order/instructions/A64Order/Proofs/Cutting.antt) is for a run that is stopped anywhere, as when a process ends while its threads go on. Some stores may then be promises that are still open. `IsReal` asks that each thread could keep its own if it went on alone, whatever the others do. Then the machine with store buffers can be where memory is the same and the outside has got the same calls. This is for what is seen while the process runs. Once it has ended, by `exit`, a signal or a fault, no thread takes another step, so `IsReal` leaves no promise open (`all_kept_at_the_end` in [`Proofs/Ending.antt`](order/macos/MacOSOrder/Proofs/Ending.antt)). The theorem for that is `hides_runs`, which has the registers too, and so the exit code. For `hides_stops` all runs of the code must meet `RunWaits`. The proof lets the threads go on one after another until all promises are kept: until then a thread can't have learned of anything new, so it does what it can do alone. `Examples/Stopping.antt` has a program in which the outside, once it has seen a call, finds in memory what the thread had stored before it, wherever the run is stopped. The theorem is false without `IsReal` (`without_real` there).
+
+The proof turns each step into one of the small language, for which `ByteOrder` has the theorem.
+
+`RunWaits` asks three things of code:
+
+| Before | What later stores must wait for already |
+|---|---|
+| a CASAL | what its compare register rests on, or else its address must rest on that too |
+| the end of BR, BLR and RET | what the target rests on. A conditional branch on the register is enough, as in `cbz x30, next; next: ret`, or a load that acquires |
+| the end of an instruction that writes `sp` or leaves a flag alone | what the value of `sp` or of the flag rests on |
+
+The theorem is false without any one of them: `without_waiting` in `Examples/Exchanging.antt`, `jumping_shows_more` in `Examples/Jumping.antt` and `shows_more_through_sp` in `Examples/Leaving.antt` are programs without races that show more on Arm.
+
+A plain RET at the end of a function that keeps its return address on the stack doesn't meet it. Nor is it enough that on the machine with store buffers no other thread ever has a store to that stack in its buffer: `stacking_shows_more` in `Examples/Stacking.antt` is such a program, and it shows more on Arm. On Arm the store at a wrong address can come first, and be the reason why the wrong address is on the stack.
+
+[`Proofs/Waiting.antt`](order/instructions/A64Order/Proofs/Waiting.antt) has two tests that can be computed, for each item of the code and each way from one to the next. They need a table of what is known at each address, such as that x3 rests on nothing that x9 doesn't. Code that passes them meets `RunWaits` in all its runs (`always_waits`). Nothing computes that table for the compiler's code yet.
+
+The examples apply the theorem to a CASAL, to a jump, and to a thread that calls the outside to tell another that a number is there (`Examples/Calling.antt`).
+
+## The memory of a process on macOS
+
+`macos` leaves the memory between threads open: `MacOS.Machine.Memory` has what a model of it consists of, and `MacOS.Machine.Laws` what is asked of one. [`Model.antt`](order/macos/MacOSOrder/Model.antt) is Arm's order in that form, and `is_usable` in [`Proofs/Usable.antt`](order/macos/MacOSOrder/Proofs/Usable.antt) proves all of these laws. `Proofs/Same.antt` says that a thread's steps for its instructions are those of `A64Order.Arm`, in both directions.
+
+What instructions don't do is assumed of macOS and libSystem:
+
+- A function loads and stores its bytes after all that the thread has done before.
+- What x19 to x29 and v8 to v15 rest on is the same after a function as before. The other registers rest on nothing (`returns`). `Examples/Returning.antt` has a store that waits for a number which was loaded before the call. If those registers rested on nothing too, a value that no thread has computed could go round there.
+- A new thread learns what the one that started it has done, and a thread that goes to sleep at an address what those had done that woke threads there before. Its later loads miss no store that they had made (`hands_on` in [`Proofs/Handing.antt`](order/macos/MacOSOrder/Proofs/Handing.antt)). No law asks for that.
+
+`Laws.antt` leaves it to the model that a real state always has a next one that is real. This isn't proved for `MacOSOrder`.
+
+A theorem that turns a whole run of a process into one of `A64Order.Arm` needs more, and none of it is there yet:
+
+- A place in the order of memory for each step on what the threads share. Now another thread may see a store that comes after a call of the outside before that call is made. `Calls` in `Model.antt` is the field of `MemoryModel` that would give it one, and `Proofs/Calling.antt` has its laws: calls stand in memory in the order in which they are made, and others see nothing early that its thread stores after it. It is for `request`, `answer`, `show`, `notify`, `change`, `map`, `unmap`, `forbid`, `spawn`, `sleep`, `wait`, `wake` and the end of a thread or of the process. A `look` for the address of `errno` needs none.
+- An item of `A64Order.Code` for a function without such a step, which changes registers and nothing else.
+- Calls that read and write memory. A `Call` of `A64Order.Code` has only the numbers in registers and one answer, so it can neither send the bytes of a buffer nor fill one.
+- Threads that start others. `A64Order.Code` has all of them from the start.
 
 ## What is trusted
 
@@ -102,7 +157,7 @@ A theorem about a program will rest on `Syntax`, `Encoding`, `Word`, `Mask`, `Ma
 
 The arithmetic of IEEE 754 isn't written again. `Meaning/Ieee` takes the values of words, rounding, sums, products, fused products, quotients, roots and conversions from `X86.Arith.Ieee` in `../x86-model`, and with it `X86.State.Mxcsr`, `X86.Base` (`Prelude`, `Bits`, `Table`), and some of `X86.Std`. These are shared, and trusted here as they are there. NaNs, zeros, the order of floats and FPSR are Arm's, and aren't shared.
 
-A theorem about threads will also rest on two more things: that Arm counts the dependencies that `uses` and `control` list, and that each kind of request orders what Arm's rules say. `uses.py` tests values, not order. `order.py` compares the lists with herd7 7.59, which has Arm's rules, for 347 forms: the loads and stores of all registers, the atomic operations, and most forms on integers. `kinds.py` compares the kinds, with one size of access at each address. No test here has accesses of different sizes that overlap.
+A theorem about threads will also rest on two more things: that Arm counts the dependencies that `uses` and `control` list, and that each kind of request orders what Arm's rules say. `uses.py` tests values, not order. `order.py` compares the lists with herd7 7.59, which has Arm's rules, for 347 forms: the loads and stores of all registers, the atomic operations, and most forms on integers. `kinds.py` compares the kinds, with one size of access at each address. `instructions.py` in `order/tests` has accesses of different sizes that overlap.
 
 herd7 can't read 541 forms. For these the lists rest on reading alone. `reading.py` follows the registers through Arm's pseudocode, but that isn't the memory model: the manual (DDI 0487 N.a, B2.3) only says that a data dependency inside an instruction is where its semantics consumes a value, also where the value makes no difference.
 
@@ -163,6 +218,8 @@ The cases of `hardware.py` ran on both processors, with the same results to the 
 | `bytes.py` | the model with bytes with Arm's axioms, by a copy of both in C++, and the axioms with what the theorem claims of finished runs | No difference in 10,290 programs, and none in 14,906 programs without races. All 29 changes to the copy are noticed, and so are two premises left out |
 | `bytes.py` | that copy with `execute`, as AnTT evaluates it | No difference in 2,400 cases, nor in those picked because one of the 29 changes shows there |
 | `herd.py` | the axioms, as `bytes.cpp` has them, with herd7: on random programs, on tests that herd7's own generator makes, and on herd7's own tests | No difference in 4,839 random programs with aligned accesses, 646 of them with accesses of 8 bytes and 1,828 made for `csel`, in 2,456 generated tests and in 146 of herd7's own. With misaligned accesses herd7 shows less in 192 of 928, as its variant for them doesn't let a load take its bytes from several such stores. 218 generated tests were too large, and 5 have something that the language hasn't |
+| `instructions.py` | `A64Order.Arm`, as AnTT evaluates it, with a second reading of Arm's rules that turns random programs of real instructions into the small language of `bytes.cpp`. They have pairs, 16 bytes, lanes, sizes that overlap, and all atomic operations that the compiler emits | No difference in 3,654 programs with 3,655 different words, whose threads AnTT ran 16,301 times. 1,346 more were too large for the copy. With another seed there was none in 1,582 more. 17 changes to the second reading are noticed. The 18th, a start of an instruction that orders nothing, makes no difference, as expected |
+| `instructions.py --herd` | the same reading with herd7, on those programs that it can read | The same states in 2,600 of 2,727 programs, and in 278 of 287 with another seed. herd7 refused 116 of the former and 9 of the latter, or took over two minutes. In 10 with misaligned accesses it shows less, as with `herd.py`. In one more it shows a single state, in which memory is as at the start although both threads store there, so that state is wrong. A first run of 215 programs had 16 with other numbers. Each has a STR or STP of a B, H or S register or an LD1R, which herd7 7.59 gets wrong: after `str b0, [x20]` the 7 bytes behind the stored one are wrong as well, and `ld1r` leaves the upper half 0. So the script now leaves such programs out |
 
 The axioms are those of herd7's `aarch64.cat`. They have two rules that the model leaves out, so the model allows more:
 

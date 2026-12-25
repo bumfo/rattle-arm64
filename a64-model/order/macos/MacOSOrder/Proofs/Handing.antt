@@ -1,0 +1,268 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it gives when a thread hands on what it knows and another learns it. A new thread learns from the
+-- one that starts it, and one that goes to sleep at an address from all that woke threads there before.
+-- What the second one loads from then on is as of the last store that the first one had made, or later.
+-- No law of `MacOS.Machine.Laws` asks for it.
+
+from A64.Machine.Program use LoadKind, Request, barrier, load, store, update
+from A64Order.Arm use asking
+use ByteOrder.Language as Small
+from ByteOrder.Language use ThreadId, Write, in_part
+from ByteOrder.Promising use Memory, Views, after_call
+from ByteOrder.Proofs.Bytes use all_in_so
+from ByteOrder.Proofs.Later use Grows, grows, makes_only
+from ByteOrder.Proofs.Reading use
+    Executes, Makes, can_make, can_read, chooses, computes, does, does_call, does_full, does_load,
+    does_loads, does_store, does_stores, fails, finishes, jumps, no_more, one_more, updated, updates
+from MacOSOrder.Model use
+    View, after_request, all_done, arm, before_fill, calls, drained, fills, first_view, one_by_one,
+    promised, reads, serves
+from MacOSOrder.Proofs.Calling use
+    Takes, asks, calls_out, comes_back, commits, is_told, looks, starts, stores_in
+from Prim use absurd
+from Prim.Native.Nat use max, suc, ℕ, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+-- What a thread has handed on is still in what has come together at an address since.
+pub data Has (known : ℕ) : (all : ℕ) → Type 0 where
+  itself : Has known known
+  joined : {all : ℕ} (more : ℕ) → Has known all → Has known (arm.joins all more)
+  joins_in : (before : ℕ) → Has known (arm.joins before known)
+
+has_all : {known all : ℕ} → Has known all → known ≤ all
+has_all itself = omega
+has_all (joined _ before) = omega (has_all before)
+has_all (joins_in _) = omega
+
+-- ## The thread that learns
+
+abbrev pub Knows : (all : ℕ) → View → Type 0
+Knows all v = all ≤ v.views.acquired
+
+pub learned : (all : ℕ) (v : View) → Knows all (arm.learns all v)
+learned _ _ = omega
+
+-- What a request does to the thread's views is all that `execute` does. The rest of `after_request` counts.
+keeps_views : {P : Views → Type 0} {v : View} {after : Views} {choice : ℕ → ℕ} (asked : Request)
+    → P after
+    → P (after_request v asked choice after).views
+keeps_views (load _ _ _) it = it
+keeps_views (store _ _ _ _) it = it
+keeps_views (update _ _ _) it = it
+keeps_views (barrier _) it = it
+
+reads_know :
+    {memory : Memory} {id : ThreadId} {v : View} {address all : ℕ} {given : List ℕ} {after : Memory}
+    {view : View}
+    → arm.Reads id memory v address given after view
+    → Knows all v
+    → Knows all view
+reads_know (reads _ _ _) it = omega it
+
+pub still_knows : {all : ℕ} {id : ThreadId} {memory after : Memory} {v view : View}
+    → Takes id memory v after view
+    → Knows all v
+    → Knows all view
+still_knows starts it = it
+still_knows {all} {id} {memory} {v = v} (asks {asked} (serves new choice {after} step _)) it =
+    keeps_views {P = λ s. all ≤ s.acquired} {v = v} {choice = choice} asked (omega (it, more))
+  where
+    more : v.views.acquired ≤ after.acquired
+    more =
+        (grows (
+          does (promised id new memory) id v.views (asking v.parts v.loaded v.stored asked) choice
+            after step)).acquired
+still_knows commits it = it
+still_knows (looks step) it = reads_know step it
+still_knows {id = id} {memory} {v = v}
+      (stores_in {address} {bytes} (fills new choice {after} makes _)) it =
+    let made =
+      can_make (promised id new memory) id (one_by_one address bytes) false (before_fill v.views)
+        (before_fill v.views) (before_fill v.views) choice (drained v.views) after makes in
+    omega ((makes_only made).acquired, it)
+still_knows comes_back it = it
+still_knows is_told it = omega it
+still_knows (calls_out (calls _ _)) it = omega it
+
+-- ## What it loads
+
+if_so : {A : Type 0} {it : Bool} {some_after : Option A} {after : A}
+    → cond it some_after none ≡ some after
+    → it ≡ true
+if_so {it = true} _ = refl
+if_so {it = false} never = absurd grind_qf
+
+pub loads_late :
+    {memory : Memory} {id : ThreadId} {v : View} {kind : LoadKind} {address bytes time given : ℕ}
+    {after : Memory} {view : View}
+    → arm.Serves id memory v (load kind address bytes) given after view
+    → Knows time v
+    → view.is_late time ≡ true
+loads_late {memory} {id} {v = v} {address = address} {bytes} (serves new choice step _) knows =
+    all_in_so bytes address _ λ place inside.
+      let can = can_read (promised id new memory) v.views _ bytes address _ (if_so step) in
+      grind (can.after_needs place inside, knows)
+
+pub updates_late :
+    {memory : Memory} {id : ThreadId} {v : View} {address bytes : ℕ} {new : ℕ → Option ℕ}
+    {time given : ℕ} {after : Memory} {view : View}
+    → 1 ≤ bytes
+    → arm.Serves id memory v (update address bytes new) given after view
+    → Knows time v
+    → view.is_late time ≡ true
+unfolding in_part
+updates_late {memory} {id} {v = v} {address = address} {bytes} some_bytes (serves new choice step _)
+      knows =
+    let can = can_read (promised id new memory) v.views _ bytes address _ (if_so step) in
+    grind (can.after_needs address (grind some_bytes), knows)
+
+pub reads_late :
+    {memory : Memory} {id : ThreadId} {v : View} {address time : ℕ} {given : List ℕ}
+    {after : Memory} {view : View}
+    → arm.Reads id memory v address given after view
+    → Knows time v
+    → view.is_late time ≡ true
+reads_late {memory} {v = v} {address} (reads size time may) knows =
+    all_in_so size address _ λ place inside.
+      let can = can_read memory (drained v.views) _ size address time may in
+      grind (can.after_needs place inside, knows)
+
+-- ## The thread that hands on
+
+-- Each store that the thread has made is one that it hands on.
+abbrev pub AllCounted : Views → Type 0
+AllCounted s = (time : ℕ) → s.made time ≡ true → time ≤ all_done s
+
+pub first_counted : AllCounted first_view.views
+first_counted _ never = absurd grind_qf
+
+makes_counted :
+    {memory : Memory} {id : ThreadId} {is_release : Bool} {before needs rests : ℕ}
+    {writes : List Write} {s last : Views}
+    → Makes memory id is_release before needs rests writes s last
+    → AllCounted s
+    → AllCounted last
+makes_counted no_more counted = counted
+makes_counted {s = s} (one_more now _ rest) counted =
+    makes_counted rest λ time made. go time (eqb time now) refl made (counted time)
+  where
+    go : (time : ℕ) (is_it : Bool)
+        → eqb time now ≡ is_it
+        → cond is_it true (s.made time) ≡ true
+        → (s.made time ≡ true → time ≤ all_done s)
+        → time ≤ max s.acquired (max s.read (max now s.written))
+    go _ true same _ _ = grind same
+    go _ false _ made before = omega (before made)
+
+executes_counted : {memory : Memory} {id : ThreadId} {s after : Views} {it : Small.Instruction}
+    → Executes memory id s it after
+    → AllCounted s
+    → AllCounted after
+executes_counted {memory} {id} {s} step counted = go step (grows step)
+  where
+    same : {after : Views}
+        → after.made ≡ s.made
+        → after.written ≡ s.written
+        → Grows s after
+        → AllCounted after
+    same made written more time it_made =
+        omega (counted time (subst (λ made. made time ≡ true) made it_made), written, more.read,
+          more.acquired)
+
+    one_more_made : (all now time : ℕ)
+        → max s.acquired (max s.read s.written) ≤ all
+        → now ≤ all
+        → cond (eqb time now) true (s.made time) ≡ true
+        → time ≤ all
+    one_more_made all now time more there = by_case (eqb time now) refl
+      where
+        by_case : (is_it : Bool)
+            → eqb time now ≡ is_it
+            → cond is_it true (s.made time) ≡ true
+            → time ≤ all
+        by_case true same _ = let equal : time ≡ now = grind_qf same in omega (equal, there)
+        by_case false _ made = omega (counted time made, more)
+
+    go : {it : Small.Instruction} {after : Views}
+        → Executes memory id s it after
+        → Grows s after
+        → AllCounted after
+    go (does_load _ _ _) more = same refl refl more
+    go (does_store makes) _ = makes_counted makes counted
+    go (fails _ _ _ _) more = same refl refl more
+    go (updates {into} {bytes} {at} {uses} time value stored_at _ _ _) _ = λ now.
+        one_more_made (all_done (updated memory id s into bytes at uses time value stored_at))
+          stored_at now omega omega
+    go does_full more = same refl refl more
+    go does_loads more = same refl refl more
+    go does_stores more = same refl refl more
+    go computes more = same refl refl more
+    go chooses more = same refl refl more
+    go jumps more = same refl refl more
+    go finishes more = same refl refl more
+    go (does_call {into} answer time _ _) _ =
+        λ now. one_more_made (all_done (after_call s into answer time)) time now omega omega
+
+reads_counted :
+    {memory : Memory} {id : ThreadId} {v : View} {address : ℕ} {given : List ℕ} {after : Memory}
+    {view : View}
+    → arm.Reads id memory v address given after view
+    → AllCounted v.views
+    → AllCounted view.views
+reads_counted (reads _ _ _) counted = λ time made. omega (counted time made)
+
+-- So does each step of the thread.
+pub still_counted : {id : ThreadId} {memory after : Memory} {v view : View}
+    → Takes id memory v after view
+    → AllCounted v.views
+    → AllCounted view.views
+still_counted starts counted = counted
+still_counted {id} {memory} {v = v} (asks {asked} (serves new choice {after} step _)) counted =
+    keeps_views {P = AllCounted} {v = v} {choice = choice} asked (
+      executes_counted
+        (does (promised id new memory) id v.views (asking v.parts v.loaded v.stored asked) choice
+          after step)
+        counted)
+still_counted commits counted = counted
+still_counted (looks step) counted = reads_counted step counted
+still_counted {id} {memory} {v = v} (stores_in {address} {bytes} (fills new choice {after} makes _))
+      counted =
+    makes_counted
+      (can_make (promised id new memory) id (one_by_one address bytes) false (before_fill v.views)
+        (before_fill v.views) (before_fill v.views) choice (drained v.views) after makes)
+      λ time made. omega (counted time made)
+still_counted comes_back counted = counted
+still_counted is_told counted = λ time made. omega (counted time made)
+still_counted {memory = memory} {v = v} (calls_out (calls _ _)) counted =
+    λ time made. omega (go time (eqb time (suc memory.length)) refl made (counted time))
+  where
+    go : (time : ℕ) (is_it : Bool)
+        → eqb time (suc memory.length) ≡ is_it
+        → cond is_it true (v.views.made time) ≡ true
+        → (v.views.made time ≡ true → time ≤ all_done v.views)
+        → time ≤ max (suc memory.length) (all_done v.views)
+    go _ true same _ _ = grind same
+    go _ false _ made before = omega (before made)
+
+-- ## Both together
+
+-- After the first thread has handed on what it knows, whatever else has come to it before the second thread
+-- learns it, and whatever that one does then, its loads miss no store that the first had made.
+pub hands_on :
+    {memory : Memory} {id : ThreadId} {v : View} {known all : ℕ} {later : Memory} {other : ThreadId}
+    {after : Memory} {w view : View} {kind : LoadKind} {address bytes given : ℕ}
+    → AllCounted v.views
+    → arm.Releases id memory v known
+    → Has known all
+    → Knows all w
+    → arm.Serves other later w (load kind address bytes) given after view
+    → (time : ℕ) → v.views.made time ≡ true
+    → view.is_late time ≡ true
+hands_on counted handed has knows step time made =
+    loads_late step (omega (counted time made, handed, has_all has, knows))

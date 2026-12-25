@@ -1,0 +1,726 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A search through all that threads with instructions of A64 can do on the machine with store buffers.
+-- What it says of code without loops is a proof by computation. It is that of
+-- `../../bytes/ByteOrder/Examples/Exploring.antt` with one thing more: the start and the end of an
+-- instruction change nothing that another thread sees, so the search takes them at once, and looks only
+-- at states in which each thread is about to ask for something, to call the outside, or to stop.
+
+from A64.Machine.Program use Answer, Program, Request, ask, exit, load, plain, ret
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64Order.Buffers use
+    Buffered, Reaches, StepOf, after_call, after_request, asked_for, asks, begins, calls_out,
+    changes, drains, ends, found, landed, lands, loads_from, seen_by, start, starts, then_step,
+    with_phase
+from A64Order.Code use
+    Call, Code, Item, Phase, calls, inside, item_at, ready, returned, runs, went_on
+from A64Order.Statement use IsRaceFree, LoadsAlone, StoresAlone, Unseen, asked_by
+from ByteOrder.Buffers use Store, changed, holds, holds_unordered
+from ByteOrder.Examples.Exploring use
+    below, each_below, free_of, free_there, is_empty, may_land, may_land_too, none_changes
+from ByteOrder.Language use Event, ThreadId, set, written
+from ByteOrder.Promising use all_in
+from ByteOrder.Proofs.Bytes use all_in_each
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Steps that no other thread notices
+
+unfoldable pub settled : (steps : ℕ) → Code → ThreadId → Phase → Phase
+settled zero _ _ phase = phase
+settled (suc steps) code id (ready s) = elim (item_at code id s.pc) [
+  | some (runs i) ↦ settled steps code id (inside s 0 0 (step i s))
+  | _ ↦ ready s
+]
+settled (suc steps) code id (inside start loaded stored (ret after)) =
+    settled steps code id (ready after)
+settled (suc steps) _ _ (inside start loaded stored (exit why)) =
+    inside start loaded stored (exit why)
+settled (suc steps) _ _ (inside start loaded stored (ask asked rest)) =
+    inside start loaded stored (ask asked rest)
+
+pub data Settles (code : Code) (id : ThreadId) : Phase → Phase → Type 0 where
+  is_there : {phase : Phase} → Settles code id phase phase
+  after_start : {s : State} {i : _} {last : Phase}
+      → item_at code id s.pc ≡ some (runs i)
+      → Settles code id (inside s 0 0 (step i s)) last
+      → Settles code id (ready s) last
+  after_end : {start after : State} {loaded stored : ℕ} {last : Phase}
+      → Settles code id (ready after) last
+      → Settles code id (inside start loaded stored (ret after)) last
+
+settles : (steps : ℕ) (code : Code) (id : ThreadId) (phase : Phase)
+    → Settles code id phase (settled steps code id phase)
+unfolding settled
+settles zero _ _ _ = is_there
+settles (suc steps) code id (ready s) =
+    go (item_at code id s.pc) refl λ i. settles steps code id (inside s 0 0 (step i s))
+  where
+    go : (item : Option Item)
+        → item_at code id s.pc ≡ item
+        → ((i : _)
+            → Settles code id
+                (inside s 0 0 (step i s))
+                (settled steps code id (inside s 0 0 (step i s))))
+        → Settles code id (ready s) (elim item [
+          | some (runs i) ↦ settled steps code id (inside s 0 0 (step i s))
+          | _ ↦ ready s
+        ])
+    go (some (runs i)) here later = after_start here (later i)
+    go (some (calls _)) _ _ = is_there
+    go none _ _ = is_there
+settles (suc steps) code id (inside start loaded stored (ret after)) =
+    after_end (settles steps code id (ready after))
+settles (suc steps) _ _ (inside start loaded stored (exit why)) = is_there
+settles (suc steps) _ _ (inside start loaded stored (ask asked rest)) = is_there
+
+mod _ {code : Code} {id : ThreadId} where
+  -- What the last phase is, if the first isn't one that settles, and what comes next if it is.
+  from_start : {s : State} {i : _} {last : Phase}
+      → Settles code id (ready s) last
+      → item_at code id s.pc ≡ some (runs i)
+      → (last ≡ ready s) ⊎ Settles code id (inside s 0 0 (step i s)) last
+  from_start is_there _ = inl refl
+  from_start {s} {last = last} (after_start here later) same =
+      inr (subst (λ i. Settles code id (inside s 0 0 (step i s)) last) grind_qf later)
+
+  from_end : {start after : State} {loaded stored : ℕ} {last : Phase}
+      → Settles code id (inside start loaded stored (ret after)) last
+      → (last ≡ inside start loaded stored (ret after)) ⊎ Settles code id (ready after) last
+  from_end is_there = inl refl
+  from_end (after_end later) = inr later
+
+  from_request :
+      {start : State} {loaded stored : ℕ} {asked : Request} {rest : Answer asked → Program State}
+      {last : Phase}
+      → Settles code id (inside start loaded stored (ask asked rest)) last
+      → last ≡ inside start loaded stored (ask asked rest)
+  from_request is_there = refl
+
+  from_call : {s : State} {it : Call} {last : Phase}
+      → Settles code id (ready s) last
+      → item_at code id s.pc ≡ some (calls it)
+      → last ≡ ready s
+  from_call is_there _ = refl
+  from_call (after_start here _) same = absurd grind_qf
+
+-- ## The search
+
+-- It covers calls of the outside only if every answer is less than some number.
+pub record Answers (code : Code) : Type 0 where
+  pub less_than : Option ℕ
+  pub bounded : (most : ℕ)
+      → less_than ≡ some most
+      → (id pc : ℕ) (it : Call) → item_at code id pc ≡ some (calls it)
+      → (before : List Event) (asked answer : ℕ) → it.allows before asked answer ≡ true
+      → answer < most
+
+pub none_is_some : {most : ℕ} → none ≡ some most → ⊥
+none_is_some never = absurd grind_qf
+
+-- Then it finds no code with calls good.
+abbrev pub no_answers : (code : Code) → Answers code
+no_answers _ = record { less_than = none; bounded = λ _ never. absurd (none_is_some never) }
+
+abbrev asked_on :
+    (steps : ℕ) (code : Code) (now : Buffered) (id : ThreadId) (start : State) (loaded stored : ℕ)
+    (asked : Request)
+    → (Answer asked → Program State)
+    → Buffered
+asked_on steps code now id start loaded stored asked rest =
+    with_phase (after_request now id start loaded stored asked rest) id (
+      settled steps code id
+        (went_on start loaded stored (ask asked rest) (found asked (seen_by now id))))
+
+abbrev called_on : (steps : ℕ) → Code → Buffered → ThreadId → Call → State → (answer : ℕ) → Buffered
+called_on steps code now id it s answer =
+    with_phase (after_call now id it s answer) id
+      (settled steps code id (inside s 1 0 (ret (returned it s answer))))
+
+-- `steps` is the most that a thread takes at once.
+mod _ (code : Code) (answers : Answers code) (steps : ℕ) (good : Buffered → Bool) where
+  mod _ (go : Buffered → Bool) (now : Buffered) where
+    abbrev if_answered : (id : ThreadId) → State → Call → (answer : ℕ) → Bool
+    if_answered id s it answer =
+        not (it.allows now.trace (asked_for it s) answer)
+        || it.is_drained && not (is_empty (now.buffers id))
+        || go (called_on steps code now id it s answer)
+
+    abbrev if_called : Option ℕ → (id : ThreadId) → State → Call → Bool
+    if_called none _ _ _ = false
+    if_called (some most) id s it = below most (if_answered id s it)
+
+    -- A thread that isn't settled makes the search fail.
+    abbrev if_begun : (id : ThreadId) → State → Option Item → Bool
+    if_begun _ _ none = true
+    if_begun _ _ (some (runs _)) = false
+    if_begun id s (some (calls it)) = if_called answers.less_than id s it
+
+    abbrev if_goes_on : (id : ThreadId) → Phase → Bool
+    if_goes_on id (ready s) = if_begun id s (item_at code id s.pc)
+    if_goes_on id (inside start loaded stored (ask asked rest)) =
+        drains asked (seen_by now id) && not (is_empty (now.buffers id))
+        || go (asked_on steps code now id start loaded stored asked rest)
+    if_goes_on _ (inside _ _ _ (ret _)) = false
+    if_goes_on _ (inside _ _ _ (exit _)) = true
+
+    abbrev if_landed : (id : ThreadId) (older later : List Store) → Bool
+    if_landed _ _ [] = true
+    if_landed id older (it ∷ newer) =
+        (not (may_land older it) || go (landed now id (older ++ newer) it))
+        && if_landed id (older ++ [ it ]) newer
+
+    abbrev if_stepped : (count : ℕ) → Bool
+    if_stepped zero = true
+    if_stepped (suc id) =
+        if_goes_on id (now.threads id) && if_landed id [] (now.buffers id) && if_stepped id
+
+  -- It is so now and after each step, for as long as there are steps, and there are at most `fuel`.
+  unfoldable pub everywhere : (fuel : ℕ) → Buffered → Bool
+  everywhere zero _ = false
+  everywhere (suc fuel) now = good now && if_stepped (everywhere fuel) now code.count
+
+abbrev pub first : (steps : ℕ) → Code → Buffered
+first steps code = record (start code) {
+  threads = λ id. settled steps code id (ready (code.states id));
+}
+
+-- Threads that the code doesn't have stay as they are.
+pub NoneBeyond : Code → Buffered → Type 0
+NoneBeyond code now =
+    (id : ThreadId)
+    → ltb id code.count ≡ false
+    → (now.buffers id ≡ []) × (now.threads id ≡ ready (code.states id))
+
+-- ## It covers all
+
+mod _ (code : Code) (answers : Answers code) (steps : ℕ) (good : Buffered → Bool) where
+  mod _ (go : Buffered → Bool) (now : Buffered) where
+    landed_there : (id : ThreadId) (older before : List Store) (it : Store) (newer : List Store)
+        → if_landed code answers steps good go now id older (before ++ it ∷ newer) ≡ true
+        → may_land (older ++ before) it ≡ true
+        → go (landed now id ((older ++ before) ++ newer) it) ≡ true
+    landed_there id older [] it newer all may =
+        subst (λ those. go (landed now id (those ++ newer) it) ≡ true) (sym (append-nil older))
+          (grind_qf (subst (λ those. may_land those it ≡ true) (append-nil older) may))
+    landed_there id older (first ∷ before) it newer all may =
+        subst (λ those. go (landed now id (those ++ newer) it) ≡ true)
+          (append_assoc older [ first ] before)
+          (landed_there id (older ++ [ first ]) before it newer grind_qf (
+            subst (λ those. may_land those it ≡ true) (sym (append_assoc older [ first ] before))
+              may))
+
+    abbrev At : ThreadId → Type 0
+    At id =
+        (if_goes_on code answers steps good go now id (now.threads id) ≡ true)
+        × (if_landed code answers steps good go now id [] (now.buffers id) ≡ true)
+
+    at_thread : (count : ℕ) (id : ThreadId)
+        → if_stepped code answers steps good go now count ≡ true
+        → id < count
+        → At id
+    at_thread zero id _ before = absurd omega
+    at_thread (suc count) id all before = go_on (eqb id count) refl (at_thread count id grind_qf)
+      where
+        go_on : (same : Bool) → eqb id count ≡ same → (id < count → At id) → At id
+        go_on true same _ = subst At {x = count} grind_qf (grind_qf, grind_qf)
+        go_on false other earlier = earlier grind
+
+  -- The search has been where each thread is, but for steps that others don't notice.
+  pub record Stands (left : ℕ) (now : Buffered) : Type 0 where
+    pub threads : ThreadId → Phase
+    pub settle : (id : ThreadId) → Settles code id (now.threads id) (threads id)
+    pub all : everywhere code answers steps good left (record now { threads = threads }) ≡ true
+    pub empty : NoneBeyond code now
+
+  has_code : (id : ThreadId) {now next : Buffered}
+      → NoneBeyond code now
+      → StepOf code id now next
+      → ltb id code.count ≡ true
+  unfolding NoneBeyond
+  has_code id {now} empty step = go (ltb id code.count) refl
+    where
+      some_there :
+          (older : List Store) {it : Store} {newer : List Store} → older ++ it ∷ newer ≡ [] → ⊥
+      some_there [] never = absurd grind_qf
+      some_there (_ ∷ _) never = absurd grind_qf
+
+      nothing_there : {next : Buffered}
+          → ltb id code.count ≡ false
+          → now.buffers id ≡ []
+          → now.threads id ≡ ready (code.states id)
+          → StepOf code id now next
+          → ⊥
+      nothing_there beyond _ _ (begins _ here) = absurd grind_qf
+      nothing_there beyond _ is_ready (asks there _) = absurd grind_qf
+      nothing_there beyond _ is_ready (ends there) = absurd grind_qf
+      nothing_there beyond _ _ (calls_out _ _ here _ _) = absurd grind_qf
+      nothing_there _ nowhere _ (lands older _ _ buffer _) = some_there older (sym buffer ∙ nowhere)
+
+      go : (there : Bool) → ltb id code.count ≡ there → ltb id code.count ≡ true
+      go true same = same
+      go false beyond = absurd (nothing_there beyond (empty id beyond).0 (empty id beyond).1 step)
+
+  mod _ (id : ThreadId) (from to : ThreadId → Phase) (phase : Phase) where
+    settle_each :
+        ((other : ThreadId) → Settles code other (from other) (to other))
+        → Settles code id phase (to id)
+        → (other : ThreadId) → Settles code other (set from id phase other) (to other)
+    settle_each each own other = go (eqb other id) refl (each other)
+      where
+        go : (same : Bool)
+            → eqb other id ≡ same
+            → Settles code other (from other) (to other)
+            → Settles code other (cond same phase (from other)) (to other)
+        go true same _ =
+            subst (λ other. Settles code other phase (to other)) {x = id} {y = other} grind_qf own
+        go false _ there = there
+
+    settle_new : (middle last : Phase)
+        → ((other : ThreadId) → Settles code other (from other) (to other))
+        → Settles code id phase last
+        → (other : ThreadId)
+        → Settles code other (set from id phase other) (set (set to id middle) id last other)
+    settle_new middle last each own other = go (eqb other id) refl (each other)
+      where
+        go : (same : Bool)
+            → eqb other id ≡ same
+            → Settles code other (from other) (to other)
+            → Settles code other
+                (cond same phase (from other))
+                (cond same last (cond same middle (to other)))
+        go true same _ =
+            subst (λ other. Settles code other phase last) {x = id} {y = other} grind_qf own
+        go false _ there = there
+
+  mod _ {left : ℕ} {now : Buffered} (id : ThreadId) (it : Stands (suc left) now)
+      (there : ltb id code.count ≡ true) where
+    abbrev seen_there : Buffered
+    seen_there = record now { threads = it.threads }
+
+    here : At (everywhere code answers steps good left) seen_there id
+    unfolding everywhere
+    here =
+        at_thread (everywhere code answers steps good left) seen_there code.count id
+          (grind_qf it.all) grind
+
+    abbrev next_one : ThreadId → Phase → Bool
+    next_one =
+        if_goes_on code answers steps good (everywhere code answers steps good left) seen_there
+
+    -- The phase there isn't one that settles.
+    not_ready :
+        {s : State} {i : _} → it.threads id ≡ ready s → item_at code id s.pc ≡ some (runs i) → ⊥
+    not_ready {s} same runs_it =
+        let those =
+          ap
+            (if_begun code answers steps good (everywhere code answers steps good left) seen_there
+              id s)
+            runs_it in
+        absurd (grind_qf (subst (λ phase. next_one id phase ≡ true) same here.0, those))
+
+    not_ended : {start after : State} {loaded stored : ℕ}
+        → it.threads id ≡ inside start loaded stored (ret after)
+        → ⊥
+    not_ended same = absurd (grind_qf (subst (λ phase. next_one id phase ≡ true) same here.0))
+
+  still_none : {id : ThreadId} {now next : Buffered}
+      → ltb id code.count ≡ true
+      → NoneBeyond code now
+      → ((other : ThreadId) → eqb other id ≡ false → next.buffers other ≡ now.buffers other)
+      → ((other : ThreadId) → eqb other id ≡ false → next.threads other ≡ now.threads other)
+      → NoneBeyond code next
+  unfolding NoneBeyond
+  still_none {id = id} there empty same_buffers same_threads other beyond =
+      let differs : eqb other id ≡ false = grind_qf (there, beyond) in
+      (same_buffers other differs ∙ (empty other beyond).0,
+        same_threads other differs ∙ (empty other beyond).1)
+
+  after_step : {left : ℕ} {now next : Buffered} (id : ThreadId)
+      → Stands (suc left) now
+      → StepOf code id now next
+      → (left : ℕ) × Stands left next
+  after_step {left} {now} id it taken = go taken
+    where
+      there : ltb id code.count ≡ true
+      there = has_code id it.empty taken
+
+      go : {next : Buffered} → StepOf code id now next → (left : ℕ) × Stands left next
+      go (begins {s} {i} at_start runs_it) = (suc left,
+          record {
+            threads = it.threads;
+            settle =
+                settle_each id now.threads it.threads (inside s 0 0 (step i s)) it.settle
+                  (elim (from_start
+                    (subst (λ phase. Settles code id phase (it.threads id)) at_start (it.settle id))
+                    runs_it) [
+                      | inl same ↦ absurd (not_ready id it there same runs_it)
+                      | inr later ↦ later
+                    ]);
+            all = it.all;
+            empty = still_none there it.empty (λ _ _. refl) λ other differs. grind_qf differs;
+          })
+      go (ends {start} {after} {loaded} {stored} at_end) = (suc left,
+          record {
+            threads = it.threads;
+            settle =
+                settle_each id now.threads it.threads (ready after) it.settle
+                  (elim (from_end (
+                    subst (λ phase. Settles code id phase (it.threads id)) at_end (it.settle id))) [
+                      | inl same ↦ absurd (not_ended id it there same)
+                      | inr later ↦ later
+                    ]);
+            all = it.all;
+            empty = still_none there it.empty (λ _ _. refl) λ other differs. grind_qf differs;
+          })
+      go (asks {start} {loaded} {stored} {asked} {rest} at_request may) = (left,
+          record {
+            threads =
+                (asked_on steps code (seen_there id it there) id start loaded stored asked
+                  rest).threads;
+            settle =
+                settle_new id now.threads it.threads asked_phase asked_phase
+                  (settled steps code id asked_phase) it.settle (settles steps code id asked_phase);
+            all = goes;
+            empty =
+                still_none there it.empty (λ other differs. grind_qf differs)
+                  λ other differs. grind_qf differs;
+          })
+        where
+          asked_phase : Phase
+          asked_phase = went_on start loaded stored (ask asked rest) (found asked (seen_by now id))
+
+          same : it.threads id ≡ inside start loaded stored (ask asked rest)
+          same =
+              from_request
+                (subst (λ phase. Settles code id phase (it.threads id)) at_request (it.settle id))
+
+          is_quiet : (drains asked (seen_by now id) && not (is_empty (now.buffers id))) ≡ false
+          is_quiet = quiet (drains asked (seen_by now id)) may
+            where
+              quiet : (drained : Bool)
+                  → (drained ≡ true → now.buffers id ≡ [])
+                  → (drained && not (is_empty (now.buffers id))) ≡ false
+              quiet true may = ap (λ those. not (is_empty those)) (may refl)
+              quiet false _ = refl
+
+          goes :
+              everywhere code answers steps good left
+                (asked_on steps code (seen_there id it there) id start loaded stored asked rest)
+              ≡ true
+          goes = grind_qf (is_quiet,
+              subst (λ phase. next_one id it there id phase ≡ true) same (here id it there).0)
+      go (calls_out {s} {it = call} answer at_call calls_it may allowed) = (left,
+          record {
+            threads = (called_on steps code (seen_there id it there) id call s answer).threads;
+            settle =
+                settle_new id now.threads it.threads called_phase called_phase
+                  (settled steps code id called_phase) it.settle
+                  (settles steps code id called_phase);
+            all = with_answer answers.less_than refl all_answers;
+            empty = still_none there it.empty (λ _ _. refl) λ other differs. grind_qf differs;
+          })
+        where
+          called_phase : Phase
+          called_phase = inside s 1 0 (ret (returned call s answer))
+
+          same : it.threads id ≡ ready s
+          same =
+              from_call
+                (subst (λ phase. Settles code id phase (it.threads id)) at_call (it.settle id))
+                calls_it
+
+          called_there : Option ℕ → Bool
+          called_there most =
+              if_called code answers steps good (everywhere code answers steps good left)
+                (seen_there id it there) most id s call
+
+          all_answers : called_there answers.less_than ≡ true
+          all_answers =
+              sym (
+                ap
+                  (if_begun code answers steps good (everywhere code answers steps good left)
+                    (seen_there id it there) id s)
+                  calls_it)
+              ∙ subst (λ phase. next_one id it there id phase ≡ true) same (here id it there).0
+
+          is_quiet : (call.is_drained && not (is_empty (now.buffers id))) ≡ false
+          is_quiet = quiet call.is_drained may
+            where
+              quiet : (drained : Bool)
+                  → (drained ≡ true → now.buffers id ≡ [])
+                  → (drained && not (is_empty (now.buffers id))) ≡ false
+              quiet true may = ap (λ those. not (is_empty those)) (may refl)
+              quiet false _ = refl
+
+          with_answer : (most : Option ℕ)
+              → answers.less_than ≡ most
+              → called_there most ≡ true
+              → everywhere code answers steps good left
+                  (called_on steps code (seen_there id it there) id call s answer)
+                ≡ true
+          with_answer none _ never = absurd grind_qf
+          with_answer (some most) limit all =
+              let less =
+                answers.bounded most limit id s.pc call calls_it now.trace (asked_for call s) answer
+                  allowed in
+              grind_qf (allowed, is_quiet,
+                each_below most
+                  (if_answered code answers steps good (everywhere code answers steps good left)
+                    (seen_there id it there) id s call)
+                  all answer less)
+      go (lands older store newer buffer may) = (left,
+          record {
+            threads = it.threads;
+            settle = it.settle;
+            all =
+                landed_there (everywhere code answers steps good left) (seen_there id it there) id
+                  [] older store newer
+                  (subst
+                    (λ those.
+                      if_landed code answers steps good (everywhere code answers steps good left)
+                        (seen_there id it there) id [] those
+                      ≡ true)
+                    buffer (here id it there).1)
+                  (may_land_too older store may);
+            empty = still_none there it.empty (λ other differs. grind_qf differs) λ _ _. refl;
+          })
+
+  starts_there : (fuel : ℕ)
+      → everywhere code answers steps good fuel (first steps code) ≡ true
+      → Stands fuel (start code)
+  unfolding NoneBeyond
+  starts_there fuel all = record {
+    threads = (first steps code).threads;
+    settle = λ id. settles steps code id (ready (code.states id));
+    all = all;
+    empty = none_there;
+  }
+    where
+      none_there : NoneBeyond code (start code)
+      none_there _ _ = (refl, refl)
+
+  covers_all : (fuel : ℕ) {now : Buffered}
+      → everywhere code answers steps good fuel (first steps code) ≡ true
+      → Reaches code now
+      → (left : ℕ) × Stands left now
+  unfolding everywhere
+  covers_all fuel all starts = (fuel, starts_there fuel all)
+  covers_all fuel {now} all (then_step {id} {before} reached taken) =
+      go (covers_all fuel all reached).0 (covers_all fuel all reached).1
+    where
+      go : (left : ℕ) → Stands left before → (left : ℕ) × Stands left now
+      go zero it = absurd (grind_qf it.all)
+      go (suc left) it = after_step id it taken
+
+  -- What the search says holds wherever the threads can come to, but for steps of a thread that others
+  -- don't notice.
+  pub everywhere_reached : (fuel : ℕ) {now : Buffered}
+      → everywhere code answers steps good fuel (first steps code) ≡ true
+      → Reaches code now
+      → (threads : ThreadId → Phase) × ((id : ThreadId)
+          → Settles code id (now.threads id) (threads id))
+        × (good (record now { threads = threads }) ≡ true)
+        × NoneBeyond code now
+  unfolding everywhere
+  everywhere_reached fuel {now} all reached =
+      go (covers_all fuel all reached).0 (covers_all fuel all reached).1
+    where
+      go : (left : ℕ)
+          → Stands left now
+          → (threads : ThreadId → Phase) × ((id : ThreadId)
+              → Settles code id (now.threads id) (threads id))
+            × (good (record now { threads = threads }) ≡ true)
+            × NoneBeyond code now
+      go zero it = absurd (grind_qf it.all)
+      go (suc left) it = (it.threads, it.settle, grind_qf it.all, it.empty)
+
+-- ## Races
+
+abbrev loads_next : Phase → (address : ℕ) → Bool
+loads_next phase address = elim (asked_by phase) [
+  | none ↦ false
+  | some asked ↦ loads_from asked address
+]
+
+-- What the thread could do next leaves the byte as it is.
+abbrev leaves_byte : Buffered → (other : ThreadId) (address : ℕ) → Option Request → Bool
+leaves_byte _ _ _ none = true
+leaves_byte now other address (some asked) =
+    eqb (changed (changes asked (seen_by now other)) now.ram address) (now.ram address)
+
+abbrev leaves_it : Buffered → (other : ThreadId) (address : ℕ) → Bool
+leaves_it now other address =
+    none_changes (now.buffers other) now.ram address
+    && leaves_byte now other address (asked_by (now.threads other))
+
+abbrev loads_well : Buffered → (other : ThreadId) → Option Request → Bool
+loads_well now other (some (load plain at bytes)) = all_in bytes at (leaves_it now other)
+loads_well _ _ _ = true
+
+-- The three parts of `IsCalm`.
+unfoldable pub stores_apart : Code → Buffered → Bool
+stores_apart code now = below code.count λ id.
+    below code.count λ other.
+      eqb other id || free_of (λ address. holds address (now.buffers other)) (now.buffers id)
+
+unfoldable pub stores_unseen : Code → Buffered → Bool
+stores_unseen code now = below code.count λ id.
+    below code.count
+      λ other. eqb other id || free_of (loads_next (now.threads other)) (now.buffers id)
+
+unfoldable pub loads_calm : Code → Buffered → Bool
+loads_calm code now =
+    below code.count λ id.
+      below code.count λ other. eqb other id || loads_well now other (asked_by (now.threads id))
+
+asks_same : {code : Code} {id : ThreadId} {phase last : Phase} {asked : Request}
+    → Settles code id phase last
+    → asked_by phase ≡ some asked
+    → asked_by last ≡ some asked
+asks_same is_there same = same
+asks_same (after_start _ _) never = absurd grind_qf
+asks_same (after_end _) never = absurd grind_qf
+
+unchanged_there : (ram : ℕ → ℕ) (older : List Store) (it : Store) (newer : List Store) (address : ℕ)
+    → none_changes (older ++ it ∷ newer) ram address ≡ true
+    → written it.write ram address ≡ ram address
+unchanged_there ram [] it newer address all = grind_qf
+unchanged_there ram (_ ∷ older) it newer address all =
+    unchanged_there ram older it newer address grind_qf
+
+both_there : (code : Code) (test : (id other : ThreadId) → Bool)
+    → (below code.count λ id. below code.count λ other. eqb other id || test id other) ≡ true
+    → (id other : ThreadId) → eqb other id ≡ false
+    → ltb id code.count ≡ true
+    → ltb other code.count ≡ true
+    → test id other ≡ true
+both_there code test all id other differs id_there other_there =
+    let row =
+      each_below code.count (λ id. below code.count λ other. eqb other id || test id other) all id
+        grind in
+    let one = each_below code.count (λ other. eqb other id || test id other) row other grind in
+    grind_qf
+
+mod _ (code : Code) (now : Buffered) (threads : ThreadId → Phase)
+    (settle : (id : ThreadId) → Settles code id (now.threads id) (threads id))
+    (empty : NoneBeyond code now) where
+  abbrev seen_as : Buffered
+  seen_as = record now { threads = threads }
+
+  still_there : (other : ThreadId) {next : Buffered} (address : ℕ)
+      → leaves_it seen_as other address ≡ true
+      → StepOf code other now next
+      → next.ram address ≡ now.ram address
+  still_there _ _ _ (begins _ _) = refl
+  still_there _ _ _ (ends _) = refl
+  still_there _ _ _ (calls_out _ _ _ _ _) = refl
+  still_there other address leaves (asks {asked} here _) =
+      let same = asks_same (settle other) (ap asked_by here) in
+      let left = ap (leaves_byte seen_as other address) same in grind_qf (left, leaves)
+  still_there other address leaves (lands older it newer buffer _) =
+      unchanged_there now.ram older it newer address
+        (subst (λ those. none_changes those now.ram address ≡ true) buffer grind_qf)
+
+  stores_are_free : (test : (other : ThreadId) (address : ℕ) → Bool)
+      → (below code.count
+          λ id. below code.count λ other. eqb other id || free_of (test other) (now.buffers id))
+        ≡ true
+      → (id other : ThreadId) (address : ℕ) → eqb other id ≡ false
+      → holds_unordered address (now.buffers id) ≡ true
+      → ltb other code.count ≡ true
+      → test other address ≡ false
+  unfolding holds_unordered NoneBeyond
+  stores_are_free test all id other address differs held other_there = go (ltb id code.count) refl
+    where
+      go : (there : Bool) → ltb id code.count ≡ there → test other address ≡ false
+      go true there =
+          free_there (test other) (now.buffers id) address
+            (both_there code (λ id other. free_of (test other) (now.buffers id)) all id other
+              differs there other_there)
+            held
+      go false beyond = absurd (grind_qf (held, ap (holds_unordered address) (empty id beyond).0))
+
+  are_apart : stores_apart code seen_as ≡ true → StoresAlone now
+  unfolding stores_apart holds NoneBeyond
+  are_apart all id other address differs held = go (ltb other code.count) refl
+    where
+      go : (there : Bool) → ltb other code.count ≡ there → holds address (now.buffers other) ≡ false
+      go true there =
+          stores_are_free (λ other address. holds address (now.buffers other)) all id other address
+            differs held there
+      go false beyond = ap (holds address) (empty other beyond).0
+
+  are_unseen : stores_unseen code seen_as ≡ true → Unseen now
+  unfolding stores_unseen NoneBeyond
+  are_unseen all id other address asked differs held here = go (ltb other code.count) refl
+    where
+      go : (there : Bool) → ltb other code.count ≡ there → loads_from asked address ≡ false
+      go true there =
+          let free =
+            stores_are_free (λ other. loads_next (threads other)) all id other address differs held
+              there in
+          let same =
+            ap (λ asked. elim asked [ none ↦ false | some asked ↦ loads_from asked address ])
+              (asks_same (settle other) here) in
+          sym same ∙ free
+      go false beyond = absurd (grind_qf (ap asked_by (empty other beyond).1, here))
+
+  loads_are_calm : loads_calm code seen_as ≡ true → LoadsAlone code now
+  unfolding loads_calm NoneBeyond
+  loads_are_calm all id other address at bytes next differs here within taken =
+      still_there other address
+        (all_in_each bytes at (leaves_it seen_as other)
+          (sym (ap (loads_well seen_as other) (asks_same (settle id) here))
+            ∙ both_there code (λ id other. loads_well seen_as other (asked_by (threads id))) all id
+                other differs (id_there (ltb id code.count) refl)
+                (has_code code (no_answers code) 0 (λ _. true) other empty taken))
+          address within)
+        taken
+    where
+      id_there : (there : Bool) → ltb id code.count ≡ there → ltb id code.count ≡ true
+      id_there true same = same
+      id_there false beyond = absurd (grind_qf (ap asked_by (empty id beyond).1, here))
+
+mod _ (code : Code) (answers : Answers code) (steps fuel : ℕ) where
+  abbrev pub IsEverywhere : (Buffered → Bool) → Type 0
+  IsEverywhere good = everywhere code answers steps good fuel (first steps code) ≡ true
+
+  pub stay_apart :
+      IsEverywhere (stores_apart code) → (now : Buffered) → Reaches code now → StoresAlone now
+  stay_apart all now reached =
+      let (threads, settle, good, empty) =
+        everywhere_reached code answers steps (stores_apart code) fuel all reached in
+      are_apart code now threads settle empty good
+
+  pub stay_unseen :
+      IsEverywhere (stores_unseen code) → (now : Buffered) → Reaches code now → Unseen now
+  stay_unseen all now reached =
+      let (threads, settle, good, empty) =
+        everywhere_reached code answers steps (stores_unseen code) fuel all reached in
+      are_unseen code now threads settle empty good
+
+  pub loads_stay_calm :
+      IsEverywhere (loads_calm code) → (now : Buffered) → Reaches code now → LoadsAlone code now
+  loads_stay_calm all now reached =
+      let (threads, settle, good, empty) =
+        everywhere_reached code answers steps (loads_calm code) fuel all reached in
+      loads_are_calm code now threads settle empty good
+
+  pub is_race_free :
+      IsEverywhere (stores_apart code)
+      → IsEverywhere (stores_unseen code)
+      → IsEverywhere (loads_calm code)
+      → IsRaceFree code
+  is_race_free apart unseen loads now reached = record {
+    stores_alone = stay_apart apart now reached;
+    unseen = stay_unseen unseen now reached;
+    loads_alone = loads_stay_calm loads now reached;
+  }
