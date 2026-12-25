@@ -33,6 +33,8 @@ VARIANTS = [
     ("the last item ends before the thread locals' last page", MEMORY,
      "fits : offset (Marker LocalsEnd) ≤ image_size objects",
      "fits : offset (Marker LocalsEnd) + 16384 ≤ image_size objects"),
+    ("the program takes less than 2 GiB", MEMORY,
+     "is_close : offset (Marker LocalsEnd) + 16384 ≤ 2 ^ 32", "is_close : offset (Marker LocalsEnd) + 16384 ≤ 2 ^ 31"),
     ("the file lies at a multiple of 32 KiB", PLACEMENT, "(base % 16384 ≡ 0)", "(base % 32768 ≡ 0)"),
     ("the file lies above 8 GiB", PLACEMENT, "2 ^ 32 ≤ base", "2 ^ 33 ≤ base"),
     ("the slots lie 8 bytes further", MAPS,

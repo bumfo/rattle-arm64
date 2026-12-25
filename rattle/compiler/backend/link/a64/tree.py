@@ -132,7 +132,7 @@ edit(L + 'specs/Memory.antt',
     (1, 'record HasItem (process : ProcessImage)', 'record HasItem (process : Image)'),
     (1, 'record HasProgram (objects : List Object) (process : ProcessImage) : Type 0 where', '-- `functions` are those that the runtime lists.\npub record HasProgram (objects : List Object) (functions : List Function) (process : Image)\n    : Type 0 where'),
     (1, '/ 4096 + 1) * 4096', '/ 16384 + 1) * 16384'),
-    (1, '  pub is_small : offset (Marker LocalsEnd) ≤ MAX_IMAGE_BYTES\n', '  pub is_small : offset (Marker LocalsEnd) ≤ MAX_IMAGE_BYTES\n  pub fits : offset (Marker LocalsEnd) ≤ image_size objects\n'),
+    (1, '  pub is_small : offset (Marker LocalsEnd) ≤ MAX_IMAGE_BYTES\n', '  pub is_small : offset (Marker LocalsEnd) ≤ MAX_IMAGE_BYTES\n  -- An `adrp` gets from any place in the image to any other.\n  pub is_close : offset (Marker LocalsEnd) + 16384 ≤ 2 ^ 32\n  pub fits : offset (Marker LocalsEnd) ≤ image_size objects\n'),
     (1, '  pub starts : EntryRegs (base + offset (Runtime Start)) process.regs\n', '''  pub has_slots : HasSlots process base functions
   -- What threads run and what they read is the same.
   pub is_code : process.environment.code ≡ process.byte
@@ -275,5 +275,5 @@ edit(L + 'lemmas/Program.antt',
           functions process
       → HasProgram objects functions process
 """),
-    (1, '    is_small = omega only layout.sizes.fits;\n', '    is_small = omega only layout.sizes.fits;\n    fits = omega only is_layout.sizes_of.in_total;\n'),
+    (1, '    is_small = omega only layout.sizes.fits;\n', '    is_small = omega only layout.sizes.fits;\n    is_close = maps.is_close;\n    fits = omega only is_layout.sizes_of.in_total;\n'),
     (1, '    starts = maps.starts;\n', '    has_slots = maps.has_slots;\n    is_code = maps.is_code;\n    starts = maps.starts;\n'))
