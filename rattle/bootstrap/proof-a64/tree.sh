@@ -43,6 +43,23 @@ os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
 # The crate with the theorem about compiled functions.
 shutil.copyfile('bootstrap/proof-a64/functions/BUILD.a64', 'bootstrap/proof-a64/functions/BUILD.bazel')
+# The files about the tables name x86-64's target, whose pages have 4 KiB, and all other files `the_target`, which
+# has 16 KiB in this tree. With both, no program could meet the premises of the theorem in functions, since it
+# would need two targets.
+tables = 'compiler/backend/abi/tables'
+edit(tables + '/model/src/Lib.antt', ('pub mod Format\n', 'pub mod TheTarget\npub mod Format\n'))
+target = 'from RattleTables.TheTarget use the_target\n'
+for folder, _, files in os.walk(tables):
+    for f in files:
+        p = os.path.join(folder, f)
+        if not f.endswith('.antt') or p.endswith('/model/src/TheTarget.antt'): continue
+        s = open(p).read()
+        # Its page is used only as the least size of the cache.
+        new = s.replace('x86_64.page_size', '4096')
+        new = re.sub(r'^(from RattleLanguage\.Target use )x86_64\n', target, new, flags=re.M)
+        new = re.sub(r'^(from RattleLanguage\.Target use .*), x86_64\n', r'\1\n' + target, new, flags=re.M)
+        new = re.sub(r'\bx86_64\b', 'the_target', new)
+        if new != s: open(p, 'w').write(new)
 # The words of A64 may be refused, and then the compiler doesn't end.
 edit(a + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
 # Lemmas about x86-64's bytes.
