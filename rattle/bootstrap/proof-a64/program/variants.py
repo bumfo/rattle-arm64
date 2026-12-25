@@ -20,7 +20,8 @@ TABLES, GENERATOR = B + "abi/tables:tables", B + "codegen/baseline:x64_backend"
 LINKING, RUNTIME = B + "codegen/common/linking:x64_linking", B + "runtime:runtime"
 EXAMPLE = "bootstrap/proof-a64/program:a64_program"
 PROGRAM = B + "codegen/common/linking/specs/Program.antt"
-PRUNED = B + "passes/prune/executable:pruned"
+ENTERING = B + "codegen/common/linking/lemmas/Entering.antt"
+DRIVER, PRUNED = B + "codegen:codegen", B + "passes/prune/executable:pruned"
 GENERIC, EXAMPLE_CODE = B + "codegen/baseline/src/generic.rt", "bootstrap/proof-a64/program/src/example.rt"
 
 # What is wrong, the crate that has to fail, the file, its text there, what stands in its place, and words of the error.
@@ -54,7 +55,30 @@ VARIANTS = [
      "`1` (expected)"),
     ("the statics have their values before the start code runs", LINKING, PROGRAM,
      "HasStatics source mapped (λ _. ⊥) [] ⊥", "HasStatics source mapped (λ _. ⊥) [] Unit",
-     "expected type `HasStatics source mapped_of (λ x. ⊥) [] (Unit {0})`"),
+     "expected type `HasStatics run mapped_of (λ x. ⊥) [] (Unit {0})`"),
+    ("a processor that needn't do what the model of A64 does", LINKING, PROGRAM,
+     "(follows : Performs chip) (region : Region) (id : FunctionId)", "(region : Region) (id : FunctionId)",
+     "expected type `Performs chip`, but this has type `Region`"),
+    ("the tables' addresses that the start code copies are missing", LINKING, PROGRAM,
+     "(has_runtime.2).holes ≡ holes_of (definitions_of objects)", "(has_runtime.2).holes ≡ []",
+     "`(holes_of (definitions_of objects))` (expected)"),
+    ("main starts with a stack pointer that isn't a multiple of 16", LINKING, ENTERING,
+     "sp = end_of region.stack;", "sp = end_of region.stack - 8;",
+     "is_aligned = omega only bounds;"),
+    ("main starts with another limit of the stack", LINKING, ENTERING,
+     "(region.stack.start + stack_reserve)", "(region.stack.start + stack_reserve + 8)",
+     "has_limit = omega only bounds;"),
+    ("the stack may be where the file is", LINKING, ENTERING,
+     "→ is_present mapped address ≡ false\n", "→ is_present mapped address ≡ is_present mapped address\n",
+     "cc only (is_free.is_apart address on_stack"),
+    ("less room below the stack's limit than the table routines take", LINKING,
+     B + "abi/tables/assembly/src/TheReserve.antt", "page_bytes + 2 ^ 17", "1024", "WORDS"),
+    ("the start code runs no recipe for the statics that hold a table", DRIVER, B + "codegen/src/fills.rt",
+     "let ids = after_copies(copies, holders.as_slice());", "let ids = copies;",
+     "`fills-of_statics` has goals"),
+    ("the start code doesn't copy the tables' addresses of one object", DRIVER, B + "codegen/src/fills.rt",
+     "    add_batches(it.batches(), out)?;\n", "",
+     "`fills-add_object` has goals"),
     ("the objects needn't have the program's code", LINKING, PROGRAM,
      "pub code : HoldsCode source.program choices (definitions_of objects)", "pub code : Unit {0}",
      "this has type `Unit {0}`"),
