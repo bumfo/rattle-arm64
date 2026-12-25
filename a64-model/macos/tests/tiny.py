@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
-"""Writes the program of ../antt/MacOS/Proofs/Tiny.antt, which ends with status 42.
+"""Writes a small program: one of ../antt/MacOS/Proofs/{Tiny,Hello}.antt.
 
 It shares nothing with `File/Plain.antt`: it was written from Apple's headers, and takes SHA-256 from Python.
-usage: tiny.py OUT
-       tiny.py --antt    prints the bytes as AnTT's list of runs
+usage: tiny.py OUT [NAME]
+       tiny.py --antt [NAME]    prints the bytes as AnTT's list of runs
 """
 import hashlib
 import os
@@ -29,20 +29,38 @@ def segment(name, address, size, at, file_size, rights):
     return struct.pack("<II16sQQQQIIII", 0x19, 72, name, address, size, at, file_size, rights, rights, 0, 0)
 
 
-def tiny():
-    # mov x0, #42; adrp x16, SLOT; ldr x16, [x16]; blr x16
-    code = struct.pack("<4I", 0xD2800540, 0xB0000010, 0xF9400210, 0xD63F0200)
-    slot = padded(struct.pack("<Q", 1 << 63), PAGE)
+def call(slot):
+    """adrp x16, SLOTS; ldr x16, [x16, #8 * slot]; blr x16"""
+    return [0xB0000010, 0xF9400210 | slot << 10, 0xD63F0200]
 
-    name = b"\0__exit\0"
+
+# The functions that each imports, by their symbols, its instructions, and the data after them.
+PROGRAMS = {
+    # mov x0, #42, and `_exit`
+    "tiny": ([b"__exit"], [0xD2800540] + call(0), b""),
+    # mov x0, #1; adr x1, TEXT; mov x2, #4, and `write`; then `_exit` with its result
+    "hello": ([b"_write", b"__exit"], [0xD2800020, 0x10000101, 0xD2800082] + call(0) + call(1), b"hi!\n"),
+}
+
+
+def program(title):
+    symbols, words, data = PROGRAMS[title]
+    code = struct.pack(f"<{len(words)}I", *words) + data
+    last = len(symbols) - 1
+    slot = padded(b"".join(struct.pack("<Q", 1 << 63 | (at < last) << 52 | at) for at in range(last + 1)), PAGE)
+
+    name, offsets = b"\0", []
+    for symbol in symbols:
+        offsets.append(len(name))
+        name += symbol + b"\0"
     starts = struct.pack("<I4I", 4, 0, 0, 24, 0) + bytes(4) + struct.pack("<IHHQIHH", 24, PAGE, 6, DATA, 0, 1, 0)
-    imports = struct.pack("<I", 1 | 1 << 9)
+    imports = b"".join(struct.pack("<I", 1 | offset << 9) for offset in offsets)
     at = 32 + len(starts)
-    fixups = padded(struct.pack("<8I", 0, 32, at, at + 4, 1, 1, 0, 0) + starts + imports + name, 16)
+    fixups = padded(struct.pack("<8I", 0, 32, at, at + len(imports), len(symbols), 1, 0, 0) + starts + imports + name, 16)
 
     signed = LINK + len(fixups)
     pieces = (signed + 4095) // 4096
-    identifier = b"tiny\0"
+    identifier = title.encode() + b"\0"
     directory_size = 88 + len(identifier) + 32 * pieces
     signature_size = (20 + directory_size + 15) // 16 * 16
 
@@ -90,12 +108,13 @@ def runs(data):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--antt"]:
-        for data, zeros in runs(tiny()):
-            print(f"  ([ {', '.join(map(str, data))} ], {zeros}),")
-    elif len(sys.argv) == 2:
-        with open(sys.argv[1], "wb") as out:
-            out.write(tiny())
-        os.chmod(sys.argv[1], 0o755)
-    else:
+    if len(sys.argv) not in (2, 3) or sys.argv[2:] and sys.argv[2] not in PROGRAMS:
         sys.exit(__doc__)
+    bytes_of_it = program((sys.argv[2:] or ["tiny"])[0])
+    if sys.argv[1] == "--antt":
+        for data, zeros in runs(bytes_of_it):
+            print(f"  ([ {', '.join(map(str, data))} ], {zeros}),")
+    else:
+        with open(sys.argv[1], "wb") as out:
+            out.write(bytes_of_it)
+        os.chmod(sys.argv[1], 0o755)

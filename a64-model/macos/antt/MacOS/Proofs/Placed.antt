@@ -1,0 +1,474 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the parts of a small file lie once it is loaded: one page with the code, and one of data that
+-- starts with the slots. And that this stays so while the process maps pages, with the simple model of
+-- memory.
+
+from A64.Encoding.Instruction use decode
+from A64.Machine.Program use load
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from A64.Word use truncate
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.File.Plain use Layout, read_execute
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Environment, IsFree, Page, Rights, allows_byte, allows_first, file, is_in, is_of_thread,
+    is_thread, map_pages, may_read, may_write, of_thread, open_pages, opened, page_of, read_write
+from MacOS.Machine.Process use Process, allowed, call, instruction, next_at, verdict
+from MacOS.Machine.Step use new_page
+from MacOS.Numbers use room, tagged_from
+from MacOS.Proofs.Loading use above_in, below_in, to_in
+from MacOS.Proofs.Reading use number_back
+from MacOS.Proofs.Simple use Bytes, simple
+from MacOS.Start use Launch, Loaded
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub shape : (imports : List Function) (entry : ℕ) → Layout
+shape imports entry = record {
+  head_size = 0x4000;
+  segments = [ record { size = 0x4000; rights = read_write } ];
+  zero_pages = 0;
+  imports = imports;
+  slots_in = 0;
+  entry = entry;
+}
+
+abbrev code_page_is : Page
+code_page_is = record { owner = file; rights = read_execute; opened_by = none }
+
+abbrev data_page_is : Page
+data_page_is = record { owner = file; rights = read_write; opened_by = none }
+
+abbrev stack_page_is : Page
+stack_page_is = record { owner = of_thread 0; rights = read_write; opened_by = none }
+
+same_bytes : (byte other : ℕ → ℕ) (size start from : ℕ)
+    → ((k : ℕ) → k < size → byte (start + k) ≡ other (from + k))
+    → bytes_at byte start size ≡ bytes_at other from size
+same_bytes _ _ zero _ _ _ = refl
+same_bytes byte other (suc size) start from each = λ i.
+    (ap byte (let e : start ≡ start + 0 = omega in e)
+        ∙ each 0 omega
+        ∙ ap other let e : from + 0 ≡ from = omega in e)
+      i
+    ∷ same_bytes byte other size (suc start) (suc from)
+        (λ k small.
+          ap byte (let e : suc start + k ≡ start + suc k = omega in e)
+          ∙ each (suc k) omega
+          ∙ ap other let e : from + suc k ≡ suc from + k = omega in e)
+        i
+
+either : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+either a b = omega
+
+mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launch}
+    {initial : Process simple}
+    (loaded : Loaded {M = simple} (shape imports entry) bytes launch initial) where
+  abbrev there : Environment
+  there = initial.environment
+
+  abbrev pub base : ℕ
+  base = loaded.at
+
+  abbrev pub registers : State
+  registers = loaded.has_first_thread.registers
+
+  -- No call so far has changed any of this.
+  pub record Stays (now : Environment) : Type 0 where
+    pub code : now.code ≡ there.code
+    pub entries : now.entries ≡ there.entries
+    pub first_registers : now.first_registers ≡ there.first_registers
+    pub stack_from : now.stack_from ≡ there.stack_from
+    pub errno_at : now.errno_at ≡ there.errno_at
+    pub pages : (page : ℕ) (it : Page) → there.pages page ≡ some it → now.pages page ≡ some it
+
+  pub stays_at_first : Stays there
+  stays_at_first = record {
+    code = refl;
+    entries = refl;
+    first_registers = refl;
+    stack_from = refl;
+    errno_at = refl;
+    pages = λ _ _ same. same;
+  }
+
+  -- ## Its pages
+
+  code_page :
+      (offset : ℕ) → offset < 0x4000 → there.pages (page_of (base + offset)) ≡ some code_page_is
+  code_page offset small =
+      ap there.pages
+        (let e : page_of (base + offset) ≡ page_of base + 0 = omega loaded.has_file.is_aligned in e)
+      ∙ loaded.has_file.has_pages (page_of base + 0) _
+          (rw (to_in (page_of base) 1 (page_of base + 0) omega omega) refl)
+
+  data_page : (offset : ℕ)
+      → 0x4000 ≤ offset
+      → offset < 0x8000
+      → there.pages (page_of (base + offset)) ≡ some data_page_is
+  data_page offset low small =
+      ap there.pages
+        (let e : page_of (base + offset) ≡ page_of base + 1 = omega loaded.has_file.is_aligned in e)
+      ∙ loaded.has_file.has_pages (page_of base + 1) _ (
+          rw (above_in (page_of base) 1 (page_of base + 1) omega,
+              to_in (page_of base + 1) 1 (page_of base + 1) omega omega)
+            refl)
+
+  -- No call is still mapping one of them.
+  is_open : (page : ℕ) (it : Page) → there.pages page ≡ some it → it.opened_by ≡ none
+  is_open page it found =
+      by_case (is_in (page_of base) 1 page) refl (is_in (page_of base + 1) 1 page) refl
+    where
+      by_case : (first : Bool)
+          → is_in (page_of base) 1 page ≡ first
+          → (second : Bool) → is_in (page_of base + 1) 1 page ≡ second
+          → it.opened_by ≡ none
+      by_case true is_first _ _ =
+          ap (λ (it : Page). it.opened_by)
+            (some-injective _ _
+              (sym found ∙ loaded.has_file.has_pages page code_page_is (rw is_first refl)))
+      by_case false isnt true is_second =
+          ap (λ (it : Page). it.opened_by)
+            (some-injective _ _
+              (sym found ∙ loaded.has_file.has_pages page data_page_is (rw (isnt, is_second) refl)))
+      by_case false isnt false isnt_either =
+          ap (λ (it : Page). it.opened_by)
+            (loaded.has_file.has_no_other page it (rw (isnt, isnt_either) refl) found)
+
+  pub stays_opening : {now : Environment} → Stays now → Stays (open_pages 0 now)
+  stays_opening {now} it = record {
+    code = it.code;
+    entries = it.entries;
+    first_registers = it.first_registers;
+    stack_from = it.stack_from;
+    errno_at = it.errno_at;
+    pages = λ page own found.
+        ap (opened 0) (it.pages page own found)
+        ∙ ap (λ o. some (record own { opened_by = cond (is_thread o 0) none o }))
+            (is_open page own found)
+        ∙ ap (λ o. some (record own { opened_by = o })) (sym (is_open page own found));
+  }
+
+  pub stays_mapping : {now : Environment} (first count : ℕ)
+      → IsFree now first count
+      → Stays now
+      → Stays (map_pages first count (new_page 0) now)
+  stays_mapping {now} first count is_free it = record {
+    code = it.code;
+    entries = it.entries;
+    first_registers = it.first_registers;
+    stack_from = it.stack_from;
+    errno_at = it.errno_at;
+    pages = λ page own found. by_case page own found (is_in first count page) refl;
+  }
+    where
+      by_case : (page : ℕ) (own : Page)
+          → there.pages page ≡ some own
+          → (test : Bool) → is_in first count page ≡ test
+          → cond test (some (new_page 0)) (now.pages page) ≡ some own
+      by_case page own found true inside =
+          absurd (none-ne-some own (sym (is_free.2 page inside) ∙ it.pages page own found))
+      by_case page own found false _ = it.pages page own found
+
+  mod _ {now : Environment} (it : Stays now) where
+    -- ## What it may use
+
+    in_code :
+        (offset : ℕ) → offset < 0x4000 → now.pages (page_of (base + offset)) ≡ some code_page_is
+    in_code offset small = it.pages _ _ (code_page offset small)
+
+    pub in_data : (offset : ℕ)
+        → 0x4000 ≤ offset
+        → offset < 0x8000
+        → now.pages (page_of (base + offset)) ≡ some data_page_is
+    in_data offset low small = it.pages _ _ (data_page offset low small)
+
+    all_allowed : (wanted : Rights → Bool) (address size : ℕ)
+        → ((k : ℕ) → k < size → allows_byte now wanted (address + k) ≡ true)
+        → allows_first now wanted address size ≡ true
+    all_allowed _ _ zero _ = refl
+    all_allowed wanted address (suc size) each =
+        λ i. each size omega i && all_allowed wanted address size (λ k small. each k omega) i
+
+    -- The file's bytes, but no writing to the first page.
+    pub may_read_file : (offset size : ℕ)
+        → offset + size ≤ 0x8000
+        → allows_first now (λ it. it.readable) (base + offset) size ≡ true
+    may_read_file offset size small =
+        all_allowed (λ it. it.readable) (base + offset) size
+          λ k less. by_page k less (ltb (offset + k) 0x4000) refl
+      where
+        by_page : (k : ℕ)
+            → k < size
+            → (test : Bool) → ltb (offset + k) 0x4000 ≡ test
+            → allows_byte now (λ it. it.readable) (base + offset + k) ≡ true
+        by_page k less true is_code =
+            let found = in_code (offset + k) ((ltb-eq-true_iff _ _).0 is_code) in
+            rw (let e : base + offset + k ≡ base + (offset + k) = omega in e) (rw found refl)
+        by_page k less false isnt =
+            let low : 0x4000 ≤ offset + k = grind_qf only isnt in
+            let found = in_data (offset + k) low omega in
+            rw (let e : base + offset + k ≡ base + (offset + k) = omega in e) (rw found refl)
+
+    pub may_read_buffer : (offset size : ℕ)
+        → offset + size ≤ 0x8000
+        → (base + offset + size ≤ tagged_from) × (may_read now 0 (base + offset) size ≡ true)
+    may_read_buffer offset size small =
+        (omega (small, loaded.has_file.is_low), rw (may_read_file offset size small) refl)
+
+    pub may_load : (kind : _) (offset size : ℕ)
+        → offset + size ≤ 0x8000
+        → verdict now 0 (load kind (base + offset) size) ≡ allowed
+    may_load _ offset size small =
+        let is_low : leb (base + offset + size) tagged_from ≡ true =
+          (leb-eq-true_iff _ _).1 (omega (small, loaded.has_file.is_low)) in
+        rw (is_low, may_read_file offset size small) refl
+
+    -- ## Its stack
+
+    pub sp_is_low : registers.sp ≤ 2 ^ 47
+    sp_is_low =
+        let first = loaded.has_first_thread in
+        let it = loaded.are_low _ _ (
+          first.has_stack_pages (registers.sp - 1) (omega first.has_stack)
+            (omega first.has_stack)) in
+        omega it
+
+    stack_byte : (address : ℕ)
+        → there.stack_from 0 ≤ address
+        → address < registers.sp
+        → allows_byte now (λ it. it.writable) address ≡ true
+    stack_byte address low high =
+        let from_start : leb (now.stack_from 0) address ≡ true =
+          (leb-eq-true_iff _ _).1 (omega (low, ap (λ (f : ℕ → ℕ). f 0) it.stack_from)) in
+        let kept : (now.first_registers 0).sp ≡ registers.sp =
+          ap (λ (f : ℕ → State). (f 0).sp) it.first_registers
+          ∙ ap (λ (s : State). s.sp) loaded.has_first_thread.are_kept in
+        let to_end : ltb address (now.first_registers 0).sp ≡ true =
+          (ltb-eq-true_iff _ _).1 (omega (kept, high)) in
+        rw (it.pages _ _ (loaded.has_first_thread.has_stack_pages address low high), from_start,
+            to_end)
+          refl
+
+    -- What each call needs.
+    pub has_room : {sp : ℕ}
+        → sp ≡ registers.sp
+        → (sp % 16 ≡ 0)
+          × (room ≤ sp)
+          × ((room ≡ 0)
+              ⊎ ((sp - room + room ≤ tagged_from) × (may_write now (sp - room) room ≡ true)))
+    has_room {sp} same =
+        let first = loaded.has_first_thread in
+        (omega (same, first.is_aligned), omega (same, first.has_stack),
+          inr (omega (same, sp_is_low, first.has_stack),
+            all_allowed (λ it. it.writable) (sp - room) room
+              λ k small.
+                stack_byte (sp - room + k) (omega (same, first.has_stack))
+                  (omega (same, small, first.has_stack))))
+
+    -- ## Its instructions
+
+    no_function : (offset : ℕ) → offset < 0x4000 → now.entries (base + offset) ≡ none
+    no_function offset small =
+        ap (λ entries. entries (base + offset)) it.entries
+        ∙ by_case (there.entries (base + offset)) refl
+      where
+        by_case : (found : _) → there.entries (base + offset) ≡ found → found ≡ none
+        by_case none _ = refl
+        by_case (some function) e = absurd (
+            none-ne-some _
+              (sym (loaded.has_file.are_outside _ function e).1 ∙ code_page offset small))
+
+    returns_to : (now.first_registers 0).x 30 ≡ registers.x 30
+    returns_to =
+        ap (λ (f : ℕ → State). (f 0).x 30) it.first_registers
+        ∙ ap (λ (s : State). s.x 30) loaded.has_first_thread.are_kept
+
+    is_no_return :
+        (offset : ℕ) → offset < 0x4000 → eqb (base + offset) ((now.first_registers 0).x 30) ≡ false
+    is_no_return offset small = (eqb-eq-false_iff _ _).1 λ same. none-ne-some _ (
+        sym loaded.has_first_thread.returns_outside.0
+        ∙ ap (λ address. there.pages (page_of address)) (sym (same ∙ returns_to))
+        ∙ code_page offset small)
+
+    abbrev pub byte_in : ℕ → ℕ
+    byte_in k = get_or bytes k 0
+
+    pub instruction_at : (offset : ℕ) (it : Instruction)
+        → offset < 0x3ffd
+        → offset % 4 ≡ 0
+        → decode (number_of (bytes_at byte_in offset 4)) ≡ some it
+        → next_at now 0 (base + offset) ≡ instruction it
+    instruction_at offset own small is_whole is_it =
+        let may_run : allows_first now (λ r. r.executable) (base + offset) 4 ≡ true =
+          all_allowed (λ r. r.executable) (base + offset) 4
+            λ k less.
+              rw (let e : base + offset + k ≡ base + (offset + k) = omega in e)
+                (rw (in_code (offset + k) omega) refl) in
+        let is_aligned : eqb ((base + offset) % 4) 0 ≡ true =
+          ap (λ rest. eqb rest 0)
+            let e : (base + offset) % 4 ≡ 0 = omega (loaded.has_file.is_aligned, is_whole) in e in
+        let same : bytes_at loaded.byte (base + offset) 4 ≡ bytes_at byte_in offset 4 =
+          same_bytes loaded.byte byte_in 4 (base + offset) offset λ k less.
+            ap loaded.byte (let e : base + offset + k ≡ base + (offset + k) = omega in e)
+            ∙ loaded.has_file.has_bytes (offset + k) omega
+                (below_in 0x4000 (8 * length imports) (offset + k) omega) in
+        let decoded : decode (number_of (bytes_at now.code (base + offset) 4)) ≡ some own =
+          ap (λ (code : ℕ → ℕ). decode (number_of (bytes_at code (base + offset) 4)))
+            (it.code ∙ loaded.code)
+          ∙ ap (λ bytes. decode (number_of bytes)) same
+          ∙ is_it in
+        rw (is_no_return offset omega, no_function offset omega, may_run, is_aligned, decoded) refl
+
+    -- ## Its slots
+
+    abbrev pub function_at : ℕ → ℕ
+    function_at = loaded.has_file.function_at
+
+    pub calls_at : (index : ℕ) (function : Function)
+        → get_elem? imports index ≡ some function
+        → next_at now 0 (function_at index) ≡ call function
+    calls_at index function is_there =
+        let found : now.entries (function_at index) ≡ some function =
+          ap (λ entries. entries (function_at index)) it.entries
+          ∙ (loaded.has_file.has_slots index function is_there).1 in
+        let isnt_return : eqb (function_at index) ((now.first_registers 0).x 30) ≡ false =
+          (eqb-eq-false_iff _ _).1 λ same. none-ne-some _ (
+            sym loaded.has_first_thread.returns_outside.1
+            ∙ ap there.entries (sym (same ∙ returns_to))
+            ∙ (loaded.has_file.has_slots index function is_there).1) in
+        rw (isnt_return, found) refl
+
+  pub function_is_low : (index : ℕ) (function : Function)
+      → get_elem? imports index ≡ some function
+      → loaded.has_file.function_at index < 2 ^ 47
+  function_is_low index function is_there =
+      omega
+        (loaded.has_file.are_outside _ function
+          (loaded.has_file.has_slots index function is_there).1).0
+
+  -- ## Its bytes
+
+  -- Memory still has what the file and the loader put there.
+  abbrev pub Holds : Bytes → Type 0
+  Holds memory =
+      (offset : ℕ) → offset < 0x8000 → memory (base + offset) ≡ loaded.byte (base + offset)
+
+  pub holds_at_first : Holds initial.memory
+  holds_at_first offset _ = ap (λ (m : Bytes). m (base + offset)) loaded.memory
+
+  pub bytes_there : {memory : Bytes} (offset size : ℕ)
+      → Holds memory
+      → offset + size ≤ 0x8000
+      → bytes_at memory (base + offset) size ≡ bytes_at loaded.byte (base + offset) size
+  bytes_there {memory} offset size holds small =
+      same_bytes memory loaded.byte size (base + offset) (base + offset) λ k less.
+        ap memory (let e : base + offset + k ≡ base + (offset + k) = omega in e)
+        ∙ holds (offset + k) omega
+        ∙ ap loaded.byte let e : base + (offset + k) ≡ base + offset + k = omega in e
+
+  -- Before the slots all is as in the file.
+  pub bytes_of_file : {memory : Bytes} (offset size : ℕ)
+      → Holds memory
+      → offset + size ≤ 0x4000
+      → bytes_at memory (base + offset) size ≡ bytes_at (λ k. get_or bytes k 0) offset size
+  bytes_of_file offset size holds small =
+      bytes_there offset size holds omega
+      ∙ same_bytes loaded.byte (λ k. get_or bytes k 0) size (base + offset) offset
+          λ k less.
+            ap loaded.byte (let e : base + offset + k ≡ base + (offset + k) = omega in e)
+            ∙ loaded.has_file.has_bytes (offset + k) omega
+                (below_in 0x4000 (8 * length imports) (offset + k) omega)
+
+  pub slot_value : {memory : Bytes} (index : ℕ) (function : Function)
+      → Holds memory
+      → get_elem? imports index ≡ some function
+      → 0x4000 + 8 * index + 8 ≤ 0x8000
+      → number_of (bytes_at memory (base + (0x4000 + 8 * index)) 8)
+        ≡ loaded.has_file.function_at index
+  slot_value {memory} index function holds is_there small =
+      ap number_of (bytes_there {memory = memory} (0x4000 + 8 * index) 8 holds small)
+      ∙ ap (λ address. number_of (bytes_at loaded.byte address 8))
+          (let e : base + (0x4000 + 8 * index) ≡ base + 0x4000 + 8 * index = omega in e)
+      ∙ ap number_of (loaded.has_file.has_slots index function is_there).0
+      ∙ number_back 8 _ (omega (function_is_low index function is_there))
+
+  -- A page of the file is no page of the thread's.
+  apart_from_stack : (offset address : ℕ)
+      → offset < 0x8000
+      → there.pages (page_of address) ≡ some stack_page_is
+      → ¬ (base + offset ≡ address)
+  apart_from_stack offset address small found same = by_half (either offset 0x4000)
+    where
+      is_stack : Option Page → Bool
+      is_stack (some it) = is_of_thread 0 it.owner
+      is_stack none = false
+
+      by_half : (offset < 0x4000) ⊎ (0x4000 ≤ offset) → ⊥
+      by_half (inl low) = false≢true (
+          ap is_stack (sym (code_page offset low) ∙ ap (λ a. there.pages (page_of a)) same ∙ found))
+      by_half (inr high) = false≢true (
+          ap is_stack
+            (sym (data_page offset high small) ∙ ap (λ a. there.pages (page_of a)) same ∙ found))
+
+  -- A call that returns leaves the file's bytes alone.
+  pub holds_after_call : {now : Environment} {sp : ℕ} {memory after : Bytes}
+      → Stays now
+      → sp ≡ registers.sp
+      → Holds memory
+      → ((address : ℕ)
+          → (address < sp - room) ⊎ (sp - room + room ≤ address)
+          → (address < now.errno_at 0) ⊎ (now.errno_at 0 + 4 ≤ address)
+          → after address ≡ memory address)
+      → Holds after
+  holds_after_call {now} {sp} it same holds keeps offset small =
+      keeps (base + offset) (outside_room (either (base + offset) (sp - room)))
+        (outside_errno (either (base + offset) (now.errno_at 0)))
+      ∙ holds offset small
+    where
+      outside_room :
+          ((base + offset < sp - room) ⊎ (sp - room ≤ base + offset))
+          → (base + offset < sp - room) ⊎ (sp - room + room ≤ base + offset)
+      outside_room (inl below) = inl below
+      outside_room (inr above) = elim (either (base + offset) (sp - room + room)) [
+        | inr out ↦ inr out
+        | inl inside ↦ absurd (
+            apart_from_stack offset (base + offset) small
+              (loaded.has_first_thread.has_stack_pages (base + offset)
+                (omega (above, same, loaded.has_first_thread.has_stack))
+                (omega (inside, same, loaded.has_first_thread.has_stack)))
+              refl)
+      ]
+
+      outside_errno :
+          ((base + offset < now.errno_at 0) ⊎ (now.errno_at 0 ≤ base + offset))
+          → (base + offset < now.errno_at 0) ⊎ (now.errno_at 0 + 4 ≤ base + offset)
+      outside_errno (inl below) = inl below
+      outside_errno (inr above) = elim (either (base + offset) (now.errno_at 0 + 4)) [
+        | inr out ↦ inr out
+        | inl inside ↦
+            let is_it : now.errno_at 0 ≡ there.errno_at 0 = ap (λ (f : ℕ → ℕ). f 0) it.errno_at in
+            absurd (
+              apart_from_stack offset (base + offset) small
+                (ap there.pages (
+                    let e : page_of (base + offset) ≡ page_of (there.errno_at 0) =
+                      omega (above, inside, is_it, loaded.has_first_thread.has_errno.0) in
+                    e)
+                  ∙ loaded.has_first_thread.has_errno.1)
+                refl)
+      ]
+
+  pub adds : {pc : ℕ} (offset : ℕ)
+      → pc ≡ base + offset
+      → offset < 0x4000
+      → truncate 64 (pc + 4) ≡ base + (offset + 4)
+  adds offset at small = omega (at, small, loaded.has_file.is_low)
