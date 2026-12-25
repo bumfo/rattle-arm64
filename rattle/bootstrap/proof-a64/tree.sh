@@ -60,8 +60,18 @@ for folder in ('', '/example'):
     folder = 'bootstrap/proof-a64/functions' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
 # The words of A64 may be refused, and then the compiler doesn't end.
-for it in (a, 'compiler/backend/abi/tables'):
+for it in (a, 'compiler/backend/abi/tables', 'compiler/backend/abi/ffi/hosted'):
     edit(it + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
+# This crate links ELF files, for x86-64. Its theorem says that its functions don't panic, also where the code is longer.
+hosted = 'compiler/backend/abi/ffi/hosted/'
+for folder, _, files in os.walk(hosted + 'src'):
+    for it in files:
+        s = open(folder + '/' + it).read()
+        s = re.sub(r'(SettlesWithin asm\.old asm\.new )(\d+)', lambda it: it[1] + str(5 * int(it[2])), s)
+        open(folder + '/' + it, 'w').write(s)
+for it, old, new in ('Routines', r'\(15 \*', '(72 *'), ('Symbols', r'\n  loop-section(-\d)?-measure = .*;', ''):
+    s = open(hosted + 'proofs/Invariants/%s.antt' % it).read()
+    open(hosted + 'proofs/Invariants/%s.antt' % it, 'w').write(re.sub(old, new, s))
 # Lemmas about x86-64's bytes.
 os.remove(a + '/specs/OneStep.antt')
 edit(a + '/specs/Lib.antt', ('pub mod OneStep\n', ''), ('pub mod Encoding\n', 'pub mod Encoding\npub mod Aarch64\n'), ('pub mod TheConstants\n', ''))
