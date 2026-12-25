@@ -41,7 +41,7 @@ Since 2026-12-24:
 
 | Machine | Facts (checked) | Role |
 |---|---|---|
-| M5 Max, `xor@10.100.0.125` | 18 cores (6 performance, 12 efficiency), 128 GiB, 16 KiB pages, macOS 27.3.1 (26C91) since 2026-12-25 and 27.2.1 (26B131) before, Command Line Tools with clang 21, `ld`, `codesign`, `lldb`. Has FEAT_LSE, LSE2, PAuth, BTI, SME2, MTE; no SVE. Rosetta for Linux is installed. No Rust, no Homebrew. Bash is 3.2. `sudo` needs a password. 273 GB free. | Target and build machine |
+| M5 Max | 18 cores (6 performance, 12 efficiency), 128 GiB, 16 KiB pages, macOS 27.3.1 (26C91) since 2026-12-25 and 27.2.1 (26B131) before, Command Line Tools with clang 21, `ld`, `codesign`, `lldb`. Has FEAT_LSE, LSE2, PAuth, BTI, SME2, MTE; no SVE. Rosetta for Linux is installed. No Rust, no Homebrew. Bash is 3.2. `sudo` needs a password. 273 GB free. | Target and build machine |
 | M1 Max, this Mac | 10 cores, 64 GB, Rust stable, Homebrew, Lima, QEMU | Editing; small tests |
 | `silicon` | x86-64 Ubuntu 22.04, 1 CPU, 957 MB RAM | Too small to run the upstream bootstrap |
 
