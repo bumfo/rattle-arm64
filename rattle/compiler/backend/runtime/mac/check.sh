@@ -2,8 +2,8 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# check.sh: checks what the routines of the Mac's runtime do, the examples, and that wrong variants are refused. It needs what bootstrap/proof-a64/check.sh writes to
-# build. JOBS is how many threads antt uses, 4 unless it is set.
+# check.sh: checks what the routines of the Mac's runtime do, the examples, and that wrong variants are refused. It
+# needs what bootstrap/proof-a64/check.sh writes to build. JOBS is how many threads antt uses, 4 unless it is set.
 
 set -euo pipefail
 shopt -s inherit_errexit
