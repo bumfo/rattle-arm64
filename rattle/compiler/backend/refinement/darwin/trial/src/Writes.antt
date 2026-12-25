@@ -1,0 +1,167 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call of `write` through the third link: each step that the machine of macOS takes for it, and the
+-- steps of the thread library's machine beside it, with store buffers on both sides. After the last one
+-- the thread is back at its caller there as here, with the 64 KiB below `sp` and `errno` overwritten.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at
+from MacOS.Contracts.Contract use contract, errno_after, result_after
+from MacOS.Contracts.Param use used
+from MacOS.Function use write
+use MacOS.Machine.Interface as Mac
+from MacOS.Machine.Interface use Reply, ThreadId, input, replied as mac_replied, requested as mac_requested, value
+from MacOS.Machine.Process use IsKept, Process, Thread, calling
+from MacOS.Machine.Service use Service, answer, ask, give, read, request, show
+from MacOS.Numbers use room
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Follows use Chip
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleDarwin.Observe use exchange_of, request_of, trace_of
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Buffers use IsPlain, Store, lets_write, seen_by, through
+from RattleThreads.Kernel use Kernel, Transfer, bytes_in, transfers
+use RattleThreads.Machine as Middle
+from RattleTrial.Buffers use buffers
+from RattleTrial.Chip use Extra, with_extra
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (s : State) where
+  abbrev asked : List ℕ → Mac.Request
+  asked bytes = record {
+    function = write;
+    arguments = [ value (s.x 0 % 2 ^ 32), input bytes, value (s.x 2) ];
+    mark = s.x 0 / 2 ^ 32;
+  }
+
+  abbrev returns_with : Reply → Service
+  returns_with reply = give false reply.result (errno_after write s (used 1) reply)
+
+  abbrev to_show : List ℕ → Reply → Service
+  to_show bytes reply = ask (show (asked bytes) reply) λ _. returns_with reply
+
+  abbrev to_answer : List ℕ → Service
+  to_answer bytes = ask (answer (asked bytes)) (to_show bytes)
+
+  abbrev to_request : List ℕ → Service
+  to_request bytes = ask (request (asked bytes)) λ _. to_answer bytes
+
+  -- What the contract is for this function.
+  is_contract : (id : ThreadId) → contract write id s ≡ ask (read (s.x 1) (s.x 2 * 1)) to_request
+  is_contract _ = refl
+
+-- ## The thread library's machine
+
+-- Besides its registers, each thread has its `errno`, and the result of a function that has yet to
+-- come back to it.
+pub record Ghost : Type 0 where
+  pub errno : ℕ
+  pub returning : Option ℤ
+
+abbrev pub is_returning : Ghost → Bool
+is_returning it = is_some it.returning
+
+-- What the caller finds in x0, and in `errno` after a failure.
+abbrev pub Gives : ℤ → (x0 errno : ℕ) → Type 0
+Gives (pos n) x0 _ = x0 ≡ n
+Gives (negsuc n) x0 errno = (x0 ≡ 2 ^ 64 - 1) × (errno ≡ suc n)
+
+abbrev pub room_of : State → Range
+room_of s = range (s.sp - room) room
+
+abbrev pub libsystem : (at_write : ℕ) → Extra a64_chip Ghost
+libsystem at_write = record {
+  is_at_code = λ _ registers. not (eqb registers.state.pc at_write);
+  -- Only a function that comes back runs here. It overwrites the room below `sp`.
+  MayRun = λ _ rights cpu.
+      (is_returning cpu.registers.1 ≡ true)
+      × IsPlain rights
+      × ((address : ℕ)
+          → in_range (room_of cpu.registers.0.state) address ≡ true
+          → lets_write rights address ≡ true);
+  Step = λ _ _ before after.
+      ((result : ℤ) × (before.registers.1.returning ≡ some result)
+        × Gives result (after.registers.0.state.x 0) after.registers.1.errno)
+      × (after.registers.1.returning ≡ none)
+      × (after.registers.0.state.pc ≡ before.registers.0.state.x 30)
+      × IsKept before.registers.0.state after.registers.0.state
+      × ((address : ℕ)
+          → in_range (room_of before.registers.0.state) address ≡ false
+          → after.bytes address ≡ before.bytes address);
+}
+
+abbrev pub chip : (at_write : ℕ) → Chip
+chip at_write = with_extra a64_chip Ghost (libsystem at_write)
+
+-- The service that `write` is.
+abbrev pub transfer : State → Transfer
+transfer s = record {
+  name = (request_of (asked s [])).name;
+  arguments = (request_of (asked s [])).arguments;
+  sent = [ range (s.x 1) (s.x 2) ];
+  unshown = 0;
+  filled = [];
+  lent = none;
+}
+
+abbrev pub kernel : (at_write : ℕ) (abi : Abi (chip at_write)) → Kernel (processor_of (chip at_write) abi)
+kernel at_write _ = record {
+  service_at = λ registers.
+      cond (eqb registers.0.state.pc at_write && not (is_returning registers.1))
+        (some (transfers (transfer registers.0.state))) none;
+  Resumes = λ before result after.
+      (after.0 ≡ before.0) × (after.1 ≡ record before.1 { returning = some result });
+  Forks = λ _ _. ⊥;
+}
+
+-- ## What the two machines have in common
+
+-- The thread library's machine doesn't have the bytes of `errno`.
+abbrev pub masked : (hidden : ℕ → Bool) → Store → Store
+masked hidden it = record it { patch = λ address. cond (hidden address) none (it.patch address) }
+
+mod _ (hidden : ℕ → Bool) {P : Processor} where
+  pub record Same (now : Process buffers) (beside : Middle.Process P) : Type 0 where
+    pub ram : (address : ℕ)
+        → hidden address ≡ false → beside.memory.ram address ≡ now.memory address
+    pub stores : (id : ThreadId) → beside.memory.buffers id ≡ map (masked hidden) (now.views id)
+    pub trace : beside.trace ≡ trace_of now.trace
+
+  through_same : (stores_ : List Store) {one other : ℕ → ℕ}
+      → ((address : ℕ) → hidden address ≡ false → one address ≡ other address)
+      → (address : ℕ)
+      → hidden address ≡ false
+      → through (map (masked hidden) stores_) one address ≡ through stores_ other address
+  through_same [] same = same
+  through_same (first ∷ rest) {one} {other} same =
+      through_same rest λ address shown.
+        ap (λ test. elim (cond test none (first.patch address)) [ some n ↦ n | none ↦ one address ]) shown
+        ∙ ap (λ old. elim (first.patch address) [ some n ↦ n | none ↦ old ]) (same address shown)
+
+  mod _ {now : Process buffers} {beside : Middle.Process P} (same : Same now beside) where
+    -- Each thread sees the same bytes on both sides.
+    sees_same : (id : ThreadId) (address : ℕ)
+        → hidden address ≡ false
+        → seen_by beside.memory id address ≡ through (now.views id) now.memory address
+    sees_same id address shown =
+        ap (λ stores_. through stores_ beside.memory.ram address) (same.stores id)
+        ∙ through_same (now.views id) same.ram address shown
+
+    sends_same : (id : ThreadId) (start size : ℕ)
+        → ((address : ℕ) → in_range (range start size) address ≡ true → hidden address ≡ false)
+        → bytes_in (seen_by beside.memory id) start size
+          ≡ bytes_at (through (now.views id) now.memory) start size
+    sends_same id start zero _ = refl
+    sends_same id start (suc size) shown = λ i.
+        sees_same id start (shown start grind) i
+        ∷ sends_same id (suc start) size (λ address is. shown address (grind only is)) i
