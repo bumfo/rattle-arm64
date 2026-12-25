@@ -1,0 +1,235 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code with two threads whose calls meet `OnlyThreads`. The first starts the second at address 4096, and the
+-- second waits at address 8 until then.
+
+from A64.Machine.Program use ret
+from A64.Machine.State use State
+from A64Order.Buffers use Buffered, asked_for
+use A64Order.Code as Code
+from A64Order.Code use Call, Code, Item, item_at, returned
+from ByteOrder.Language use Event
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip, instruction_at
+from Rattle.assembler.specs.Running use Abi
+from RattleIntegers.Integer use pos
+from RattleMemory.Memory use ThreadId
+from RattleRacesA64.Failing use a64
+from RattleRacesA64.Threads use Calls, IsAsked, Started, begun, first_status, learns, starts, untold
+from RattleRacesA64.Together use Whole, with_phase, within
+from RattleRacesOrder.Bytes use store_of
+from RattleRacesOrder.Premise use IsCall
+from RattleRacesOrder.Reading use code_of, item_of
+from RattleRacesOrder.Same use phase_of, through_table
+from RattleRacesOrder.Threads use OnlyThreads, threads_there
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use starts_thread
+from RattleThreads.Machine use Host
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_none_yet : List Event → Bool
+is_none_yet [] = true
+is_none_yet (_ ∷ _) = false
+
+abbrev is_one : List Event → Bool
+is_one [ _ ] = true
+is_one _ = false
+
+-- Each can be made once, the second after the first.
+abbrev starts_it : Call
+starts_it = record {
+  asks = [];
+  asked = λ _. 0;
+  is_drained = true;
+  allows = λ before _ _. is_none_yet before;
+  gives = [];
+  returns = 30;
+}
+
+abbrev begins_it : Call
+begins_it = record {
+  asks = [];
+  asked = λ _. 0;
+  is_drained = false;
+  allows = λ before _ _. is_one before;
+  gives = [];
+  returns = 30;
+}
+
+-- Neither gives an answer.
+starts_so : (s : State) (answer : ℕ) → returned starts_it s answer ≡ returned starts_it s 0
+unfolding Code.given
+starts_so _ _ = refl
+
+begins_so : (s : State) (answer : ℕ) → returned begins_it s answer ≡ returned begins_it s 0
+unfolding Code.given
+begins_so _ _ = refl
+
+abbrev calls : ThreadId → (pc : ℕ) → Option Call
+calls id pc =
+    cond (eqb id 0 && eqb pc 4096) (some starts_it)
+      (cond (eqb id 1 && eqb pc 8) (some begins_it) none)
+
+abbrev told : (child : Registers) → List Event → Started
+told _ [] = record { count = 1; status = first_status }
+told child [ _ ] = record { count = 2; status = assigned first_status 1 (untold child) }
+told child (_ ∷ _ ∷ _) = record {
+  count = 2;
+  status = assigned (assigned first_status 1 (untold child)) 1 begun;
+}
+
+mod _ {abi : Abi a64_chip} (host : Host (a64 abi)) (child : Registers) (ram : (address : ℕ) → ℕ)
+    (first second : State) where
+  abbrev code : Code
+  code = code_of host 2 calls (λ _. second) ram first
+
+  -- At address 4096 the first thread asks the system for a thread that goes on with `child`.
+  abbrev Forks : Type 0
+  Forks =
+      (s : State)
+      → s.pc ≡ 4096
+      → IsAsked host code.states s starts_thread (pos 2) (returned starts_it s 0)
+        × ((before : Registers) → before.state ≡ s → host.kernel.Forks before child)
+
+  which : (id pc : ℕ) (call : Call)
+      → item_at code id pc ≡ some (Code.calls call)
+      → ((id ≡ 0) × (pc ≡ 4096) × (call ≡ starts_it)) ⊎ ((id ≡ 1) × (pc ≡ 8) × (call ≡ begins_it))
+  which id pc call same = grind
+
+  same_so : {one two : Whole Started}
+      → one.phases ≡ two.phases
+      → one.ram ≡ two.ram
+      → one.buffers ≡ two.buffers
+      → one.trace ≡ two.trace
+      → one ≡ two
+  same_so phases ram buffers trace = cc only (phases, ram, buffers, trace)
+
+  no_calls : (before : List Event) → is_none_yet before ≡ true → before ≡ []
+  no_calls [] _ = refl
+  no_calls (_ ∷ _) never = absurd (cc only never)
+
+  one_call : (before : List Event) → is_one before ≡ true → (it : Event) × (before ≡ [ it ])
+  one_call [] never = absurd (cc only never)
+  one_call [ it ] _ = (it, refl)
+  one_call (_ ∷ _ ∷ _) never = absurd (cc only never)
+
+  has_only_threads :
+      Forks → child.state ≡ returned begins_it second 0 → OnlyThreads (told child) host code
+  has_only_threads forks same_child id now next it =
+      elim (which id it.state.pc it.call it.is_there) [
+        | inl (is_first, at_start, is_call) ↦ first_calls is_first at_start is_call
+        | inr (is_second, _, is_call) ↦ second_calls is_second is_call
+      ]
+    where
+      after : State
+      after = returned it.call it.state it.answer
+
+      made : Event
+      made = record { by = id; asked = asked_for it.call it.state; answer = it.answer }
+
+      phases_so :
+          (threads_there (told child) next).phases
+          ≡ assigned
+              (threads_there (told child) now).phases
+              id
+              (phase_of (Code.inside it.state 1 0 (ret after)))
+      phases_so =
+          ap (λ (it : Buffered). (threads_there (told child) it).phases) it.is_next
+          ∙ through_table phase_of now.threads id (Code.inside it.state 1 0 (ret after))
+
+      -- The other machine's state after a call that leaves this trace.
+      goes : (trace : Started)
+          → told child next.trace ≡ trace
+          → Calls host code.states id
+              (threads_there (told child) now)
+              (record (with_phase
+                (threads_there (told child) now)
+                id
+                (within it.state (ret after))) { trace = trace })
+          → Calls host code.states id
+              (threads_there (told child) now)
+              (threads_there (told child) next)
+      goes trace same_trace = subst (Calls host code.states id (threads_there (told child) now)) (
+          sym (
+            same_so phases_so (ap (λ (it : Buffered). it.ram) it.is_next)
+              (ap (λ (it : Buffered). (threads_there (told child) it).buffers) it.is_next)
+              same_trace))
+
+      first_calls :
+          id ≡ 0
+          → it.state.pc ≡ 4096
+          → it.call ≡ starts_it
+          → Calls host code.states id
+              (threads_there (told child) now)
+              (threads_there (told child) next)
+      first_calls is_first at_start is_call =
+          let no_trace : now.trace ≡ [] = no_calls now.trace (
+            ap (λ (call : Call). call.allows now.trace (asked_for call it.state) it.answer)
+              (sym is_call)
+            ∙ it.is_allowed) in
+          let same_after : after ≡ returned starts_it it.state 0 =
+            ap (λ call. returned call it.state it.answer) is_call ∙ starts_so it.state it.answer in
+          let (asked, forks_so) = forks it.state at_start in
+          goes
+            (record {
+              count = suc (told child now.trace).count;
+              status =
+                  assigned (told child now.trace).status (told child now.trace).count
+                    (untold child);
+            })
+            (ap (λ (it : Buffered). told child it.trace) it.is_next
+              ∙ ap (λ before. told child (before ++ [ made ])) no_trace
+              ∙ ap
+                  (λ (it : Started). record {
+                    count = suc it.count;
+                    status = assigned it.status it.count (untold child);
+                  })
+                  (sym (ap (told child) no_trace)))
+            (starts 1
+              (ap (λ before. (told child before).status id) no_trace ∙ ap first_status is_first)
+              (ap phase_of it.is_ready)
+              (subst (IsAsked host code.states it.state starts_thread (pos 2)) (sym same_after)
+                asked)
+              forks_so
+              (ap (map store_of) (it.is_empty (ap (λ (call : Call). call.is_drained) is_call))))
+
+      second_calls :
+          id ≡ 1
+          → it.call ≡ begins_it
+          → Calls host code.states id
+              (threads_there (told child) now)
+              (threads_there (told child) next)
+      second_calls is_second is_call =
+          let (event, one_before) = one_call now.trace (
+            ap (λ (call : Call). call.allows now.trace (asked_for call it.state) it.answer)
+              (sym is_call)
+            ∙ it.is_allowed) in
+          goes
+            (record (told child now.trace) {
+              status = assigned (told child now.trace).status id begun;
+            })
+            (ap (λ (it : Buffered). told child it.trace) it.is_next
+              ∙ ap (λ before. told child (before ++ [ made ])) one_before
+              ∙ ap
+                  (λ who. record {
+                    count = 2;
+                    status = assigned (assigned first_status 1 (untold child)) who begun;
+                  })
+                  (sym is_second)
+              ∙ ap (λ (it : Started). record it { status = assigned it.status id begun })
+                  (sym (ap (told child) one_before)))
+            (learns
+              (ap (λ before. (told child before).status id) one_before
+                ∙ ap (assigned first_status 1 (untold child)) is_second)
+              (ap phase_of it.is_ready)
+              λ is_waiting.
+                ap (λ call. returned call it.state it.answer) is_call
+                ∙ begins_so it.state it.answer
+                ∙ ap (λ s. returned begins_it s 0) (is_waiting ∙ ap code.states is_second)
+                ∙ sym same_child)
