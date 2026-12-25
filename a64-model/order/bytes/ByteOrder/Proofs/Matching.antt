@@ -1,0 +1,197 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread runs in two memories. Both begin with the same stores. In `alone` only its own ones come after
+-- these. In `shared` they come later, after new ones of other threads. As long as the thread still has to
+-- make one of the first stores, it can do in `shared` what it does in `alone`: it can't have learned of
+-- anything later, so it may load as if nothing new were there.
+
+from ByteOrder.Promising use Memory, Views, latest, seen, taken, moment
+from ByteOrder.Language use ThreadId, covers
+from ByteOrder.Proofs.Alone use Extends, same_latest
+from ByteOrder.Proofs.Past use which_comes, latest_there, latest_is_there, latest_past, seen_quiet
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌≤◌, ◌<◌
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+from std.List use List
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `first` are the stores that both have. `time` says where a store of `alone` stands in `shared`. That has
+-- only those of its stores that `kept` is true for.
+pub record Moved (first alone shared : Memory) : Type 0 where
+  pub time : ℕ → ℕ
+  pub kept : ℕ → Bool
+  pub is_first : Extends first alone
+  pub is_first_too : Extends first shared
+  pub below : (at : ℕ) → at ≤ first.length → time at ≡ at
+  pub kept_below : (at : ℕ) → at ≤ first.length → kept at ≡ true
+  pub grows : (one other : ℕ) → one ≤ other → time one ≤ time other
+  pub strict : (one other : ℕ) → one < other → kept other ≡ true → time one < time other
+  pub past : (at : ℕ) → at ≤ alone.length → time at ≤ shared.length
+  pub same_message :
+      (at : ℕ) → at ≤ alone.length → kept at ≡ true → shared.message (time at) ≡ alone.message at
+
+-- The thread knows no more in `shared`, and has made the same stores.
+pub record Matches (time : ℕ → ℕ) (kept : ℕ → Bool) (s t : Views) : Type 0 where
+  pub own : t.own ≡ s.own
+  pub known : (register : ℕ) → t.known register ≤ time (s.known register)
+  pub rests : (register : ℕ) → t.rests register ≤ time (s.rests register)
+  pub coherent : (address : ℕ) → t.coherent address ≤ time (s.coherent address)
+  pub read : t.read ≤ time s.read
+  pub written : t.written ≤ time s.written
+  pub control : t.control ≤ time s.control
+  pub acquired : t.acquired ≤ time s.acquired
+  pub released : t.released ≤ time s.released
+  pub stored : t.stored ≤ time s.stored
+  pub forward_time : (address : ℕ) → t.forward_time address ≡ time (s.forward_time address)
+  pub forward_view : (address : ℕ) → t.forward_view address ≤ time (s.forward_view address)
+  pub forward_rests : (address : ℕ) → t.forward_rests address ≤ time (s.forward_rests address)
+  pub made : (at : ℕ) → kept at ≡ true → t.made (time at) ≡ s.made at
+
+-- What holds of the thread in `alone`.
+pub record Tidy (first alone : Memory) (kept : ℕ → Bool) (s : Views) : Type 0 where
+  pub known : (register : ℕ) → s.known register ≤ s.rests register
+  pub forward_there : (address : ℕ)
+      → 1 ≤ s.forward_time address
+      → covers (alone.message (s.forward_time address)).write address ≡ true
+  pub forward_kept : (address : ℕ) → kept (s.forward_time address) ≡ true
+  pub forward_coherent : (address : ℕ) → s.forward_time address ≤ s.coherent address
+  -- Its latest store to a byte is the one that it reads itself.
+  pub is_last : (at address : ℕ)
+      → 1 ≤ at
+      → s.made at ≡ true
+      → covers (alone.message at).write address ≡ true
+      → at ≤ s.forward_time address
+  pub coherent : (address : ℕ) → s.coherent address ≤ max first.length (s.forward_time address)
+
+-- ## Loads
+
+latest_between : (memory : Memory) (address early late : ℕ)
+    → early ≤ late
+    → latest memory late address ≤ early
+    → latest memory early address ≡ latest memory late address
+latest_between memory address early late before quiet =
+    omega (up (which_comes 0 (latest memory late address)), down (which_comes 0 (latest memory early address)))
+  where
+    up :
+        (0 < latest memory late address) ⊎ (latest memory late address ≤ 0)
+        → latest memory late address ≤ latest memory early address
+    up (inl some_store) =
+        latest_there memory address (latest memory late address) early some_store quiet
+          (latest_is_there memory address late some_store)
+    up (inr none) = omega none
+
+    down :
+        (0 < latest memory early address) ⊎ (latest memory early address ≤ 0)
+        → latest memory early address ≤ latest memory late address
+    down (inl some_store) =
+        latest_there memory address (latest memory early address) late some_store
+          (omega (before, latest_past memory address early))
+          (latest_is_there memory address early some_store)
+    down (inr none) = omega none
+
+-- What a load finds is what its latest store put there.
+seen_latest : (memory : Memory) (address time : ℕ)
+    → seen memory time address ≡ seen memory (latest memory time address) address
+seen_latest memory address time =
+    seen_quiet memory address (latest memory time address) time (latest_past memory address time) omega
+
+latest_itself : (memory : Memory) (address time : ℕ)
+    → 1 ≤ time
+    → covers (memory.message time).write address ≡ true
+    → latest memory time address ≡ time
+latest_itself memory address time some_time there =
+    omega (latest_past memory address time, latest_there memory address time time some_time omega there)
+
+-- The first stores until then, or all of them.
+abbrev until : (last time : ℕ) → ℕ
+until last time = cond (leb time last) time last
+
+mod _ {first alone shared : Memory} (map : Moved first alone shared) {s t : Views}
+    (matches : Matches map.time map.kept s t) (tidy : Tidy first alone map.kept s)
+    (time : ℕ → ℕ) where
+  abbrev early : ℕ → ℕ
+  early address = until first.length (time address)
+
+  -- What the thread loads for a byte is one of the first stores or its own latest one.
+  abbrev IsNear : (address : ℕ) → Type 0
+  IsNear address =
+      (taken alone s time address ≤ first.length)
+      ⊎ (taken alone s time address ≡ s.forward_time address)
+
+  record Stands (address : ℕ) : Type 0 where
+    is_kept : map.kept (taken alone s time address) ≡ true
+    is_past : taken alone s time address ≤ alone.length
+    stamp : taken shared t early address ≡ map.time (taken alone s time address)
+    coherent : t.coherent address ≤ moment t early address
+
+  stands : (address : ℕ)
+      → s.forward_time address ≤ alone.length
+      → time address ≤ alone.length
+      → s.coherent address ≤ moment s time address
+      → IsNear address
+      → Stands address
+  stands address own_past past after_own near = go (which_comes first.length own)
+    where
+      own : ℕ
+      own = s.forward_time address
+
+      stamp : ℕ
+      stamp = taken alone s time address
+
+      stamp_past : stamp ≤ alone.length
+      stamp_past = omega (latest_past alone address (moment s time address), own_past, past)
+
+      go : (first.length < own) ⊎ (own ≤ first.length) → Stands address
+      go (inl late) =
+          let there = tidy.forward_there address (omega late) in
+          let same : stamp ≡ own = it_is near
+                (latest_there alone address own (moment s time address) (omega late) omega there) in
+          let later : first.length ≤ map.time own =
+            omega (map.grows first.length own (omega late), map.below first.length omega) in
+          let now : moment t early address ≡ map.time own =
+            grind (matches.forward_time address, later) in
+          record {
+            is_kept = subst (λ it. map.kept it ≡ true) (sym same) (tidy.forward_kept address);
+            is_past = stamp_past;
+            stamp =
+                ap (λ time. latest shared time address) now
+                ∙ latest_itself shared address (map.time own)
+                    (omega (later, map.strict 0 own (omega late) (tidy.forward_kept address)))
+                    (ap (λ it. covers it.write address)
+                        (map.same_message own own_past (tidy.forward_kept address))
+                      ∙ there)
+                ∙ ap map.time (sym same);
+            coherent = omega (now, matches.coherent address,
+              map.grows (s.coherent address) own (omega (tidy.coherent address, late)));
+          }
+        where
+          it_is : IsNear address → own ≤ stamp → stamp ≡ own
+          it_is (inl near) after = absurd (omega (near, late, after))
+          it_is (inr same) _ = same
+      go (inr before) =
+          let near_too : stamp ≤ first.length = one_of near in
+          let own_there : t.forward_time address ≡ own =
+            matches.forward_time address ∙ map.below own before in
+          let now_past : moment t early address ≤ first.length = grind (own_there, before) in
+          let now_before : moment t early address ≤ moment s time address =
+            grind (own_there, before) in
+          let stamp_before : stamp ≤ moment t early address =
+            grind (own_there, before, near_too, latest_past alone address (moment s time address)) in
+          record {
+            is_kept = map.kept_below stamp near_too;
+            is_past = stamp_past;
+            stamp =
+                same_latest map.is_first_too (moment t early address) address now_past
+                ∙ sym (same_latest map.is_first (moment t early address) address now_past)
+                ∙ latest_between alone address (moment t early address) (moment s time address)
+                    now_before stamp_before
+                ∙ sym (map.below stamp near_too);
+            coherent = grind (own_there, before, matches.coherent address, tidy.coherent address,
+              map.below (s.coherent address), after_own);
+          }
+        where
+          one_of : IsNear address → stamp ≤ first.length
+          one_of (inl near) = near
+          one_of (inr same) = omega (same, before)
