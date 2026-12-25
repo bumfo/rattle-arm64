@@ -39,9 +39,20 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 
 ## What a model of memory must give
 
-`MemoryModel` is a parameter of the machine, for `../order` to fill. It has a type for memory and one for what a thread has seen, and says which answers a request of an instruction can get (`Serves`), how memory changes by itself (`Moves`), what a function of libSystem reads and writes (`Reads`, `Fills`), and how one thread hands on what it knows (`Releases`, `learns`): that happens at `pthread_create` and from a wake to a wait. `begins` tells it which instruction a thread starts and with which registers, since an instruction's tree doesn't say which registers an address came from. `IsReal` is for models with stores that are promised.
+`MemoryModel` is a parameter of the machine, for `../order` to fill. It has a type for memory and one for what a thread has seen, and says:
 
-`IsUsable` in `Laws` has what a model must meet for a statement about all runs to say something: every request has an answer in each state that a run can reach, and a load gives what was there at the start if nobody has stored. `Proofs/Simple` has a model that meets it, in which all threads see each store at once. It isn't Arm's. The same file has one that never answers, and shows that the laws refuse it. Two things aren't among the laws: that a real state always has a next one that is real, and that the model allows all that Arm does.
+| | |
+|---|---|
+| `begins`, `Serves`, `ends` | what an instruction does. `begins` gets the instruction and the registers, since its tree doesn't say which registers an address came from. `Serves` says which answers a request can get |
+| `Moves` | how memory changes by itself |
+| `changes` | that the system changed x18 |
+| `enters`, `Reads`, `Fills`, `returns` | what a function of libSystem does to its thread, and to the bytes of a call |
+| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores are made before it |
+| `Compares` | the load with which a thread that falls asleep compares the word |
+| `IsReal`, `IsSettled` | for models with stores that are promised: that each promise can still be kept, and that each is |
+| `IsFair` | what a run without an end must do, such as that stores arrive |
+
+`IsUsable` in `Laws` has what a model must meet for a statement about all runs to say something: every request, read, fill, call and comparison has an answer in each state that a run can reach, and a load gives what was there at the start if nobody has stored. `Proofs/Simple` has a model that meets it, in which all threads see each store at once. It isn't Arm's. The same file has one that never answers, and shows that the laws refuse it. Two things aren't among the laws: that a real state always has a next one that is real, which `../order` proves of its model, and that the model allows all that Arm does.
 
 ## The plain file
 
