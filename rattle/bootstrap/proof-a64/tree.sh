@@ -13,8 +13,9 @@
 # yet.
 
 set -euo pipefail
-w=$(cd "$(dirname "$0")/../../.." && pwd) out=$1
-mkdir -p "$out"
+w=$(cd "$(dirname "$0")/../../.." && pwd)
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
 for it in antt x86-model a64-model; do [ -e "$out/$it" ] || ln -s "$w/$it" "$out/$it"; done
 mkdir -p "$out/new/rattle"
 rsync -a --delete --exclude /build --exclude __pycache__ "$w/rattle/" "$out/new/rattle/"
