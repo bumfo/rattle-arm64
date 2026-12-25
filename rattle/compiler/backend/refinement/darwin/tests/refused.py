@@ -43,6 +43,7 @@ CHANGES = {
     "a panic looks like an overflow": ("Observe", "cond (eqb signal SIGILL) panicked (cond (eqb signal SIGTRAP) overflowed crashed)", "cond (eqb signal SIGILL) overflowed (cond (eqb signal SIGTRAP) panicked crashed)"),
     "deadlock looks like running": ("Observe", "cond (all_stuck now.thread_count) deadlocked running", "running"),
     "running looks like deadlock": ("Observe", "cond (all_stuck now.thread_count) deadlocked running", "deadlocked"),
+    "a thread that has ended still runs": ("Observe", "    | ended ↦ true\n", "    | ended ↦ false\n"),
     "a waiting thread is no deadlock": ("Observe", "  sleeps_in id (ask (wait false) _) =\n      not (any_sleeper (λ it. is_sleeper id it && it.is_woken) now.environment.sleepers)\n", ""),
     "mmap isn't counted": ("Observe", "asked_bytes (mapped size) = bytes_for size\n", ""),
     "threads aren't counted": ("Observe", "asks_for_thread (thread_started _) = 1\n", ""),
@@ -99,6 +100,11 @@ FOR_PROGRAMS = {
     "it returns 254 if write fails": ("src/Hello", "code_of (negsuc _) = 255", "code_of (negsuc _) = 254"),
     "it stores 43": ("src/Maps", "(cond (eqb n 0) 42 0)", "(cond (eqb n 0) 43 0)"),
     "it returns 254 without a page": ("src/Maps", "with_page none = gives 255", "with_page none = gives 254"),
+    "it returns 43 after the wait": ("src/Waiting", "(wait word 0 false))) λ _. gives 42", "(wait word 0 false))) λ _. gives 43"),
+    "it returns 254 without a thread": ("src/Waiting", "if_started _ false = gives 255", "if_started _ false = gives 254"),
+    "it starts no thread": ("src/Waiting", "(small_number 0)))) λ _. node (spawning word)", "(small_number 0)))) λ _. node (waiting word)"),
+    "only the first thread may return": ("MacOS/Machine/Process", "finish = ¬ (id ≡ 0) ×", "finish = (id ≡ 0) ×"),
+    "a new thread starts at its second instruction": ("MacOS/Machine/Step", "pub at_start : registers.pc ≡ start\n", "pub at_start : registers.pc ≡ start + 4\n"),
 }
 
 
