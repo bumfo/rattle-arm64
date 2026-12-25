@@ -1,0 +1,708 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One more thread on both sides. The step that makes it has nothing in the creator's buffer, so the new thread sees
+-- whatever the creator has stored. Its own stack is no byte that the machine beside has.
+
+use ByteOrder.Buffers as Small
+from MacOS.Machine.Environment use Owner, Page, is_in, is_thread, of_thread, page_of
+from MacOS.Machine.Interface use ThreadId, noticed, thread_started
+from MacOS.Machine.Process use Process, Thread, ready
+from MacOS.Machine.Step use Birth, progress, with_thread
+from MacOS.Numbers use attribute_bytes, page_bytes
+from MacOSOrder.Buffers use Buffer, buffers, filling
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Observe use ledger_of
+from RattleDarwinLemmas.Kernel use thread_charges
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Buffers use Store, assigned
+from RattleThreads.Kernel use starts_thread
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, charged, count_below
+from RattleThreads.Runs use ProcessSteps, is_advance_of, is_landing_of, may_stay
+from RattleWhole.Calling.Leaving use each_has
+from RattleWhole.Filling use filling_within
+from RattleWhole.Frames use LeavesAlone
+from RattleWhole.Going use has_asked_as, its_own
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Lands use Mirrors
+from RattleWhole.Libsystem use mac_chip
+from RattleWhole.Memory use
+    hidden_behind, is_drained, is_errno, is_live, is_own, is_own_page, is_visible
+from RattleWhole.Positions use Position
+from RattleWhole.Sides use Next, has_gone, has_landed
+from RattleWhole.Stage use HaveBytes, LedgerFits, Stage, hidden_first, is_later, mac_relation, owes
+from RattleWhole.Stays use position_stays
+from RattleWhole.Tables use at_own, elsewhere, unchanged
+from RattleWhole.Threads.Nowhere use IsNowhere, is_absent, isnt_anywhere, trace_same
+from RattleWhole.Threads.Pages use
+    brings_page, comes_from, isnt_new as isnt_new_, page_stays, pages_fit_after, shown_is_shared,
+    shown_page, stack_page
+from RattleWhole.Waits.Several use nothing_arrives
+from RattleWhole.World use World, world_of
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, fun_ext, path_j, refl, subst, subst_refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## A thread's stores beside other pages
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) where
+  hidden_along :
+      {here : List Store} {one other : (ℕ → Bool) × Buffer} (same : one ≡ other)
+      (it : Mirrors one.0 false one.1 here)
+      → hidden_first loading abi (subst (λ at. Mirrors at.0 false at.1 here) same it)
+        ≡ hidden_first loading abi it
+  hidden_along {here} same it =
+      path_j
+        (λ other same.
+          hidden_first loading abi (subst (λ at. Mirrors at.0 false at.1 here) same it)
+          ≡ hidden_first loading abi it)
+        (ap (hidden_first loading abi)
+          (subst_refl (λ (at : (ℕ → Bool) × Buffer). Mirrors at.0 false at.1 here) it))
+        same
+
+-- ## The process after it
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    {start argument : ℕ} (birth : Birth now.environment start argument) (bytes : List ℕ) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev attribute_at : ℕ
+  attribute_at = loading.fixed.attribute_at
+
+  abbrev new : ThreadId
+  new = now.thread_count
+
+  -- What macOS leaves on the new thread's stack. On the Mac that is in the thread's own buffer.
+  abbrev pub stack : Buffer
+  stack = filling (birth.first_page * page_bytes) bytes
+
+  abbrev pub spawned : Thread → Process buffers
+  spawned thread = record now {
+    threads = assigned (assigned now.threads new (ready birth.registers)) id thread;
+    thread_count = suc new;
+    environment = with_thread new birth;
+    views = assigned (assigned now.views id (now.views id)) new stack;
+    trace = now.trace ++ [ noticed id (thread_started new) ];
+  }
+
+  abbrev pub spawned_beside : (task born : Task P) → Middle.Process P
+  spawned_beside task born = record beside {
+    tasks = assigned (assigned beside.tasks new born) id task;
+    task_count = suc beside.task_count;
+    ledger = charged beside.ledger starts_thread;
+  }
+
+  mod _ {thread : Thread} {task born : Task P} {left : ℕ}
+      (enough : length bytes ≡ birth.page_count * page_bytes)
+      (was_live : is_live (now.threads id) ≡ true) (lives : is_live thread ≡ true)
+      (owes_none : owes thread ≡ owes (now.threads id)) (is_empty : now.views id ≡ [])
+      (starts : id ≡ 0
+        → has_asked_as loading abi old id thread task ≡ false
+        → (ledger_of now.trace).asked mapped_bytes ≡ 0)
+      (position : Position loading.fixed abi place.start id
+        (world_of attribute_at is_chosen (spawned thread) id)
+        left thread task)
+      (new_position : Position loading.fixed abi place.start new
+        (world_of attribute_at is_chosen (spawned thread) new)
+        1300
+        (ready birth.registers)
+        born) where
+    abbrev after : Process buffers
+    after = spawned thread
+
+    is_earlier : id < new
+    is_earlier = by_test (ltb id new) refl
+      where
+        by_test : (test : Bool) → ltb id new ≡ test → id < new
+        by_test true is = grind only is
+        by_test false isnt =
+            absurd (false≢true (sym (ap is_live (old.none_beyond id (grind only isnt))) ∙ was_live))
+
+    later : 1 ≤ new
+    later = omega only is_earlier
+
+    isnt_new : ¬ (id ≡ new)
+    isnt_new is = absurd (omega only (is, is_earlier))
+
+    nowhere : (other : ThreadId)
+        → new ≤ other
+        → IsNowhere loading abi place.start other
+            (world_of attribute_at is_chosen now other)
+            (beside.tasks other)
+    nowhere other beyond =
+        isnt_anywhere loading abi place.start other (world_of attribute_at is_chosen now other)
+          (old.positions other) (ap is_absent (old.none_beyond other beyond))
+
+    -- ## Which thread it is
+
+    data Which (other : ThreadId) : Type 0 where
+      creator : other ≡ id → Which other
+      child : other ≡ new → Which other
+      earlier : ¬ (other ≡ id) → ¬ (other ≡ new) → other < new → Which other
+      beyond : ¬ (other ≡ id) → ¬ (other ≡ new) → new ≤ other → Which other
+
+    which : (other : ThreadId) → Which other
+    which other = elim (ℕ_discrete other id) [
+      | yes is ↦ creator is
+      | no isnt ↦ elim (ℕ_discrete other new) [
+        | yes is ↦ child is
+        | no differs ↦ by_test (ltb other new) refl isnt differs
+      ]
+    ]
+      where
+        by_test :
+            (test : Bool) → ltb other new ≡ test → ¬ (other ≡ id) → ¬ (other ≡ new) → Which other
+        by_test true is isnt differs = earlier isnt differs (grind only is)
+        by_test false isnt_less isnt differs = beyond isnt differs (grind only isnt_less)
+
+    thread_same : {other : ThreadId}
+        → ¬ (other ≡ id)
+        → ¬ (other ≡ new)
+        → after.threads other ≡ now.threads other
+    thread_same isnt differs =
+        elsewhere (assigned now.threads new (ready birth.registers)) id thread isnt
+        ∙ elsewhere now.threads new (ready birth.registers) differs
+
+    view_same : {other : ThreadId} → ¬ (other ≡ new) → after.views other ≡ now.views other
+    view_same {other} differs =
+        elsewhere (assigned now.views id (now.views id)) new stack differs
+        ∙ unchanged now.views id other
+
+    task_same : {other : ThreadId}
+        → ¬ (other ≡ id)
+        → ¬ (other ≡ new)
+        → (spawned_beside task born).tasks other ≡ beside.tasks other
+    task_same isnt differs =
+        elsewhere (assigned beside.tasks new born) id task isnt
+        ∙ elsewhere beside.tasks new born differs
+
+    its_thread : after.threads id ≡ thread
+    its_thread = at_own (assigned now.threads new (ready birth.registers)) id thread
+
+    new_thread : after.threads new ≡ ready birth.registers
+    new_thread =
+        elsewhere (assigned now.threads new (ready birth.registers)) id thread
+          (λ is. isnt_new (sym is))
+        ∙ at_own now.threads new (ready birth.registers)
+
+    new_task : (spawned_beside task born).tasks new ≡ born
+    new_task =
+        elsewhere (assigned beside.tasks new born) id task (λ is. isnt_new (sym is))
+        ∙ at_own beside.tasks new born
+
+    still_live : (other : ThreadId)
+        → ¬ (other ≡ new)
+        → is_live (after.threads other) ≡ is_live (now.threads other)
+    still_live other differs = elim (ℕ_discrete other id) [
+      | yes is ↦
+          subst⁻¹ (λ who. is_live (after.threads who) ≡ is_live (now.threads who)) is
+            (ap is_live its_thread ∙ lives ∙ sym was_live)
+      | no isnt ↦ ap is_live (thread_same isnt differs)
+    ]
+
+    -- ## Whose the bytes are
+
+    own_page_same : {other : ThreadId}
+        → ¬ (other ≡ new)
+        → (page : ℕ)
+        → is_own_page other (now.environment.pages page)
+          ≡ is_own_page other (after.environment.pages page)
+    own_page_same {other} differs page = by_page (after.environment.pages page) refl
+      where
+        by_page : (found : Option Page)
+            → after.environment.pages page ≡ found
+            → is_own_page other (now.environment.pages page)
+              ≡ is_own_page other (after.environment.pages page)
+        by_page none is = by_old (now.environment.pages page) refl
+          where
+            by_old : (found : Option Page)
+                → now.environment.pages page ≡ found
+                → is_own_page other (now.environment.pages page)
+                  ≡ is_own_page other (after.environment.pages page)
+            by_old none was = ap (is_own_page other) (was ∙ sym is)
+            by_old (some it) was =
+                absurd (none-ne-some _ (sym is ∙ page_stays loading abi old birth page was))
+        by_page (some it) is = elim (comes_from loading abi old birth page it is) [
+          | inl (is_new, same) ↦
+              ap (is_own_page other) (birth.is_free.2 page is_new)
+              ∙ sym (
+                  ap (is_own_page other) (brings_page loading abi old birth page is_new)
+                  ∙ not_its_own)
+          | inr was ↦ ap (is_own_page other) (was ∙ sym is)
+        ]
+          where
+            not_its_own : is_own_page other (some (stack_page loading abi old birth)) ≡ false
+            not_its_own = grind only differs
+
+    owns_same : {other : ThreadId}
+        → ¬ (other ≡ id)
+        → ¬ (other ≡ new)
+        → other < new
+        → is_own attribute_at now other ≡ is_own attribute_at after other
+    owns_same {other} isnt differs less = fun_ext λ address.
+        let live = sym (still_live other differs) in
+        let errno = sym (elsewhere now.environment.errno_at new birth.errno_at differs) in
+        let page = own_page_same differs (page_of address) in
+        let alone : eqb new 1 ≡ eqb (suc new) 1 = grind only (isnt, less, is_earlier) in
+        λ i.
+          live i
+          && (leb (errno i) address && ltb address (errno i + 4)
+              || page i
+              || (eqb other 0 && alone i) && in_range (range attribute_at attribute_bytes) address)
+
+    -- Of a byte that both machines have.
+    isnt_own : (other : ThreadId) (address : ℕ)
+        → is_visible attribute_at (mac_host loading abi place) beside address ≡ true
+        → is_own attribute_at after other address ≡ false
+    isnt_own other address shown = elim (which other) [
+      | creator is ↦
+          let differs : ¬ (other ≡ new) = λ same. isnt_new (sym is ∙ same) in
+          let errno = sym (elsewhere now.environment.errno_at new birth.errno_at differs) in
+          let page = own_page_same differs (page_of address) in
+          not_alone (is_live (after.threads other)) (is_errno after.environment other address)
+            (is_own_page other (after.environment.pages (page_of address)))
+            (eqb other 0 && eqb new 1) (eqb other 0 && eqb (suc new) 1)
+            (in_range (range attribute_at attribute_bytes) address)
+            (let isnt : eqb (suc new) 1 ≡ false = grind only later in
+              rw isnt (and_false (eqb other 0)))
+            (subst
+              (λ (it : Bool × ℕ × Bool).
+                it.0
+                  && (leb it.1 address && ltb address (it.1 + 4)
+                      || it.2
+                      || (eqb other 0 && eqb new 1)
+                        && in_range (range attribute_at attribute_bytes) address)
+                ≡ false)
+              (λ i. (sym (still_live other differs) i, errno i, page i))
+              (old.memory.apart other address shown))
+      | child is ↦
+          subst⁻¹ (λ who. is_own attribute_at after who address ≡ false) is
+            (nothing_of_child address shown)
+      | earlier isnt differs less ↦
+          ap (λ (own : ℕ → Bool). own address) (sym (owns_same isnt differs less))
+          ∙ old.memory.apart other address shown
+      | beyond isnt differs far ↦
+          rw (still_live other differs ∙ ap is_live (old.none_beyond other far)) refl
+    ]
+      where
+        and_false : (test : Bool) → test && false ≡ false
+        and_false true = refl
+        and_false false = refl
+
+        not_alone : (live errno page alone after_it attribute : Bool)
+            → after_it ≡ false
+            → live && (errno || page || alone && attribute) ≡ false
+            → live && (errno || page || after_it && attribute) ≡ false
+        not_alone false _ _ _ _ _ _ _ = refl
+        not_alone true true _ _ _ _ _ never = absurd (false≢true (sym never))
+        not_alone true false true _ _ _ _ never = absurd (false≢true (sym never))
+        not_alone true false false _ _ attribute is _ = rw is refl
+
+        nothing_of_child : (address : ℕ)
+            → is_visible attribute_at (mac_host loading abi place) beside address ≡ true
+            → is_own attribute_at after new address ≡ false
+        nothing_of_child address shown =
+            let (page, there) = shown_page loading abi old address shown in
+            let (isnt_later, isnt_opened) =
+              shown_is_shared loading abi old address page shown there in
+            let isnt_page = isnt_new_page (page_of address) page there in
+            let at_errno = at_own now.environment.errno_at new birth.errno_at in
+            let no_errno : is_errno after.environment new address ≡ false =
+              ap (λ at. leb at address && ltb address (at + 4)) at_errno ∙ beside_errno isnt_page in
+            let no_page : is_own_page new (after.environment.pages (page_of address)) ≡ false =
+              ap (is_own_page new) (page_stays loading abi old birth (page_of address) there)
+              ∙ isnt_its page isnt_later isnt_opened in
+            let not_first : eqb new 0 ≡ false = grind only later in
+            rw (no_errno, no_page, not_first) (and_false (is_live (after.threads new)))
+          where
+            isnt_new_page : (page : ℕ) (it : Page)
+                → now.environment.pages page ≡ some it
+                → is_in birth.first_page birth.page_count page ≡ false
+            isnt_new_page page it = isnt_new_ loading abi old birth page
+
+            beside_errno :
+                is_in birth.first_page birth.page_count (page_of address) ≡ false
+                → leb birth.errno_at address && ltb address (birth.errno_at + 4) ≡ false
+            beside_errno outside =
+                by_test (leb birth.errno_at address && ltb address (birth.errno_at + 4)) refl
+              where
+                by_test : (test : Bool)
+                    → leb birth.errno_at address && ltb address (birth.errno_at + 4) ≡ test
+                    → leb birth.errno_at address && ltb address (birth.errno_at + 4) ≡ false
+                by_test false is = is
+                by_test true is =
+                    let low : birth.errno_at ≤ address = grind only is in
+                    let high : address < birth.errno_at + 4 = grind only is in
+                    let first : birth.first_page ≤ page_of address =
+                      omega only (low, birth.has_errno.0, birth.has_stack) in
+                    let last : page_of address < birth.first_page + birth.page_count =
+                      omega only (high, birth.has_errno.1) in
+                    absurd (false≢true (sym outside ∙ grind only (first, last)))
+
+            isnt_its : (it : Page)
+                → is_later it.owner ≡ false
+                → is_some it.opened_by ≡ false
+                → is_own_page new (some it) ≡ false
+            isnt_its (record { owner = of_thread zero; rights = _; opened_by = none }) _ _ = refl
+            isnt_its (record { owner = of_thread (suc _); rights = _; opened_by = none }) never _ =
+                absurd (false≢true (sym never))
+            isnt_its (record { owner = Owner.file; rights = _; opened_by = none }) _ _ = refl
+            isnt_its (record { owner = Owner.ours; rights = _; opened_by = none }) _ _ = refl
+            isnt_its (record { owner = _; rights = _; opened_by = some _ }) _ never =
+                absurd (false≢true (sym never))
+
+    -- ## The other threads
+
+    -- Those that are there already. One of them is the creator, so neither before nor after it is any of them alone.
+    leaves_alone : {other : ThreadId} {uses : ℕ → Bool}
+        → ¬ (other ≡ id)
+        → ¬ (other ≡ new)
+        → other < new
+        → LeavesAlone uses
+            (world_of attribute_at is_chosen now other)
+            (world_of attribute_at is_chosen after other)
+    leaves_alone {other} isnt differs less = record {
+      errno_at = elsewhere now.environment.errno_at new birth.errno_at differs;
+      first_registers = elsewhere now.environment.first_registers new birth.registers differs;
+      attribute = refl;
+      is_alone =
+          (let one : eqb (suc new) 1 ≡ false = grind only later in one)
+          ∙ sym let two : eqb new 1 ≡ false = grind only (isnt, less, is_earlier) in two;
+      is_chosen = refl;
+      sleepers = refl;
+      opens = λ page. opens_still (now.environment.pages page) page refl;
+      no_stores = λ is. view_same differs ∙ is;
+      bytes = λ address _. ap (λ view. Small.through view now.memory address) (view_same differs);
+    }
+      where
+        opens_still : (found : Option Page) (page : ℕ)
+            → now.environment.pages page ≡ found
+            → elim found [ some it ↦ is_thread it.opened_by other | none ↦ false ] ≡ true
+            → elim (after.environment.pages page) [
+              | some it ↦ is_thread it.opened_by other
+              | none ↦ false
+            ]
+              ≡ true
+        opens_still none _ _ never = absurd (false≢true never)
+        opens_still (some it) page there is = rw (page_stays loading abi old birth page there) is
+
+    abbrev lefts : ThreadId → ℕ
+    lefts = assigned (assigned old.left new 1300) id left
+
+    left_same : {other : ThreadId} → ¬ (other ≡ id) → ¬ (other ≡ new) → lefts other ≡ old.left other
+    left_same isnt differs =
+        elsewhere (assigned old.left new 1300) id left isnt ∙ elsewhere old.left new 1300 differs
+
+    abbrev PositionOf : (other : ThreadId) → ℕ → Thread → Task P → Type 0
+    PositionOf other =
+        Position loading.fixed abi place.start other (world_of attribute_at is_chosen after other)
+
+    placed : {other : ThreadId} {left_ : ℕ} {thread_ : Thread} {task_ : Task P}
+        → lefts other ≡ left_
+        → after.threads other ≡ thread_
+        → (spawned_beside task born).tasks other ≡ task_
+        → PositionOf other left_ thread_ task_
+        → PositionOf other
+            (lefts other)
+            (after.threads other)
+            ((spawned_beside task born).tasks other)
+    placed {other} one two three =
+        subst⁻¹ (λ (it : ℕ × Thread × Task P). PositionOf other it.0 it.1 it.2)
+          λ i. (one i, two i, three i)
+
+    positions : (other : ThreadId)
+        → PositionOf other
+            (lefts other)
+            (after.threads other)
+            ((spawned_beside task born).tasks other)
+    positions other = elim (which other) [
+      | creator is ↦
+          subst⁻¹
+            (λ who.
+              PositionOf who (lefts who) (after.threads who) ((spawned_beside task born).tasks who))
+            is
+            (placed (at_own (assigned old.left new 1300) id left) its_thread
+              (at_own (assigned beside.tasks new born) id task) position)
+      | child is ↦
+          subst⁻¹
+            (λ who.
+              PositionOf who (lefts who) (after.threads who) ((spawned_beside task born).tasks who))
+            is
+            (placed
+              (elsewhere (assigned old.left new 1300) id left (λ same. isnt_new (sym same))
+                ∙ at_own old.left new 1300)
+              new_thread new_task new_position)
+      | earlier isnt differs less ↦
+          placed (left_same isnt differs) (thread_same isnt differs) (task_same isnt differs) (
+            position_stays loading.fixed abi place.start other (old.positions other)
+              (leaves_alone isnt differs less))
+      | beyond isnt differs far ↦
+          let there = nowhere other far in
+          placed (left_same isnt differs) (thread_same isnt differs ∙ old.none_beyond other far)
+            (task_same isnt differs ∙ there.no_task)
+            (Position.isnt_there (there.awake, view_same differs ∙ there.no_stores))
+    ]
+
+    -- ## Buffers
+
+    stack_is_own : (address : ℕ)
+        → in_range (range (birth.first_page * page_bytes) (length bytes)) address ≡ true
+        → is_own attribute_at after new address ≡ true
+    stack_is_own address inside =
+        let low : birth.first_page * page_bytes ≤ address = grind only inside in
+        let high : address < birth.first_page * page_bytes + length bytes = grind only inside in
+        let first : birth.first_page ≤ page_of address = omega only low in
+        let last : page_of address < birth.first_page + birth.page_count =
+          omega only (high, enough) in
+        let is_new : is_in birth.first_page birth.page_count (page_of address) ≡ true =
+          grind only (first, last) in
+        let its_page : is_own_page new (after.environment.pages (page_of address)) ≡ true =
+          ap (is_own_page new) (brings_page loading abi old birth (page_of address) is_new)
+          ∙ its_own later in
+        rw (new_thread, its_page) (either (is_errno after.environment new address))
+      where
+        its_own : 1 ≤ new → is_own_page new (some (stack_page loading abi old birth)) ≡ true
+        its_own later = grind only later
+
+        either : (test : Bool) {rest : Bool} → test || true || rest ≡ true
+        either true = refl
+        either false = refl
+
+    no_buffer : {other : ThreadId} → now.views other ≡ [] → beside.memory.buffers other ≡ []
+    no_buffer {other} = is_drained attribute_at (mac_host loading abi place) old.memory other
+
+    abbrev MirrorsOf : ThreadId → Type 0
+    MirrorsOf other =
+        Mirrors (is_own attribute_at after other) false (after.views other)
+          (beside.memory.buffers other)
+
+    empty_mirrors : {other : ThreadId} → ¬ (other ≡ new) → now.views other ≡ [] → MirrorsOf other
+    empty_mirrors {other} differs is_none =
+        subst⁻¹
+          (λ (it : Buffer × List Store). Mirrors (is_own attribute_at after other) false it.0 it.1)
+          (λ i. ((view_same differs ∙ is_none) i, no_buffer is_none i)) Mirrors.nothing
+
+    new_is_empty : now.views new ≡ []
+    new_is_empty = (nowhere new omega).no_stores
+
+    child_mirrors : MirrorsOf new
+    child_mirrors =
+        subst⁻¹
+          (λ (it : Buffer × List Store). Mirrors (is_own attribute_at after new) false it.0 it.1)
+          (λ i.
+            (at_own (assigned now.views id (now.views id)) new stack i, no_buffer new_is_empty i))
+          (hidden_behind {there = []}
+            (filling_within (is_own attribute_at after new) (birth.first_page * page_bytes) bytes
+              stack_is_own)
+            Mirrors.nothing)
+
+    earlier_mirrors :
+        {other : ThreadId} → ¬ (other ≡ id) → ¬ (other ≡ new) → other < new → MirrorsOf other
+    earlier_mirrors {other} isnt differs less =
+        subst (λ (at : (ℕ → Bool) × Buffer). Mirrors at.0 false at.1 (beside.memory.buffers other))
+          (λ i. (owns_same isnt differs less i, sym (view_same differs) i))
+          (old.memory.stores other)
+
+    mirrors_so : (other : ThreadId) → Which other → MirrorsOf other
+    mirrors_so other (creator is) =
+        empty_mirrors (λ same. isnt_new (sym is ∙ same)) (ap now.views is ∙ is_empty)
+    mirrors_so other (child is) = subst⁻¹ MirrorsOf is child_mirrors
+    mirrors_so other (earlier isnt differs less) = earlier_mirrors isnt differs less
+    mirrors_so other (beyond _ differs far) = empty_mirrors differs (nowhere other far).no_stores
+
+    -- ## What the program has asked for
+
+    owe_same : (other : ThreadId) → owes (after.threads other) ≡ owes (now.threads other)
+    owe_same other = elim (which other) [
+      | creator is ↦
+          subst⁻¹ (λ who. owes (after.threads who) ≡ owes (now.threads who)) is
+            (ap owes its_thread ∙ owes_none)
+      | child is ↦
+          subst⁻¹ (λ who. owes (after.threads who) ≡ owes (now.threads who)) is
+            (ap owes new_thread ∙ sym (ap owes (old.none_beyond new omega)))
+      | earlier isnt differs _ ↦ ap owes (thread_same isnt differs)
+      | beyond isnt differs _ ↦ ap owes (thread_same isnt differs)
+    ]
+
+    same_debt :
+        count_below (suc new) (λ other. owes (after.threads other))
+        ≡ count_below new λ other. owes (now.threads other)
+    same_debt =
+        ap (count_below (suc new)) (fun_ext owe_same)
+        ∙ let none_of_new = ap owes (old.none_beyond new omega) in rw none_of_new omega
+
+    asked_by_start : (other : ThreadId)
+        → other ≡ 0
+        → has_asked_as loading abi old id
+            (after.threads other)
+            ((spawned_beside task born).tasks other)
+          ≡ false
+        → (ledger_of now.trace).asked mapped_bytes ≡ 0
+    asked_by_start other is_first early = elim (which other) [
+      | creator is ↦ starts (sym is ∙ is_first) (
+          subst (λ (it : Thread × Task P). has_asked_as loading abi old id it.0 it.1 ≡ false)
+            (λ i. (its_thread i, at_own (assigned beside.tasks new born) id task i))
+            (subst
+              (λ who.
+                has_asked_as loading abi old id (after.threads who)
+                  ((spawned_beside task born).tasks who)
+                ≡ false)
+              is early))
+      | child is ↦ absurd (omega only (is, is_first, later))
+      | earlier isnt differs _ ↦ as_before isnt differs
+      | beyond isnt differs _ ↦ as_before isnt differs
+    ]
+      where
+        as_before : ¬ (other ≡ id) → ¬ (other ≡ new) → (ledger_of now.trace).asked mapped_bytes ≡ 0
+        as_before isnt differs = old.ledger.starts (
+            subst
+              (λ who. has_asked_as loading abi old id (now.threads who) (beside.tasks who) ≡ false)
+              is_first
+              (subst (λ (it : Thread × Task P). has_asked_as loading abi old id it.0 it.1 ≡ false)
+                (λ i. (thread_same isnt differs i, task_same isnt differs i)) early))
+
+    ledger : LedgerFits loading abi start_takes after (spawned_beside task born)
+    ledger =
+        let (asked, maps_, threads_) = thread_charges now.trace id new in
+        record {
+          asked = elim [
+            | mapped_bytes ↦ omega only (asked mapped_bytes, old.ledger.asked mapped_bytes)
+            | unmappings ↦ omega only (asked unmappings, old.ledger.asked unmappings, same_debt)
+            | new_threads ↦ omega only (asked new_threads, old.ledger.asked new_threads)
+          ];
+          starts = λ early. omega only (asked mapped_bytes, asked_by_start 0 refl early);
+          refused_maps = λ has_size. omega only (maps_ has_size, old.ledger.refused_maps has_size);
+          refused_threads = omega only (threads_, old.ledger.refused_threads);
+        }
+
+    -- ## The relation after it
+
+    stage : Stage loading abi start_takes is_chosen place after (spawned_beside task born)
+    stage = record {
+      left = lefts;
+      positions = positions;
+      memory = record {
+        ram = old.memory.ram;
+        stores = λ other. mirrors_so other (which other);
+        apart = isnt_own;
+      };
+      constants = old.constants;
+      have_bytes = λ other. elim (ℕ_discrete other new) [
+        | yes is ↦
+            subst⁻¹ (λ who. HaveBytes loading abi (after.views who)) is
+              (subst⁻¹ (HaveBytes loading abi)
+                (at_own (assigned now.views id (now.views id)) new stack)
+                (each_has loading abi (birth.first_page * page_bytes) bytes))
+        | no differs ↦ subst⁻¹ (HaveBytes loading abi) (view_same differs) (old.have_bytes other)
+      ];
+      stable = old.stable;
+      same_count = ap suc old.same_count;
+      none_beyond = λ other far.
+          let isnt : ¬ (other ≡ id) = λ is. absurd (omega only (is, far, is_earlier)) in
+          let differs : ¬ (other ≡ new) = λ is. absurd (omega only (is, far)) in
+          thread_same isnt differs ∙ old.none_beyond other (omega only far);
+      runs = old.runs;
+      same_trace = old.same_trace ∙ sym (trace_same now.trace id (thread_started new));
+      ledger = ledger;
+      is_early = old.is_early;
+      pages =
+          pages_fit_after loading abi old birth later after.threads beside.has_stack
+            (λ other differs is. sym (still_live other differs) ∙ is) λ has. has;
+    }
+
+    -- ## What `Sides.next` asks for
+
+    gone_new : (labels : List Middle.Label) (may_hang : HangingCalls)
+        → has_gone may_hang beside labels new ≡ true
+    gone_new labels may_hang =
+        rw (ap (may_stay may_hang) (nowhere new omega).no_task)
+          (either (is_some beside.ended || any (is_advance_of new) labels))
+      where
+        either : (test : Bool) → test || true ≡ true
+        either true = refl
+        either false = refl
+
+    pub turns_grown :
+        (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P)
+        (may_hang : HangingCalls) {labels : List Middle.Label}
+        → ProcessSteps (mac_host loading abi place) beside labels (spawned_beside task born)
+        → left < old.left id
+        → Next
+            (mac_relation loading abi start_takes some_place first)
+            may_hang old
+            (record { activity = progress id; event = some (noticed id (thread_started new)) })
+            after none
+    unfolding stage mirrors_so earlier_mirrors
+    turns_grown some_place first may_hang {labels} steps nearer = record {
+      labels = labels;
+      last = spawned_beside task born;
+      steps = steps;
+      stage = stage;
+      quiet = λ who. elim (which who) [
+        | creator is ↦ inr (
+            subst⁻¹ (λ who. lefts who ≤ old.left who) is
+              (omega only (at_own (assigned old.left new 1300) id left, nearer)))
+        | child is ↦ inl (
+            subst⁻¹ (λ who. has_gone may_hang beside labels who ≡ true) is
+              (gone_new labels may_hang))
+        | earlier isnt differs _ ↦ inr (omega only (left_same isnt differs))
+        | beyond isnt differs _ ↦ inr (omega only (left_same isnt differs))
+      ];
+      gets_on = λ who its. inr (
+          subst⁻¹ (λ who. lefts who < old.left who) (its_own loading abi old id who its)
+            (omega only (at_own (assigned old.left new 1300) id left, nearer)));
+      lands_quiet = λ who. ahead_of who (which who);
+      lands = λ who (oldest, newer, before_, gone). absurd (none_lands who before_ gone);
+    }
+      where
+        nothing_waits :
+            (who : ThreadId) → now.views who ≡ [] → has_landed may_hang beside labels who ≡ true
+        nothing_waits who is_none =
+            rw (no_buffer {other = who} is_none)
+              (either (is_some beside.ended || any (is_landing_of who) labels))
+          where
+            either : (test : Bool) → test || true ≡ true
+            either true = refl
+            either false = refl
+
+        ahead_of : (who : ThreadId) (it : Which who)
+            → (has_landed may_hang beside labels who ≡ true)
+              ⊎ (hidden_first loading abi (mirrors_so who it)
+                  ≤ hidden_first loading abi (old.memory.stores who))
+        ahead_of who (creator is) = inl (nothing_waits who (ap now.views is ∙ is_empty))
+        ahead_of who (child is) = inl (nothing_waits who (ap now.views is ∙ new_is_empty))
+        ahead_of who (beyond _ _ far) = inl (nothing_waits who (nowhere who far).no_stores)
+        ahead_of who (earlier isnt differs less) =
+            inr
+              let same =
+                  hidden_along loading abi {one = (is_own attribute_at now who, now.views who)}
+                    (λ i. (owns_same isnt differs less i, sym (view_same differs) i))
+                    (old.memory.stores who) in
+                omega only same
+
+        none_lands : (who : ThreadId) {oldest : Small.Store} {newer : Buffer}
+            → now.views who ≡ oldest ∷ newer
+            → after.views who ≡ newer
+            → ⊥
+        none_lands who before_ gone = elim (ℕ_discrete who new) [
+          | yes is ↦ has_some (sym new_is_empty ∙ ap now.views (sym is) ∙ before_)
+          | no differs ↦ nothing_arrives loading abi before_ (sym (view_same differs) ∙ gone)
+        ]
+          where
+            has_some : {oldest : Small.Store} {newer : Buffer} → [] ≡ oldest ∷ newer → ⊥
+            has_some never = absurd (omega only (ap length never))
