@@ -456,7 +456,9 @@ def digest_of(path):
 names = {work: '<work>', tree: '<tree>'}
 places = re.compile('(?:%s)(?=/|$)' % '|'.join(re.escape(it) for it in sorted(names, key=len, reverse=True)))
 def key_of(step, keys):
-    text = [digest_of(rattle), *step.words[1:], *['%s %s' % (path, digest_of(path)) for path in step.inputs]]
+    # How many threads a step has doesn't change its result.
+    own = [word for word, before in zip(step.words[1:], step.words) if '--threads' not in (word, before)]
+    text = [digest_of(rattle), *own, *['%s %s' % (path, digest_of(path)) for path in step.inputs]]
     text = [re.sub(places, lambda it: names[it.group()], word) for word in text]
     # A checked logic is a folder that only its own step writes.
     text += [keys[need] for need in step.needs if need in keys and ' ' not in need]
