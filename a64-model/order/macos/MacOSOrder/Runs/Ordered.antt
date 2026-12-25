@@ -1,0 +1,363 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Simple.antt` for programs that load where a call goes and have a `dmb ish` before each such call, as the
+-- compiler writes them. At a call stores wait for what x16 rests on, since a barrier stands before it. Which
+-- addresses have such calls is given. What an instruction must meet can depend on its address, but nothing
+-- has to be shown about the program's runs.
+from A64.Machine.Program use Exit, Program, ask, barrier, bind, exit, ret
+use A64.Machine.State as States
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Meaning.Uses use general
+from A64.Syntax.Instruction use Instruction, integer
+use A64.Syntax.Integer as Integer
+from A64Order.Arm use Arm, ArmReaches
+from A64Order.Code use Item, acts, calls, item_at, needs
+from A64Order.Doing use Doing, Needs
+from A64Order.Instructions use needs_of
+from A64Order.Proofs.Knowing use Fact, leaves_known, waits_well
+from A64Order.Proofs.Ordering use CodeKnows, IsOrdering, OrdersAll, waits_by_order
+from A64Order.Proofs.Packing use first, first_paired, pair, second
+from A64Order.Proofs.Waiting use Leads, Table, WaitsWell
+from A64Order.Statement use RunWaits
+from MacOS.Machine.Environment use Environment
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process, instruction, next_at
+from MacOSOrder.Buffers use buffers
+use MacOSOrder.Pieces as Pieces
+from MacOSOrder.Pieces use first_x
+from MacOSOrder.Runs.Constant use Stands, stood_first
+from MacOSOrder.Runs.Placed use at_pc, goes_on_at, relabelled
+from MacOSOrder.Runs.Same use EachDoes, WaitsOnArm
+from MacOSOrder.Runs.Script use
+    Piece, Tables, becomes, code, does, enters, idles, instruct, item_of, item_there, leaves, looks,
+    passes, place_of, sets, shares, stores
+from MacOSOrder.Runs.Simple use returns_known
+from MacOSOrder.Runs.Way use
+    Does, Once, Place, aims_again, aims_at_end, aims_first, aims_within, instructs, loses
+from Prim.Native.Nat use suc, ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective, some-ne-none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- And where a call goes.
+abbrev pub calls_known : List Fact
+calls_known = record { of = general 16; on = [] } ∷ returns_known
+
+abbrev pub known : (at_call : Bool) → List Fact
+known at_call = cond at_call calls_known returns_known
+
+mod _ (is_call : (at : ℕ) → Bool) where
+  -- What is known before the instruction at an address.
+  abbrev pub facts_at : ℕ → List Fact
+  facts_at at = known (is_call at)
+
+  -- What the instruction `i` at `at` must meet.
+  pub record IsOrdered (at : ℕ) (i : Instruction) : Type 0 where
+    pub waits : waits_well (facts_at at) (needs_of i) ≡ true
+    pub leads :
+        ((kind : Integer.Barrier) × IsOrdering kind × (i ≡ integer (Integer.barrier kind)))
+        ⊎ ((s : State)
+            → Leads
+                (λ last. leaves_known (facts_at at) (needs_of i) (facts_at last.pc) ≡ true)
+                (step i (at_pc at s)))
+
+  abbrev pub AreOrdered : Environment → Type 0
+  AreOrdered now = (at : ℕ) (i : Instruction) → Stands now at i → IsOrdered at i
+
+leads_there : (to : ℕ → ℕ) (Good : State → Type 0) (tree : Program State)
+    → Leads (λ last. Good (goes_on_at to last)) tree
+    → Leads Good (relabelled to tree)
+unfolding Leads bind
+leads_there _ _ (ret _) good = good
+leads_there _ _ (exit _) _ = tt
+leads_there to Good (ask asked rest) good =
+    λ answer. leads_there to Good (rest answer) (good answer)
+
+barrier_so : (to : ℕ → ℕ) (kind : Integer.Barrier) (s : State)
+    → relabelled to (step (integer (Integer.barrier kind)) s)
+      ≡ ask (barrier kind) λ _. ret (goes_on_at to (States.next s))
+unfolding bind step A64.Meaning.Integer.integer_step
+barrier_so _ _ _ = refl
+
+leads_more : {One Two : State → Type 0} (tree : Program State)
+    → ((s : State) → One s → Two s)
+    → Leads One tree
+    → Leads Two tree
+unfolding Leads
+leads_more (ret last) more good = more last good
+leads_more (exit _) _ _ = tt
+leads_more (ask _ rest) more good = λ answer. leads_more (rest answer) more (good answer)
+
+leads_if : {Good : State → Type 0} (test : Bool) (last : State) (why : Exit)
+    → Good last
+    → Leads Good (cond test (ret last) (exit why))
+unfolding Leads
+leads_if true _ _ good = good
+leads_if false _ _ _ = tt
+
+-- ## The pieces of functions
+
+-- Such a piece goes on at the same address or inside a function.
+record Keeps (it : Needs) : Type 0 where
+  waits : (here : Bool) → waits_well (known here) it ≡ true
+  same : (here : Bool) → leaves_known (known here) it (known here) ≡ true
+  inside : (here : Bool) → leaves_known (known here) it returns_known ≡ true
+
+-- And such a piece can go on anywhere.
+record Clears (it : Needs) : Type 0 where
+  waits : (here : Bool) → waits_well (known here) it ≡ true
+  anywhere : (here there : Bool) → leaves_known (known here) it (known there) ≡ true
+
+either : (test : Bool → Bool) → test true ≡ true → test false ≡ true → (it : Bool) → test it ≡ true
+either _ one _ true = one
+either _ _ two false = two
+
+mod _ where
+  unfolding waits_well leaves_known A64Order.Proofs.Knowing.each_decides
+      A64Order.Proofs.Knowing.all_of_them A64Order.Proofs.Knowing.each_carries
+      A64Order.Proofs.Knowing.last_put A64Order.Proofs.Knowing.is_in
+      A64Order.Proofs.Knowing.rests_on_too A64Order.Proofs.Knowing.by_a_fact first_x
+      MacOSOrder.Pieces.leaves_puts MacOSOrder.Pieces.the_rest MacOSOrder.Pieces.becomes_puts
+      MacOSOrder.Pieces.becomes_rest
+
+  keeps_17 : Keeps (Pieces.sets_needs 17)
+  keeps_17 = record {
+    waits = either (λ here. waits_well (known here) (Pieces.sets_needs 17)) refl refl;
+    same = either (λ here. leaves_known (known here) (Pieces.sets_needs 17) (known here)) refl refl;
+    inside =
+        either (λ here. leaves_known (known here) (Pieces.sets_needs 17) returns_known) refl refl;
+  }
+
+  keeps_18 : Keeps (Pieces.sets_needs 18)
+  keeps_18 = record {
+    waits = either (λ here. waits_well (known here) (Pieces.sets_needs 18)) refl refl;
+    same = either (λ here. leaves_known (known here) (Pieces.sets_needs 18) (known here)) refl refl;
+    inside =
+        either (λ here. leaves_known (known here) (Pieces.sets_needs 18) returns_known) refl refl;
+  }
+
+  keeps_idle : Keeps Pieces.idles_needs
+  keeps_idle = record {
+    waits = either (λ here. waits_well (known here) Pieces.idles_needs) refl refl;
+    same = either (λ here. leaves_known (known here) Pieces.idles_needs (known here)) refl refl;
+    inside = either (λ here. leaves_known (known here) Pieces.idles_needs returns_known) refl refl;
+  }
+
+  keeps_enters : Keeps Pieces.enters_needs
+  keeps_enters = record {
+    waits = either (λ here. waits_well (known here) Pieces.enters_needs) refl refl;
+    same = either (λ here. leaves_known (known here) Pieces.enters_needs (known here)) refl refl;
+    inside = either (λ here. leaves_known (known here) Pieces.enters_needs returns_known) refl refl;
+  }
+
+  keeps_passes : Keeps Pieces.passes_needs
+  keeps_passes = record {
+    waits = either (λ here. waits_well (known here) Pieces.passes_needs) refl refl;
+    same = either (λ here. leaves_known (known here) Pieces.passes_needs (known here)) refl refl;
+    inside = either (λ here. leaves_known (known here) Pieces.passes_needs returns_known) refl refl;
+  }
+
+  keeps_stores : Keeps Pieces.stores_needs
+  keeps_stores = record {
+    waits = either (λ here. waits_well (known here) Pieces.stores_needs) refl refl;
+    same = either (λ here. leaves_known (known here) Pieces.stores_needs (known here)) refl refl;
+    inside = either (λ here. leaves_known (known here) Pieces.stores_needs returns_known) refl refl;
+  }
+
+  looks_waits : (here : Bool) → waits_well (known here) Pieces.looks_needs ≡ true
+  looks_waits true = refl
+  looks_waits false = refl
+
+  looks_inside : (here : Bool) → leaves_known (known here) Pieces.looks_needs returns_known ≡ true
+  looks_inside true = refl
+  looks_inside false = refl
+
+  clears_leaves : Clears Pieces.leaves_needs
+  clears_leaves = record {
+    waits = either (λ here. waits_well (known here) Pieces.leaves_needs) refl refl;
+    anywhere = λ here there.
+        either (λ here. leaves_known (known here) Pieces.leaves_needs (known there))
+          (either (λ there. leaves_known calls_known Pieces.leaves_needs (known there)) refl refl
+            there)
+          (either (λ there. leaves_known returns_known Pieces.leaves_needs (known there)) refl refl
+            there)
+          here;
+  }
+
+  clears_becomes : Clears Pieces.becomes_needs
+  clears_becomes = record {
+    waits = either (λ here. waits_well (known here) Pieces.becomes_needs) refl refl;
+    anywhere = λ here there.
+        either (λ here. leaves_known (known here) Pieces.becomes_needs (known there))
+          (either (λ there. leaves_known calls_known Pieces.becomes_needs (known there)) refl refl
+            there)
+          (either (λ there. leaves_known returns_known Pieces.becomes_needs (known there)) refl refl
+            there)
+          here;
+  }
+
+  shares_waits : (here is_drained : Bool) (number : ℕ)
+      → waits_well (known here) (needs (calls (Pieces.shares is_drained number))) ≡ true
+  shares_waits true _ _ = refl
+  shares_waits false _ _ = refl
+
+-- ## The code that stands for a run
+
+mod _ (is_call : (at : ℕ) → Bool) (none_inside : is_call 0 ≡ false) (T : Tables)
+    (places : ThreadId → Place)
+    (ordered : (u : ThreadId) (at : ℕ) (i : Instruction)
+      → Once T places u (λ now. next_at now u at ≡ instruction i)
+      → IsOrdered is_call at i)
+    (all : EachDoes T places) where
+  abbrev facts : ℕ → List Fact
+  facts = facts_at is_call
+
+  -- Where a piece at `at` leads, if the thread has the registers of `s`.
+  abbrev LeadsOn : (at : ℕ) → Doing → State → Type 0
+  LeadsOn at i s =
+      Leads (λ last. leaves_known (facts at) i.needs (facts (first last.pc)) ≡ true) (i.step s)
+      ⊎ OrdersAll i s
+
+  abbrev ItemLeads : (at : ℕ) → Item → State → Type 0
+  ItemLeads at (acts i) s = LeadsOn at i s
+  ItemLeads _ (calls _) _ = Unit
+
+  goes_to : {at to : ℕ} {it : Needs} (k : ℕ)
+      → leaves_known (facts at) it (facts to) ≡ true
+      → leaves_known (facts at) it (facts (first (pair to k))) ≡ true
+  goes_to {at} {to} {it} k good =
+      subst (λ to. leaves_known (facts at) it (facts to) ≡ true) (sym (first_paired to k)) good
+
+  goes_inside : {at : ℕ} {it : Needs} (k : ℕ)
+      → leaves_known (facts at) it returns_known ≡ true
+      → leaves_known (facts at) it (facts (first (pair 0 k))) ≡ true
+  goes_inside {at} {it} k good =
+      goes_to {at = at} {to = 0} {it = it} k
+        (subst (λ inside. leaves_known (facts at) it (known inside) ≡ true) (sym none_inside) good)
+
+  meets : (u : ThreadId) (piece : Piece) (k : ℕ) {before after : Place}
+      → Does T places u piece k before after
+      → (waits_well (facts (place_of piece)) (needs (item_of piece k)) ≡ true)
+        × ((s : State) → ItemLeads (place_of piece) (item_of piece k) s)
+  unfolding Leads bind
+  meets u (instruct at i) k (instructs once) =
+      let it = ordered u at i once in
+      (it.waits,
+        λ s. elim it.leads [
+          | inl (kind, orders, is_it) ↦ inr (record {
+            kind = kind;
+            is_ordering = orders;
+            last = goes_on_at (λ to. pair to (suc k)) (States.next (at_pc at s));
+            is_barrier =
+                ap (λ i. relabelled (λ to. pair to (suc k)) (step i (at_pc at s))) is_it
+                ∙ barrier_so (λ to. pair to (suc k)) kind (at_pc at s);
+          })
+          | inr leads ↦ inl (
+              leads_there (λ to. pair to (suc k)) _ (step i (at_pc at s))
+                (leads_more (step i (at_pc at s))
+                  (λ last good. goes_to {at = at} {to = last.pc} {it = needs_of i} (suc k) good)
+                  (leads s)))
+        ])
+  meets u (sets at _ value _) k (loses _) = (keeps_18.waits (is_call at),
+      λ s. inl (
+        goes_to {at = at} {to = at} {it = Pieces.sets_needs 18} (suc k)
+          (keeps_18.same (is_call at))))
+  meets u (sets at _ value _) k aims_within = (keeps_17.waits (is_call 0),
+      λ s.
+        inl
+          (goes_inside {at = 0} {it = Pieces.sets_needs 17} (suc k) (keeps_17.inside (is_call 0))))
+  meets u (sets at _ value _) k aims_again = (keeps_17.waits (is_call 0),
+      λ s.
+        inl
+          (goes_inside {at = 0} {it = Pieces.sets_needs 17} (suc k) (keeps_17.inside (is_call 0))))
+  meets u (sets at _ value _) k aims_first = (keeps_17.waits (is_call 0),
+      λ s.
+        inl
+          (goes_inside {at = 0} {it = Pieces.sets_needs 17} (suc k) (keeps_17.inside (is_call 0))))
+  meets u (sets at _ value _) k aims_at_end = (keeps_17.waits (is_call at),
+      λ s.
+        inl (
+          goes_inside {at = at} {it = Pieces.sets_needs 17} (suc k) (keeps_17.inside (is_call at))))
+  meets u (enters at those) k _ = (keeps_enters.waits (is_call at),
+      λ s. inl (
+        leads_if (Pieces.has_arguments s those) _ _ (
+          goes_inside {at = at} {it = Pieces.enters_needs} (suc k)
+            (keeps_enters.inside (is_call at)))))
+  meets u (looks kind address bytes number) k _ = (looks_waits (is_call 0),
+      λ s.
+        inl λ found.
+          goes_inside {at = 0} {it = Pieces.looks_needs} (suc k) (looks_inside (is_call 0)))
+  meets u passes k _ = (keeps_passes.waits (is_call 0),
+      λ s. inl (
+        leads_if (eqb (s.x 16) 1) _ _ (
+          goes_inside {at = 0} {it = Pieces.passes_needs} (suc k)
+            (keeps_passes.inside (is_call 0)))))
+  meets u (stores address byte) k _ = (keeps_stores.waits (is_call 0),
+      λ s. inl λ _.
+        goes_inside {at = 0} {it = Pieces.stores_needs} (suc k) (keeps_stores.inside (is_call 0)))
+  meets u (shares is_drained number) k _ = (shares_waits (is_call 0) is_drained number, λ _. tt)
+  meets u (leaves left) k _ =
+      (clears_leaves.waits (is_call 0), λ s. inl (clears_leaves.anywhere (is_call 0) _))
+  meets u (idles at _) k _ = (keeps_idle.waits (is_call at),
+      λ s. inl (
+        goes_to {at = at} {to = at} {it = Pieces.idles_needs} (suc k)
+          (keeps_idle.same (is_call at))))
+  meets u (becomes new) k _ =
+      (clears_becomes.waits (is_call 0), λ s. inl (clears_becomes.anywhere (is_call 0) _))
+
+  meets_there : (u : ThreadId) (pc : ℕ) (it : Item)
+      → item_at (code T) u pc ≡ some it
+      → (waits_well (facts (first pc)) (needs it) ≡ true)
+        × ((s : State) → ItemLeads (first pc) it s)
+  meets_there u pc it here = go (T.pieces u (second pc)) refl here
+    where
+      Fine : ℕ → Item → Type 0
+      Fine at it = (waits_well (facts at) (needs it) ≡ true) × ((s : State) → ItemLeads at it s)
+
+      go : (piece : Option Piece)
+          → T.pieces u (second pc) ≡ piece
+          → item_there piece (first pc) (second pc) ≡ some it
+          → Fine (first pc) it
+      go none _ nope = absurd (some-ne-none _ (sym nope))
+      go (some piece) there found = here_it (eqb (place_of piece) (first pc)) refl found
+        where
+          here_it : (test : Bool)
+              → eqb (place_of piece) (first pc) ≡ test
+              → cond test (some (item_of piece (second pc))) none ≡ some it
+              → Fine (first pc) it
+          here_it false _ nope = absurd (some-ne-none _ (sym nope))
+          here_it true at_it same =
+              let (_, _, does) = all u (second pc) piece there in
+              subst (λ at. Fine at it) ((eqb-eq-true_iff _ _).0 at_it)
+                (subst (Fine (place_of piece)) (some-injective _ _ same)
+                  (meets u piece (second pc) does))
+
+  abbrev table : Table
+  table _ pc = facts (first pc)
+
+  waits_everywhere : WaitsWell (code T) table
+  waits_everywhere u pc it here = (meets_there u pc it here).0
+
+  knows : CodeKnows table (code T)
+  knows u s i here = (meets_there u s.pc (acts i) here).1 s
+
+  pub ordered_waits : {arm : Arm} (reached : ArmReaches (code T) arm) → RunWaits reached
+  ordered_waits = waits_by_order table (code T) knows waits_everywhere
+
+-- ## Programs
+
+-- In the script a thread is at 0 while it is in a function, so 0 is no address of such a call.
+pub waits_if_ordered : (is_call : (at : ℕ) → Bool) (start : Process buffers)
+    → is_call 0 ≡ false
+    → AreOrdered is_call start.environment
+    → WaitsOnArm start
+waits_if_ordered is_call start none_inside ordered T places _ _ from all _ arm reached _ =
+    ordered_waits is_call none_inside T places
+      (λ u at i (steps, shape, is_shape, _, is_it).
+        ordered at i (stood_first (from steps shape is_shape) is_it))
+      all reached
