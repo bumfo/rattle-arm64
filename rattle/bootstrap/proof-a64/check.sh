@@ -20,8 +20,10 @@ shopt -s inherit_errexit
 cd "$(dirname "$0")/../.."
 antt=${ANTT:-build/cargo/release/antt} out=build/mounts-a64
 
-rm -rf $out
+rm -rf $out build/a64-model
 cp -R build/mounts $out
+# A copy, since the project file beside the original mounts another folder for the library X86.
+cp -R ../a64-model/a64/antt/A64 build/a64-model
 for crate in object assembler; do
   specs=$out/$crate/src/specs
   while read -r file; do
@@ -32,8 +34,11 @@ for crate in object assembler; do
   done < <(cd bootstrap/proof-a64/$crate && find . -name '*.antt' | sed 's|^\./||')
 done
 echo 'pub mod Aarch64' >> $specs.antt
-# The model of the processor.
-sed -i.old 's|"mounts": {|"mounts": { "A64": "../../../../a64-model/a64/antt",|' $out/assembler/antt-project.json
+# The model of the processor, and what is proved about the floats that it shares with x86-64's.
+model=../../../compiler/backend/refinement/model
+sed -i.old "s|\"mounts\": {|& \"A64\": \"../../../bootstrap/proof-a64/model\", \"RattleSep\": \"../../../logic/sep\",\
+    \"RattleX86Floats\": \"$model/floats\", \"RattleX86Words\": \"$model/words\", \"X86\": \"$model/source/x86\",|" \
+  $out/assembler/antt-project.json
 rm $out/assembler/antt-project.json.old
 # These are about x86-64's bytes, or need one step for an instruction, where A64 may take several.
 rm -f $specs/OneStep.antt
