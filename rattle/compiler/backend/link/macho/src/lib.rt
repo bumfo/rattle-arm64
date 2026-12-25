@@ -1,0 +1,140 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes an executable for macOS on Apple silicon: a Mach-O file with an ad hoc signature. It has these
+//! segments, and an address less the load address is also an offset in the file, up to the zeros.
+//!
+//! | Segment        | Rights                                       | Holds                                    |
+//! |----------------|----------------------------------------------|------------------------------------------|
+//! | `__PAGEZERO`   | None                                         | The addresses below 4 GiB                |
+//! | `__TEXT`       | Read, execute                                | A page with the header and load commands |
+//! | `__DATA_CONST` | Read, write                                  | A page of slots for imported functions   |
+//! | `__CONST`      | Read                                         | The list of pointers and the constants   |
+//! | `__CODE`       | Read, execute                                | The code                                 |
+//! | `__DATA`       | Read, write                                  | The variables, and all that starts as zeros |
+//! | `__LINKEDIT`   | Read                                         | What dyld binds, and the signature       |
+//!
+//! dyld binds the slots to functions of libSystem and changes nothing else: the program itself adds the load
+//! address to the pointers in its statics. Nothing in the file depends on a name, a folder or a time, so the
+//! same program always gives the same file.
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+ghost { from Rattle.macho.specs.Places use AreInOrder };
+
+mod commands;
+mod fixups;
+mod format;
+mod signature;
+
+use aarch64::{PAGE_BYTES, SLOTS};
+use object::Rope;
+use pool::Pool;
+
+/// Where the segment `__CONST` starts, from the load address. The page before it has the slots.
+pub const CONSTANTS: u64 = SLOTS + PAGE_BYTES;
+
+/// The slots have one page.
+pub const MOST_IMPORTS: usize = 2048;
+
+/// The whole is smaller than this, with the zeros that aren't in the file. Fields of 32 bits hold offsets. The
+/// definition of a plain file (a64-model/macos) wants less than half of it.
+const LIMIT_BYTES: u64 = 1 << 32;
+
+const MOST_STACK_BYTES: u64 = 1 << 28;
+
+/// Distances from the load address. Each but `entry` is where a segment starts or ends, so it is a multiple of
+/// a page.
+#[derive(Clone, Copy)]
+pub struct Places {
+    pub code: u64,
+    pub variables: u64,
+    /// The file has nothing from here on.
+    pub zeros: u64,
+    pub end: u64,
+    /// The first instruction.
+    pub entry: u64,
+}
+
+impl Places {
+    /// Whether the segments follow each other, none is empty, and each starts on a page.
+    fn are_in_order(&self) -> bool
+        ensures { result ≡ true → AreInOrder self.now }
+    {
+        CONSTANTS < self.code
+            && self.code < self.variables
+            && self.variables < self.zeros
+            && self.zeros < self.end
+            && self.code % PAGE_BYTES == 0
+            && self.variables % PAGE_BYTES == 0
+            && self.zeros % PAGE_BYTES == 0
+            && self.end % PAGE_BYTES == 0
+            && self.code <= self.entry
+            && self.entry < self.variables
+            && self.entry % 4 == 0
+    }
+}
+
+/// `body` is what the file has from `CONSTANTS` to `places.zeros`, `imports` has the names of C functions, and
+/// `stack` is the size of the first thread's stack. Gives `None` if the places don't suit the body, or if there are
+/// too many imports or bytes.
+#[partial]
+pub fn write(
+    places: &Places,
+    imports: &[Vec<u8>],
+    stack: u64,
+    body: Rope,
+    pool: &Pool,
+) -> Option<Rope> {
+    if !places.are_in_order() || places.end >= LIMIT_BYTES {
+        return None;
+    }
+    if stack % PAGE_BYTES != 0 || stack > MOST_STACK_BYTES {
+        return None;
+    }
+    if places.zeros - CONSTANTS != body.len() as u64 {
+        return None;
+    }
+    let fixups = fixups::table(imports)?;
+    let fixups_size = fixups.len() as u64;
+    if fixups_size >= LIMIT_BYTES {
+        return None;
+    }
+    let signed = places.zeros + fixups_size;
+    let signature = signature::size(signed);
+    if places.end + fixups_size + signature >= LIMIT_BYTES {
+        return None;
+    }
+
+    let slots = fixups::slots(imports.len());
+    let mut digests = vec![[0; sha256::DIGEST_BYTES], sha256::digest(&slots)];
+    digests.append(&mut signature::digests(&body, pool));
+    for page in fixups.as_slice().chunks(PAGE_BYTES as usize) {
+        digests.push(sha256::digest(page));
+    }
+
+    if digests.len() as u64 != signature::page_count(signed) {
+        return None;
+    }
+
+    let sizes = commands::Sizes {
+        fixups: fixups_size,
+        signature,
+        stack,
+    };
+    // The identifier is made from the rest of the file.
+    let unnamed = commands::first_page(places, &sizes, [0; 16]);
+    digests[0] = sha256::digest(&unnamed);
+    let first = commands::first_page(places, &sizes, signature::identifier(&digests));
+    digests[0] = sha256::digest(&first);
+
+    let mut file = Rope::new();
+    file.push(first);
+    file.push(slots);
+    file.append(body);
+    file.push(fixups);
+    file.push(signature::signature(signed, &digests));
+    Some(file)
+}

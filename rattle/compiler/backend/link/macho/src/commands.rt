@@ -1,0 +1,215 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The first page: the header, and the load commands, which tell macOS and dyld what the rest is.
+
+ghost { from Rattle.macho.specs.Places use AreInOrder };
+
+use crate::format::*;
+use crate::{CONSTANTS, Places};
+use aarch64::SLOTS;
+
+/// Where the program asks to be loaded. macOS adds a random distance.
+const LOAD_ADDRESS: u64 = 1 << 32;
+
+const DYLD: &[u8] = b"/usr/lib/dyld\0";
+
+const LIBSYSTEM: &[u8] = b"/usr/lib/libSystem.B.dylib\0";
+
+/// Where the path is in the command for a library, and in that for dyld.
+const LIBRARY_PATH_OFFSET: u32 = 24;
+
+const DYLD_PATH_OFFSET: u32 = 12;
+
+/// The versions of libSystem that Apple's linker writes for one that has its first stable version: the one it was
+/// linked with, and the oldest it may have.
+const LIBRARY_VERSION: u32 = 0x0500_0000;
+
+const OLDEST_LIBRARY_VERSION: u32 = 0x1_0000;
+
+/// Of parts that `Places` doesn't have.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub fixups: u64,
+    pub signature: u64,
+    pub stack: u64,
+}
+
+/// Load commands, one after another.
+#[derive(Drop)]
+struct Commands {
+    bytes: Vec<u8>,
+    count: u32,
+}
+
+impl Commands {
+    /// A command has its kind, its size and its contents, up to a multiple of 8 bytes.
+    fn push(&mut self, kind: u32, mut contents: Vec<u8>)
+        requires { length contents ≤ 1000 }
+        ensures { length self.new.bytes ≤ length self.old.bytes + length contents + 15 }
+    {
+        pad(&mut contents, 8);
+        put_u32s(&mut self.bytes, &[kind, contents.len() as u32 + 8]);
+        self.bytes.append(&mut contents);
+        self.count = self.count.wrapping_add(1);
+    }
+
+    fn push_words(&mut self, kind: u32, words: &[u32])
+        requires { length words.now ≤ 100 }
+        ensures { length self.new.bytes ≤ length self.old.bytes + 4 * length words.now + 15 }
+    {
+        let mut contents = Vec::new();
+        put_u32s(&mut contents, words);
+        self.push(kind, contents);
+    }
+
+    fn push_longs(&mut self, kind: u32, words: &[u64])
+        requires { length words.now ≤ 100 }
+        ensures { length self.new.bytes ≤ length self.old.bytes + 8 * length words.now + 15 }
+    {
+        let mut contents = Vec::new();
+        put_u64s(&mut contents, words);
+        self.push(kind, contents);
+    }
+
+    fn push_path(&mut self, kind: u32, words: &[u32], path: &[u8])
+        requires { (length words.now ≤ 100) × (length path.now ≤ 100) }
+        ensures {
+            length self.new.bytes
+              ≤ length self.old.bytes + 4 * length words.now + length path.now + 15
+        }
+    {
+        let mut contents = Vec::new();
+        put_u32s(&mut contents, words);
+        contents.extend_from_slice(path);
+        self.push(kind, contents);
+    }
+
+    /// A segment without sections.
+    fn push_segment(&mut self, it: Segment)
+        ensures { length self.new.bytes ≤ length self.old.bytes + 79 }
+    {
+        let mut contents = Vec::new();
+        contents.extend_from_slice(it.name);
+        put_u64s(&mut contents, &[it.address, it.memory_size, it.offset, it.file_size]);
+        // No sections and no flags.
+        put_u32s(&mut contents, &[it.rights, it.rights, 0, 0]);
+        self.push(LC_SEGMENT_64, contents);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    name: &'static [u8; 16],
+    address: u64,
+    memory_size: u64,
+    offset: u64,
+    file_size: u64,
+    /// Those that it has and the most that it can get.
+    rights: u32,
+}
+
+impl Segment {
+    /// One that lies from `start` to `end` both in the file and in memory.
+    fn new(name: &'static [u8; 16], rights: u32, start: u64, end: u64) -> Self
+        requires { (start ≤ end) × (end ≤ 2 ^ 32) }
+    {
+        Segment {
+            name,
+            address: LOAD_ADDRESS + start,
+            memory_size: end - start,
+            offset: start,
+            file_size: end - start,
+            rights,
+        }
+    }
+}
+
+/// `identifier` is the program's UUID.
+pub fn first_page(places: &Places, sizes: &Sizes, identifier: [u8; 16]) -> Vec<u8>
+    requires order { AreInOrder places.now }
+    requires sizes { places.now.end + sizes.now.fixups + sizes.now.signature < 2 ^ 32 }
+    ensures { length result ≡ 16384 }
+{
+    let commands = commands(places, sizes, identifier);
+    let mut page = Vec::with_capacity(PAGE_BYTES as usize);
+    put_u32s(&mut page, &[MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE]);
+    put_u32s(&mut page, &[commands.count, commands.bytes.len() as u32]);
+    put_u32s(&mut page, &[MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE, 0]);
+    page.extend_from_slice(&commands.bytes);
+    // This cuts nothing off.
+    prove! { length page ≤ 16384 };
+    page.resize(PAGE_BYTES as usize, 0);
+    page
+}
+
+fn commands(places: &Places, sizes: &Sizes, identifier: [u8; 16]) -> Commands
+    requires order { AreInOrder places.now }
+    requires sizes { places.now.end + sizes.now.fixups + sizes.now.signature < 2 ^ 32 }
+    ensures { length result.bytes ≤ 2000 }
+{
+    let mut all = Commands {
+        bytes: Vec::new(),
+        count: 0,
+    };
+    let code = VM_PROT_READ | VM_PROT_EXECUTE;
+    let data = VM_PROT_READ | VM_PROT_WRITE;
+
+    all.push_segment(Segment {
+        name: b"__PAGEZERO\0\0\0\0\0\0",
+        address: 0,
+        memory_size: LOAD_ADDRESS,
+        offset: 0,
+        file_size: 0,
+        rights: VM_PROT_NONE,
+    });
+    all.push_segment(Segment::new(b"__TEXT\0\0\0\0\0\0\0\0\0\0", code, 0, SLOTS));
+    all.push_segment(Segment::new(b"__DATA_CONST\0\0\0\0", data, SLOTS, CONSTANTS));
+    all.push_segment(Segment::new(
+        b"__CONST\0\0\0\0\0\0\0\0\0",
+        VM_PROT_READ,
+        CONSTANTS,
+        places.code,
+    ));
+    all.push_segment(Segment::new(
+        b"__CODE\0\0\0\0\0\0\0\0\0\0",
+        code,
+        places.code,
+        places.variables,
+    ));
+    all.push_segment(Segment {
+        file_size: places.zeros - places.variables,
+        ..Segment::new(b"__DATA\0\0\0\0\0\0\0\0\0\0", data, places.variables, places.end)
+    });
+
+    // It follows the zeros in memory, but not in the file.
+    let last = sizes.fixups + sizes.signature;
+    all.push_segment(Segment {
+        name: b"__LINKEDIT\0\0\0\0\0\0",
+        address: LOAD_ADDRESS + places.end,
+        memory_size: (last + (PAGE_BYTES - 1)) / PAGE_BYTES * PAGE_BYTES,
+        offset: places.zeros,
+        file_size: last,
+        rights: VM_PROT_READ,
+    });
+
+    all.push_words(LC_DYLD_CHAINED_FIXUPS, &[places.zeros as u32, sizes.fixups as u32]);
+    // No symbols.
+    all.push_words(LC_SYMTAB, &[0; 4]);
+    all.push_words(LC_DYSYMTAB, &[0; 18]);
+    all.push_path(LC_LOAD_DYLINKER, &[DYLD_PATH_OFFSET], DYLD);
+    all.push(LC_UUID, identifier.to_vec());
+    all.push_words(LC_BUILD_VERSION, &[PLATFORM_MACOS, MACOS_VERSION, MACOS_VERSION, 0]);
+    all.push_longs(LC_MAIN, &[places.entry, sizes.stack]);
+    // The 2 is a time, which nobody reads.
+    all.push_path(
+        LC_LOAD_DYLIB,
+        &[LIBRARY_PATH_OFFSET, 2, LIBRARY_VERSION, OLDEST_LIBRARY_VERSION],
+        LIBSYSTEM,
+    );
+    all.push_words(
+        LC_CODE_SIGNATURE,
+        &[(places.zeros + sizes.fixups) as u32, sizes.signature as u32],
+    );
+    all
+}

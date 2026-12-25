@@ -37,6 +37,7 @@ checked_modules=(
   compiler/backend/object/src/relocation.rt
   compiler/backend/runtime/src/darwin.rt
   compiler/backend/runtime/src/foreign.rt
+  compiler/backend/runtime/src/macos.rt
   compiler/backend/runtime/src/system_library.rt
   compiler/backend/x86/assembler/src/a64.rt
   compiler/backend/x86/assembler/src/assembler.rt

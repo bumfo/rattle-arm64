@@ -50,11 +50,19 @@ def branches():
 }
 ''' % (text, other), lines, ''
 
+# Whether a loop that does this while the bit of 8 is set ends from here. The lowest four bits don't depend on the others.
+def ends(run, x):
+    for _ in range(16):
+        if not x & 8: return True
+        x = run(x) & 15
+    return False
+
 # Tests of one bit over code of about 20 KiB to 1 MiB and more, forward and back: the jump of such a test reaches 32 KiB only.
 def bits():
     code, lines, calls = '', [], ''
     for i, count in enumerate([600, 1500, 3500, 40000]):
         text, run = steps(count)
+        while not all(ends(run, x) for x in range(16)): text, run = steps(count)
         code += '''#[inline(never)]
 fn over%d(mut x: u64) -> u64 {
     if x & 16 != 0 {
