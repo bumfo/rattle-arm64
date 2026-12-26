@@ -1,0 +1,229 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread in the program's code is at an instruction of the image or at a function's first address. So macOS finds
+-- something there that its model describes. It is never where the thread's first function returns to: beside, nothing
+-- could be done at that address, and each thread there can take a step.
+
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction, integer
+from A64.Syntax.Integer use breakpoint, undefined
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Page, allows_byte, allows_first, has_byte, is_some as is_there
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process, call, instruction, next_at
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Aarch64.Chip use MayRun, Registers, code_only, instruction_at
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleBehavior.Budget use Usage
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use bind, is_some
+from RattleRacesA64.Steps use code_at, has_word
+from RattleThreads.Kernel use Service, ends_process
+from RattleThreads.Machine use executing
+use RattleThreads.Machine as Middle
+from RattleThreads.Runs use stays, then_steps
+from RattleWhole.Host use Loading, PlaceOf, mac_host, service_at, trap_at
+from RattleWhole.Instructions.Starting use same_code
+from RattleWhole.Libsystem use
+    Ghost, Quiet, comes_back, exits, in_code, is_over, mac_chip, may_call, quiet_call, returns
+from RattleWhole.Memory use is_live
+from RattleWhole.Positions use InCode
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.Tables use at_own
+from RattleWhole.World use world_of
+from native.Bool use all_below_of_forall, eqb, of_all_below
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    (alive : is_live (now.threads id) ≡ true) where
+  abbrev image : Image
+  image = loading.fixed.image
+
+  abbrev has_code : (address : ℕ) → Bool
+  has_code address = is_some ((code_only image).bytes address)
+
+  may_run_at : (address : ℕ)
+      → has_code address ≡ true
+      → allows_byte now.environment (λ it. it.executable) address ≡ true
+  may_run_at address = by_byte ((code_only image).bytes address) refl
+    where
+      by_byte : (found : Option ℕ)
+          → (code_only image).bytes address ≡ found
+          → is_some found ≡ true
+          → allows_byte now.environment (λ it. it.executable) address ≡ true
+      by_byte none _ never = absurd (false≢true never)
+      by_byte (some byte) is _ =
+          let (_, page, there, owner, runs, opened) = old.pages.code address byte is in
+          ap
+            (λ (found : Option Page).
+              elim found [
+                | some it ↦
+                    it.rights.executable && has_byte now.environment it.owner address && not (is_there it.opened_by)
+                | none ↦ false
+              ])
+            there
+          ∙ rw (owner, runs, opened) refl
+
+  -- Where the thread goes when its first function returns.
+  abbrev end : ℕ
+  end = (now.environment.first_registers id).x 30
+
+  isnt_end : (pc : ℕ) → has_code pc ≡ true → eqb pc end ≡ false
+  isnt_end pc has = by_test (eqb pc end) refl
+    where
+      by_test : (test : Bool) → eqb pc end ≡ test → test ≡ false
+      by_test false _ = refl
+      by_test true is =
+          let same : pc ≡ end = grind only is in
+          absurd (false≢true (sym (ap is_some (old.pages.returns_outside id alive).0) ∙ ap has_code (sym same) ∙ has))
+
+  no_entry : (pc : ℕ) → has_code pc ≡ true → now.environment.entries pc ≡ none
+  no_entry pc has =
+      ap (λ (entries : ℕ → Option Function). entries pc) old.pages.entries ∙ by_entry (loading.fixed.entries pc) refl
+    where
+      by_entry : (found : Option Function) → loading.fixed.entries pc ≡ found → loading.fixed.entries pc ≡ none
+      by_entry none is = is
+      by_entry (some function) is =
+          absurd (false≢true (sym (ap is_some (old.pages.functions pc function is)) ∙ has))
+
+  has_all : {pc : ℕ} {i : Instruction}
+      → code_at image pc ≡ some i
+      → (offset : ℕ) → offset < 4 → has_code (pc + offset) ≡ true
+  has_all {pc} is = by_word (has_word image pc) refl is
+    where
+      by_word : (has : Bool) {i : Instruction}
+          → has_word image pc ≡ has
+          → cond has (instruction_at image pc) none ≡ some i
+          → (offset : ℕ) → offset < 4 → has_code (pc + offset) ≡ true
+      by_word true all _ = of_all_below 4 (λ offset. has_code (pc + offset)) all
+      by_word false _ never = absurd (none-ne-some _ never)
+
+  -- macOS fetches it.
+  pub fetches_it : (pc : ℕ) {i : Instruction}
+      → pc % 4 ≡ 0
+      → code_at image pc ≡ some i
+      → next_at now.environment id pc ≡ instruction i
+  fetches_it pc {i} aligned is =
+      let same : pc + 0 ≡ pc = omega in
+      let first : has_code pc ≡ true = subst (λ at. has_code at ≡ true) same (has_all is 0 omega) in
+      rw (isnt_end pc first, no_entry pc first, all_may_run, same_code loading abi old id is) refl
+    where
+      all_may_run : allows_first now.environment (λ it. it.executable) pc 4 && eqb (pc % 4) 0 ≡ true
+      all_may_run =
+          rw (may_run_at (pc + 3) (has_all is 3 omega), may_run_at (pc + 2) (has_all is 2 omega),
+            may_run_at (pc + 1) (has_all is 1 omega), may_run_at (pc + 0) (has_all is 0 omega), aligned) refl
+
+  -- ## In code
+
+  pub data IsAt (pc : ℕ) : Type 0 where
+    at_function : (function : Function) → next_at now.environment id pc ≡ call function → IsAt pc
+    at_instruction : (i : Instruction)
+        → next_at now.environment id pc ≡ instruction i
+        → code_at image pc ≡ some i
+        → pc % 4 ≡ 0
+        → IsAt pc
+
+  at_code : (pc : ℕ) (i : Instruction) → pc % 4 ≡ 0 → code_at image pc ≡ some i → IsAt pc
+  at_code pc i aligned is = at_instruction i (fetches_it pc aligned is) is aligned
+
+  pub is_somewhere : Keeps (mac_host loading abi place) beside
+      → {s : State} {registers : Registers} {ghost : Ghost} {left : ℕ}
+      → beside.tasks id ≡ Middle.ready (registers, ghost)
+      → InCode loading.fixed place.start id (world_of loading.fixed.attribute_at is_chosen now id) left s registers ghost
+      → IsAt s.pc
+  is_somewhere keeps {s} {registers} {ghost} is_beside there =
+      subst⁻¹ IsAt (ap (λ (it : State). it.pc) there.alike.1) (by_entry (loading.fixed.entries pc) refl)
+    where
+      pc : ℕ
+      pc = registers.state.pc
+
+      is_quiet_there : Option Function → Option Quiet
+      is_quiet_there found = bind found λ function. elim ghost.doing [
+        | in_code ↦
+            cond (may_call registers.state) (quiet_call loading.fixed registers.state ghost function) none
+        | returns result ↦ some (comes_back function result)
+        | exits ↦ none
+        | is_over ↦ none
+      ]
+
+      at_none : loading.fixed.entries pc ≡ none
+          → service_at loading.fixed place.start registers.state ghost ≡ trap_at loading.fixed place.start pc
+      at_none is = rw is refl
+
+      trap_is_at : {service : Service}
+          → trap_at loading.fixed place.start pc ≡ some service
+          → (pc % 4 ≡ 0) × (i : Instruction) × (code_at image pc ≡ some i)
+      trap_is_at is = by_test (eqb (pc % 4) 0) refl (code_at image pc) refl is
+        where
+          by_test : (test : Bool)
+              → eqb (pc % 4) 0 ≡ test
+              → (found : Option Instruction)
+              → code_at image pc ≡ found
+              → {service : Service}
+              → cond test
+                  (elim found [
+                    | some (integer (breakpoint _)) ↦ some (ends_process overflowed)
+                    | some (integer (undefined _)) ↦ some (ends_process panicked)
+                    | _ ↦ none
+                  ])
+                  none
+                ≡ some service
+              → (pc % 4 ≡ 0) × (i : Instruction) × (code_at image pc ≡ some i)
+          by_test true aligned (some i) there_ _ = (grind only aligned, i, there_)
+          by_test true _ none _ never = absurd (none-ne-some _ never)
+          by_test false _ _ _ never = absurd (none-ne-some _ never)
+
+      its_code : {rights : _} {cpu_bytes : ℕ → ℕ}
+          (runs : MayRun image rights (record { registers = registers; bytes = cpu_bytes }))
+          → code_at image pc ≡ some runs.instruction
+      its_code runs =
+          let all : has_word image pc ≡ true = all_below_of_forall 4 _ runs.is_code in
+          rw all runs.decodes
+
+      by_entry : (found : Option Function) → loading.fixed.entries pc ≡ found → IsAt pc
+      by_entry (some function) is =
+          at_function function
+            (rw (not_end, ap (λ (entries : ℕ → Option Function). entries pc) old.pages.entries ∙ is) refl)
+        where
+          not_end : eqb pc end ≡ false
+          not_end = by_test (eqb pc end) refl
+            where
+              by_test : (test : Bool) → eqb pc end ≡ test → test ≡ false
+              by_test false _ = refl
+              by_test true same =
+                  let at_end : pc ≡ end = grind only same in
+                  absurd
+                    (none-ne-some _
+                      (sym (old.pages.returns_outside id alive).1 ∙ ap loading.fixed.entries (sym at_end) ∙ is))
+      by_entry none is = by_service (service_at loading.fixed place.start registers.state ghost) refl
+        where
+          by_service : (service : Option Service)
+              → service_at loading.fixed place.start registers.state ghost ≡ service
+              → IsAt pc
+          -- A breakpoint or an undefined instruction.
+          by_service (some service) asks =
+              let traps : trap_at loading.fixed place.start pc ≡ some service =
+                sym (at_none is) ∙ asks in
+              let (aligned, i, there_) = trap_is_at traps in
+              at_code pc i aligned there_
+          -- The machine beside begins an instruction. That it may do so says that one is there.
+          by_service none asks =
+              let steps = then_steps id old.runs (Middle.by_user is_beside (Middle.begins asks)) stays in
+              let (_, _, alone, _, _, _, _) =
+                (keeps.stays_sound _ _ steps old.runs id).instruction (registers, ghost) []
+                  (at_own beside.tasks id (executing (registers, ghost) [])) in
+              elim alone.may_run [
+                | inl (_, runs) ↦ at_code pc runs.instruction runs.is_aligned (its_code runs)
+                | inr (_, (_, is_quiet, _, _)) ↦ absurd (none-ne-some _ (sym (ap (λ found. is_quiet_there found) is) ∙ is_quiet))
+              ]
