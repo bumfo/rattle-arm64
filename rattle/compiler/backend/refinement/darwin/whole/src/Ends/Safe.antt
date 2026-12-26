@@ -1,0 +1,359 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Goals.StaysSafe`: each state that the relation knows is one of which macOS's model says what happens next, and no
+-- instruction of the program faults.
+
+from A64.Machine.Program use
+    Answer, Exit, Program, Request, ask, barrier, exit, load as load_request, ret, store as store_request,
+    stuck, trap, undefined, update
+from A64.Machine.State use State
+from A64.Syntax.Instruction use Instruction
+from MacOS.Function use Function, create_thread
+from MacOS.Machine.Environment use
+    Owner, Page, file, is_of_thread, is_some as is_there, is_thread, of_thread, ours, page_of
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use
+    IsKept, IsNextDefined, IsStackFree, IsThreadDefined, IsUndisturbed, Pin, Process, Thread, allowed,
+    calling, finish, next_at, ready, running, verdict
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Service use Service as MacService
+from MacOS.Numbers use attribute_bytes, page_bytes
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌-◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, Permits, Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use Status
+from RattleBehavior.Budget use Usage
+from RattleDarwin.Rights use IsOurs
+from RattleFunction.Processor use Rights, atomic, plain
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleRacesA64.Steps use code_at
+from RattleThreads.Buffers use Log, replayed
+from RattleThreads.Machine use executing
+use RattleThreads.Machine as Middle
+from RattleThreads.Runs use stays
+from RattleWhole.Alike use
+    HasBytes, HasLeft, Takes, Twins, aligned_code_at, asks_within, both_exit, comes_to, ends_as, is_done,
+    runs_alone
+from RattleWhole.Calls use IsGoing
+from RattleWhole.Ends.Alone use IsFine, errno_fine, has_bytes, isnt_unclear, saved_fine
+from RattleWhole.Ends.Apart use is_or_will_be_mapped, undisturbed, writable_shows
+from RattleWhole.Ends.Asked use asks_for
+from RattleWhole.Ends.Code use at_function, at_instruction, fetches_it, is_somewhere
+from RattleWhole.Ends.Entry use is_call_defined
+from RattleWhole.Ends.Pinned use
+    Held, by_itself, by_kernel, by_return, makes_attribute, reads_attribute, reads_code
+from RattleWhole.Ends.Region use HasRegion
+from RattleWhole.Ends.Requests use is_apart, may_be_defined
+from RattleWhole.Ends.Rights use has_rights
+from RattleWhole.Ends.Serves use quiet_defined, served_defined
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Instructions.Apart use left_is_live
+from RattleWhole.Instructions.Beside use permitted
+from RattleWhole.Instructions.ByItself use asks_first, first_is
+from RattleWhole.Libsystem use Ghost, mac_chip
+from RattleWhole.Memory use is_live
+from RattleWhole.Own use holder, its_holder
+from RattleWhole.Positions use Ending, EndsAs, InInstruction, Position
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage, is_later
+from RattleWhole.World use HomeFits, World, world_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+some_bytes : (q : Request) → HasBytes q → has_bytes q ≡ true
+some_bytes (load_request _ _ bytes) has = grind only has
+some_bytes (store_request _ _ bytes _) has = grind only has
+some_bytes (update _ _ _) _ = refl
+some_bytes (barrier _) _ = refl
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside)
+    (keeps : Keeps (mac_host loading abi place) beside) where
+  mod _ (id : ThreadId) where
+    abbrev w : World
+    w = world_of loading.fixed.attribute_at is_chosen now id
+
+    -- What the model fetches for a thread, and whether a request is allowed.
+    abbrev Fetches : Thread → Type 0
+    Fetches (ready s) = IsOurs now (next_at now.environment id s.pc)
+    Fetches _ = Unit
+
+    abbrev MayAsk : Thread → Type 0
+    MayAsk (running _ (ask asked _)) = verdict now.environment id asked ≡ allowed
+    MayAsk _ = Unit
+
+    abbrev IsSafe : Thread → Type 0
+    IsSafe thread = IsThreadDefined now id thread × Fetches thread × MayAsk thread
+
+    -- ## At its end
+
+    -- No byte of the thread's stack is one that another thread's call uses.
+    stack_is_free : ¬ (id ≡ 0) → is_live (now.threads id) ≡ true → IsStackFree now id
+    stack_is_free isnt_first alive page is = by_page (now.environment.pages page) refl is
+      where
+        by_page : (found : Option Page)
+            → now.environment.pages page ≡ found
+            → elim found [ some it ↦ is_of_thread id it.owner | none ↦ false ] ≡ true
+            → IsUndisturbed now id true (page * page_bytes) page_bytes
+        by_page none _ never = absurd (false≢true never)
+        by_page (some it) there mine =
+            undisturbed loading abi old keeps id true (page * page_bytes) page_bytes
+              λ other differs other_alive _ _ address inside held.
+                let same : page_of address ≡ page = grind only inside in
+                nobody_uses differs other_alive address (ap now.environment.pages same ∙ there) held
+          where
+            nobody_uses : {other : ThreadId}
+                → ¬ (other ≡ id)
+                → is_live (now.threads other) ≡ true
+                → (address : ℕ)
+                → now.environment.pages (page_of address) ≡ some it
+                → {is_lent : Bool}
+                → Held loading abi old other is_lent address
+                → ⊥
+            nobody_uses {other} differs other_alive address at held =
+                by_reason (not_opened (is_there it.opened_by) refl) held
+              where
+                isnt_ours : (owner : Owner) → is_of_thread id owner ≡ true → owner ≡ ours → ⊥
+                isnt_ours owner is never = false≢true (sym (ap (is_of_thread id) never) ∙ is)
+
+                not_opened : (test : Bool) → is_there it.opened_by ≡ test → is_there it.opened_by ≡ false
+                not_opened false is = is
+                not_opened true is = absurd (isnt_ours it.owner mine (old.pages.opening page it there is).0)
+
+                isnt_loaded : loading.is_loaded address ≡ true → ⊥
+                isnt_loaded loaded =
+                    false≢true (sym (old.pages.loaded_apart address it loaded at) ∙ is_later_too it.owner mine)
+                  where
+                    is_later_too : (owner : Owner) → is_of_thread id owner ≡ true → is_later owner ≡ true
+                    is_later_too (of_thread zero) is = absurd (isnt_first (grind only is))
+                    is_later_too (of_thread (suc _)) _ = refl
+                    is_later_too ours never = absurd (false≢true never)
+                    is_later_too file never = absurd (false≢true never)
+
+                isnt_mapped : beside.mapped address ≡ true → ⊥
+                isnt_mapped is =
+                    isnt_ours it.owner mine
+                      (ap (λ (it : Page). it.owner) (some-injective _ _ (sym at ∙ old.pages.mapped_too address is)))
+
+                isnt_shown_ : loading.is_loaded address || beside.mapped address ≡ true → ⊥
+                isnt_shown_ = by_test (loading.is_loaded address) isnt_loaded
+                  where
+                    by_test : (test : Bool) → (test ≡ true → ⊥) → test || beside.mapped address ≡ true → ⊥
+                    by_test true never _ = never refl
+                    by_test false _ is = isnt_mapped is
+
+                isnt_file : it.owner ≡ file → ⊥
+                isnt_file never = false≢true (sym (ap (is_of_thread id) never) ∙ mine)
+
+                in_attribute : in_range (range loading.fixed.attribute_at attribute_bytes) address ≡ true → ⊥
+                in_attribute inside =
+                    isnt_file
+                      (ap (λ (it : Page). it.owner)
+                        (some-injective _ _ (sym at ∙ (old.pages.attribute address inside).1)))
+
+                by_reason : is_there it.opened_by ≡ false → {is_lent : Bool} → Held loading abi old other is_lent address → ⊥
+                by_reason _ (by_itself own) =
+                    differs
+                      (some-injective _ _
+                        (sym (its_holder loading abi old other address own) ∙ ap (holder loading abi old) at
+                          ∙ mine_alone it.owner refl mine))
+                  where
+                    mine_alone : (owner : Owner)
+                        → it.owner ≡ owner
+                        → is_of_thread id owner ≡ true
+                        → holder loading abi old (some it) ≡ some id
+                    mine_alone (of_thread who) is_owner is =
+                        let same : who ≡ id = grind only is in
+                        rw is_owner (ap some same)
+                    mine_alone ours _ never = absurd (false≢true never)
+                    mine_alone file _ never = absurd (false≢true never)
+                by_reason _ (reads_attribute _ inside) = in_attribute inside
+                by_reason _ (makes_attribute _ inside) = in_attribute inside
+                by_reason _ (reads_code _ code) = isnt_loaded (old.constants address _ code).0
+                by_reason _ (by_kernel pinned _ _) =
+                    isnt_shown_ ((keeps.stays_sound [] beside stays old.runs other).pins address pinned).is_mapped
+                by_reason isnt_opened (by_return returns_) =
+                    elim (is_or_will_be_mapped loading abi old keeps returns_) [
+                      | inl write ↦ isnt_shown_ (writable_shows loading abi old keeps write)
+                      | inr opens_ ↦
+                          isnt_opening it.opened_by isnt_opened
+                            (ap (λ (found : Option Page). elim found [ some it ↦ is_thread it.opened_by other | none ↦ false ])
+                                (sym at)
+                              ∙ opens_)
+                    ]
+                  where
+                    isnt_opening : (by : Option ThreadId) → is_there by ≡ false → is_thread by other ≡ true → ⊥
+                    isnt_opening none _ never = false≢true never
+                    isnt_opening (some _) never _ = false≢true (sym never)
+
+    -- ## By itself
+
+    instruction_there : {part : Range} {count : ℕ} {s : State} {last : Outcome}
+        → is_live (now.threads id) ≡ true
+        → comes_to part loading.fixed.image (suc count) (ready s) w.sees ≡ some last
+        → IsSafe (ready s)
+    instruction_there {part} {count} {s} alive comes =
+        let first = first_is part loading.fixed.image count s w.sees comes in
+        let (aligned, there) = at_aligned first.is_there in
+        let fetched = fetches_it loading abi old id alive s.pc aligned there in
+        (subst⁻¹ (IsNextDefined now id s) fetched tt, subst⁻¹ (IsOurs now) fetched tt, tt)
+      where
+        at_aligned : {i : Instruction}
+            → aligned_code_at loading.fixed.image s.pc ≡ some i
+            → (s.pc % 4 ≡ 0) × (code_at loading.fixed.image s.pc ≡ some i)
+        at_aligned = by_test (eqb (s.pc % 4) 0) refl
+          where
+            by_test : (test : Bool)
+                → eqb (s.pc % 4) 0 ≡ test
+                → {i : Instruction}
+                → cond test (code_at loading.fixed.image s.pc) none ≡ some i
+                → (s.pc % 4 ≡ 0) × (code_at loading.fixed.image s.pc ≡ some i)
+            by_test true is there = (grind only is, there)
+            by_test false _ never = absurd (none-ne-some _ never)
+
+    request_there : {left count : ℕ} {s : State} {rest : Program State} {part : Range} {last : Outcome}
+        → HasLeft count left (running s rest)
+        → comes_to part loading.fixed.image count (running s rest) w.sees ≡ some last
+        → ((q : Request) → has_bytes q ≡ true → asks_within part q ≡ true → IsFine now id q)
+        → IsSafe (running s rest)
+    unfolding ends_as
+    request_there {rest = ret _} _ _ _ = (tt, tt, tt)
+    request_there {rest = exit _} _ never _ = absurd (none-ne-some _ never)
+    request_there {s = s} {rest = ask q rest} {part} (HasLeft.inside (Takes.asks has _) _) comes fine =
+        let (may, is_defined) =
+          fine q (some_bytes q has) (asks_first part loading.fixed.image {s = s} {q = q} {rest = rest} comes).0 in
+        (is_defined s rest, tt, may)
+
+    alone_there : {left count : ℕ} {thread : Thread} {part : Range} {last : Outcome}
+        → is_live (now.threads id) ≡ true
+        → is_done count thread ≡ false
+        → HasLeft count left thread
+        → comes_to part loading.fixed.image count thread w.sees ≡ some last
+        → ((q : Request) → has_bytes q ≡ true → asks_within part q ≡ true → IsFine now id q)
+        → IsSafe thread
+    alone_there {count = zero} {thread = ready _} _ never _ _ _ = absurd (false≢true (sym never))
+    alone_there {count = suc _} {thread = ready _} alive _ _ comes _ = instruction_there alive comes
+    alone_there {thread = running _ _} _ _ left comes fine = request_there left comes fine
+    alone_there {thread = Mac.absent} _ _ _ never _ = absurd (none-ne-some _ never)
+    alone_there {thread = Mac.ended} _ _ _ never _ = absurd (none-ne-some _ never)
+    alone_there {thread = calling _ _ _ _} _ _ _ never _ = absurd (none-ne-some _ never)
+
+    ends_there : (count : ℕ) (thread : Thread) {left : ℕ} {registers : Registers} {ghost : Ghost}
+        (it : Ending loading.fixed place.start id w left thread registers ghost)
+        → is_live (now.threads id) ≡ true
+        → it.count ≡ count
+        → IsSafe thread
+    unfolding runs_alone
+    ends_there (suc count) (ready s) it alive is =
+        instruction_there alive (subst (λ count. comes_to _ loading.fixed.image count (ready s) w.sees ≡ some it.last) is it.ends_in)
+    ends_there zero (ready s) it alive is =
+        let same = some-injective _ _ (subst (λ count. comes_to _ loading.fixed.image count (ready s) w.sees ≡ some it.last) is it.ends_in) in
+        let there : s.pc ≡ w.first_registers.x 30 = ap (λ (it : Outcome). it.state.pc) same ∙ it.goes_back in
+        let is_end : eqb s.pc (w.first_registers.x 30) ≡ true = grind only there in
+        let fetched : next_at now.environment id s.pc ≡ finish = rw is_end refl in
+        (subst⁻¹ (IsNextDefined now id s) fetched
+            (it.isnt_first,
+              subst⁻¹ (IsKept w.first_registers) (ap (λ (it : Outcome). it.state) same) it.keeps,
+              stack_is_free it.isnt_first alive),
+          subst⁻¹ (IsOurs now) fetched tt, tt)
+    ends_there _ (running s rest) {ghost = ghost} it alive _ =
+        request_there it.has_left it.ends_in (saved_fine loading abi old keeps id alive it.isnt_first it.stack)
+    ends_there _ Mac.absent _ _ _ = (tt, tt, tt)
+    ends_there _ Mac.ended _ _ _ = (tt, tt, tt)
+    ends_there _ (calling _ _ _ _) it _ _ = absurd (none-ne-some _ it.ends_in)
+
+    -- ## Everywhere
+
+    is_no_stuck : (s : State) {status : Status} (why : Exit)
+        → EndsAs why status
+        → IsThreadDefined now id (running s (exit why))
+    is_no_stuck _ (trap _) _ = tt
+    is_no_stuck _ (undefined _) _ = tt
+    is_no_stuck _ (stuck _) never = absurd never
+
+    going_defined : (function : Function) (s : State) (pins : List Pin) {rest : MacService} {errno steps : ℕ}
+        {IsRight : (x0 errno : ℕ) → Type 0}
+        → IsGoing errno IsRight steps rest
+        → IsThreadDefined now id (calling function s pins rest)
+    going_defined _ _ _ (IsGoing.gives _) = tt
+    going_defined _ _ _ (IsGoing.chooses _) = tt
+
+    asks_defined : {s : State} (q : Request) {rest : Answer q → Program State}
+        → verdict now.environment id q ≡ allowed
+        → may_be_defined now id q
+        → IsThreadDefined now id (running s (ask q rest))
+    asks_defined (load_request _ _ _) may it = (isnt_unclear may, it)
+    asks_defined (store_request _ _ _ _) may it = (isnt_unclear may, it)
+    asks_defined (update _ _ _) may it = (isnt_unclear may, it)
+    asks_defined (barrier _) may _ = (isnt_unclear may, tt)
+
+    never_exits : {left : ℕ} {s : State} {why : Exit} {registers : Registers} {ghost : Ghost} {log : Log}
+        → beside.tasks id ≡ executing (registers, ghost) log
+        → InInstruction loading.fixed place.start id w left s (exit why) registers ghost log
+        → ⊥
+    unfolding Permits
+    never_exits {registers = registers} {ghost} {log} is_beside there =
+        let (rights, bytes, alone, _, _, _, _) =
+          (keeps.stays_sound [] beside stays old.runs id).instruction (registers, ghost) log is_beside in
+        by_twins there.twins rights (replayed log bytes)
+          (permitted loading abi place {now = beside} {id = id} there.is_there there.has_made (beside.stable id) rights
+            bytes alone)
+      where
+        by_twins : {why : Exit} {tree : Program State}
+            → Twins (exit why) tree
+            → (rights : Rights) (memory : ℕ → ℕ)
+            → Permits rights memory tree
+            → ⊥
+        by_twins both_exit (plain _ _) _ never = never
+        by_twins both_exit (atomic _) _ never = never
+
+    is_safe_there : HasRegion loading abi place beside
+        → {left : ℕ} {thread : Thread} {task : Middle.Task (processor_of (mac_chip loading.fixed) abi)}
+        → Position loading.fixed abi place.start id w (old.left id) thread task
+        → now.threads id ≡ thread
+        → beside.tasks id ≡ task
+        → IsSafe thread
+    unfolding runs_alone
+    is_safe_there _ (Position.isnt_there _) _ _ = (tt, tt, tt)
+    is_safe_there _ (Position.has_ended _) _ _ = (tt, tt, tt)
+    is_safe_there _ (Position.in_code {s} there) is_ready is_beside =
+        elim (is_somewhere loading abi old id (ap is_live is_ready) keeps is_beside there) [
+          | at_function function fetched ↦
+              (subst⁻¹ (IsNextDefined now id s) fetched (is_call_defined loading abi old keeps id is_ready is_beside there fetched),
+                subst⁻¹ (IsOurs now) fetched tt, tt)
+          | at_instruction i fetched _ _ ↦
+              (subst⁻¹ (IsNextDefined now id s) fetched tt, subst⁻¹ (IsOurs now) fetched tt, tt)
+        ]
+    is_safe_there _ (Position.in_instruction {rest = ret _} _) _ _ = (tt, tt, tt)
+    is_safe_there _ (Position.in_instruction {rest = exit why} there) _ is_beside = absurd (never_exits is_beside there)
+    is_safe_there _ (Position.in_instruction {s} {rest = ask q rest} there) is_running is_beside =
+        let may = has_rights loading abi old id is_beside there keeps in
+        (asks_defined {s = s} q {rest = rest} may (is_apart loading abi old keeps id is_beside q rest is_running there), tt, may)
+    is_safe_there _ (Position.after_instruction _) _ _ = (tt, tt, tt)
+    is_safe_there _ (Position.at_trap {s} {why} at) _ _ = (is_no_stuck s why at.ends_as, tt, tt)
+    is_safe_there _ (Position.in_call it) is_calling is_beside =
+        (served_defined loading abi old keeps id (ap is_live is_calling) is_beside it
+            (asks_for loading.fixed place.start _ _ it.asks it.is_asked) it.is_served,
+          tt, tt)
+    is_safe_there region (Position.in_quiet_call it) is_calling is_beside =
+        (quiet_defined loading abi old keeps id (ap is_live is_calling) is_beside it region it.goes_on, tt, tt)
+    is_safe_there _ (Position.coming_back {s} {pins} it) _ _ = (going_defined create_thread s pins it.goes_on, tt, tt)
+    is_safe_there _ (Position.exiting _) _ _ = (tt, tt, tt)
+    is_safe_there _ (Position.loading_errno {thread} it) is_there_ _ =
+        let alive = ap is_live is_there_ ∙ left_is_live it.has_left in
+        alone_there {thread = thread} alive it.isnt_done it.has_left it.ends_in (errno_fine loading abi old keeps id alive)
+    is_safe_there _ (Position.beginning {thread} {ghost} it) is_there_ _ =
+        let alive = ap is_live is_there_ ∙ left_is_live it.has_left in
+        let home = subst (HomeFits loading.fixed.attribute_at place.start id _ ghost.c_stack) it.is_other it.usual.owns.home in
+        alone_there {thread = thread} alive it.isnt_done it.has_left it.ends_in
+          (saved_fine loading abi old keeps id alive home.0 home.2.stack)
+    is_safe_there _ (Position.ending {thread} it) is_there_ _ =
+        ends_there it.count thread it (ap is_live is_there_ ∙ left_is_live it.has_left) refl
