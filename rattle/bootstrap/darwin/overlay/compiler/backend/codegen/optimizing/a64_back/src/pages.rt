@@ -1,0 +1,186 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Growing a mapping where it is.
+//!
+//! `Runtime::RemapPages` of a plain program for macOS always answers null, since a proof of the baseline's code needs one that
+//! does nothing else. The heap then makes a new mapping and copies, so a list that grows to hundreds of megabytes takes three
+//! times as long. No proof is about O3's code, or about the library's, which it writes for dev builds too. So it has this in
+//! place of a call of that routine: it asks `mmap` for the pages after the mapping, and gives them back if they lie elsewhere.
+
+#![dialect(Rust)]
+
+use a64_lower::encode::memory as m;
+use a64_lower::encode::words as w;
+use a64_lower::registers::{GENERAL, SP, ZR};
+use object::{Marker, Runtime, Symbol};
+
+/// `rax`, for the answer, and the arguments: the mapping, its size and the new size, in `rdi`, `rsi` and `rdx`.
+const ANSWER: u32 = GENERAL[0];
+const START: u32 = GENERAL[7];
+const SIZE: u32 = GENERAL[6];
+const NEW_SIZE: u32 = GENERAL[2];
+
+const LINK: u32 = 30;
+
+/// Where `mmap` and `munmap` are among the slots of a program that dyld starts, as in runtime/src/macos/library.rt.
+const MAP: u32 = 2;
+const UNMAP: u32 = 3;
+
+/// What such a program's file starts with. A program with foreign code starts with link/src/image.rt's word instead, has
+/// its slots elsewhere, and a routine that does grow mappings.
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+
+const PROT_READ_WRITE: u32 = 3;
+const MAP_PRIVATE_ANONYMOUS: u32 = 0x1002;
+
+const FRAME_BYTES: u32 = 48;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Label {
+    Grown,
+    Refused,
+    Other,
+    Done,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Part { part: Part },
+    If { condition: u32, to: Label },
+    IfZero { register: u32, to: Label },
+    Go { to: Label },
+    Here { label: Label },
+}
+
+/// What `layout` has items for.
+#[derive(Clone, Copy)]
+pub enum Part {
+    Word { word: u32 },
+    Address { d: u32, symbol: Symbol },
+    Call { symbol: Symbol },
+}
+
+impl Part {
+    fn size(&self) -> u32 {
+        match self {
+            Part::Word { .. } => 4,
+            Part::Address { .. } => 8,
+            Part::Call { .. } => 12,
+        }
+    }
+}
+
+struct Steps {
+    steps: Vec<Step>,
+}
+
+impl Steps {
+    fn word(&mut self, word: u32) {
+        self.steps.push(Step::Part { part: Part::Word { word } });
+    }
+
+    /// Calls the function in this slot, with the barriers that runtime/src/system_library.rt has. x8 has the program's address.
+    fn call_slot(&mut self, slot: u32) {
+        self.word(m::scaled(m::LDR_X, 8, 8, aarch64::SLOTS as u32 / 8 + slot));
+        self.word(w::DMB_ISH);
+        self.word(w::blr(8));
+        self.word(w::DMB_ISH);
+    }
+
+    fn finish(&self) -> Vec<Part> {
+        let mut places = [0; 4];
+        let mut at = 0;
+        for step in &self.steps {
+            match *step {
+                Step::Part { part } => at += part.size(),
+                Step::Here { label } => places[label as usize] = at,
+                _ => at += 4,
+            }
+        }
+        let mut parts = Vec::new();
+        let mut at = 0;
+        for step in &self.steps {
+            let part = match *step {
+                Step::Part { part } => part,
+                Step::Here { .. } => continue,
+                Step::If { condition, to } => Part::Word {
+                    word: w::b_cond(condition, places[to as usize] - at),
+                },
+                Step::IfZero { register, to } => Part::Word {
+                    word: w::cbz(true, register, places[to as usize] - at),
+                },
+                Step::Go { to } => Part::Word {
+                    word: w::b(places[to as usize] - at),
+                },
+            };
+            at += part.size();
+            parts.push(part);
+        }
+        parts
+    }
+}
+
+pub fn is_remap(symbol: Symbol) -> bool {
+    matches!(symbol, Symbol::Runtime(Runtime::RemapPages))
+}
+
+/// It changes only registers that a call may change, and keeps x30 too.
+pub fn remap() -> Vec<Part> {
+    let mut it = Steps { steps: Vec::new() };
+    it.word(m::pair_before(m::STP_X, LINK, START, SP, FRAME_BYTES.wrapping_neg()));
+    it.steps.push(Step::Part {
+        part: Part::Address { d: 8, symbol: Symbol::Marker(Marker::LoadAddress) },
+    });
+    it.word(m::scaled(m::LDR_W, 9, 8, 0));
+    it.word(w::movz(false, 10, MH_MAGIC_64 & 0xFFFF, 0));
+    it.word(w::movk(false, 10, MH_MAGIC_64 >> 16, 1));
+    it.word(w::subs(false, ZR, 9, 10));
+    it.steps.push(Step::If { condition: aarch64::NE, to: Label::Other });
+
+    it.steps.push(Step::IfZero { register: SIZE, to: Label::Refused });
+    it.word(w::subs(true, ZR, NEW_SIZE, SIZE));
+    it.steps.push(Step::If { condition: aarch64::LO, to: Label::Refused });
+
+    // x6 = the bytes of the mapping's pages, and x1 = those of the pages to add.
+    it.word(w::movz(true, 9, aarch64::PAGE_BYTES as u32 - 1, 0));
+    it.word(w::add(true, 6, SIZE, 9));
+    it.word(w::bic(true, 6, 6, 9));
+    it.word(w::subs(true, ZR, NEW_SIZE, 6));
+    it.steps.push(Step::If { condition: aarch64::LS, to: Label::Grown });
+    it.word(w::adds(true, 1, NEW_SIZE, 9));
+    it.steps.push(Step::If { condition: aarch64::HS, to: Label::Refused });
+    it.word(w::bic(true, 1, 1, 9));
+    it.word(w::sub(true, 1, 1, 6));
+
+    // Without MAP_FIXED, the address is a wish, which macOS grants if those pages are free.
+    it.word(w::add(true, 0, START, 6));
+    it.word(m::pair_at(m::STP_X, 0, 1, SP, 16));
+    it.word(m::scaled(m::STR_X, 8, SP, 4));
+    it.word(w::movz(true, 2, PROT_READ_WRITE, 0));
+    it.word(w::movz(true, 3, MAP_PRIVATE_ANONYMOUS, 0));
+    it.word(w::movn(true, 4, 0, 0));
+    it.word(w::movz(true, 5, 0, 0));
+    it.call_slot(MAP);
+    it.word(m::pair_at(m::LDP_X, 9, 1, SP, 16));
+    it.word(w::subs(true, ZR, 0, 9));
+    it.steps.push(Step::If { condition: aarch64::EQ, to: Label::Grown });
+    it.word(w::adds_number(true, ZR, 0, 1, false));
+    it.steps.push(Step::If { condition: aarch64::EQ, to: Label::Refused });
+    it.word(m::scaled(m::LDR_X, 8, SP, 4));
+    it.call_slot(UNMAP);
+
+    it.steps.push(Step::Here { label: Label::Refused });
+    it.word(w::movz(true, ANSWER, 0, 0));
+    it.steps.push(Step::Go { to: Label::Done });
+    it.steps.push(Step::Here { label: Label::Other });
+    it.steps.push(Step::Part {
+        part: Part::Call { symbol: Symbol::Runtime(Runtime::RemapPages) },
+    });
+    it.steps.push(Step::Go { to: Label::Done });
+    it.steps.push(Step::Here { label: Label::Grown });
+    it.word(m::scaled(m::LDR_X, ANSWER, SP, 1));
+    it.steps.push(Step::Here { label: Label::Done });
+    it.word(m::after(m::LDR_X, LINK, SP, FRAME_BYTES));
+    it.finish()
+}
