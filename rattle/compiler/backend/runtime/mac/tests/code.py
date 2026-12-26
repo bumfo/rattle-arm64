@@ -57,6 +57,7 @@ VARIANTS = [
     ('macos/threads.rt', 'jump_if_error', 'Condition::NotEqual', 'Condition::Equal'),
     ('macos/threads.rt', 'protect_first_page', 'Mov(Rdi, Reg(Rax))', 'Mov(Rdi, Reg(Rcx))'),
     ('macos/threads.rt', 'leave_record', '8 - RECORD_BYTES', '-RECORD_BYTES'),
+    ('macos/threads.rt', 'leave_record', 'asm.emit_ordered(Store(Width::Bits64, at(Rsi, 16', 'asm.emit(Store(Width::Bits64, at(Rsi, 16'),
     ('macos/threads.rt', 'spawn', 'asm.bind(refused);', 'asm.bind(refused);\n    asm.emit(Mov(Rax, Imm(0)));'),
     ('macos/threads.rt', 'run_child', 'asm.emit_a64(a::DMB_ISH);', ''),
     ('macos/threads.rt', 'run_child', 'a::DMB_ISH', 'a::DMB_ISHST'),
