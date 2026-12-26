@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # refused.sh CACHE...: checks that ../recheck.sh refuses other claims, other specs and changed proofs. The caches are those
-# that it takes, and its variables too. It runs in the tree that tree.sh made. Each case is one run on a copy of the tree
+# that it takes, and its variables too, but for MIR: with LISTING there is one case more, which takes some ten minutes. It runs in the tree that tree.sh made. Each case is one run on a copy of the tree
 # whose files it edits, and has to end with the words that stand after its name.
 
 set -uo pipefail
@@ -38,7 +38,7 @@ start() {
   for it in call-table x86-model; do [ ! -e "$root/build/$it" ] || cp -R "$root/build/$it" "$top/rattle/build/"; done
 }
 for it in antt x86-model a64-model; do ln -s "$(realpath "$root/../$it")" "$top/$it"; done
-export ANTT=${ANTT:-$root/build/cargo/release/antt}
+unset MIR; export ANTT=${ANTT:-$root/build/cargo/release/antt}
 
 start; edit $claims/mac_verified.antt 'status calls);' '0 calls);'
 refused stronger-claim '"Final.theorem": 1:1: TypeMismatch'
@@ -53,17 +53,14 @@ refused other-cut-file "the caches' specs differ from the source's"
 # Some caches have the same items, but only this one has the proofs of `compile`.
 start; given=(); for it in "${caches[@]}"; do [[ $it == */mac_program.theorem.cache ]] || given+=("$it"); done
 [ ${#given[@]} = $((${#caches[@]} - 1)) ] || { echo "WRONG    there is no cache mac_program.theorem.cache"; wrong=1; }
-refused missing-proofs 'MISSINGWORDS'
+refused missing-proofs 'no definition `Rattle-mac_program-crate-code.own` is installed'
 
-# The words of an error in the program, in the MIR that LISTING made of the source.
-if [ "${MIR:-}" ]; then
-  start; python3 -I - "$MIR" "$top/other.mir" << 'END'
-import sys
-data = open(sys.argv[1], 'rb').read()
-assert b'the program needs' in data
-open(sys.argv[2], 'wb').write(data.replace(b'the program needs', b'the program wants'))
-END
-  MIR=$top/other.mir refused other-mir 'OTHERMIRWORDS'
+# The MIR of a program that writes its input, as if the compiler had proved something else than the source says.
+if [ "${LISTING:-}" ]; then
+  start; edit bootstrap/proof-a64/mac_program/verified/src/main.rt 'write_output(input, output.as_slice())' 'write_output(input, input)'
+  mkdir -p "$top/rattle/build/cargo"; ln -s "$(dirname "$(realpath "$ANTT")")" "$top/rattle/build/cargo/release"
+  "$top/rattle/bootstrap/recheck/mir.sh" "$LISTING" bootstrap/proof-a64/mac_program/verified:mac_verified > "$top/other.mir" 2> "$top/mir.log"
+  MIR=$top/other.mir refused other-source '"Final.theorem": 1:1: TypeMismatch'
 fi
 rm -rf "$top/rattle" "$top/work"
 [ $wrong = 0 ] && rm -rf "$top"
