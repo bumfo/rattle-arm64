@@ -14,28 +14,28 @@ from Rattle.assembler.specs.Assembler use
 from Rattle.assembler.specs.Encoding use bytes_of, encode
 from Rattle.assembler.specs.Follows use Allows, HasCode, Shows
 from Rattle.assembler.specs.Instructions use
-    Add, Address, Alu, And, Bits64, CallIndirect, Cmp, Condition, Imm, Instruction, Jump, JumpIf,
-    Load, LoadAddress, Mem, Mov, MovAbs, R11, Reg, Register, Ret, Rsp, ShiftImm, Shl, Shr,
-    SignExtend, Source, Store, Sub, Width, ZeroExtend
+    Add, Address, Alu, And, Bits64, CallIndirect, Cmov, Cmp, Condition, Div, Imm, Instruction, Jump,
+    JumpIf, Lea, Load, LoadAddress, Mem, Mov, MovAbs, R11, Rax, Rdx, Reg, Register, Ret, Rsp,
+    ShiftImm, Shl, Shr, SignExtend, Source, Store, Sub, Width, ZeroExtend
 from Rattle.assembler.specs.Lemmas.Aarch64.Performing use count_bytes
 from Rattle.assembler.specs.Loaded use IsUserAddress, sign_extend
 from Rattle.assembler.specs.Machine use
     CanExecute, Core, Flags, MayGive, access_of, bit_count, byte_count, compared, compute,
     destination, effective, execute, immediate_word, is_known, leave_return, load, mask_with,
-    negate, push, set_bytes, set_flags, set_register, source_access, source_word, test, wrap
+    negate, push, set_bytes, set_flags, set_register, source_access, source_word, stored, test, wrap
 from Rattle.assembler.specs.Own use
-    AfterEntry, IsOwn, OwnInstruction, fence, own_act, own_words, refers
+    AfterEntry, IsOwn, Ordered, OwnInstruction, fence, own_act, own_words, refers
 from Rattle.assembler.specs.Running use Abi, processor_of
 from Rattle.object.specs.Distances use little_endian
 from Rattle.object.types use symbol-Symbol as Symbol
-from RattleFunction.Processor use Cpu, plain, reads, writes
+from RattleFunction.Processor use Cpu, atomic, plain, reads, writes
 from RattleIntegers.Integer use ℤ
-from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Bytes use Range, in_range, range
 from RattleLanguage.Options use is_some
 from RattleThreads.Build use Build
 from RattleThreads.Stubs use Condition as Condition-of, HasImage, RunsTo
 from RattleWhole.Libsystem use Fixed, Ghost, mac_chip
-from RattleWhole.Runtime.Stubs.Bridge use Keeps, runs, runs_own, taken_by
+from RattleWhole.Runtime.Stubs.Bridge use Keeps, runs, runs_own, stops_at_own, taken_by
 from RattleWhole.Runtime.Stubs.Calm use
     AreCalm, Fits, call_is_calm, keeps_calm, keeps_fence, keeps_others
 from native.List use length
@@ -101,7 +101,7 @@ mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed))
       : Type 0 where
     pub from : {from to : ℕ} → Code task.at from to → RunsFrom task kept clean from s
 
-  still_fits : {kept : Ghost} {clean later : Bool} {it : Registers × Ghost}
+  pub still_fits : {kept : Ghost} {clean later : Bool} {it : Registers × Ghost}
       → (later ≡ true → clean ≡ true)
       → Fits kept clean it
       → Fits kept later it
@@ -377,6 +377,31 @@ mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed))
           → Goes clean (Is (ShiftImm Shl r count) ▹ Rest) s
       shifts_left next = straight (λ _. (tt, refl)) tt λ _ _. next
 
+      pub finds : {r : Register} {a : Address} (address : ℕ)
+          → effective a s ≡ address
+          → Goes false Rest (set_register r address s)
+          → Goes clean (Is (Lea r a) ▹ Rest) s
+      finds _ is_at next = straight (λ _. (tt, refl)) tt λ _ _. rw is_at next
+
+      pub selects : {c : Condition} {r other : Register} (word : ℕ)
+          → is_known c s.flags ≡ true
+          → cond (test c s.flags) (s.register other) (s.register r) ≡ word
+          → Goes false Rest (set_register r word s)
+          → Goes clean (Is (Cmov c r other) ▹ Rest) s
+      selects _ known is_word next = straight (λ _. (known, refl)) tt λ _ _. rw is_word next
+
+      -- With zero above the number.
+      pub divides : {r : Register}
+          → (s.register Rdx ≡ 0) × (0 < s.register r)
+          → Goes false Rest (
+              compute Rax
+                (s.register Rax / s.register r)
+                (set_register Rdx (s.register Rax % s.register r) s))
+          → Goes clean (Is (Div r) ▹ Rest) s
+      divides {r} can next =
+          let same : s.register Rdx * 2 ^ 64 + s.register Rax ≡ s.register Rax = omega only can in
+          straight (λ _. (omega only can, refl)) tt λ _ _. rw same next
+
       pub loads : {r : Register} {a : Address} (address : ℕ) {word : ℕ}
           → effective a s ≡ address
           → Allows (plain task.readable task.writable) (some (reads (range address 8)))
@@ -500,6 +525,74 @@ mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed))
               λ _. rw target (next.from (has.find code.rest));
       }
 
+      -- The label may be anywhere in the routine.
+      pub takes_label : {r : Register} {label : Label}
+          → Goes false Rest (set_register r (label_address task.at label) s)
+          → Goes clean (RefersToLabel (LoadAddress r) label ▹ Rest) s
+      takes_label next = record {
+        from = λ code.
+            let (_, is, target) = code.first in
+            goes_on task is tt tt λ _. rw target (next.from code.rest);
+      }
+
+      -- ## A word for other threads
+
+      -- The routine is at a store with order, whose access is an atomic one. `s` is its core before the store.
+      pub record IsAtStore (word : Range) (value : ℕ) (it : Registers × Ghost) : Type 1 where
+        pub may :
+            (processor_of (mac_chip fixed) abi).MayRun build.host.image
+              (atomic (writes word))
+              (record { registers = it; bytes = s.bytes })
+        pub goes_on : (after : Cpu (Registers × Ghost))
+            → (processor_of (mac_chip fixed) abi).Step build.host.image
+                (atomic (writes word))
+                (record { registers = it; bytes = s.bytes })
+                after
+            → (after.bytes ≡ stored 8 word.start value s.bytes)
+              × ((next : Task)
+                  → next.at ≡ task.at
+                  → Performs next kept false Rest s
+                  → RunsTo build
+                      (plain next.readable next.writable)
+                      next.Then
+                      (record { registers = after.registers; bytes = s.bytes }))
+
+      pub leaves_word : {r : Register} {a : Address} (address : ℕ)
+          → effective a s ≡ address
+          → address % 8 ≡ 0
+          → address + 8 < 2 ^ 47
+          → ((registers : Registers) (ghost : Ghost)
+              → IsAtStore (range address 8) (s.register r) (registers, ghost)
+              → task.Then (record { registers = (registers, ghost); bytes = s.bytes }))
+          → Goes clean (Ordered (Store Bits64 a r) ▹ Rest) s
+      leaves_word address is_at is_even is_low next = record {
+        from = λ code registers ghost shows fits. RunsTo.knows_image λ has.
+            stops_at_own fixed abi build task.at task.has_code task.are_image_bytes task.readable
+              task.writable {Holds = Fits kept false} {only = writes (range address 8)} code.first
+              shows tt (keeps_others fixed abi build kept) has.0 (rw is_at is_even)
+              (rw is_at (refl, is_even, omega only is_low))
+              (still_fits (λ never. absurd (false≢true never)) fits)
+              λ last later is. next last later (record {
+                may = is.may;
+                goes_on = λ after step.
+                    let (_, same, goes) = is.after after step in
+                    (rw is_at at same,
+                      λ next is_same performs.
+                        goes next.readable next.writable next.Then λ last later shows fits.
+                          (performs.from (subst⁻¹ (λ at. Rest at _ _) is_same code.rest)) last later
+                            (record {
+                              is_at = shows.is_at;
+                              register = shows.register;
+                              xmm = shows.xmm;
+                              wide = shows.wide;
+                              link = shows.link;
+                              unnamed = shows.unnamed;
+                              flags = shows.flags;
+                            })
+                            fits);
+              });
+      }
+
       -- ## Functions
 
       -- At a function's first address, with the rest of the routine at the return address.
@@ -533,6 +626,36 @@ mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed))
                   shows = shows;
                   fits = fits;
                   is_aligned = omega only (is_aligned, ends, size);
+                }));
+      }
+
+      -- The same for a function whose address is in another register, and nothing is known of the notes.
+      pub record HasCalled (address : ℕ) (it : Registers × Ghost) : Type 0 where
+        pub back : ℕ
+        pub to : ℕ
+        pub rest : Rest task.at back to
+        pub shows : Shows a64_chip it.0 address (record s { link = back })
+        pub fits : Fits kept false it
+        pub is_low : IsUserAddress back
+
+      pub calls_plainly : {r : Register}
+          → IsUserAddress (s.register r)
+          → 8 ≤ s.register Rsp
+          → ((registers : Registers) (ghost : Ghost)
+              → HasCalled (s.register r) (registers, ghost)
+              → task.Then (record { registers = (registers, ghost); bytes = s.bytes }))
+          → Goes clean (Is (CallIndirect r) ▹ Rest) s
+      calls_plainly is_low has_room next = record {
+        from = λ code.
+            goes_on task code.first (is_low, has_room) tt
+              λ _ registers ghost shows fits. RunsTo.has_run (
+                next registers ghost (record {
+                  back = _;
+                  to = _;
+                  rest = code.rest;
+                  shows = shows;
+                  fits = fits;
+                  is_low = omega only (code.first.ends, code.first.has_text.in_user_space);
                 }));
       }
 
