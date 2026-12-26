@@ -1,0 +1,502 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `readv`, `writev`, `preadv` and `pwritev`, whose operands are a descriptor, a list of buffers in memory, its
+-- length and, for the last two, an offset.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at, text
+from MacOS.Contracts.Allowed use lengths
+from MacOS.Contracts.Contract use int_in
+from MacOS.Contracts.Param use used
+from MacOS.Function use Function as MacFunction, preadv, pwritev, readv, writev
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.runtime.specs.MacObject use Service
+use Rattle.runtime.types.{system_library-Answer as Answer}
+from Rattle.x64_refinement.specs.Convention use none_taken, word_register
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleDarwin.Calls use with_list
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall
+from RattleFunction.Operations use IsShared
+from RattleFunction.Processor use Cpu, Routine
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLinux.Translation use no_load
+from RattleLinux.Vectored use Position, at_cursor, at_offset, buffers_in, list_at, may_list, vectored_footprint
+from RattleMemory.Memory use Memory
+from RattleThreads.Build use Build, IsRegion, Region, setting_of
+from RattleThreads.Kernel use finds_transfer
+from RattleThreads.Stubs use
+    AllShared, DoesCall, IsCalled, IsStored, Knowledge, encoding_in, transfer_of, unless_empty,
+    used_by, with_built
+from RattleWhole.Convention use with_notes
+from RattleWhole.Finding use contents, listed
+from RattleWhole.Host use later_service
+from RattleWhole.Libsystem use Fixed, Ghost, is_outside, mac_chip
+from RattleWhole.Runtime.Placed use HasService, IsBuilt, Parts, names_of
+from RattleWhole.Runtime.Stubs.Asked use finds_by
+from RattleWhole.Runtime.Stubs.Called use first
+from RattleWhole.Runtime.Stubs.Fine use bound
+from RattleWhole.Runtime.Stubs.Found use is_write
+from RattleWhole.Runtime.Stubs.Held use are_held
+from RattleWhole.Runtime.Stubs.Operands use IsHeldAs, ranges
+from RattleWhole.Runtime.Stubs.Path use none_shared
+from RattleWhole.Runtime.Stubs.Plain use is_address
+from RattleWhole.Runtime.Stubs.Plainly use plainly
+from RattleWhole.Runtime.Stubs.Row use Finding, Suits, all_both, asked, does_transfer
+from RattleWhole.Runtime.Stubs.Service use words
+from RattleWhole.Runtime.Stubs.Stored use are_listed
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The function that lists buffers to fill or to send, at the descriptor's own place or at an offset.
+abbrev pub lists : (fills has_offset : Bool) → MacFunction
+lists true false = readv
+lists false false = writev
+lists true true = preadv
+lists false true = pwritev
+
+abbrev pub name_of : (fills has_offset : Bool) → String
+name_of true false = "readv"
+name_of false false = "writev"
+name_of true true = "preadv"
+name_of false true = "pwritev"
+
+abbrev pub position_of : (has_offset : Bool) → Position
+position_of true = at_offset
+position_of false = at_cursor
+
+-- What the parts of a list say to the host.
+length_of_list : (bytes : ℕ → ℕ) (count start : ℕ) → length (listed bytes count start) ≡ count
+length_of_list _ zero _ = refl
+length_of_list bytes (suc count) start = ap suc (length_of_list bytes count (start + 16))
+
+length_of_map : {A B : Type 0} (f : A → B) (all : List A) → length (map f all) ≡ length all
+length_of_map _ [] = refl
+length_of_map f (_ ∷ rest) = ap suc (length_of_map f rest)
+
+length_at : (bytes : ℕ → ℕ) (start size : ℕ) → length (bytes_at bytes start size) ≡ size
+length_at _ _ zero = refl
+length_at bytes start (suc size) = ap suc (length_at bytes (suc start) size)
+
+lengths_of : (bytes : ℕ → ℕ) (parts : List Range)
+    → lengths (map (contents bytes) parts) ≡ map (λ (it : Range). it.size) parts
+lengths_of _ [] = refl
+lengths_of bytes (first ∷ rest) =
+    λ k. length_at bytes first.start first.size k ∷ lengths_of bytes rest k
+
+sizes_of : (buffers : List Buffer)
+    → map (λ (it : Range). it.size) (ranges buffers) ≡ map (λ (it : Buffer). it.size) buffers
+sizes_of [] = refl
+sizes_of (first ∷ rest) = ap (first.size ∷◌) (sizes_of rest)
+
+abbrev footprint_of :
+    (fills has_offset : Bool) (descriptor count offset : ℕ) → List Buffer → Footprint
+footprint_of fills has_offset descriptor count offset buffers = record {
+  arguments =
+      descriptor ∷ count ∷ cond has_offset [ offset ] [] ++ map (λ (it : Buffer). it.size) buffers;
+  sent = cond fills [] buffers;
+  filled = cond fills buffers [];
+}
+
+mod _ (bytes : ℕ → ℕ) (s : State) (descriptor : ℕ) (start : Pointer) (count offset : ℕ)
+    (buffers : List Buffer) where
+  pub record HasList (has_offset : Bool) : Type 0 where
+    pub descriptor_there : int_in s 0 ≡ descriptor
+    pub start_there : s.x 1 ≡ start.address
+    pub count_there : int_in s 2 ≡ count
+    pub offset_there : has_offset ≡ true → s.x 3 ≡ offset
+    pub are_theirs : listed bytes count start.address ≡ ranges buffers
+    pub is_short : leb count 1024 ≡ true
+    pub list_outside : all (is_outside s) (unless_empty (list_at start count)) ≡ true
+    pub parts_outside : all (is_outside s) (ranges buffers) ≡ true
+
+  are_as_many : {has_offset : Bool} → HasList has_offset → length (ranges buffers) ≡ count
+  are_as_many it = ap length (sym it.are_theirs) ∙ length_of_list bytes count start.address
+
+  pub finds_list : (fills has_offset : Bool)
+      → HasList has_offset
+      → finds_by (lists fills has_offset) s bytes
+        ≡ some (
+            with_built []
+              (no_load, list_at start count)
+              (transfer_of
+                (name_of fills has_offset)
+                (footprint_of fills has_offset descriptor count offset buffers)))
+  finds_list true false it =
+      rw (it.descriptor_there, it.count_there, it.start_there, it.are_theirs, it.is_short,
+          append-nil (ranges buffers), it.parts_outside,
+          append-nil (unless_empty (list_at start count)), it.list_outside,
+          length_of_map (λ (it : Range). it.size) (ranges buffers), are_as_many it,
+          sizes_of buffers)
+        (ap
+          (λ sent.
+            some
+              (record (transfer_of (name_of true false)
+                (footprint_of true false descriptor count offset buffers)) {
+                  sent = sent;
+                  unshown = length (unless_empty (list_at start count));
+                }))
+          (append-nil (unless_empty (list_at start count))))
+  finds_list false false it =
+      rw (it.descriptor_there, it.count_there, it.start_there, it.are_theirs, it.is_short,
+          append-nil (ranges buffers), it.parts_outside,
+          append-nil (unless_empty (list_at start count)), it.list_outside,
+          length_of_map (contents bytes) (ranges buffers), are_as_many it,
+          lengths_of bytes (ranges buffers), sizes_of buffers)
+        refl
+  finds_list true true it =
+      rw (it.descriptor_there, it.count_there, it.start_there, it.offset_there refl, it.are_theirs,
+          it.is_short, append-nil (ranges buffers), it.parts_outside,
+          append-nil (unless_empty (list_at start count)), it.list_outside,
+          length_of_map (λ (it : Range). it.size) (ranges buffers), are_as_many it,
+          sizes_of buffers)
+        (ap
+          (λ sent.
+            some
+              (record (transfer_of (name_of true true)
+                (footprint_of true true descriptor count offset buffers)) {
+                  sent = sent;
+                  unshown = length (unless_empty (list_at start count));
+                }))
+          (append-nil (unless_empty (list_at start count))))
+  finds_list false true it =
+      rw (it.descriptor_there, it.count_there, it.start_there, it.offset_there refl, it.are_theirs,
+          it.is_short, append-nil (ranges buffers), it.parts_outside,
+          append-nil (unless_empty (list_at start count)), it.list_outside,
+          length_of_map (contents bytes) (ranges buffers), are_as_many it,
+          lengths_of bytes (ranges buffers), sizes_of buffers)
+        refl
+
+abbrev operands_of :
+    (has_offset : Bool) (descriptor : ℕ) → Pointer → (count offset : ℕ) → List Value
+operands_of has_offset descriptor start count offset =
+    int u32 (pos descriptor)
+    ∷ ptr start
+    ∷ int u64 (pos count)
+    ∷ cond has_offset [ int u64 (pos offset) ] []
+
+-- What MIR's meaning says of the operands and the bytes of the list.
+record Lists (fills has_offset : Bool) (list : Bytes) (operands : List Value)
+    (footprint : Footprint) : Type 0 where
+  descriptor : ℕ
+  start : Pointer
+  count : ℕ
+  offset : ℕ
+  buffers : List Buffer
+  are : operands ≡ operands_of has_offset descriptor start count offset
+  is_read : buffers_in count list ≡ some buffers
+  is_short : leb count 1024 ≡ true
+  is_footprint : footprint_of fills has_offset descriptor count offset buffers ≡ footprint
+
+its_list : (fills has_offset : Bool) (list : Bytes) (operands : List Value) (footprint : Footprint)
+    → vectored_footprint fills (position_of has_offset) list operands ≡ some footprint
+    → Lists fills has_offset list operands footprint
+its_list fills false list (int u32 (pos descriptor) ∷ ptr start ∷ int u64 (pos count) ∷ [])
+      footprint is =
+    let (buffers, is_read, checked) = bound (buffers_in count list) _ footprint is in
+    let (may, same) =
+      only_if_found (leb count 1024 && all (may_list fills (list_at start count)) buffers) _
+        checked in
+    record {
+      descriptor = descriptor;
+      start = start;
+      count = count;
+      offset = 0;
+      buffers = buffers;
+      are = refl;
+      is_read = is_read;
+      is_short = grind_qf only may;
+      is_footprint = same;
+    }
+its_list fills true list
+      (int u32 (pos descriptor) ∷ ptr start ∷ int u64 (pos count) ∷ int u64 (pos offset) ∷ [])
+      footprint is =
+    let (buffers, is_read, checked) = bound (buffers_in count list) _ footprint is in
+    let (may, same) =
+      only_if_found (leb count 1024 && all (may_list fills (list_at start count)) buffers) _
+        checked in
+    record {
+      descriptor = descriptor;
+      start = start;
+      count = count;
+      offset = offset;
+      buffers = buffers;
+      are = refl;
+      is_read = is_read;
+      is_short = grind_qf only may;
+      is_footprint = same;
+    }
+its_list _ _ _ (int u32 (pos _) ∷ ptr _ ∷ int u64 (pos _) ∷ _) footprint never =
+    absurd (none-ne-some footprint never)
+its_list _ _ _ _ footprint never = absurd (none-ne-some footprint never)
+
+shares_list :
+    (memory : Memory) (word : ℕ) (fills has_offset : Bool) (header : Bytes) (operands : List Value)
+    → ((it : Value) → get_elem? operands 1 ≡ some it → IsHeldAs memory word it)
+    → IsShared memory ((with_list fills (position_of has_offset)).list header operands).start
+shares_list _ _ _ _ _ (_ ∷ ptr start ∷ int _ (pos _) ∷ _) holds = (holds (ptr start) refl).1
+shares_list _ _ _ _ _ _ _ = λ _ never. cc only never
+
+isnt_write : (fills has_offset : Bool) → is_write (lists fills has_offset) ≡ false
+isnt_write true true = refl
+isnt_write false true = refl
+isnt_write true false = refl
+isnt_write false false = refl
+
+either_shared : (memory : Memory) (fills : Bool) (buffers : List Buffer)
+    → AllShared memory buffers
+    → AllShared memory (cond fills [] buffers) × AllShared memory (cond fills buffers [])
+either_shared memory true buffers shared = (none_shared memory, shared)
+either_shared memory false buffers shared = (shared, none_shared memory)
+
+apart_from :
+    (fills has_offset : Bool) (s : State) (list : Buffer) (descriptor count offset : ℕ)
+    (buffers : List Buffer)
+    → all (is_outside s) (
+        used_by
+          (no_load, list)
+          (transfer_of
+            (name_of fills has_offset)
+            (footprint_of fills has_offset descriptor count offset buffers)))
+      ≡ true
+    → (all (is_outside s) (unless_empty list) ≡ true) × (all (is_outside s) (ranges buffers) ≡ true)
+apart_from true _ s list _ _ _ buffers apart =
+    let (front, filled) =
+      all_both (is_outside s) (unless_empty list ++ []) (ranges buffers) apart in
+    ((all_both (is_outside s) (unless_empty list) [] front).0, filled)
+apart_from false _ s list _ _ _ buffers apart =
+    let (front, _) = all_both (is_outside s) (unless_empty list ++ ranges buffers) [] apart in
+    all_both (is_outside s) (unless_empty list) (ranges buffers) front
+
+pub suits_list : (fills has_offset : Bool)
+    → Suits
+        (name_of fills has_offset)
+        (lists fills has_offset)
+        (used 1)
+        (plainly (name_of fills has_offset) Answer.Word)
+unfolding text
+suits_list = elim [
+  | true ↦ elim [
+    | true ↦ record {
+      is_called = refl;
+      has_symbol = refl;
+      is_marked = refl;
+      is_simple = refl;
+      is_right = refl;
+      finds = λ _ _ _ _ it. it;
+    }
+    | false ↦ record {
+      is_called = refl;
+      has_symbol = refl;
+      is_marked = refl;
+      is_simple = refl;
+      is_right = refl;
+      finds = λ _ _ _ _ it. it;
+    }
+  ]
+  | false ↦ elim [
+    | true ↦ record {
+      is_called = refl;
+      has_symbol = refl;
+      is_marked = refl;
+      is_simple = refl;
+      is_right = refl;
+      finds = λ _ _ _ _ it. it;
+    }
+    | false ↦ record {
+      is_called = refl;
+      has_symbol = refl;
+      is_marked = refl;
+      is_simple = refl;
+      is_right = refl;
+      finds = λ _ _ _ _ it. it;
+    }
+  ]
+]
+
+is_later :
+    (fixed : Fixed) (region_start : ℕ) (state : State) (ghost : Ghost) (fills has_offset : Bool)
+    → later_service fixed region_start state ghost (lists fills has_offset)
+      ≡ some (finds_transfer (finds_by (lists fills has_offset) state))
+is_later _ _ _ _ true true = refl
+is_later _ _ _ _ false true = refl
+is_later _ _ _ _ true false = refl
+is_later _ _ _ _ false false = refl
+
+-- What `write` gets is the only word that differs from the operand's.
+pub word_there : (is_write : Bool) (s : Core) (k : ℕ)
+    → is_write ≡ false
+    → k < 6
+    → words is_write s k ≡ s.register (word_register (0 + k))
+word_there _ _ zero isnt _ = rw isnt refl
+word_there _ _ (suc zero) _ _ = refl
+word_there _ _ (suc (suc zero)) _ _ = refl
+word_there _ _ (suc (suc (suc zero))) _ _ = refl
+word_there _ _ (suc (suc (suc (suc zero)))) _ _ = refl
+word_there _ _ (suc (suc (suc (suc (suc zero))))) _ _ = refl
+word_there _ _ (suc (suc (suc (suc (suc (suc _)))))) _ never = absurd (omega only never)
+
+mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Linked} {parts : Parts}
+    {build : Build (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))}
+    (built : IsBuilt fixed region_start interface linked parts build) (region : Region)
+    (is_region : IsRegion build region) (known : Knowledge build) (start : Cpu (Registers × Ghost))
+    (operands : List Value) (fills has_offset : Bool) where
+  abbrev abi : Abi (mac_chip fixed)
+  abi = with_notes fixed (abi_for a64_chip interface)
+
+  abbrev name : String
+  name = name_of fills has_offset
+
+  abbrev function : MacFunction
+  function = lists fills has_offset
+
+  abbrev row : SystemCall
+  row = with_list fills (position_of has_offset)
+
+  abbrev pub the_service : Service
+  the_service = plainly name Answer.Word
+
+  abbrev before : State
+  before = asked built region is_region known start function
+
+  abbrev core : Core
+  core = first built region is_region known start
+
+  its_words :
+      IsCalled build (setting_of build region) known (Routine.system_call name) operands start
+      → (k : ℕ) (it : Value) → k < 6
+      → get_elem? operands k ≡ some it
+      → IsHeldAs known.memory (before.x k) it
+  its_words (_, (passed, _, _)) k it is_low there =
+      let is_register : ltb k 6 ≡ true = grind_qf only is_low in
+      let same : before.x k ≡ core.register (word_register (0 + k)) =
+        rw is_register
+          (word_there (is_write function) core k (isnt_write fills has_offset) is_low) in
+      subst (λ word. IsHeldAs known.memory word it) (sym same)
+        (are_held built region is_region known start _ _ operands 0 none_taken refl
+          passed.has_arguments k it (omega only is_low) there)
+
+  list_is_shared :
+      IsCalled build (setting_of build region) known (Routine.system_call name) operands start
+      → (header : Bytes) → IsShared known.memory (row.list header operands).start
+  list_is_shared called header =
+      shares_list known.memory (before.x 1) fills has_offset header operands
+        λ it. its_words called 1 it omega
+
+  finds : (header list : Bytes) (footprint : Footprint)
+      → IsCalled build (setting_of build region) known (Routine.system_call name) operands start
+      → IsStored (encoding_in build known) start.bytes (row.list header operands) list
+      → Lists fills has_offset list operands footprint
+      → Finding built region is_region known start name operands function the_service []
+          (no_load, row.list header operands)
+          header list footprint
+          (used 1)
+          row.accepts
+  finds header list footprint called has_list it = record {
+    has_address = λ _ _ never. absurd (false≢true (ap is_address never));
+    shared =
+        subst
+          (λ (own : Footprint). AllShared known.memory own.sent × AllShared known.memory own.filled)
+          it.is_footprint
+          (either_shared known.memory fills it.buffers (listed_at start.bytes has_list).1);
+    is_service = λ state ghost _. is_later fixed region_start state ghost fills has_offset;
+    in_frame = λ _ never. absurd (false≢true never);
+    found = λ bytes _ _ has_list _ _ _ apart.
+        let own = footprint_of fills has_offset it.descriptor it.count it.offset it.buffers in
+        let apart : all (is_outside before)
+              (used_by (no_load, list_at it.start it.count) (transfer_of name own))
+            ≡ true =
+          subst
+            (λ footprint.
+              all (is_outside before)
+                (used_by (no_load, list_at it.start it.count) (transfer_of name footprint))
+              ≡ true)
+            (sym it.is_footprint)
+            (subst
+              (λ list.
+                all (is_outside before) (used_by (no_load, list) (transfer_of name footprint))
+                ≡ true)
+              is_list apart) in
+        let (list_apart, parts_apart) =
+          apart_from fills has_offset before (list_at it.start it.count) it.descriptor it.count
+            it.offset it.buffers apart in
+        subst
+          (λ list.
+            finds_by function before bytes
+            ≡ some (with_built [] (no_load, list) (transfer_of name footprint)))
+          (sym is_list)
+          (subst
+            (λ footprint.
+              finds_by function before bytes
+              ≡ some
+                  (with_built [] (no_load, list_at it.start it.count) (transfer_of name footprint)))
+            it.is_footprint
+            (finds_list bytes before it.descriptor it.start it.count it.offset it.buffers fills
+              has_offset
+              (record {
+                descriptor_there =
+                    its_words called 0 (int u32 (pos it.descriptor)) omega
+                      (ap (λ all. get_elem? all 0) it.are);
+                start_there =
+                    (its_words called 1 (ptr it.start) omega
+                      (ap (λ all. get_elem? all 1) it.are)).0;
+                count_there =
+                    let is_count : before.x 2 ≡ it.count =
+                      its_words called 2 (int u64 (pos it.count)) omega
+                        (ap (λ all. get_elem? all 2) it.are) in
+                    let is_short : it.count ≤ 1024 = grind_qf only it.is_short in
+                    omega only (is_count, is_short);
+                offset_there = λ has.
+                    its_words called 3 (int u64 (pos it.offset)) omega
+                      (ap (λ all. get_elem? all 3) it.are ∙ rw has refl);
+                are_theirs = (listed_at bytes has_list).0;
+                is_short = it.is_short;
+                list_outside = list_apart;
+                parts_outside = parts_apart;
+              })));
+  }
+    where
+      is_list : row.list header operands ≡ list_at it.start it.count
+      is_list = ap (row.list header) it.are
+
+      listed_at : (bytes : ℕ → ℕ)
+          → IsStored (encoding_in build known) bytes (row.list header operands) list
+          → (listed bytes it.count it.start.address ≡ ranges it.buffers)
+            × AllShared known.memory it.buffers
+      listed_at bytes stored =
+          let stored : IsStored (encoding_in build known) bytes (list_at it.start it.count) list =
+            subst (λ own. IsStored (encoding_in build known) bytes own list) is_list stored in
+          are_listed ((abi.cache build.source.program build.host.image).Describes known.tables)
+            known.memory bytes it.count list it.buffers it.start.address it.is_read
+            λ i address is_low at.
+              subst (λ address. encoding_in build known (list i) (bytes address)) at
+                (stored i is_low)
+
+  pub does_list :
+      HasService linked (names_of parts) the_service
+      → IsCalled build (setting_of build region) known (Routine.system_call name) operands start
+      → DoesCall build region known (Routine.system_call name) operands start name operands row
+  does_list has called = (λ _ never. absurd (none-ne-some _ never),
+      λ header _ _. (list_is_shared called header,
+        λ list footprint has_list is. inr (
+          does_transfer built region is_region known start name operands function the_service []
+            (no_load, row.list header operands) header list footprint row (used 1) refl
+            (suits_list fills has_offset) has
+            (finds header list footprint called has_list
+              (its_list fills has_offset list operands footprint is))
+            called)))
