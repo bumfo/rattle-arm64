@@ -773,6 +773,79 @@ static void threads(void) {
     property("no wake is lost in 2,000 races", lost == 0, "%d", lost);
 }
 
+// ---- Calls that wait until a second thread, or the time, ends them
+
+static struct helper { int number, descriptor, peer; } helper;
+static _Atomic int is_done;
+
+static void *ends_the_wait(void *it) {
+    (void)it;
+    nanosleep(&(struct timespec){ 0, 4000000 }, NULL);
+    static uint8_t drained[1 << 17];
+    switch (helper.number) {
+    case 0: case 1: while (write(helper.descriptor, "late", 4) < 0) continue; break;
+    case 2: while (!atomic_load(&is_done)) read(helper.descriptor, drained, sizeof drained), sched_yield(); break;
+    case 3: while (send(helper.descriptor, "late", 4, 0) < 0) continue; break;
+    case 4: while (flock(helper.descriptor, LOCK_UN)) continue; break;
+    case 5: while ((helper.peer = open("fifo", O_WRONLY | O_NONBLOCK)) < 0 && !atomic_load(&is_done)) sched_yield(); break;
+    // Until the wait has ended, for whatever reason.
+    default: while (!atomic_load(&is_done)) os_sync_wake_by_address_any((void *)&word, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE), sched_yield();
+    }
+    return NULL;
+}
+
+static void waits(void) {
+    int ends[2], pair[2], full[2], error;
+    if (pipe(ends) || pipe(full) || socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) || mkfifo("fifo", 0600)) { skipped("all waits"); return; }
+    int holder = open("lock", O_RDWR | O_CREAT, 0600), other_holder = open("lock", O_RDWR);
+    fcntl(full[0], F_SETFL, O_NONBLOCK), fcntl(full[1], F_SETFL, O_NONBLOCK);
+    struct iovec filled[] = { { buffer, 3 }, { other, 20 } };
+    struct timespec shortly = { 0, 5000000 };
+    atomic_store(&word, 0);
+    for (int i = 0; i < 80; i++) {
+        pthread_t id;
+        helper.number = i % 8, helper.peer = -1;
+        helper.descriptor = i % 8 < 2 ? ends[1] : i % 8 == 2 ? full[0] : i % 8 == 3 ? pair[1] : other_holder;
+        if (i % 8 == 2) {
+            static uint8_t much[4096];
+            fcntl(full[1], F_SETFL, O_NONBLOCK);
+            while (write(full[1], much, sizeof much) > 0) continue;
+            fcntl(full[1], F_SETFL, 0);
+        }
+        if (i % 8 == 4) flock(other_holder, LOCK_EX);
+        atomic_store(&is_done, 0);
+        fresh();
+        pthread_create(&id, NULL, ends_the_wait, NULL);
+        uint64_t r = 0;
+        switch (i % 8) {
+        case 0: r = CALL(read, V(ends[0]), O(buffer, 100), V(100)); break;
+        case 1: r = CALL(readv, V(ends[0]), OS(filled, 2), V(2)); break;
+        case 2: r = CALL(write, V(full[1]), I(other, 1000), V(1000)); break;
+        case 3: message("recvmsg", (void *)recvmsg, pair[0], 0, NULL, 0, filled, 2); break;
+        case 4: r = CALL(flock, V(holder), V(LOCK_EX)); break;
+        case 5: r = CALL(openat, V(AT_FDCWD), S("fifo"), V(O_RDONLY), N()); break;
+        case 6: CALL(nanosleep, I(&shortly, 16), O(small, 16)), CALL(nanosleep, I(&shortly, 16), N()); break;
+        default:
+            area(&word, 4), PLAIN(os_sync_wait_on_address, &word, 0, 4, 0, 0, 0);
+            area(&word, 4), PLAIN(os_sync_wait_on_address_with_timeout, &word, 0, 4, 0, OS_CLOCK_MACH_ABSOLUTE_TIME, 3000000);
+        }
+        atomic_store(&is_done, 1);
+        pthread_join(id, NULL);
+        if (i % 8 == 4) flock(holder, LOCK_UN);
+        if (i % 8 == 5) {
+            if ((int)r >= 0) close((int)r);
+            if (helper.peer >= 0) close(helper.peer);
+        }
+        // A read that ended early has left its bytes.
+        fcntl(ends[0], F_SETFL, O_NONBLOCK);
+        while (read(ends[0], other, sizeof other) > 0) continue;
+        fcntl(ends[0], F_SETFL, 0);
+        while (recv(pair[0], other, sizeof other, MSG_DONTWAIT) > 0) continue;
+    }
+    for (int i = 0; i < 2; i++) close(ends[i]), close(full[i]), close(pair[i]);
+    close(holder), close(other_holder), unlink("lock"), unlink("fifo");
+}
+
 static void write_to_nobody(void *it) {
     int ends[2], error;
     if (it) signal(SIGPIPE, SIG_DFL);
@@ -809,6 +882,7 @@ int main(int count, char **arguments) {
     other_calls();
     memory();
     threads();
+    waits();
     printf("{\"calls\": %d, \"failures\": %d}\n", calls, failures);
     if (rmdir(folder)) return fprintf(stderr, "the folder isn't empty\n"), 1;
     return failures != 0;

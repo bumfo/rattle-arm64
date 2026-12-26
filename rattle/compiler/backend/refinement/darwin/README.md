@@ -142,6 +142,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | Descriptors 0 to 2 are open | `IsLaunch.has_standard_files` |
 | No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that has none in the model would be one: `sigaction` for SIGPIPE, a wake with a sleeper, and the address of `errno` |
 | Signals | `kill` of `RawStep` with `Environment.is_deadly`, `Loaded.signals` and `ends_by_default` in `M/Numbers`. SIGPIPE is one of them until `sigaction` ignores it. The signals of faults, such as SIGSEGV, aren't: nobody may send one. That none comes with a handler or stops the process for good is said nowhere |
+| The parent has neither blocked nor ignored SIGTRAP and SIGILL | `IsLaunch.lets_faults_in`. Else a stack overflow or a panic doesn't end the process: its thread runs the same instruction for ever, and the others go on (`launches.py` in the tests of the model) |
 | New memory is used after the call returned | Not assumed: `RunsAs.waits_for_return` demands it |
 | The first stack | `HasFirstThread.has_stack`: 256 KiB below the first `sp` |
 | The clock | The row of `clock_gettime`: any 16 bytes |
@@ -158,6 +159,8 @@ These weren't in the plan, and are assumed too:
 | Nothing is ever mapped below 4 GiB, and none of the program's pages lies above 2^47 | `refuses_byte` and `IsFree` in `M/Machine/Environment`, `Loaded.are_low` and `are_high` |
 | A wait compares and falls asleep in one step, as to wakes at its address, and sees what those threads had done that woke others there before | `sleep` of `Serves` in `M/Machine/Step` |
 | A wake fails only if nobody sleeps there | `wake_there` in `M/Contracts/Contract` |
+| What libSystem writes or opens by itself isn't in the trace | Said nowhere. With a variable such as `OBJC_HELP=YES` libobjc writes to descriptor 2 before the program's first instruction, whatever `main` promises |
+| An access to a page that is there never fails, and the file stays readable | `access` of `RawStep` in `M/Machine/Step` always gives an answer. On a Mac a page of the file is read when it is first used, so a disk that is gone ends the process |
 | The program can't read libSystem's code | `HasFile.are_outside`. A read there is undefined, so this only takes programs away |
 | No listed function ends the process by itself, as libpthread does if it can't allocate a port for a new thread | `contract` in `M/Contracts/Contract`: only `_exit` has an `exit` |
 | The first thread's function doesn't return | Not assumed: `IsNextDefined` demands it |
