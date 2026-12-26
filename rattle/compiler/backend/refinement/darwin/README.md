@@ -124,7 +124,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 > [!IMPORTANT]
 > **Not in force:** that a compiler meets the claim. The first paragraph is the wording for the day on which all proofs, readers and tests agree on one commit. What follows it is about the claim itself and holds today.
 
-`mac_program::compile` in [`bootstrap/proof-a64`](../../../../bootstrap/proof-a64/mac_program), which `rattle verdict --target aarch64-darwin --baseline` calls, promises `Compiles` of each file that it returns: `IsBuiltForMac` with Arm's memory, upstream's `IsClosed`, a stack of 8 MiB and the reserve of our runtime. So each claim that is verified of a program holds of its file. [ARM64-PROOF.md](../../../../../ARM64-PROOF.md) has the sentence that may be said, with what is assumed in fifteen lines.
+`mac_program::compile` in [`bootstrap/proof-a64`](../../../../bootstrap/proof-a64/mac_program), which `rattle verdict --target aarch64-darwin --baseline` calls, promises `IsFileOf` of each file that it returns: `IsBuiltForMac` with Arm's memory, upstream's `IsClosed`, and the sizes that it was called with. Without `--stack-size` these are a stack of 8 MiB and the reserve of our runtime, and it refuses a stack of more than 2^46 bytes. So each claim that is verified of a program holds of its file. [ARM64-PROOF.md](../../../../../ARM64-PROOF.md) has the sentence that may be said, with what is assumed in fifteen lines.
 
 What the claim doesn't say:
 
