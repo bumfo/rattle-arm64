@@ -1,10 +1,11 @@
 // Copyright 2026 The rattle-arm64 authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Lists that grow to many pages, alone, beside each other so that none has room after it, and in several threads. At dev and
-//! O3 a mapping grows where it is, if it can (overlay/compiler/backend/codegen/optimizing/a64_back/src/pages.rt), and at the
-//! baseline each growth is a copy.
+//! Lists that grow to many pages, alone, beside each other so that none has room after it, and in several threads. If O3 made
+//! the library, as for each program that `rattle build` makes at dev or O3, a mapping grows where it is if it can
+//! (overlay/compiler/backend/codegen/optimizing/a64_back/src/pages.rt). Otherwise each growth is a copy.
 
+//= grows where it is, as the level says: true
 //= alone: 12 of 12
 //= in turns: 8 of 8
 //= with holes: 40 of 40
@@ -12,10 +13,13 @@
 //= down and up: 30 of 30
 //= in threads: 8 of 8
 //= aligned: true
+//= each way: 28 of 28
+//= gives back what it doesn't use: true
 //= returns 9
 
 #![dialect(Rust)]
 
+use core::operations::{addr, load, map_pages, remap_pages, store, unmap_pages, with_addr};
 use std::thread;
 
 fn value(list: usize, at: usize) -> u64 {
@@ -50,7 +54,99 @@ fn together(lists: usize, rounds: usize) -> usize {
     (0..lists).filter(|&list| is_whole(&all[list], list)).count()
 }
 
+/// How often a list keeps its address when it needs a megabyte more. Its mapping never has that much room left.
+fn stays() -> usize {
+    let mut items: Vec<u8> = Vec::with_capacity(3 << 20);
+    items.push(7);
+    let mut count = 0;
+    for megabytes in 4..=40 {
+        let before = items.as_ptr() as usize;
+        items.reserve_exact((megabytes << 20) - items.len());
+        count += (items.as_ptr() as usize == before && items[0] == 7) as usize;
+    }
+    count
+}
+
+const PAGE: usize = 16384;
+
+/// The call is the last thing that this does.
+#[inline(never)]
+fn last(start: *mut u8, size: usize, new_size: usize) -> *mut u8 {
+    unsafe { remap_pages(start, size, new_size) }
+}
+
+/// The call is between uses of other values, and this says whether they are still right.
+#[inline(never)]
+fn between(start: *mut u8, size: usize, new_size: usize, a: u64, b: u64, c: f64) -> (*mut u8, bool) {
+    let (x, y, z) = (a * 3 + 1, b ^ 77, c * 2.0);
+    let found = unsafe { remap_pages(start, size, new_size) };
+    (found, x + y + a + b == 3001 + (2000 ^ 77) + 3000 && z + c == 4.5)
+}
+
+/// Calls of the routine itself, one for each way through it. At O3 it answers as the third column says, and otherwise null.
+fn each_way(grows: bool) -> (usize, usize) {
+    let (mut right, mut all) = (0, 0);
+    let mut note = |is_right: bool| {
+        right += is_right as usize;
+        all += 1;
+    };
+    for is_last in [true, false] {
+        let start = unsafe { map_pages(8 * PAGE) };
+        let at = |place: usize| unsafe { with_addr(start, addr(start) + place) };
+        for page in 0..8 {
+            unsafe { store(at(page * PAGE + 5), page as u8 + 1) };
+        }
+        let mut go = |size: usize, new_size: usize, stays: bool| {
+            let (found, is_kept) =
+                if is_last { (last(start, size, new_size), true) } else { between(start, size, new_size, 1000, 2000, 1.5) };
+            let expected = if stays && grows { unsafe { addr(start) } } else { 0 };
+            note(is_kept && unsafe { addr(found) } == expected);
+        };
+        go(0, PAGE, false);
+        go(2 * PAGE, PAGE, false);
+        go(2 * PAGE, 2 * PAGE, true);
+        go(PAGE + 100, 2 * PAGE - 1, true);
+        go(PAGE + 100, 2 * PAGE, true);
+        // The next page is taken.
+        go(PAGE + 100, 2 * PAGE + 1, false);
+        go(2 * PAGE, 4 * PAGE, false);
+        // More than there is.
+        go(PAGE, !0, false);
+        go(PAGE, !0 - (PAGE - 1), false);
+        go(PAGE, 1 << 62, false);
+        unsafe { unmap_pages(at(4 * PAGE), 4 * PAGE) };
+        go(3 * PAGE + 9, 4 * PAGE + 1, true);
+        go(5 * PAGE, 8 * PAGE, true);
+        note((0..4).all(|page| unsafe { load(at(page * PAGE + 5)) } == page as u8 + 1));
+        note(!grows || (4..8).all(|page| unsafe { load(at(page * PAGE + 5)) } == 0));
+        unsafe { unmap_pages(start, if grows { 8 * PAGE } else { 4 * PAGE }) };
+    }
+    (right, all)
+}
+
+/// If the pages that lie elsewhere stayed mapped, these would be more than a process can have.
+fn gives_back() -> bool {
+    unsafe {
+        let start = map_pages(2 * PAGE);
+        let refused = (0..40_000).all(|_| addr(remap_pages(start, PAGE, 4 << 30)) == 0);
+        let large = map_pages(4 << 30);
+        let is_right = refused && addr(large) != 0;
+        unmap_pages(large, 4 << 30);
+        unmap_pages(start, 2 * PAGE);
+        is_right
+    }
+}
+
 fn main() -> u8 {
+    // tests/programs.py says at which level it built this and the library. At O3 the list stays, unless something else has the
+    // pages after it, which happens a few times at most.
+    let stays = stays();
+    let is_right = match std::env::var("RATTLE_LEVEL").as_deref() {
+        Ok("o3") => stays >= 20,
+        Ok(_) => stays == 0,
+        _ => true,
+    };
+    println!("grows where it is, as the level says: {is_right}");
     let alone = (0..12).filter(|&it| {
         let mut items = Vec::new();
         fill(&mut items, it, 1000 << it);
@@ -109,5 +205,10 @@ fn main() -> u8 {
     }
     let is_right = (0..3000).all(|at| pages[at].0[at] == at as u8 && &pages[at] as *const Page as usize % 4096 == 0);
     println!("aligned: {is_right}");
+
+    let grows = std::env::var("RATTLE_LEVEL").as_deref() == Ok("o3");
+    let (right, all) = each_way(grows);
+    println!("each way: {right} of {all}");
+    println!("gives back what it doesn't use: {}", gives_back());
     9
 }

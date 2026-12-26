@@ -37,7 +37,7 @@ if words[:1] == ['--level']:
 
 default = [
     'bootstrap/darwin/tests/m2.rt',
-    *(['bootstrap/darwin/tests/%s.rt' % it for it in ('m3s', 'races', 'atomics', 'frames', 'conditions', 'moves', 'casts', 'ways', 'large', 'offsets', 'shared', 'ends', 'tables', 'growth')] if os.environ.get('RATTLE') else []),
+    *(['bootstrap/darwin/tests/%s.rt' % it for it in ('m3s', 'races', 'atomics', 'frames', 'conditions', 'moves', 'casts', 'ways', 'large', 'offsets', 'shared', 'ends', 'tables', 'growth', 'growth_with_c')] if os.environ.get('RATTLE') else []),
     'tests/files:files',
     'tests/library/io:standard', 'tests/library/io:threads', 'tests/library/io:pipes',
     'tests/library/sync:sync', 'tests/library/locks:shared_guards',
@@ -491,7 +491,7 @@ skipped = '' if os.environ.get('RATTLE') or not included else open(os.path.join(
 def run(program, i, package, test):
     folder = tempfile.mkdtemp()
     arguments = test.get('arguments') or [folder]
-    variables = dict(os.environ, RATTLE_CASE=str(i), **test.get('variables', {}))
+    variables = dict(os.environ, RATTLE_CASE=str(i), RATTLE_LEVEL=level, **test.get('variables', {}))
     given = open(os.path.join(rattle, package, test['input'])) if test.get('input') else subprocess.DEVNULL
     # Standard output is a file, as in tests/defs.bzl, so that a program may seek in it.
     with tempfile.TemporaryFile() as output:
