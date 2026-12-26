@@ -8,15 +8,16 @@ from A64.Machine.State use State
 from A64.Meaning.Instruction use step
 from A64.Syntax.Instruction use Instruction
 from MacOS.Bytes use bytes_at, number_of
-from MacOS.Function use Function, create_thread
+from MacOS.Function use Function, create_thread, munmap
 from MacOS.Machine.Environment use Sleeper
 from MacOS.Machine.Interface use ThreadId
 use MacOS.Machine.Process as Mac
-from MacOS.Machine.Process use IsKept, Pin, Thread, calling, ended, running
+from MacOS.Machine.Process use IsKept, Pin, Thread, calling, ended, is_kept, running
 from MacOS.Machine.Service use Service as MacService
 from MacOS.Numbers use attribute_bytes
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Aarch64.Chip use Outcome, Registers
+from Rattle.assembler.specs.Aarch64.Waiting use loads_link
 from Rattle.assembler.specs.Running use Abi, processor_of
 from RattleBehavior.Behavior use Status, overflowed, panicked
 from RattleIntegers.Integer use ℤ
@@ -30,11 +31,13 @@ from RattleThreads.Kernel use
     Service, ends_process, finds_transfer, kernel_reads, transfers
 use RattleThreads.Machine as Middle
 from RattleThreads.Machine use Phase, Task, executing, in_kernel
-from RattleWhole.Alike use Alike, HasLeft, IsToWait, Takes, Twins, comes_to, is_done, most
-from RattleWhole.Calls use IsGoing, IsQuiet, IsRightAfter, IsServed, PinsFit, writes_in
-from RattleWhole.Host use call_service, saved_bytes, service_at
+from RattleWhole.Alike use
+    Alike, HasLeft, IsToWait, StandsIn, Takes, Twins, comes_to, is_done, most
+from RattleWhole.Calls use IsGoing, IsQuiet, IsRightAfter, IsServed, PinsFit, makes_in, writes_in
+from RattleWhole.Host use
+    begin_bytes, call_service, child_begins, child_ends, has_words, saved_bytes, service_at
 from RattleWhole.Libsystem use
-    Attribute, Fixed, Ghost, Quiet, comes_back, detached, exits, finds_errno, in_code, is_over, keeps_clean,
+    Attribute, Fixed, Ghost, Quiet, comes_back, detached, finds_errno, in_code, is_over, keeps_clean,
     low, mac_chip, may_call, may_change, of_other_thread, quiet_at, quiet_call, returns, unmade
 from RattleWhole.World use AttributeFits, IsUsual, Owns, World
 from std.Bool use Bool, cond, false, true
@@ -90,9 +93,11 @@ mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
     pub usual : IsUsual_ ghost
     pub has_left : most ≤ left
 
-  pub record InInstruction (left : ℕ) (rest : Program State) (registers : Registers) (ghost : Ghost)
-      (log : Log) : Type 0 where
+  -- `s` is the thread's state when it took the instruction.
+  pub record InInstruction (left : ℕ) (s : State) (rest : Program State) (registers : Registers)
+      (ghost : Ghost) (log : Log) : Type 0 where
     pub instruction : Instruction
+    pub same_pc : s.pc ≡ registers.state.pc
     -- All of its four bytes are the image's. So the chip's own steps can't be meant.
     pub is_there : code_at fixed.image registers.state.pc ≡ some instruction
     pub runs : ghost.doing ≡ in_code
@@ -108,8 +113,13 @@ mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
         → (w.stores ≡ []) ⊎ IsToWait rest
 
   -- An ordered access is the last action of an instruction, so beside the Mac it is over by then.
-  pub record AfterInstruction (left : ℕ) (after : State) (registers : Registers) (ghost : Ghost)
+  pub record AfterInstruction (left : ℕ) (s after : State) (registers : Registers) (ghost : Ghost)
       : Type 0 where
+    pub instruction : Instruction
+    pub was_there : code_at fixed.image s.pc ≡ some instruction
+    -- What loads x30 asks only for plain loads.
+    pub is_no_link : loads_link instruction ≡ false
+    pub has_run : registers.last ≡ some instruction
     pub alike : Alike after registers.state
     pub runs : ghost.doing ≡ in_code
     pub usual : IsUsual_ ghost
@@ -151,7 +161,8 @@ mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
     pub runs : ghost.doing ≡ in_code
     pub what : Quiet
     pub is_quiet : quiet_call fixed registers.state ghost function ≡ some what
-    pub pins_fit : PinsFit fixed registers.state (λ _. false) (λ _. false) pins
+    pub pins_fit :
+        PinsFit fixed registers.state (λ _. false) (makes_in fixed registers.state function) pins
     pub keeps_attribute : Bool
     pub goes_on :
         IsQuiet fixed region_start id w ghost s registers.state function left keeps_attribute rest
@@ -176,13 +187,19 @@ mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
     pub owns : Owns_ ghost false []
     pub attribute : Attribute_ ghost.attribute
 
+  -- Beside, the thread is at the function's first address still, and nothing notes yet that it ends. For until the end no
+  -- other thread may use the room, and only a step that is still to come shows that none does.
   pub record Exiting (code : ℕ) (s : State) (pins : List Pin) (registers : Registers) (ghost : Ghost)
       : Type 0 where
     pub in_function : InFunction fixed Function.exit s registers
-    pub runs : ghost.doing ≡ exits
+    pub runs : ghost.doing ≡ in_code
     pub is_code : code ≡ low (registers.state.x 0) % 256
     pub pins_fit : PinsFit fixed registers.state (λ _. false) (λ _. false) pins
     pub owns : Owns_ ghost false []
+
+  -- What the thread will see when the instructions that it runs by itself are done.
+  abbrev pub later : (sees : ℕ → ℕ) → World
+  later sees = record w { sees = sees }
 
   -- `__error` has returned, and the load after it is the next instruction, or under way. Beside, both are one step,
   -- which has stored into the room by now.
@@ -194,23 +211,24 @@ mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
     pub count : ℕ
     pub isnt_done : is_done count thread ≡ false
     pub has_left : HasLeft count left thread
-    pub last : State
-    pub ends_in : comes_to (range w.errno_at 4) fixed.image count thread w.sees ≡ some (record {
-      state = last;
-      memory = w.sees;
-    })
+    pub last : Outcome
+    pub ends_in : comes_to (range w.errno_at 4) fixed.image count thread w.sees ≡ some last
     -- As `Goes finds_errno` says.
-    pub at_next : last.pc ≡ registers.state.x 30 + 8
-    pub keeps : IsKept registers.state last
-    pub loads : last.x 1 ≡ ghost.errno
-    pub owns : Owns_ ghost false []
-    pub attribute : Attribute_ ghost.attribute
+    pub at_next : last.state.pc ≡ registers.state.x 30 + 8
+    pub stands : StandsIn (registers.state.x 30) 2 count thread
+    pub keeps : IsKept registers.state last.state
+    -- Not x18: macOS may change it before each of the two. The machine beside then takes any word for it.
+    pub are_words : (n : ℕ)
+        → n < 31
+        → is_kept n ≡ false
+        → ¬ (n ≡ 18)
+        → last.state.x n < 2 ^ 64
+    pub loads : last.state.x 1 ≡ ghost.errno
+    -- With the thread's bytes as they are then. While it is under way, an instruction may have stored to them already.
+    pub owns : Owns fixed.attribute_at region_start id (later last.memory) ghost false []
+    pub attribute : AttributeFits fixed.attribute_at region_start id (later last.memory) ghost.attribute
 
   -- ## A thread's first and last instructions
-
-  -- What the thread will see when they are done.
-  abbrev pub later : (sees : ℕ → ℕ) → World
-  later sees = record w { sees = sees }
 
   -- In `save_c`, which the machine beside takes as done.
   pub record Beginning (left : ℕ) (thread : Thread) (registers : Registers) (ghost : Ghost)
@@ -225,13 +243,23 @@ mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
     pub runs : ghost.doing ≡ in_code
     pub may_be_unclean : ghost.is_clean ≡ false
     pub is_other : ghost.home ≡ of_other_thread
+    pub forgets : registers.last ≡ none
+    pub start : ℕ
+    pub at_start : registers.state.pc ≡ start + begin_bytes
+    pub has_code : has_words fixed.image start child_begins ≡ true
+    pub stands : StandsIn start 12 count thread
     pub usual : IsUsual fixed.attribute_at region_start id (later last.memory) ghost
 
-  -- After its last `munmap`. The machine beside has a thread that does nothing more.
-  pub record Ending (left : ℕ) (thread : Thread) (ghost : Ghost) : Type 0 where
+  -- After its last `munmap`. The machine beside has a thread that does nothing more. It is still at `munmap`'s first
+  -- address, where the kernel ends it.
+  pub record Ending (left : ℕ) (thread : Thread) (registers : Registers) (ghost : Ghost)
+      : Type 0 where
+    pub is_there : fixed.entries registers.state.pc ≡ some munmap
     pub runs : ghost.doing ≡ is_over
     pub isnt_first : ¬ (id ≡ 0)
     pub is_other : ghost.home ≡ of_other_thread
+    -- So the bytes that these instructions use are the thread's own.
+    pub stack : ghost.c_stack + saved_bytes ≡ w.first_registers.sp
     pub count : ℕ
     pub has_left : HasLeft count left thread
     pub last : Outcome
@@ -240,13 +268,19 @@ mod _ (fixed : Fixed) (region_start : ℕ) (id : ThreadId) (w : World) where
     pub goes_back : last.state.pc ≡ w.first_registers.x 30
     pub keeps : IsKept w.first_registers last.state
     pub awake : w.sleepers ≡ []
+    -- `munmap` returned there.
+    pub has_code : has_words fixed.image (registers.state.x 30) child_ends ≡ true
+    pub stands : is_done count thread ≡ false → StandsIn (registers.state.x 30) 17 count thread
 
 -- ## All positions
 
 mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed)) (region_start : ℕ) (id : ThreadId)
     (w : World) where
   pub data Position : (left : ℕ) → Thread → Task (processor_of (mac_chip fixed) abi) → Type 0 where
-    isnt_there : {left : ℕ} → w.sleepers ≡ [] → Position left Mac.absent Middle.absent
+    -- A new thread's buffer has only what macOS puts on its stack.
+    isnt_there : {left : ℕ}
+        → (w.sleepers ≡ []) × (w.stores ≡ [])
+        → Position left Mac.absent Middle.absent
     has_ended : {left : ℕ} → w.sleepers ≡ [] → Position left ended Middle.absent
     in_code : {left : ℕ} {s : State} {registers : Registers} {ghost : Ghost}
         → InCode fixed region_start id w left s registers ghost
@@ -254,11 +288,11 @@ mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed)) (region_start : ℕ) (id : Th
     in_instruction :
         {left : ℕ} {s : State} {rest : Program State} {registers : Registers} {ghost : Ghost}
         {log : Log}
-        → InInstruction fixed region_start id w left rest registers ghost log
+        → InInstruction fixed region_start id w left s rest registers ghost log
         → Position left (running s rest) (executing (registers, ghost) log)
     after_instruction :
         {left : ℕ} {s after : State} {registers : Registers} {ghost : Ghost}
-        → AfterInstruction fixed region_start id w left after registers ghost
+        → AfterInstruction fixed region_start id w left s after registers ghost
         → Position left (running s (ret after)) (Middle.ready (registers, ghost))
     at_trap : {left : ℕ} {s : State} {why : Exit} {registers : Registers} {ghost : Ghost}
         → AtTrap fixed region_start id w why registers ghost
@@ -294,5 +328,5 @@ mod _ (fixed : Fixed) (abi : Abi (mac_chip fixed)) (region_start : ℕ) (id : Th
         → Beginning fixed region_start id w left thread registers ghost
         → Position left thread (Middle.ready (registers, ghost))
     ending : {left : ℕ} {thread : Thread} {registers : Registers} {ghost : Ghost}
-        → Ending fixed region_start id w left thread ghost
+        → Ending fixed region_start id w left thread registers ghost
         → Position left thread (Middle.ready (registers, ghost))

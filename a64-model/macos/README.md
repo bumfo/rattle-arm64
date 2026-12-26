@@ -73,7 +73,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Always` | It always does: on every run, from every `Loaded` state, unless it is killed. That is with each model of memory that meets `LoadsFirst` |
 | `Unchanged` | `LoadsFirst`: as long as no thread stores, each load gives the first bytes. `Simple` meets it |
 | `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
-| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it |
+| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it. An empty buffer may lie anywhere, even among bytes that another thread is storing to. While a call only reads a buffer, an atomic operation of another thread that finds something else there than it wants is defined, and one that changes the bytes isn't |
 | `Refused` | 26 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
 | `Steps` | Of single steps: new pages are none that the program has, `mmap` gives zeros, a new thread sees what its maker did, an answer follows its row, what is kept over a call and what is lost, and which accesses fault |
 | `Answers` | Examples of answers that `allows` accepts and refuses |

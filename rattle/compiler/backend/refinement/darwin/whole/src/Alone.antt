@@ -1,0 +1,128 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For the steps of a thread that runs its first or last instructions, or the load of `errno`: what `comes_to` and
+-- `StandsIn` say after one. And why no ordered access loads x30.
+
+from A64.Machine.Program use
+    Answer, Program, Request, acquires, acquires_pc, ask, bind, exit, load as load_request,
+    misaligned, plain, ret, stuck, unpredictable
+from A64.Machine.State use State, get_sp, next
+from A64.Meaning.Instruction use step
+from A64.Meaning.Memory use
+    address_in, are_equal, is_aligned_base, is_same, memory_step, move_one, pair_access, with_base,
+    write_back, writes_back
+from A64.Syntax.Instruction use Instruction, memory
+from A64.Syntax.Memory use ldp_x, ldr_x, pair, scaled
+from A64.Syntax.Operand use Reg, reg, x64, zr
+from A64.Word use truncate
+from MacOS.Machine.Process use Thread, ready, running
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome
+from Rattle.assembler.specs.Aarch64.Waiting use loads_link
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range
+from RattleRacesA64.Loads use Leaves, begun, has_loaded, has_passed, has_stored
+from RattleThreads.Buffers use Log
+from RattleWhole.Alike use StandsIn, comes_to, ends_as, runs_alone
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, ◌≡◌
+
+-- ## Where the thread is
+
+-- As it takes the instruction.
+pub stands_inside : {start words count : ℕ} {s : State} {rest : Program State}
+    → StandsIn start words (suc count) (ready s)
+    → StandsIn start words count (running s rest)
+stands_inside it = record { before = it.before; at = it.at; all = it.all }
+
+-- As the instruction ends, if there is another one.
+pub goes_there :
+    (part : Range) (image : Image) {count : ℕ} {s after : State} {sees : ℕ → ℕ} {last : Outcome}
+    → comes_to part image (suc count) (running s (ret after)) sees ≡ some last
+    → (after.pc ≡ s.pc + 4) × (comes_to part image (suc count) (ready after) sees ≡ some last)
+unfolding ends_as
+goes_there part image {count} {s} {after} {sees} {last} is =
+    by_test (eqb after.pc (s.pc + 4)) refl is
+  where
+    by_test : (test : Bool) {found : Option Outcome}
+        → eqb after.pc (s.pc + 4) ≡ test
+        → cond test found none ≡ some last
+        → (after.pc ≡ s.pc + 4) × (found ≡ some last)
+    by_test true same is = (grind only same, is)
+    by_test false _ never = absurd (none-ne-some _ never)
+
+pub stands_after : {start words count : ℕ} {s after : State} {rest : Program State}
+    → StandsIn start words (suc count) (running s rest)
+    → after.pc ≡ s.pc + 4
+    → StandsIn start words (suc count) (ready after)
+stands_after it goes = record {
+  before = suc it.before;
+  at = omega only (goes, it.at);
+  all = omega only it.all;
+}
+
+-- ## Loads of x30
+
+-- It asks only for plain loads.
+unfoldable JustLoads : Program State → Type 0
+JustLoads (ask (load_request plain _ _) rest) = (value : ℕ) → JustLoads (rest value)
+JustLoads (ask _ _) = ⊥
+JustLoads _ = Unit
+
+loads_either : (b : Bool) (one two : Program State)
+    → JustLoads one
+    → JustLoads two
+    → JustLoads (cond b one two)
+loads_either true _ _ this _ = this
+loads_either false _ _ _ that = that
+
+loads_plainly : (i : Instruction) (s : State) → loads_link i ≡ true → JustLoads (step i s)
+unfolding JustLoads step memory_step with_base move_one bind
+loads_plainly (memory (scaled ldr_x (reg n) base units)) s _ =
+    loads_either (is_aligned_base base s) _ _ (λ _. tt) tt
+loads_plainly (memory (pair ldp_x mode t u base units)) s _ =
+    let from = get_sp s x64 base in
+    let place = address_in mode from (units * 8) in
+    let loads_both : Program State =
+      bind (move_one (pair_access ldp_x) t place s (write_back mode base from (units * 8) (next s)))
+        (move_one (pair_access ldp_x) u (truncate 64 (place + 8)) s) in
+    let stops = are_equal t u || (writes_back mode && (is_same base t || is_same base u)) in
+    loads_either stops (exit (stuck unpredictable))
+      (cond (is_aligned_base base s) loads_both (exit (stuck misaligned))) tt
+      (loads_either (is_aligned_base base s) loads_both (exit (stuck misaligned)) (λ _ _. tt) tt)
+loads_plainly _ _ never = absurd (cc only never)
+
+still_loads : {whole rest : Program State} {log : Log}
+    → JustLoads whole
+    → Leaves whole log rest
+    → JustLoads rest
+unfolding JustLoads
+still_loads it begun = it
+still_loads it (has_loaded _ n leaves _) = still_loads it leaves n
+still_loads it (has_stored _ leaves _) = absurd (still_loads it leaves)
+still_loads it (has_passed leaves) = absurd (still_loads it leaves)
+
+-- `AfterInstruction.is_no_link`, if the last request is of any other kind.
+pub orders_no_link :
+    (i : Instruction) {s : State} {log : Log} {q : Request} {more : Answer q → Program State}
+    → Leaves (step i s) log (ask q more)
+    → elim q [ load_request plain _ _ ↦ false | _ ↦ true ] ≡ true
+    → loads_link i ≡ false
+unfolding JustLoads
+orders_no_link i {s} {log} {q} {more} leaves other = by_test (loads_link i) refl
+  where
+    refused : (q : Request) {more : Answer q → Program State}
+        → elim q [ load_request plain _ _ ↦ false | _ ↦ true ] ≡ true
+        → JustLoads (ask q more)
+        → ⊥
+    refused (load_request plain _ _) never _ = cc only never
+    refused (load_request acquires _ _) _ never = never
+    refused (load_request acquires_pc _ _) _ never = never
+    refused _ _ never = never
+
+    by_test : (test : Bool) → loads_link i ≡ test → test ≡ false
+    by_test false _ = refl
+    by_test true loads = absurd (refused q other (still_loads (loads_plainly i s loads) leaves))

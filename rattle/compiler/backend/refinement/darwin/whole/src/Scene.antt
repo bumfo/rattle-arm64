@@ -6,10 +6,10 @@
 
 from A64.Machine.State use Flags, State
 from A64.Word use field
-from MacOS.Function use Function, create_thread, mmap, wait_on, write
+from MacOS.Function use Function, create_thread, mmap, mprotect, recvmsg, wait_on, wake_any, write
 from MacOS.Machine.Environment use
-    Environment, Page, Rights, Sleeper, allows_byte, file, has_byte, is_in, is_some, no_rights,
-    of_thread, ours, page_of, read_write
+    Environment, Owner, Page, Rights, Sleeper, allows_byte, file, has_byte, is_in, is_ours, is_some,
+    no_rights, of_thread, ours, page_of, read_write
 from MacOS.Machine.Interface use Event, ThreadId
 from MacOS.Machine.Process use Process, Thread
 from MacOS.Numbers use address_end, attribute_bytes, page_bytes, thread_stack
@@ -21,7 +21,7 @@ from RattleLanguage.Bytes use in_range, range
 from RattleWhole.Host use Loading, PlaceOf, child_begins, has_words
 from RattleWhole.Libsystem use Fixed
 from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page
-from RattleWhole.Stage use HasStack, PagesFit, place_from
+from RattleWhole.Stage use HasStack, PagesFit, is_later, place_from
 from native.Bool use eqb, leb, ltb
 from native.List use get_or
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
@@ -61,9 +61,10 @@ region_bytes = 2 ^ 17
 
 -- ## The file
 
--- What a new thread runs first, and `brk #1`, by which the runtime ends the process if a stack is full.
+-- What a new thread runs first, and `brk #1`, by which the runtime ends the process if a stack is full. Then
+-- `ldr x1, [sp]` and `str x1, [sp]`, with a `brk #1` behind each.
 abbrev pub code_words : List ℕ
-code_words = child_begins ++ [ 0xd4200020 ]
+code_words = child_begins ++ [ 0xd4200020, 0xf94003e1, 0xd4200020, 0xf90003e1, 0xd4200020 ]
 
 abbrev pub code_byte : (address : ℕ) → ℕ
 code_byte address =
@@ -71,8 +72,8 @@ code_byte address =
 
 abbrev pub image : Image
 image = record {
-  bytes = λ address. cond (in_range (range code_at 52) address) (some (code_byte address)) none;
-  code = range code_at 52;
+  bytes = λ address. cond (in_range (range code_at 68) address) (some (code_byte address)) none;
+  code = range code_at 68;
   entry = λ _. none;
   static_address = λ _. 0;
   thread_local_offset = λ _ _ _. none;
@@ -87,9 +88,13 @@ has_code = refl
 
 -- libSystem is where no page of the program is.
 abbrev pub entries : (address : ℕ) → Option Function
-entries address =
-    cond (eqb address 4096) (some write)
-      (cond (eqb address 8192) (some wait_on) (cond (eqb address 12288) (some mmap) none))
+entries address = cond (eqb address 4096) (some write) (
+    cond (eqb address 8192) (some wait_on) (
+      cond (eqb address 12288) (some mmap) (
+        cond (eqb address 16384) (some recvmsg) (
+          cond (eqb address 20480) (some wake_any)
+            (cond (eqb address 24576) (some create_thread)
+              (cond (eqb address 28672) (some mprotect) none))))))
 
 abbrev pub fixed : Fixed
 fixed = record {
@@ -114,7 +119,13 @@ loading = record {
 }
 
 abbrev pub place : PlaceOf loading
-place = record { start = region_at; is_aligned = omega; is_high = omega; is_low = omega }
+place = record {
+  start = region_at;
+  is_aligned = omega;
+  is_high = omega;
+  is_low = omega;
+  is_apart = λ address inside. grind only inside;
+}
 
 -- ## Pages
 
@@ -176,7 +187,7 @@ mod _ (rest : (page : ℕ) → Option Page) where
     abbrev pub environment : Environment
     environment = record {
       pages = pages;
-      code = λ address. cond (in_range (range code_at 52) address) (code_byte address) 0;
+      code = λ address. cond (in_range (range code_at 68) address) (code_byte address) 0;
       entries = entries;
       first_registers = registers_at_start;
       stack_from = λ id. cond (eqb id 0) first_stack other_stack;
@@ -206,7 +217,7 @@ mod _ (rest : (page : ℕ) → Option Page) where
         (ours_rest : (page : ℕ) (it : Page)
           → rest page ≡ some it
           → is_some it.opened_by ≡ true
-          → it.owner ≡ ours)
+          → (it.owner ≡ ours) × (it.rights ≡ read_write))
         (low_rest : (page : ℕ) (it : Page)
           → rest page ≡ some it
           → page * page_bytes < address_end) where
@@ -214,12 +225,12 @@ mod _ (rest : (page : ℕ) → Option Page) where
       pages_fit = record {
         entries = refl;
         code = λ address byte found.
-            let inside = is_there (in_range (range code_at 52) address) found in
-            (is_byte (in_range (range code_at 52) address) found, code_page,
+            let inside = is_there (in_range (range code_at 68) address) found in
+            (is_byte (in_range (range code_at 68) address) found, code_page,
               ap pages let is : page_of address ≡ 262144 = grind only inside in is, refl, refl,
               refl);
         functions = λ address function is.
-            let outside : in_range (range code_at 52) address ≡ false =
+            let outside : in_range (range code_at 68) address ≡ false =
               isnt_code address function is in
             rw outside refl;
         loaded = λ address is. ap (◌|| false) (may_load address is);
@@ -229,6 +240,8 @@ mod _ (rest : (page : ℕ) → Option Page) where
         none_leaves = λ _. refl;
         are_low = low;
         writable_too = λ address is. grind only is;
+        loaded_elsewhere = λ address it is. elsewhere is_ours refl refl address it is;
+        loaded_apart = λ address it is. elsewhere is_later refl refl address it is;
         opening = λ page it is. are_ours page it is;
         attribute = λ address is.
             (grind only is, ap pages let is : page_of address ≡ 262145 = grind only is in is);
@@ -244,21 +257,38 @@ mod _ (rest : (page : ℕ) → Option Page) where
         where
           isnt_code : (address : ℕ) (function : Function)
               → entries address ≡ some function
-              → in_range (range code_at 52) address ≡ false
+              → in_range (range code_at 68) address ≡ false
           isnt_code address function is =
-              by_test (eqb address 4096) (eqb address 8192) (eqb address 12288) refl refl refl is
+              by_test (eqb address 4096) (eqb address 8192) (eqb address 12288) (eqb address 16384)
+                (eqb address 20480) (eqb address 24576) (eqb address 28672) refl refl refl refl refl
+                refl refl is
             where
-              by_test : (one two three : Bool)
+              by_test : (one two three four five six seven : Bool)
                   → eqb address 4096 ≡ one
                   → eqb address 8192 ≡ two
                   → eqb address 12288 ≡ three
-                  → cond one (some write) (cond two (some wait_on) (cond three (some mmap) none))
+                  → eqb address 16384 ≡ four
+                  → eqb address 20480 ≡ five
+                  → eqb address 24576 ≡ six
+                  → eqb address 28672 ≡ seven
+                  → cond one (some write) (
+                      cond two (some wait_on) (
+                        cond three (some mmap) (
+                          cond four
+                            (some recvmsg)
+                            (cond five (some wake_any)
+                              (cond six (some create_thread) (cond seven (some mprotect) none))))))
                     ≡ some function
-                  → in_range (range code_at 52) address ≡ false
-              by_test true _ _ same _ _ _ = grind only same
-              by_test false true _ _ same _ _ = grind only same
-              by_test false false true _ _ same _ = grind only same
-              by_test false false false _ _ _ never = absurd (none-ne-some _ never)
+                  → in_range (range code_at 68) address ≡ false
+              by_test true _ _ _ _ _ _ same _ _ _ _ _ _ _ = grind only same
+              by_test false true _ _ _ _ _ _ same _ _ _ _ _ _ = grind only same
+              by_test false false true _ _ _ _ _ _ same _ _ _ _ _ = grind only same
+              by_test false false false true _ _ _ _ _ _ same _ _ _ _ = grind only same
+              by_test false false false false true _ _ _ _ _ _ same _ _ _ = grind only same
+              by_test false false false false false true _ _ _ _ _ _ same _ _ = grind only same
+              by_test false false false false false false true _ _ _ _ _ _ same _ = grind only same
+              by_test false false false false false false false _ _ _ _ _ _ _ never =
+                  absurd (none-ne-some _ never)
 
           low : (page : ℕ) (it : Page) → pages page ≡ some it → page * page_bytes < address_end
           low page it =
@@ -284,7 +314,7 @@ mod _ (rest : (page : ℕ) → Option Page) where
           are_ours : (page : ℕ) (it : Page)
               → pages page ≡ some it
               → is_some it.opened_by ≡ true
-              → it.owner ≡ ours
+              → (it.owner ≡ ours) × (it.rights ≡ read_write)
           are_ours page it =
               by_test (eqb page 262144) (eqb page 262145) (is_in 524224 65 page)
                 (is_in 2097152 17 page)
@@ -293,7 +323,7 @@ mod _ (rest : (page : ℕ) → Option Page) where
                   → some one ≡ some it
                   → is_some one.opened_by ≡ false
                   → is_some it.opened_by ≡ true
-                  → it.owner ≡ ours
+                  → (it.owner ≡ ours) × (it.rights ≡ read_write)
               closed same isnt is = absurd (false≢true (
                     sym isnt
                     ∙ ap (λ (page : Page). is_some page.opened_by) (some-injective _ _ same)
@@ -305,12 +335,46 @@ mod _ (rest : (page : ℕ) → Option Page) where
                         cond three (some (stack_of 0)) (cond four (some (stack_of 1)) (rest page))))
                     ≡ some it
                   → is_some it.opened_by ≡ true
-                  → it.owner ≡ ours
+                  → (it.owner ≡ ours) × (it.rights ≡ read_write)
               by_test true _ _ _ same = closed same refl
               by_test false true _ _ same = closed same refl
               by_test false false true _ same = closed same refl
               by_test false false false true same = closed same refl
               by_test false false false false is = ours_rest page it is
+
+          -- What is loaded is on a page of the file or on the first thread's stack.
+          elsewhere : (kind : Owner → Bool)
+              → kind file ≡ false
+              → kind (of_thread 0) ≡ false
+              → (address : ℕ) (it : Page) → loading.is_loaded address ≡ true
+              → pages (page_of address) ≡ some it
+              → kind it.owner ≡ false
+          elsewhere kind isnt_file isnt_first_ address it is =
+              by_test (eqb (page_of address) 262144) (eqb (page_of address) 262145)
+                (is_in 524224 65 (page_of address)) refl refl refl
+            where
+              by_test : (one two three : Bool)
+                  → eqb (page_of address) 262144 ≡ one
+                  → eqb (page_of address) 262145 ≡ two
+                  → is_in 524224 65 (page_of address) ≡ three
+                  → cond one (some code_page) (
+                      cond two (some data_page) (
+                        cond three (some (stack_of 0)) (
+                          cond
+                            (is_in 2097152 17 (page_of address))
+                            (some (stack_of 1))
+                            (rest (page_of address)))))
+                    ≡ some it
+                  → kind it.owner ≡ false
+              by_test true _ _ _ _ _ same =
+                  ap (λ (page : Page). kind page.owner) (sym (some-injective _ _ same)) ∙ isnt_file
+              by_test false true _ _ _ _ same =
+                  ap (λ (page : Page). kind page.owner) (sym (some-injective _ _ same)) ∙ isnt_file
+              by_test false false true _ _ _ same =
+                  ap (λ (page : Page). kind page.owner) (sym (some-injective _ _ same))
+                  ∙ isnt_first_
+              by_test false false false isnt_code_ isnt_data isnt_first _ =
+                  absurd (grind only (is, isnt_code_, isnt_data, isnt_first))
 
           isnt_mapped : (address : ℕ) (test : Bool)
               → mapped address ≡ test
@@ -399,7 +463,14 @@ mod _ (rest : (page : ℕ) → Option Page) where
 -- ## Bytes
 
 abbrev pub first_bytes : (address : ℕ) → ℕ
-first_bytes address = cond (in_range (range code_at 52) address) (code_byte address) 0
+first_bytes address = cond (in_range (range code_at 68) address) (code_byte address) 0
+
+pub first_are_small : (address : ℕ) → first_bytes address < 256
+first_are_small address = by_test (in_range (range code_at 68) address)
+  where
+    by_test : (test : Bool) → cond test (code_byte address) 0 < 256
+    by_test true = omega
+    by_test false = omega
 
 pub constants : (address byte : ℕ)
     → (code_only image).bytes address ≡ some byte
@@ -407,8 +478,8 @@ pub constants : (address byte : ℕ)
       × (loading.is_loaded_writable address ≡ false)
       × (first_bytes address ≡ byte)
 constants address byte found =
-    let inside = is_there (in_range (range code_at 52) address) found in
-    (grind only inside, grind only inside, is_byte (in_range (range code_at 52) address) found)
+    let inside = is_there (in_range (range code_at 68) address) found in
+    (grind only inside, grind only inside, is_byte (in_range (range code_at 68) address) found)
   where
     is_none : {byte : ℕ} → ◌≡◌ {A = Option ℕ} none (some byte) → ⊥
     is_none same = none-ne-some _ same
