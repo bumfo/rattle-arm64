@@ -18,7 +18,15 @@
 #   and the proofs say that the code without them never gets there.
 # - Each is compiled as it is used: this tree for macOS with macOS's std, and TREE for x86-64 Linux with Linux's, which its
 #   proofs are about. So the items of the libraries are compared too.
-# - The runtime isn't in MIR. Where MIR says `spawn`, or asks for memory, the compiler on a Mac calls macOS's functions.
+#
+# What it doesn't compare:
+#
+# - The rest of `rattle`: the prover, the command line, and what finds, checks and names files (compiler/cli/rattle).
+# - The runtime, which isn't in MIR. Where MIR says `spawn`, or asks for memory, the compiler on a Mac calls macOS's functions.
+# - Whether the MIR is right. The compiler of --compiler makes it for both sides, so an error of its front end is in both.
+#   Nor does this check that it is the MIR that the step `theorem` proved. recheck.sh does that, with a front end that AnTT
+#   built, for TREE.
+# - The machine code that is made of the MIR.
 #
 #   --compiler FILE  by default build/rattle
 #   --work DIR       by default build/same-code
