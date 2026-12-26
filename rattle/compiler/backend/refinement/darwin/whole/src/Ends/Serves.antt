@@ -1,0 +1,358 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+from A64.Machine.State use State
+from MacOS.Function use
+    Function, create_thread, munmap, sched_yield, sigaction, wait_on, wait_on_with_timeout, wake_all,
+    wake_any
+from MacOS.Machine.Environment use Page, Rights as PageRights, allows_byte, has_byte, is_some as is_there
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use IsOutsideRoom, IsUndisturbed, MayLend, MayTake, Pin, Process
+from MacOS.Machine.Service use Service as MacService
+from MacOS.Numbers use attribute_bytes, room
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleThreads.Kernel use Service, kernel_reads, kernel_writes, starts_thread, waits
+from RattleThreads.Machine use Phase, entered, in_kernel
+use RattleThreads.Machine as Middle
+from RattleThreads.Runs use MayRead, is_being_filled, is_pinned, is_waiting_on, stays
+from RattleWhole.Alike use Alike
+from RattleWhole.Calls use PinFits, writes_in
+from RattleWhole.Ends.Apart use undisturbed, undisturbed_there
+from RattleWhole.Ends.Asked use
+    AsksFor, a_change, a_setting, a_stack, a_thread, a_transfer, asks_for, new_pages, nothing, old_pages,
+    others_to_wake
+from RattleWhole.Ends.Back use comes_so, is_asleep
+from RattleWhole.Ends.Pinned use
+    Held, by_itself, by_kernel, by_return, call_holds, isnt_waiter, makes_attribute, opens, reads_attribute,
+    reads_code
+from RattleWhole.Ends.Rights use can_read, can_write, may_read_all, may_write_all, reads, writes
+from RattleWhole.Frames use or_left
+from RattleWhole.Host use Loading, PlaceOf, is_mmap, mac_host
+from RattleWhole.Instructions.Uses use shown
+from RattleWhole.Libsystem use Ghost, is_outside, mac_chip, may_call, room_of
+from RattleWhole.Memory use is_live
+from RattleWhole.Own use attribute_isnt_shown
+from RattleWhole.Positions use InCall
+from RattleWhole.Services use answers_by
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.World use World, world_of
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What a function of libSystem asks for next is something that macOS's model describes. Its buffers have the rights, no
+-- other thread's call uses their bytes, or it only reads them too, and none is in the room below `sp`.
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside)
+    (keeps : Keeps (mac_host loading abi place) beside) (id : ThreadId)
+    (alive : is_live (now.threads id) ≡ true) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev in_attribute : (address : ℕ) → Bool
+  in_attribute = in_range (range loading.fixed.attribute_at attribute_bytes)
+
+  attribute_has : (address : ℕ) → in_attribute address ≡ true
+      → (can_read loading abi old address ≡ true) × (can_write loading abi old address ≡ true)
+  attribute_has address inside =
+      let page = (old.pages.attribute address inside).1 in
+      (or_left (allows_byte now.environment (λ it. it.readable) address)
+          (ap (by_page (λ it. it.readable)) page),
+        ap (by_page (λ it. it.writable)) page)
+    where
+      by_page : (PageRights → Bool) → Option Page → Bool
+      by_page wanted found = elim found [
+        | some it ↦ wanted it.rights && has_byte now.environment it.owner address && not (is_there it.opened_by)
+        | none ↦ false
+      ]
+
+  is_readable : (address : ℕ)
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+      → can_read loading abi old address ≡ true
+  is_readable address write = reads loading abi old address (shown loading abi old write)
+
+  -- ## A buffer, from what is known of each of its bytes
+
+  mod _ {s registers : State} (alike : Alike s registers) where
+    same_sp : s.sp ≡ registers.sp
+    same_sp = ap (λ (it : State). it.sp) alike.1
+
+    outside : (address size : ℕ)
+        → is_outside registers (range address size) ≡ true
+        → IsOutsideRoom now id s address size
+    outside address size is =
+        subst⁻¹ (λ sp. (size ≡ 0) ⊎ (address + size ≤ sp - room) ⊎ (sp ≤ address)) same_sp
+          (by_test (eqb size 0) (leb (address + size) (registers.sp - room)) refl refl is)
+      where
+        by_test : (one two : Bool)
+            → eqb size 0 ≡ one
+            → leb (address + size) (registers.sp - room) ≡ two
+            → one || two || leb registers.sp address ≡ true
+            → (size ≡ 0) ⊎ (address + size ≤ registers.sp - room) ⊎ (registers.sp ≤ address)
+        by_test true _ one _ _ = inl (grind only one)
+        by_test false true _ two _ = inr (inl (grind only two))
+        by_test false false _ _ three = inr (inr (grind only three))
+
+    not_in_room : (part : Range) (address : ℕ)
+        → may_call registers ≡ true
+        → is_outside registers part ≡ true
+        → in_range part address ≡ true
+        → in_range (room_of registers) address ≡ false
+    not_in_room part address may is inside = grind only (may, is, inside)
+
+    may_take : (address size : ℕ)
+        → ((at : ℕ) → in_range (range address size) at ≡ true
+            → (can_read loading abi old at ≡ true) × Held loading abi old id false at)
+        → is_outside registers (range address size) ≡ true
+        → MayTake now id address size × IsOutsideRoom now id s address size
+    may_take address size each is =
+        (elim (may_read_all loading abi old id address size λ at inside. (each at inside).0) [
+            | inl never ↦ inl never
+            | inr (low, may) ↦
+                inr (low, may,
+                  undisturbed_there loading abi old keeps alive false address size λ at inside. (each at inside).1)
+          ],
+          outside address size is)
+
+    may_lend : (address size : ℕ)
+        → ((at : ℕ) → in_range (range address size) at ≡ true
+            → (can_write loading abi old at ≡ true) × Held loading abi old id true at)
+        → is_outside registers (range address size) ≡ true
+        → MayLend now id address size × IsOutsideRoom now id s address size
+    may_lend address size each is =
+        (elim (may_write_all loading abi old address size λ at inside. (each at inside).0) [
+            | inl never ↦ inl never
+            | inr (low, may) ↦
+                inr (low, may,
+                  undisturbed_there loading abi old keeps alive true address size λ at inside. (each at inside).1)
+          ],
+          outside address size is)
+
+  -- ## In a call that the kernel beside serves
+
+  -- What a wait is about.
+  waits_for : {registers : State} {ghost : Ghost} {function : Function} {service : Service}
+      → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+      → AsksFor loading.fixed place.start registers ghost function service
+      → (timeout : Option Range) × (service ≡ waits (registers.x 0) (registers.x 1) timeout)
+        × (is_outside registers (range (registers.x 0) 4) ≡ true)
+  waits_for which (a_transfer answers) =
+      absurd (isnt_waiter loading abi old id which (λ function. is_some (answers_by function)) answers refl refl)
+  waits_for which a_stack = absurd (isnt_waiter loading abi old id which is_mmap refl refl refl)
+  waits_for which new_pages = absurd (isnt_waiter loading abi old id which is_mmap refl refl refl)
+  waits_for which (old_pages _) = absurd (isnt_waiter loading abi old id which is_it refl refl refl)
+    where
+      is_it : Function → Bool
+      is_it munmap = true
+      is_it _ = false
+  waits_for which (a_thread _) = absurd (isnt_waiter loading abi old id which is_it refl refl refl)
+    where
+      is_it : Function → Bool
+      is_it create_thread = true
+      is_it _ = false
+  waits_for _ (a_change {timeout = timeout} _ is) = (timeout, refl, is)
+  waits_for which (others_to_wake one) = absurd (isnt_waiter loading abi old id which is_it (by_one one) refl refl)
+    where
+      is_it : Function → Bool
+      is_it wake_any = true
+      is_it wake_all = true
+      is_it _ = false
+
+      by_one : {function : Function}
+          → (function ≡ wake_any) ⊎ (function ≡ wake_all)
+          → is_it function ≡ true
+      by_one (inl is) = ap is_it is
+      by_one (inr is) = ap is_it is
+  waits_for which nothing = absurd (isnt_waiter loading abi old id which is_it refl refl refl)
+    where
+      is_it : Function → Bool
+      is_it sched_yield = true
+      is_it _ = false
+  waits_for which (a_setting _) = absurd (isnt_waiter loading abi old id which is_it refl refl refl)
+    where
+      is_it : Function → Bool
+      is_it sigaction = true
+      is_it _ = false
+
+  thread_only : {registers : State} {ghost : Ghost} {service : Service}
+      → AsksFor loading.fixed place.start registers ghost create_thread service
+      → (service ≡ starts_thread)
+        × (registers.x 1 ≡ loading.fixed.attribute_at)
+        × (is_outside registers (range (registers.x 0) 8) ≡ true)
+        × (is_outside registers (range (registers.x 1) attribute_bytes) ≡ true)
+  thread_only (a_transfer never) = absurd (false≢true never)
+  thread_only (a_thread is) = (refl, grind only is, grind only is, grind only is)
+  thread_only (a_change which _) = absurd (isnt_one which)
+    where
+      isnt_one : {timeout : Option Range}
+          → (create_thread ≡ wait_on) × (timeout ≡ none)
+            ⊎ ((create_thread ≡ wait_on_with_timeout) × (timeout ≡ some (range 0 0)))
+          → ⊥
+      isnt_one (inl (never, _)) = false≢true (sym (ap is_it never))
+        where
+          is_it : Function → Bool
+          is_it create_thread = true
+          is_it _ = false
+      isnt_one (inr (never, _)) = false≢true (sym (ap is_it never))
+        where
+          is_it : Function → Bool
+          is_it create_thread = true
+          is_it _ = false
+  thread_only (others_to_wake (inl never)) = absurd (false≢true (sym (ap is_it never)))
+    where
+      is_it : Function → Bool
+      is_it create_thread = true
+      is_it _ = false
+  thread_only (others_to_wake (inr never)) = absurd (false≢true (sym (ap is_it never)))
+    where
+      is_it : Function → Bool
+      is_it create_thread = true
+      is_it _ = false
+
+  -- The word that a thread is about to sleep on.
+  sleeps_there : {cpu : Registers × Ghost} {address expected : ℕ} {timeout : Option Range}
+      → beside.tasks id ≡ in_kernel cpu (waits address expected timeout) entered
+      → ((at : ℕ) → in_range (range address 4) at ≡ true → can_read loading abi old at ≡ true)
+        × IsUndisturbed now id false address 4
+  sleeps_there {cpu} {address} {expected} {timeout} is_beside =
+      (λ at inside. reads loading abi old at (may at inside).is_mapped,
+        undisturbed loading abi old keeps id false address 4 λ other differs other_alive is_lent uses at inside held.
+          by_reason differs other_alive uses inside held)
+    where
+      waits_on : (at : ℕ) → in_range (range address 4) at ≡ true → is_waiting_on (beside.tasks id) at ≡ true
+      waits_on at inside = subst⁻¹ (λ task. is_waiting_on task at ≡ true) is_beside inside
+
+      may : (at : ℕ) → in_range (range address 4) at ≡ true → MayRead (mac_host loading abi place) beside id at
+      may at inside = (keeps.stays_sound [] beside stays old.runs id).futex at (waits_on at inside)
+
+      by_reason : {other : ThreadId} {is_lent : Bool} {at : ℕ}
+          → ¬ (other ≡ id)
+          → is_live (now.threads other) ≡ true
+          → is_lent ≡ true
+          → in_range (range address 4) at ≡ true
+          → Held loading abi old other is_lent at
+          → ⊥
+      by_reason {other} {at = at} _ _ _ inside (by_itself own) =
+          false≢true (sym (old.memory.apart other at (may at inside).is_mapped) ∙ own)
+      by_reason {at = at} _ _ _ inside (reads_attribute _ in_it) =
+          false≢true (sym (attribute_isnt_shown loading abi old id alive at in_it) ∙ (may at inside).is_mapped)
+      by_reason {at = at} _ _ _ inside (makes_attribute _ in_it) =
+          false≢true (sym (attribute_isnt_shown loading abi old id alive at in_it) ∙ (may at inside).is_mapped)
+      by_reason _ _ uses _ (reads_code isnt _) = false≢true (sym isnt ∙ uses)
+      by_reason {other} {at = at} differs _ uses inside (by_kernel _ filled _) =
+          differs ((may at inside).no_race other (filled uses))
+      by_reason {other} {at = at} differs _ _ inside (by_return returns_) =
+          let comes = comes_so loading abi place (opens loading abi old other) old.runs returns_ in
+          let still : comes.last.tasks id ≡ in_kernel cpu (waits address expected timeout) entered =
+            elim (comes.kept.tasks id λ same. differs (sym same)) [
+              | inl same ↦ same ∙ is_beside
+              | inr sleeps ↦ absurd (false≢true (sym (ap (is_asleep loading abi place) is_beside) ∙ sleeps))
+            ] in
+          differs
+            (sym
+              ((keeps.stays_calm _ _ comes.steps comes.kept.runs).keeps_apart.unseen_by_waits other id at comes.there
+                (subst⁻¹ (λ task. is_waiting_on task at ≡ true) still inside)))
+
+  mod _ {function : Function} {s : State} {pins : List Pin} {rest : MacService} {registers : Registers}
+      {ghost : Ghost} {service : Service} {phase : Phase}
+      (is_beside : beside.tasks id ≡ in_kernel (registers, ghost) service phase)
+      (it : InCall loading.fixed place.start id w (old.left id) function s pins rest registers ghost service phase) where
+    asks : AsksFor loading.fixed place.start registers.state ghost function service
+    asks = asks_for loading.fixed place.start registers.state ghost it.asks it.is_asked
+
+    may : may_call registers.state ≡ true
+    may = it.in_function.may_call
+
+    at_entered : phase ≡ entered → beside.tasks id ≡ in_kernel (registers, ghost) service entered
+    at_entered enters = is_beside ∙ ap (in_kernel (registers, ghost) service) enters
+
+    -- The kernel beside has the rights to all that it is to use.
+    read_by_kernel : phase ≡ entered
+        → (address : ℕ) → kernel_reads service address ≡ true
+        → can_read loading abi old address ≡ true
+    read_by_kernel enters address is =
+        reads loading abi old address
+          ((keeps.stays_sound [] beside stays old.runs id).pins address
+            (subst⁻¹ (λ task. is_pinned task address ≡ true) (at_entered enters)
+              (or_left (kernel_reads service address) is))).is_mapped
+
+    written_by_kernel : phase ≡ entered
+        → (address : ℕ) → kernel_writes service address ≡ true
+        → loading.is_loaded_writable address || beside.mapped address ≡ true
+    written_by_kernel enters address is =
+        ((keeps.stays_sound [] beside stays old.runs id).fills address
+          (subst⁻¹ (λ task. is_being_filled task address ≡ true) (at_entered enters) is)).is_mapped
+
+    abbrev Writable : Type 0
+    Writable =
+        (address : ℕ)
+        → writes_in loading.fixed registers.state function service address ≡ true
+        → loading.is_loaded_writable address || beside.mapped address ≡ true
+
+    takes_it : phase ≡ entered
+        → Writable
+        → (address size : ℕ)
+        → PinFits loading.fixed registers.state (kernel_reads service)
+            (writes_in loading.fixed registers.state function service)
+            (record { address = address; size = size; is_lent = false })
+        → is_outside registers.state (range address size) ≡ true
+        → MayTake now id address size × IsOutsideRoom now id s address size
+    takes_it enters writable address size fits is =
+        may_take it.in_function.alike address size
+          (λ at inside.
+            (by_test (in_attribute at) (writes_in loading.fixed registers.state function service at)
+                (kernel_reads service at) (λ in_it. (attribute_has at in_it).0)
+                (λ writes_it. is_readable at (writable at writes_it)) (read_by_kernel enters at)
+                (subst (λ room_. room_ || true && in_attribute at || writes_in loading.fixed registers.state function service at || true && kernel_reads service at ≡ true)
+                  (not_in_room it.in_function.alike (range address size) at may is inside) (fits at inside)),
+              (call_holds loading abi old id keeps it alive is_beside
+                {more = [ record { address = address; size = size; is_lent = false } ]} (fits, tt)).0 at inside))
+          is
+      where
+        by_test : (attribute_ writes_ reads_ : Bool) {A : Type 0}
+            → (attribute_ ≡ true → A)
+            → (writes_ ≡ true → A)
+            → (reads_ ≡ true → A)
+            → attribute_ || writes_ || reads_ ≡ true
+            → A
+        by_test true _ _ first _ _ _ = first refl
+        by_test false true _ _ second _ _ = second refl
+        by_test false false true _ _ third _ = third refl
+        by_test false false false _ _ _ never = absurd (false≢true never)
+
+    lends_it : phase ≡ entered
+        → Writable
+        → (address size : ℕ)
+        → PinFits loading.fixed registers.state (kernel_reads service)
+            (writes_in loading.fixed registers.state function service)
+            (record { address = address; size = size; is_lent = true })
+        → is_outside registers.state (range address size) ≡ true
+        → MayLend now id address size × IsOutsideRoom now id s address size
+    lends_it enters writable address size fits is =
+        may_lend it.in_function.alike address size
+          (λ at inside.
+            (writes loading abi old at
+                (writable at
+                  (by_test (writes_in loading.fixed registers.state function service at)
+                    (subst (λ room_. room_ || false || writes_in loading.fixed registers.state function service at || false ≡ true)
+                      (not_in_room it.in_function.alike (range address size) at may is inside) (fits at inside)))),
+              (call_holds loading abi old id keeps it alive is_beside
+                {more = [ record { address = address; size = size; is_lent = true } ]} (fits, tt)).0 at inside))
+          is
+      where
+        by_test : (test : Bool) → test || false ≡ true → test ≡ true
+        by_test true _ = refl
+        by_test false never = never
