@@ -10,14 +10,20 @@
 // Stores: two threads each store a word, call the function, and load the other's word. If both find the old
 // number, the function let the load pass the store. Loads: one thread stores a word, and after `dmb ish` a
 // second one. The other loads the second, calls the function, and loads the first. If it finds the new number
-// and then the old one, the function let the loads pass each other.
+// and then the old one, the function let the loads pass each other. Made: the same, but the function stands
+// between the two stores, and `dmb ish` between the loads. Then it let the stores pass each other.
 //
-// The last two columns have the same with a `dmb ish` before and after the function. There neither may be seen.
+// The last three columns have the same with a `dmb ish` before and after the function. There none may be seen.
 //
-// Two controls: with `dmb ish` in place of a function neither may be seen, and with nothing in its place the
-// first must be. The second then isn't seen on every chip, and its column says nothing there. A 0 for a
-// function alone shows little, since a slow one hides what would be seen in a fast one. Ends with 1 if a
-// control fails, or if anything is seen between two `dmb ish`.
+// Two controls: with `dmb ish` in place of a function none may be seen, and with nothing in its place the
+// first must be. The other two are rare then, and not seen in each run, so a 0 in their columns says little.
+// So does a 0 for a function alone, since a slow one hides what would be seen in a fast one.
+//
+// What the test can't show: that two `dmb ish` are needed. Arm lets a load pass an earlier store in spite of
+// `dmb ishld`, but with it nothing is seen on an M1 Max or an M5 Max either. With `dmb ishst` it is. And
+// nothing here looks at the order of a function's effect outside of the two threads.
+//
+// Ends with 1 if a control fails, or if anything is seen between two `dmb ish`.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -51,14 +57,14 @@ typedef struct {
     char bytes[1024];
 } Own;
 
-enum { FENCE, CLOCK_UP, CLOCK_REAL, GETPID, GETUID, SYSCONF, PATH, ERRNO, ATTRIBUTE, DETACHED, ENTROPY, ISATTY,
+enum { FENCE, FENCE_LOADS, FENCE_STORES, CLOCK_UP, CLOCK_REAL, GETPID, GETUID, SYSCONF, PATH, ERRNO, ATTRIBUTE, DETACHED, ENTROPY, ISATTY,
     WRITE, READ, LSEEK, FCNTL, FSTAT, YIELD, WAIT, WAKE, MAP, PREAD, PWRITE, READV, WRITEV, PREADV, PWRITEV,
     OPENAT, CLOSE, FSTATAT, FSYNC, FTRUNCATE, RENAMEAT, UNLINKAT, MKDIRAT, GETDIRENTRIES, RECVMSG, SENDMSG, RMDIR,
     LINKAT, SYMLINK, READLINK, CHMOD, FCHMOD, CHOWN, FCHOWN, LCHOWN, FLOCK, FUTIMENS, GETCWD, CHDIR, PIPE, NANOSLEEP,
     TIMEOUT, WAKE_ALL, SIGACTION, NOTHING, COUNT };
 
-static const char *const names[] = {"dmb ish", "clock_gettime, monotonic", "clock_gettime, realtime", "getpid",
-    "getuid", "sysconf", "_NSGetExecutablePath", "__error", "pthread_attr_init", "pthread_attr_setdetachstate",
+static const char *const names[] = {"dmb ish", "dmb ishld", "dmb ishst", "clock_gettime, monotonic",
+    "clock_gettime, realtime", "getpid", "getuid", "sysconf", "_NSGetExecutablePath", "__error", "pthread_attr_init", "pthread_attr_setdetachstate",
     "getentropy", "isatty", "write", "read", "lseek", "fcntl", "fstat", "sched_yield",
     "os_sync_wait, another value", "os_sync_wake, nobody", "mmap, mprotect, munmap", "pread", "pwrite", "readv",
     "writev", "preadv", "pwritev", "openat, no file", "close, no file", "fstatat", "fsync, no file",
@@ -77,7 +83,7 @@ ssize_t __getdirentries64(int, void *, size_t, off_t *);
 static Word x, y, met[2];
 static Own own[2];
 static unsigned *found[2];
-static unsigned rounds = 300000, passed_loads;
+static unsigned rounds = 300000, passed;
 static volatile long sink;
 
 static inline __attribute__((always_inline)) void call(int which, Own *it) {
@@ -91,6 +97,8 @@ static inline __attribute__((always_inline)) void call(int which, Own *it) {
     uint32_t size = sizeof it->bytes;
     switch (which) {
     case FENCE: atomic_thread_fence(memory_order_seq_cst); break;
+    case FENCE_LOADS: __asm__ volatile("dmb ishld" ::: "memory"); break;
+    case FENCE_STORES: __asm__ volatile("dmb ishst" ::: "memory"); break;
     case CLOCK_UP: clock_gettime(CLOCK_MONOTONIC, &time); break;
     case CLOCK_REAL: clock_gettime(CLOCK_REALTIME, &time); break;
     case GETPID: getpid(); break;
@@ -184,23 +192,27 @@ static inline __attribute__((always_inline)) void stores(int which, int me, int 
     }
 }
 
-static inline __attribute__((always_inline)) void loads(int which, int me, int fenced) {
+// The function stands between the loads or between the stores.
+static inline __attribute__((always_inline)) void message(int which, int me, int fenced, int in_loads) {
     unsigned random = 12345 + me;
     for (unsigned round = 1; round <= 10 * rounds; round++) {
-        // So the first word is near the thread that loads it, and the second isn't.
-        if (me) (void)atomic_load_explicit(&x.number, memory_order_relaxed);
+        // So the first word is near the thread that loads it, or the second near the one that stores it.
+        if (me && in_loads) (void)atomic_load_explicit(&x.number, memory_order_relaxed);
+        if (!me && !in_loads) (void)atomic_load_explicit(&y.number, memory_order_relaxed);
         meet(me, round);
         random = random * 1103515245 + 12345;
         for (volatile unsigned wait = (random >> 16) % 40; wait; wait--) {
         }
         if (me) {
             unsigned second = atomic_load_explicit(&y.number, memory_order_relaxed);
-            call_between(which, &own[1], fenced);
+            if (in_loads) call_between(which, &own[1], fenced);
+            else atomic_thread_fence(memory_order_seq_cst);
             unsigned first = atomic_load_explicit(&x.number, memory_order_relaxed);
-            passed_loads += second == round && first != round;
+            passed += second == round && first != round;
         } else {
             atomic_store_explicit(&x.number, round, memory_order_relaxed);
-            atomic_thread_fence(memory_order_seq_cst);
+            if (in_loads) atomic_thread_fence(memory_order_seq_cst);
+            else call_between(which, &own[0], fenced);
             atomic_store_explicit(&y.number, round, memory_order_relaxed);
         }
     }
@@ -212,18 +224,20 @@ static int test, is_fenced;
 // One copy of the loop for each function, so that no jump through a table comes between the accesses.
 #define CASE(which) \
     case which: \
-        if (is_fenced) { \
-            if (test) loads(which, me, 1); else stores(which, me, 1); \
-        } else { \
-            if (test) loads(which, me, 0); else stores(which, me, 0); \
-        } \
+        if (!test && is_fenced) stores(which, me, 1); \
+        else if (!test) stores(which, me, 0); \
+        else if (test == 1 && is_fenced) message(which, me, 1, 1); \
+        else if (test == 1) message(which, me, 0, 1); \
+        else if (is_fenced) message(which, me, 1, 0); \
+        else message(which, me, 0, 0); \
         break;
 
 static void *run(void *argument) {
     int me = argument != 0;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     switch (kind) {
-        CASE(FENCE) CASE(CLOCK_UP) CASE(CLOCK_REAL) CASE(GETPID) CASE(GETUID) CASE(SYSCONF) CASE(PATH) CASE(ERRNO)
+        CASE(FENCE) CASE(FENCE_LOADS) CASE(FENCE_STORES)
+        CASE(CLOCK_UP) CASE(CLOCK_REAL) CASE(GETPID) CASE(GETUID) CASE(SYSCONF) CASE(PATH) CASE(ERRNO)
         CASE(ATTRIBUTE) CASE(DETACHED) CASE(ENTROPY) CASE(ISATTY) CASE(WRITE) CASE(READ) CASE(LSEEK) CASE(FCNTL)
         CASE(FSTAT) CASE(YIELD) CASE(WAIT) CASE(WAKE) CASE(MAP) CASE(PREAD) CASE(PWRITE)
         CASE(READV) CASE(WRITEV) CASE(PREADV) CASE(PWRITEV) CASE(OPENAT) CASE(CLOSE) CASE(FSTATAT) CASE(FSYNC)
@@ -254,26 +268,25 @@ int main(int count, char **arguments) {
         if (!found[i] || own[i].descriptor < 0) return 2;
     }
     int is_wrong = 0;
-    printf("%-32s %21s   %21s\n", "", "alone", "between dmb ish");
-    printf("%-32s %10s %10s   %10s %10s   of %u and %u rounds\n", "", "stores", "loads", "stores", "loads", rounds,
-        10 * rounds);
+    printf("%-32s %27s   %27s\n", "", "alone", "between dmb ish");
+    printf("%-32s", "");
+    for (int i = 0; i < 2; i++) printf(" %9s %8s %8s  ", "stores", "loads", "made");
+    printf(" of %u and twice %u rounds\n", rounds, 10 * rounds);
     for (kind = 0; kind < COUNT; kind++) {
-        // Functions that enter the kernel are too slow for the second test to show anything.
-        int is_fast = kind <= DETACHED || kind == NOTHING;
+        // Functions that enter the kernel are too slow for the other two tests to show anything.
+        int tests = kind <= DETACHED || kind == NOTHING ? 3 : 1;
         printf("%-32s", names[kind]);
         for (is_fenced = 0; is_fenced < 2; is_fenced++) {
-            unsigned passed_stores = 0;
-            test = 0;
-            both();
-            for (unsigned i = 0; i < rounds; i++) passed_stores += found[0][i] <= i && found[1][i] <= i;
-            passed_loads = 0;
-            test = 1;
-            if (is_fast) both();
-            printf(" %10u", passed_stores);
-            if (is_fast) printf(" %10u  ", passed_loads);
-            else printf(" %10s  ", "");
-            if ((kind == FENCE || is_fenced) && (passed_stores || passed_loads)) is_wrong = 1;
-            if (kind == NOTHING && !is_fenced && !passed_stores) is_wrong = 1;
+            for (test = 0; test < 3; test++) {
+                passed = 0;
+                if (test < tests) both();
+                for (unsigned i = 0; !test && i < rounds; i++) passed += found[0][i] <= i && found[1][i] <= i;
+                if (test < tests) printf(" %*u", test ? 8 : 9, passed);
+                else printf(" %8s", "");
+                if ((kind == FENCE || is_fenced) && passed) is_wrong = 1;
+                if (kind == NOTHING && !is_fenced && !test && !passed) is_wrong = 1;
+            }
+            printf("  ");
         }
         printf("\n");
         fflush(stdout);
