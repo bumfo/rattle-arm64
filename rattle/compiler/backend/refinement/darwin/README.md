@@ -164,13 +164,13 @@ These weren't in the plan, and are assumed too:
 
 ### In a file that `rattle verdict` writes
 
-`rattle verdict --target aarch64-darwin --baseline` makes the file with `mac_file::write` ([its source](../../../../bootstrap/darwin/overlay/compiler/cli/mac/src/lib.rt)). Its contract, [`IsWrittenFor`](../../../../bootstrap/proof-a64/tree/compiler/cli/mac/specs/Written.antt), says that the file is built for the Mac from the crates, `main` and limits of the verdict. That is proved in the tree of [`tree.sh`](../../../../bootstrap/proof-a64/tree.sh). From there to the file that a user has, this is trusted:
+`rattle verdict --target aarch64-darwin --baseline` makes the file with `mac_file::write` ([its source](../../../../bootstrap/darwin/overlay/compiler/cli/mac/src/lib.rt)). Its contract, [`IsWrittenFor`](../../../../bootstrap/proof-a64/tree/compiler/cli/mac/specs/Written.antt), says that the file is built for the Mac from the crates, `main` and limits of the verdict. That is proved in the tree of [`tree.sh`](../../../../bootstrap/proof-a64/tree.sh). It calls `mac_program::compile`, which takes all that lies between the MIR and the bytes. [`mac_verified`](../../../../bootstrap/proof-a64/mac_program/verified/BUILD.a64) is a program around that function, and its verdict checks it together with the crates below it. From there to the file that a user has, this is trusted:
 
 | Trusted | Why, and what tests it |
 |---|---|
 | What AnTT accepted for the verdict makes its MIR meet the contract of `main`, if the axioms that the verdict lists hold | As for x86-64 (`compiler/cli/rattle/src/proved.rt`, [the threat model](../../../../docs/THREAT_MODEL.md)) |
-| The compiler that runs does what its source says | No theorem is about its own file, which has AnTT and code of clang in it. It uses std for macOS, and the proofs of its crates are about std for Linux |
-| Its source is the proved one | [`same_code.py`](../../../../bootstrap/proof-a64/same_code.py) compares the two, function by function. [`same_code.txt`](../../../../bootstrap/proof-a64/same_code.txt) lists the eight that differ, with the reasons |
+| The compiler that runs does what its MIR says | No theorem is about its own file, which has AnTT and code of clang in it |
+| Its MIR is the proved one | [`same_code.py`](../../../../bootstrap/proof-a64/same_code.py) compares the two, function by function, for all that `mac_file::write` reaches. [`same_code.txt`](../../../../bootstrap/proof-a64/same_code.txt) lists the 17 items that differ, with the reasons. Nine are of std, which is Linux's in the proof. They belong to writing the file, and `mac_program::compile` reaches none of them |
 | The lines around `mac_file::write`, which open the file and give it its name | `write_for_the_mac` in `compiler/cli/rattle/src/proved.rt`. [`verdicts.py`](../../../../bootstrap/darwin/tests/verdicts.py) compares files with those that the proved code makes on its own |
 
 Another file has no theorem: one of `rattle build` or `rattle link`, at any level, and one with foreign code.
