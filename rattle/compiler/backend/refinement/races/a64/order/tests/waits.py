@@ -8,9 +8,9 @@ needs, or as the target of a branch. No word may read x18 either, which macOS ma
 libSystem has to have `dmb ish` directly before the branch and at the return address, since such a function may order
 nothing.
 
-It is written from Arm's encodings and shares nothing with the proof. A place that only a register gives is not seen.
-The code has constants too. A place with a word near it that Arm gives to no instruction is taken for one of them, and
-only counted, unless it is a call of libSystem."""
+It is written from Arm's encodings and shares nothing with the proof; definitions.py compares the two. A place that only
+a register gives is not seen. The code has constants too. A place with a word near it that Arm gives to no instruction
+is taken for one of them, and only counted, unless it is a call of libSystem."""
 
 import array
 import struct
@@ -60,9 +60,17 @@ def keeps_off(w):
     """Whether the word writes sp or x30, among those that the compiler has."""
     d, n = w & 31, w >> 5 & 31
     top = w >> 24
-    if top & 0x1F in (0x0A, 0x0B, 0x1A, 0x1B) or top & 0x1F == 0x10 or top & 0x1F == 0x12 or top & 0x1F == 0x13:
+    if top & 0x1F in (0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13, 0x1A, 0x1B):
         # Data processing. Only and, orr and eor with a number, and add and sub, take 31 for sp.
         return d == 30 or (top & 0x7F in (0x12, 0x32, 0x52) and w >> 23 & 1 == 0 and d == 31)
+    if top in (0x18, 0x58, 0x98) or top & 0x3F == 0x08 and w >> 22 & 1:
+        # Loads from a place near the code, and those that are ordered or exclusive.
+        return d == 30
+    if w & 0x5F20FC00 == 0x1E200000 and w >> 16 & 7 in (0, 1, 4, 5, 6) or w & 0x5F260000 == 0x1E000000:
+        # Numbers that go from a vector register to a general one.
+        return d == 30
+    if w & 0xBFE0EC00 == 0x0E002C00:  # smov, umov
+        return d == 30
     if top & 0x3B == 0x38 or top & 0x3B == 0x39:
         # Loads and stores of one register: x30 is written by a load, and the base by what writes it back.
         is_vector, opc = w >> 26 & 1, w >> 22 & 3
@@ -181,7 +189,7 @@ def reads(w):
             return (n, m)
         moved = () if vector or w >> 22 & 3 else (d,)
         return (n, m, *moved) if w & 0x3B200C00 == 0x38200800 else (n, *moved)
-    if group in (7, 15) and w & 0x5F20FC00 == 0x1E200000:  # between general and vector registers
+    if group in (7, 15) and (w & 0x5F20FC00 == 0x1E200000 or w & 0x5F200000 == 0x1E000000):  # general and vector registers
         return (n,)
     if w & 0xBFE0FC00 in (0x0E000C00, 0x4E001C00):  # dup, ins
         return (n,)
