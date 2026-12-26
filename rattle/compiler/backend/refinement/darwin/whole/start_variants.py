@@ -18,9 +18,12 @@ import check  # noqa: E402
 MAC = "rattle/compiler/backend/runtime/specs/Mac.antt"
 SOURCES = check.WHOLE + "/src/"
 START = SOURCES + "Runtime/Start/"
+# The words of a real file are compared with the start code there.
+WORDS = "rattle/compiler/backend/runtime/mac/tests"
+IN_FILE = WORDS + "/src/Start.antt"
 
 # What is wrong, the file, its text there, what stands in its place, the file of src that has to be refused, and words
-# of the error.
+# of the error. `File` is the real file's words in WORDS, and all others are files of this folder.
 VARIANTS = [
     # The start code.
     ("the first thread's limit is a page too low", MAC,
@@ -80,6 +83,20 @@ VARIANTS = [
      "(filled_file entries) address ≡ n)", "(filled_file entries) address ≡ given.linked.start)",
      "Runtime/Start/Started",
      "expected type `t.bytes address ≡ n`"),
+    # The words of a file.
+    ("a file's start code stores no null after the arguments", MAC,
+     "    ▹ EndsList\n    ▹ Is (Mov Rcx (Reg Rsi))", "    ▹ Is (Mov Rcx (Reg Rsi))", "File", "in `launches`"),
+    ("a file's start code has the first thread's limit a page lower", MAC,
+     "    ▹ Is (Alu Add R15 (Imm reserve))\n    ▹ Is (Alu Add R15 (Imm (pos 16384)))",
+     "    ▹ Is (Alu Add R15 (Imm reserve))", "File", "in `launches`"),
+    ("a file has nop where the page is added to the limit", IN_FILE, "0xb14012f7", "0xd503201f", "File",
+     "in `launches`"),
+    ("a file has nop in place of a barrier", IN_FILE, "0xf9603908, 0xd5033bbf", "0xf9603908, 0xd503201f", "File",
+     "in `launches`"),
+    ("a file calls main at another address", IN_FILE, "main_at = 0x100010010", "main_at = 0x100010014", "File",
+     "in `starts`"),
+    ("a file is linked for a stack of another size", IN_FILE, "pub launches : Launches (2 ^ 23)",
+     "pub launches : Launches (2 ^ 24)", "File", "in `launches`"),
 ]
 
 
@@ -98,8 +115,8 @@ def main():
         right = open(path).read()
         assert right.count(old) == 1, (what, right.count(old))
         # The unchanged file has to be accepted, else a refusal says nothing about the change.
-        run = [antt, "check", "-j", "3", "src/" + checked + ".antt"]
-        folder = os.path.join(tree, check.WHOLE)
+        folder = os.path.join(tree, WORDS if checked == "File" else check.WHOLE)
+        run = [antt, "check", "-j", "3", "src/" + ("Start" if checked == "File" else checked) + ".antt"]
         before = subprocess.run(run, cwd=folder, capture_output=True, text=True)
         try:
             open(path, "w").write(right.replace(old, new))
