@@ -14,7 +14,8 @@ of ../antt/MacOS/Start.antt, each call with `IsCallDefined` of Machine/Process, 
 Machine/Step.
 
 Run it outside of a sandbox, which can hide things. With the variables in LOGS libmalloc opens a socket to the system's
-log before the program begins, and a sandbox that forbids it shows a start with one descriptor less."""
+log before the program begins, and with MallocStackLoggingNoCompact also a file of its own, /tmp/stack-logs.*.index. A
+sandbox that forbids it shows a start with fewer descriptors."""
 
 import argparse
 import mmap
@@ -41,6 +42,7 @@ ADDRESS_END, ROOM, NEW_STACK, DMB_ISH = 0x7FFFFE000000, 1 << 16, 1 << 18, 0xD503
 FILE_AT, TEXT_AT, NOTES_AT = 97, 98, 99
 LOGS = """MallocStackLogging MallocStackLoggingNoCompact MallocScribble MallocGuardEdges MallocCheckHeapStart
     MallocHelp""".split()
+WITH_FILE = "MallocStackLoggingNoCompact"
 
 
 # ## The copy
@@ -158,11 +160,13 @@ def others_open(there, is_open):
 
 
 def are_open(there, is_open, environment):
-    """Whether all of `is_open` are there, and no other but the one socket that libmalloc may open"""
+    """Whether all of `is_open` are there, and no other but the socket and the file that libmalloc may open"""
     others = others_open(there, is_open)
-    may_log = any(os.fsdecode(it).split("=")[0] in LOGS for it in environment)
+    names = {os.fsdecode(it).split("=")[0] for it in environment}
+    kinds = [stat.S_IFMT(mode) for _, mode in others]
     return len(there) - len(others) == len(is_open) and (
-        not others or may_log and len(others) == 1 and stat.S_ISSOCK(others[0][1]))
+        not others or bool(names & set(LOGS)) and kinds == [stat.S_IFSOCK]
+        or WITH_FILE in names and kinds == [stat.S_IFSOCK, stat.S_IFREG])
 
 
 def start_faults(first, it, arguments, environment, is_open):
@@ -240,7 +244,7 @@ def calls(folder, imports, prints):
             count += 1
             line, wrong = f"{name}({', '.join('%x' % it[f'x{i}'] for i in range(6))})", call_faults(it)
         elif it["kind"] == 2:
-            line, wrong = f"  {name} = {it['x0']:x}, errno {it['error']}", []
+            line, wrong = f"  {name} = {it['x0']:x}, errno {it['error']}", ["a thread of libSystem's"] * (it["x1"] > it["x2"])
         else:
             line, wrong = f"begins with sp {it['sp']:x}", birth_faults(it)
         if prints:
@@ -292,8 +296,10 @@ def unnoticed(folder, it, arguments, environment, is_open):
     there, log, file = [(it, stat.S_IFCHR) for it in is_open], (3, stat.S_IFSOCK), (3, stat.S_IFREG)
     with_log = [f"{LOGS[0]}=1".encode()]
     expect("libmalloc's socket", ["as it has to be"] if are_open([*there, log], is_open, with_log) else [])
+    expect("libmalloc's file", ["as it has to be"] if are_open([*there, log, (4, stat.S_IFREG)], is_open, [f"{WITH_FILE}=1".encode()]) else [])
     for name, more, its in (("a socket without the variable", [log], []), ("a file in the socket's place", [file], with_log),
-                            ("two sockets", [log, (4, stat.S_IFSOCK)], with_log)):
+                            ("two sockets", [log, (4, stat.S_IFSOCK)], with_log), ("the file without its variable", [log, (4, stat.S_IFREG)], with_log),
+                            ("two files", [log, (4, stat.S_IFREG), (5, stat.S_IFREG)], [f"{WITH_FILE}=1".encode()])):
         expect(name, [] if are_open([*there, *more], is_open, its) else [name])
     expect("a descriptor less, with the socket", [] if are_open([*there[1:], log], is_open, with_log) else ["one less"])
     call = next(note for note in notes(folder) if note["kind"] == 1)
