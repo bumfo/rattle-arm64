@@ -503,6 +503,8 @@ def run(step, keys):
     # The key is of what the step was to read. Somebody may have changed a file since, before the step read it or after.
     if passed and key_of(step, keys) != key:
         passed = False
+        for path in step.outputs:
+            remove(path)
         with open(at + '.log', 'a') as log:
             log.write('\nerror: a file that this step reads changed while it ran\n')
     if passed:
