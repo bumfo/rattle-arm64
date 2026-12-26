@@ -1042,7 +1042,11 @@ def compare_with_herd(herd, folder, jobs):
     counts = collections.Counter()
 
     def states(path):
-        return by_herd(herd, path, ["-variant", "mixed,unaligned,neon"])
+        with open(path.replace(".litmus", ".ends")) as ends:
+            is_misaligned = json.load(ends)[0]
+        # By default herd7 loses bytes that a thread stores twice, if one of the accesses is misaligned.
+        options = ["-machsize", "byte"] if is_misaligned else []
+        return by_herd(herd, path, options + ["-variant", "mixed,unaligned,neon"])
 
     paths = sorted(os.path.join(folder, it) for it in os.listdir(folder) if it.endswith(".litmus"))
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
