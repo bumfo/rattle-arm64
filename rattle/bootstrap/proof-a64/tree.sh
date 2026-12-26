@@ -86,9 +86,15 @@ cut(pruned + '/specs/Pruned.antt', '-- Before or after the other passes.')
 edit(pruned + '/lemmas/Crates.antt', ('from Rattle.pruned.specs.Lemmas.Theorem use pruned_build\n', ''), ('PruningBuilds, ', ''))
 cut(pruned + '/lemmas/Crates.antt', 'pub pruning_builds')
 # The crate with the theorem about compiled functions, a program that uses it, and the build of a whole program.
-for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random', 'mac_program', 'mac_program/run'):
+for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random', 'mac_program', 'mac_program/run', 'mac_program/verified'):
     folder = 'bootstrap/proof-a64/' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
+# How the program of mac_program/verified reads and writes is upstream's, and its neighbors are those of mac_program/run.
+filters = 'bootstrap/proof-a64/mac_program/verified/'
+shutil.copyfile('bootstrap/proof-a64/mac_program/run/src/around.rt', filters + 'src/around.rt')
+for it in 'src/streams.rt', 'specs/Streams.antt', 'proofs/Calls.antt', 'proofs/Streams.antt', 'proofs/Invariants.antt':
+    s = open('compiler/cli/verified/' + it).read()
+    open(filters + it, 'w').write(s.replace('Rattle.verified.', 'Rattle.mac_verified.'))
 # The words of A64 may be refused, and then the compiler doesn't end.
 for it in (a, 'compiler/backend/abi/tables', 'compiler/backend/abi/ffi/hosted'):
     edit(it + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))
