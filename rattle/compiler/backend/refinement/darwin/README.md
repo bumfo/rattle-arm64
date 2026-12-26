@@ -104,6 +104,8 @@ Nothing computes either for the generator's code here. `runs_as` in [`Runs.antt`
 
 The fields that are asked of a state with all promised stores made come from a state with store buffers that is the same in all but the buffers (`Defined`, `Transfers`). `is_explained` is asked of any state, and there a snapshot is the same (`Looks`, `Explained`). For `is_allowed` a fair run on Arm has a fair run with store buffers beside it that shows the same at each time (`Endless`).
 
+What `is_allowed`, `has_cause` and `ends` say, they say of fair runs. By `is_on_fair_run` in [`Fair.antt`](order/src/Fair.antt) each state that a process can reach with Arm's memory, and in which nobody has killed it, is one of a fair run on which nobody does. So none of these states is left out, and no file can meet the claim because it has too few fair runs. It is upstream's `FairRunExists` for a Mac. [`Turns`](order/tests/src/Turns.antt) in the tests applies it to the end of the file of `Meets`, and shows that it is false for a state in which the process was killed.
+
 [`OnArm`](order/tests/src/OnArm.antt) takes the file of `Meets` in the tests:
 
 - With store buffers it is compiled from `fn main() -> u8 { 42 }` (`tiny_is_compiled_with_buffers`), and no start of it leads to a race (`tiny_has_no_races`).
@@ -128,7 +130,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | Order of memory | `arm` in `a64-model/order/macos`, given for the parameter `M` of `IsCompiledForMac` |
 | What the system reads and fills for a call are plain loads and stores of the calling thread, and each of its steps on what threads share has a place in the order of memory | `Reads`, `Fills` and `Calls` of `arm` |
 | With a `dmb ish` before and after it, a call of libSystem has the place in the order of memory that `arm` gives it | `Calls` of `arm`. That each call has the two barriers is no assumption: `IsCallDefined` in `M/Machine/Process` asks for them, so a file without them doesn't meet the claim (`tests/src/NoBarrier.antt`). See [Calls that order nothing](../../../../../a64-model/README.md#calls-that-order-nothing) |
-| Each store reaches the other threads in finite time | `IsFair` of `arm`, which `is_allowed` uses |
+| Each store reaches the other threads in finite time | `IsFair` of `arm`, which the same three fields use |
 | FPCR is 0 at the start and in new threads, and functions keep it | `HasFirstThread.fpcr` in `M/Start`, `Birth.fpcr` in `M/Machine/Step`, `IsKept.fpcr` in `M/Machine/Process` |
 | Pages of 16 KiB | `IsMacHost.has_pages` |
 | macOS 14.4 or later | `IsMacHost.is_new_enough` |
@@ -146,7 +148,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | New memory is used after the call returned | Not assumed: `RunsAs.waits_for_return` demands it |
 | The first stack | `HasFirstThread.has_stack`: 256 KiB below the first `sp` |
 | The clock | The row of `clock_gettime`: any 16 bytes |
-| Threads go on, waits with a limit end, stores arrive | `IsFair` in `M/Machine/Run`, which only `is_allowed` uses |
+| Threads go on, waits with a limit end, a stopped process continues, stores arrive | `IsFair` in `M/Machine/Run`, which only `is_allowed` uses, and in `MeetsClaim` `has_cause` and `ends` |
 
 These weren't in the plan, and are assumed too:
 

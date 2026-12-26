@@ -205,6 +205,8 @@ The proof writes the run on Arm down as code of `A64Order` without an environmen
 
 [`Settling`](order/macos/MacOSOrder/Settling) proves of any start that Arm's memory doesn't get stuck on its promises: in a real state in which a promised store isn't made, the thread that promised it has a next step to a real state (`next_real`), and some steps lead to a state in which all are made, with the same environment and trace (`can_settle`). From there each step of a thread leads to such a state again (`settled_goes_on`).
 
+[`Turns`](order/macos/MacOSOrder/Turns) proves that each state that a process can reach is one of a fair run, for every choice of the calls that may hang (`fair_run_exists` in [`Exists.antt`](order/macos/MacOSOrder/Turns/Exists.antt)). If nobody has killed the process in that state, nobody does on the run. So what a theorem says of fair runs, it says of each state that can be reached, and it can't hold because some states are on no fair run. Asked of the start are `Starts`, that its registers hold words (`first_fine` in [`macos/antt/MacOS/Proofs/Fine.antt`](macos/antt/MacOS/Proofs/Fine.antt) gives it for each start of a plain file), and that the model always says what happens. It uses that no contract of a listed function can get stuck: with each row that allows an answer the function can go on to its end (`contract_goes` in `GoesOn.antt` there). On the run the threads take turns, and in each round every one that has started gets a step, with loads of the latest stores.
+
 | In `Examples` | |
 |---|---|
 | `Two` to `Through` | A program of two threads: one stores a byte again and again, the other writes a line with `write` and returns. It meets both premises (`Calm`, `Waiting`), and `Through` applies the first two theorems |
@@ -213,6 +215,7 @@ The proof writes the run on Arm down as code of `A64Order` without an environmen
 | `Tiny` | A run on Arm of the file of `a64-model/macos/antt/MacOS/Proofs/Tiny.antt`, up to its end with status 42 |
 | `Ordered` | That file meets the test of `waits_if_ordered`, which is computed for the 4,096 words of the page that may be run. With the load directly before the call it doesn't |
 | `Barriers` | What `arm` assumes of a step on what the threads share: that it is a full barrier |
+| `Turns` | Without the premise that the model always says what happens, `fair_run_exists` would be false: a thread at an address of which nothing is known has no step, so no run on which it stands there is fair |
 | `Overtaking` | Why fairness of the store buffers speaks of the oldest store of each: with "some store" one store could wait for ever |
 
 ## What is trusted
