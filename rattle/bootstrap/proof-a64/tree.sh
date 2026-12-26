@@ -198,6 +198,9 @@ edit(p + 'BUILD.bazel', ('        "//compiler/backend/refinement/linux",\n', '')
 P
 python3 "$w/rattle/bootstrap/proof-a64/runtime.py" "$PWD"
 python3 "$w/rattle/bootstrap/proof-a64/whole.py" "$PWD"
+# The projects of refinement/darwin mount the copies of these folders that darwin/check.py makes for the Mac. Here the
+# folders are the Mac's themselves. Only recheck.sh reads these projects.
+sed -i -E 's#build/(behavior|function|instances|threads)-darwin#compiler/backend/refinement/\1#' compiler/backend/refinement/darwin/{,lemmas/,order/}antt-project.json
 mkdir -p "$out/rattle/build"
 # Only what changed, so that the times of the rest stay.
 rsync -rlpc --delete --exclude /build --exclude __pycache__ "$out/new/rattle/" "$out/rattle/"
