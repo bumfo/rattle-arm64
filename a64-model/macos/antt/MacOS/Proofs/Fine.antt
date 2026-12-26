@@ -1,0 +1,362 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- In every state that a process can reach, registers hold what registers can, and each call can go on. That is with
+-- every model of memory.
+
+use A64.Machine.Program
+from A64.Machine.Program use Answer, Program, Request, ret
+from A64.Machine.State use State, change as set_register
+from A64.Proofs.Words use Low, Lows, each_is_low
+from MacOS.File.Plain use Layout
+from MacOS.Machine.Environment use Environment, change as change_at, page_of
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Memory use MemoryModel
+from MacOS.Machine.Process use
+    Process, Thread, absent, arguments, calling, ended, is_kept, ready, running
+from MacOS.Machine.Run use Reachable, at_start, later
+from MacOS.Machine.Service use Ask, Gives, Service, ask
+from MacOS.Machine.Step use
+    Birth, IsReturn, Label, RawStep, Serves, Step, access, add_event, commit, enter, exit, fault,
+    fault_at_code, finish, illegal, kill, leave, lose_x18, memory, serve, start, takes, trap,
+    with_thread
+from MacOS.Numbers use address_end, page_bytes
+from MacOS.Proofs.GoesOn use GoesOn, IsRight, contract_goes
+from MacOS.Start use HasFirstThread, Launch, Loaded
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌^◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Words : State → Type 0
+Words s = (n : ℕ) → Low n s
+
+abbrev pub IsFineThread : ThreadId → Thread → Type 0
+IsFineThread _ absent = Unit
+IsFineThread _ ended = Unit
+IsFineThread _ (ready s) = Words s
+IsFineThread _ (running s rest) = Words s × ((n : ℕ) → Lows n rest)
+IsFineThread id (calling _ s _ rest) = Words s × GoesOn id rest
+
+-- An `errno` has an address once its thread has started.
+abbrev pub has_errno : Thread → Bool
+has_errno absent = false
+has_errno _ = true
+
+pub record IsFineAt (now : Environment) (id : ThreadId) (thread : Thread) : Type 0 where
+  pub fine : IsFineThread id thread
+  pub errno_low : has_errno thread ≡ true → now.errno_at id < 2 ^ 64
+
+unfoldable pub IsFine : {M : MemoryModel} → Process M → Type 0
+IsFine now = (id : ThreadId) → IsFineAt now.environment id (now.threads id)
+
+mod _ {M : MemoryModel} where
+  -- ## A step of one thread
+
+  -- What it does to the environment leaves the addresses of `errno`.
+  set_fine : {now : Process M} {id : ThreadId} {before thread : Thread} {environment : Environment}
+      → environment.errno_at ≡ now.environment.errno_at
+      → IsFine now
+      → now.threads id ≡ before
+      → has_errno before ≡ true
+      → IsFineThread id thread
+      → (other : ThreadId) → IsFineAt environment other (change_at now.threads id thread other)
+  unfolding IsFine
+  set_fine {now} {id} {before} {thread} {environment} same_errno fine was_it lives new other =
+      go (eqb other id) refl
+    where
+      low :
+          (id : ThreadId) → now.environment.errno_at id < 2 ^ 64 → environment.errno_at id < 2 ^ 64
+      low id = subst (λ (at : ThreadId → ℕ). at id < 2 ^ 64) (sym same_errno)
+
+      go : (is_it : Bool)
+          → eqb other id ≡ is_it
+          → IsFineAt environment other (cond is_it thread (now.threads other))
+      go true same =
+          subst (λ id. IsFineAt environment id thread) (sym ((eqb-eq-true_iff _ _).0 same))
+            (record {
+              fine = new;
+              errno_low = λ _. low id ((fine id).errno_low (ap has_errno was_it ∙ lives));
+            })
+      go false _ = record {
+        fine = (fine other).fine;
+        errno_low = λ there. low other ((fine other).errno_low there);
+      }
+
+  is_fine_at :
+      {now : Process M} (id : ThreadId) → IsFine now → IsFineAt now.environment id (now.threads id)
+  unfolding IsFine
+  is_fine_at id fine = fine id
+
+  fine_there : {now : Process M} {thread : Thread} (id : ThreadId)
+      → IsFine now
+      → now.threads id ≡ thread
+      → IsFineThread id thread
+  unfolding IsFine
+  fine_there id fine is_it = subst (IsFineThread id) is_it (fine id).fine
+
+  -- ## A step of a function
+
+  born_low : {now : Environment} {start argument : ℕ} (birth : Birth now start argument)
+      → birth.errno_at < 2 ^ 64
+  born_low birth = let (_, below, _) = birth.is_free in omega (birth.has_errno.1, below)
+
+  gives_right :
+      {now : Process M} {id : ThreadId} {asked : Ask} {given : Gives asked} {event : Option Event}
+      {after : Process M}
+      → now.environment.errno_at id < 2 ^ 64
+      → Serves now id asked given event after
+      → IsRight id asked given
+  gives_right low (Serves.read _ _) = tt
+  gives_right low (Serves.read_string _ _) = tt
+  gives_right low Serves.lend = tt
+  gives_right low (Serves.fill _) = tt
+  gives_right low (Serves.request _) = tt
+  gives_right low (Serves.answer may _) = (may.row, may.is_its_row, may.is_allowed)
+  gives_right low (Serves.show _) = tt
+  gives_right low (Serves.choose holds) = holds
+  gives_right low (Serves.look _) = low
+  gives_right low (Serves.change _) = tt
+  gives_right low (Serves.notify _) = tt
+  gives_right low (Serves.unmap _) = tt
+  gives_right low (Serves.forbid _) = tt
+  gives_right low (Serves.map (_, below, _) _ _) = omega below
+  gives_right low (Serves.open_up _) = tt
+  gives_right low Serves.refuse_map = tt
+  gives_right low (Serves.spawn _ _ _ _ _) = tt
+  gives_right low Serves.refuse_spawn = tt
+  gives_right low (Serves.sleep _ _ _) = tt
+  gives_right low (Serves.wait _ _) = tt
+  gives_right low (Serves.wake_all _) = tt
+  gives_right low (Serves.wake_one _ _ _) = tt
+  gives_right low (Serves.wake_nobody _ _) = tt
+
+  -- The thread itself is set after this.
+  serves_fine :
+      {now : Process M} {id : ThreadId} {asked : Ask} {given : Gives asked} {event : Option Event}
+      {after : Process M} {before thread : Thread}
+      → IsFine now
+      → now.threads id ≡ before
+      → has_errno before ≡ true
+      → IsFineThread id thread
+      → Serves now id asked given event after
+      → (other : ThreadId)
+      → IsFineAt after.environment other (change_at after.threads id thread other)
+  serves_fine fine was_it lives new (Serves.read _ _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.read_string _ _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new Serves.lend = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.fill _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.request _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.answer _ _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.show _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.choose _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.look _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.change _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.notify _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.unmap _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.forbid _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.map free _ _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.open_up _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new Serves.refuse_map = set_fine refl fine was_it lives new
+  serves_fine {now} {id} {thread = thread} fine was_it lives new (Serves.spawn birth _ _ _ _) =
+      λ other. go other (eqb other id) refl (eqb other now.thread_count) refl
+    where
+      there : Environment
+      there = with_thread now.thread_count birth
+
+      errno_there : (other : ThreadId)
+          → now.environment.errno_at other < 2 ^ 64
+          → there.errno_at other < 2 ^ 64
+      errno_there other low = by_it (eqb other now.thread_count)
+        where
+          by_it :
+              (is_it : Bool) → cond is_it birth.errno_at (now.environment.errno_at other) < 2 ^ 64
+          by_it true = born_low birth
+          by_it false = low
+
+      go : (other : ThreadId) (is_it : Bool)
+          → eqb other id ≡ is_it
+          → (is_new : Bool) → eqb other now.thread_count ≡ is_new
+          → IsFineAt there other
+              (cond is_it thread (cond is_new (ready birth.registers) (now.threads other)))
+      go other true same _ _ =
+          subst (λ id. IsFineAt there id thread) (sym ((eqb-eq-true_iff _ _).0 same))
+            (record {
+              fine = new;
+              errno_low = λ _.
+                  errno_there id ((is_fine_at id fine).errno_low (ap has_errno was_it ∙ lives));
+            })
+      go other false _ true same = record {
+        fine = λ n. (birth.are_words.general n, birth.are_words.stack);
+        errno_low = λ _.
+            subst (λ is_it. cond is_it birth.errno_at (now.environment.errno_at other) < 2 ^ 64)
+              (sym same) (born_low birth);
+      }
+      go other false _ false _ = record {
+        fine = (is_fine_at other fine).fine;
+        errno_low = λ there. errno_there other ((is_fine_at other fine).errno_low there);
+      }
+  serves_fine fine was_it lives new Serves.refuse_spawn = set_fine refl fine was_it lives new
+  serves_fine {now} {id} fine was_it lives new (Serves.sleep {address} {value} {number} _ _ _) =
+      set_fine (falls_asleep (eqb number value)) fine was_it lives new
+    where
+      falls_asleep : (it : Bool)
+          → (elim it as (λ _. Environment) [
+            | true ↦ record now.environment {
+              sleepers =
+                  record { thread = id; address = address; is_woken = false }
+                  ∷ now.environment.sleepers;
+            }
+            | false ↦ now.environment
+          ]).errno_at
+            ≡ now.environment.errno_at
+      falls_asleep true = refl
+      falls_asleep false = refl
+  serves_fine fine was_it lives new (Serves.wait _ _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.wake_all _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.wake_one _ _ _) = set_fine refl fine was_it lives new
+  serves_fine fine was_it lives new (Serves.wake_nobody _ _) = set_fine refl fine was_it lives new
+
+  -- ## Any step
+
+  all_fine : {now : Process M}
+      → ((id : ThreadId) → IsFineAt now.environment id (now.threads id))
+      → IsFine now
+  unfolding IsFine
+  all_fine fine = fine
+
+  only_ended : {now after : Process M}
+      → after.threads ≡ now.threads
+      → after.environment ≡ now.environment
+      → IsFine now
+      → IsFine after
+  unfolding IsFine
+  only_ended threads environment fine id =
+      subst (λ (it : Environment × (ThreadId → Thread)). IsFineAt it.0 id (it.1 id))
+        (λ i. (sym environment i, sym threads i)) (fine id)
+
+  lost_x18 : (s : State) (value : ℕ)
+      → value < 2 ^ 64
+      → Words s
+      → Words (record s { x = set_register s.x 18 value })
+  lost_x18 s value low words n = (go (eqb n 18), (words n).1)
+    where
+      go : (is_it : Bool) → cond is_it value (s.x n) < 2 ^ 64
+      go true = low
+      go false = (words n).0
+
+  returned : {before after : State} {is_int : Bool} {result : ℕ}
+      → Words before
+      → IsReturn before is_int result after
+      → Words after
+  returned {before} {after} words it n = (go (is_kept n) refl (leb 31 n) refl,
+      subst (λ sp. sp < 2 ^ 64) (sym it.keeps.stack) (words n).1)
+    where
+      go : (kept : Bool) → is_kept n ≡ kept → (other : Bool) → leb 31 n ≡ other → after.x n < 2 ^ 64
+      go true kept _ _ =
+          subst (λ x. x < 2 ^ 64) (sym (it.keeps.registers n grind grind)) (words n).0
+      go false _ true other = subst (λ x. x < 2 ^ 64) (sym (it.no_others.0 n grind)) (words n).0
+      go false changed false other =
+          let low = it.are_words.general n in grind only (low, changed, other)
+
+  its_arguments : (s : State) → Words s → (n : ℕ) → (arguments s).x n < 2 ^ 64
+  its_arguments s words n = go (ltb n 8)
+    where
+      go : (is_one : Bool) → cond is_one (s.x n) 0 < 2 ^ 64
+      go true = (words n).0
+      go false = omega
+
+  goes_there : (id : ThreadId) (asked : Ask) (rest : Gives asked → Service)
+      → GoesOn id (ask asked rest)
+      → (given : Gives asked) → IsRight id asked given
+      → GoesOn id (rest given)
+  unfolding GoesOn
+  goes_there _ _ _ goes = goes.1
+
+  lows_there : (asked : Request) (rest : Answer asked → Program State)
+      → ((n : ℕ) → Lows n (A64.Machine.Program.ask asked rest))
+      → (given : Answer asked) (n : ℕ) → Lows n (rest given)
+  unfolding Lows
+  lows_there _ _ lows given n = lows n given
+
+  low_after : (s : State) → ((n : ℕ) → Lows n (ret s)) → Words s
+  unfolding Lows
+  low_after _ lows = lows
+
+  pub step_fine :
+      {now after : Process M} {label : Label} → IsFine now → RawStep now label after → IsFine after
+  step_fine fine (start {id} {s} {i} is_it at) =
+      let words : Words s = fine_there id fine is_it in
+      all_fine (set_fine refl fine is_it refl (words, λ n. each_is_low n i s (words n)))
+  step_fine fine (access {id} {rest} {given} is_it allowed serves) =
+      let (words, lows) = fine_there id fine is_it in
+      all_fine (set_fine refl fine is_it refl (words, lows_there _ rest lows given))
+  step_fine fine (commit {id} {after} is_it) =
+      all_fine (set_fine refl fine is_it refl (low_after after (fine_there id fine is_it).1))
+  step_fine fine (fault _ _ _) = only_ended refl refl fine
+  step_fine fine (fault_at_code _ _ _) = only_ended refl refl fine
+  step_fine fine (trap _) = only_ended refl refl fine
+  step_fine fine (illegal _) = only_ended refl refl fine
+  step_fine fine (enter {id} {s} {function} is_it at) =
+      let words : Words s = fine_there id fine is_it in
+      all_fine (
+        set_fine refl fine is_it refl
+          (words, contract_goes function id (arguments s) (its_arguments s words)))
+  step_fine {now} fine (serve {id} {asked} {rest} {given} is_it serves) =
+      let (words, goes) = fine_there id fine is_it in
+      let low = (is_fine_at id fine).errno_low (ap has_errno is_it) in
+      all_fine (
+        serves_fine fine is_it refl
+          (words, goes_there id asked rest goes given (gives_right low serves)) serves)
+  step_fine fine (leave {id} is_it returns long left errno) =
+      all_fine (set_fine refl fine is_it refl (returned (fine_there id fine is_it).0 returns))
+  step_fine fine (finish {id} is_it at calls) = all_fine (set_fine refl fine is_it refl tt)
+  step_fine fine (exit _) = only_ended refl refl fine
+  step_fine fine (lose_x18 {id} {s} {value} is_it low) =
+      all_fine (set_fine refl fine is_it refl (lost_x18 s value low (fine_there id fine is_it)))
+  step_fine fine (memory _) = only_ended refl refl fine
+  step_fine fine (kill _) = only_ended refl refl fine
+
+  after_step : {now : Process M} {label : Label} {after : Process M}
+      → IsFine now
+      → Step now label after
+      → IsFine after
+  after_step fine (takes {label} _ raw _) = by_event label.event (step_fine fine raw)
+    where
+      by_event :
+          (event : Option Event) {after : Process M} → IsFine after → IsFine (add_event event after)
+      by_event (some _) it = only_ended refl refl it
+      by_event none it = it
+
+  pub reached_fine : {start now : Process M} → IsFine start → Reachable start now → IsFine now
+  reached_fine fine at_start = fine
+  reached_fine fine (later before step) = after_step (reached_fine fine before) step
+
+-- ## The start
+
+pub first_fine :
+    {M : MemoryModel} {layout : Layout} {bytes : List ℕ} {launch : Launch} {start : Process M}
+    → Loaded layout bytes launch start
+    → IsFine start
+first_fine {layout} {bytes} {launch} {start} it = all_fine λ id.
+    subst (λ (threads : ThreadId → Thread). IsFineAt start.environment id (threads id))
+      (sym first.others_are_absent) (go id (eqb id 0) refl)
+  where
+    first : HasFirstThread layout bytes launch start it.byte it.at
+    first = it.has_first_thread
+
+    is_low : {address : ℕ} → page_of address * page_bytes < address_end → address < 2 ^ 64
+    is_low {address} low = omega low
+
+    go : (id : ThreadId) (is_it : Bool)
+        → eqb id 0 ≡ is_it
+        → IsFineAt start.environment id (cond is_it (ready first.registers) absent)
+    go id true same = record {
+      fine = λ n. (first.are_words.general n, first.are_words.stack);
+      errno_low = λ _.
+          subst (λ id. start.environment.errno_at id < 2 ^ 64) (sym ((eqb-eq-true_iff _ _).0 same))
+            let (_, has_page, _) = first.has_errno in is_low (it.are_low _ _ has_page);
+    }
+    go id false _ = record { fine = tt; errno_low = λ never. absurd (false≢true never) }
