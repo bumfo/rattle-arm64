@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compares what macOS did with what the model allows.
 
-    check.py run FOLDER            builds calls.c, runs it, and writes FOLDER/calls.json
+    check.py run FOLDER [disturbed]
+                                   builds calls.c, runs it, and writes FOLDER/calls.json. If disturbed, it stops and
+                                   continues the process again and again, and sends it signals that it ignores
     check.py compare FILE FOLDER [MODEL]
                                    lets AnTT follow each call of such a file, and changed ones
 
@@ -13,27 +15,51 @@ take the contracts from. The records and controls stay those that this folder's 
 
 import json
 import os
+import random
 import re
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORD = 1 << 64
 
 
-def run(folder):
+IGNORED = [signal.SIGURG, signal.SIGCONT, signal.SIGCHLD, signal.SIGIO, signal.SIGWINCH, signal.SIGINFO]
+
+
+def disturb(process):
+    """Until it ends. Nothing here depends on when a signal arrives, so the random times need no seed."""
+    count = 0
+    while process.poll() is None:
+        for number in [random.choice(IGNORED), signal.SIGSTOP, random.choice(IGNORED), signal.SIGCONT]:
+            process.send_signal(number)
+            count += 1
+            time.sleep(random.random() * 0.001)
+    print(count, "signals sent")
+
+
+def run(folder, disturbed=False):
     folder.mkdir(parents=True, exist_ok=True)
     program = folder / "calls"
     subprocess.run(["clang", "-O1", "-Wall", "-Wextra", "-Wno-unused-value", "-o", program, HERE / "calls.c"], check=True)
-    result = subprocess.run([program, folder / "calls-files"], capture_output=True, text=True)
+    # Files, since nobody would empty a pipe while the process is disturbed.
+    with open(folder / "out", "w+") as out, open(folder / "err", "w+") as err:
+        process = subprocess.Popen([program, folder / "calls-files"], stdout=out, stderr=err)
+        if disturbed:
+            disturb(process)
+        status = process.wait()
+        out.seek(0), err.seek(0)
+        output, errors = out.read(), err.read()
     build = subprocess.run(["sw_vers"], capture_output=True, text=True).stdout
     versions = dict(line.split(":", 1) for line in build.splitlines())
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
     host = {"macos": versions["ProductVersion"].strip(), "build": versions["BuildVersion"].strip(), "chip": chip}
-    (folder / "calls.json").write_text(json.dumps(host) + "\n" + result.stdout)
-    print(host, result.stdout.splitlines()[-1], result.stderr, "status", result.returncode)
-    return result.returncode
+    (folder / "calls.json").write_text(json.dumps(host) + "\n" + output)
+    print(host, output.splitlines()[-1], errors, "status", status)
+    return status
 
 
 # ---- Terms
@@ -261,8 +287,8 @@ def compare(file, folder, model=HERE / "../antt"):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "run":
-        sys.exit(run(Path(sys.argv[2])))
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "run" and sys.argv[3:] in ([], ["disturbed"]):
+        sys.exit(run(Path(sys.argv[2]), len(sys.argv) == 4))
     if len(sys.argv) in (4, 5) and sys.argv[1] == "compare":
         sys.exit(compare(*map(Path, sys.argv[2:])))
     sys.exit(__doc__)

@@ -104,6 +104,8 @@ Nothing computes either for the generator's code here. `runs_as` in [`Runs.antt`
 
 The fields that are asked of a state with all promised stores made come from a state with store buffers that is the same in all but the buffers (`Defined`, `Transfers`). `is_explained` is asked of any state, and there a snapshot is the same (`Looks`, `Explained`). For `is_allowed` a fair run on Arm has a fair run with store buffers beside it that shows the same at each time (`Endless`).
 
+What `is_allowed`, `has_cause` and `ends` say, they say of fair runs. By `is_on_fair_run` in [`Fair.antt`](order/src/Fair.antt) each state that a process can reach with Arm's memory, and in which nobody has killed it, is one of a fair run on which nobody does. So none of these states is left out, and no file can meet the claim because it has too few fair runs. It is upstream's `FairRunExists` for a Mac. [`Turns`](order/tests/src/Turns.antt) in the tests applies it to the end of the file of `Meets`, and shows that it is false for a state in which the process was killed.
+
 [`OnArm`](order/tests/src/OnArm.antt) takes the file of `Meets` in the tests:
 
 - With store buffers it is compiled from `fn main() -> u8 { 42 }` (`tiny_is_compiled_with_buffers`), and no start of it leads to a race (`tiny_has_no_races`).
@@ -117,6 +119,26 @@ The fields that are asked of a state with all promised stores made come from a s
 
 For the file with two threads, `Threads` says what a step of any thread may lead to. In `Crew`, `RunsWith` says that a thread runs well for every state that the other may have left, and which bytes each may use, so that neither disturbs a call of the other. `Together` shows that two such threads make a process that runs as its MIR says: every step, that no use of memory is undefined, and that one of them is always awake. `Pair` names the stages of the two and what holds of the shared memory in each, `Turns` and `Slots` have the rules, and `BothRun` follows both threads. `Pair`, `Turns` and `Crew` are written for this one file. A proof about generated code needs the same with an invariant of its own.
 
+## What a user may take from it
+
+> [!IMPORTANT]
+> **Not in force:** that a compiler meets the claim. The first paragraph is the wording for the day on which all proofs, readers and tests agree on one commit. What follows it is about the claim itself and holds today.
+
+`mac_program::compile` in [`bootstrap/proof-a64`](../../../../bootstrap/proof-a64/mac_program), which `rattle build` for the Mac calls at the baseline, promises `Compiles` of each file that it returns: `IsBuiltForMac` with Arm's memory, upstream's `IsClosed`, a stack of 8 MiB and the reserve of our runtime. So each claim that is verified of a program holds of its file. [ARM64-PROOF.md](../../../../../ARM64-PROOF.md) has the sentence that may be said, with what is assumed in fifteen lines.
+
+What the claim doesn't say:
+
+| One may believe | The claim |
+|---|---|
+| A file that meets it does something | A stack overflow is allowed at each call of a function whose frame MIR reserves, at the first too. `Stops` in [`trial`](trial/src/Stops.antt) proves it of a file that only traps. A file that macOS never starts meets it as well. The same holds of upstream's, but for the start |
+| A process that is killed has done nothing wrong, and nothing is known of it | Each of its states has the first five fields, `is_explained`, and `always` and the limit of `main`. Only `is_allowed`, `has_cause` and `ensures` say nothing |
+| A total program ends | Each fair run does, if the calls that the claim names return. An end by overflow counts |
+| The claim could hold because some states are on no fair run | No: with Arm's memory each state that can be reached, and in which nobody has killed the process, is one of a fair run (`is_on_fair_run`, see above) |
+| A rule asked only of settled states leaves a gap | No. `is_defined`, `keeps_to_subset`, `has_rights` and `waits_for_return` are asked when each promised store is made. From each real state steps lead to such a state with the same environment and trace (`can_settle` in the order model), and what a process shows is asked of every state |
+| The trace is what happens in the world | It has the calls, the bytes that are handed over and the answers. A failed call shows `-errno`, and the bytes that it had filled before |
+| All output is the program's | With variables such as `OBJC_HELP=YES` libobjc writes before `main`, and no trace has it |
+| A program that can fault is covered in part | No: without `IsSafe`, nothing is said of any run |
+
 ## Where each assumption stands
 
 `M` is `a64-model/macos/antt/MacOS`.
@@ -128,7 +150,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | Order of memory | `arm` in `a64-model/order/macos`, given for the parameter `M` of `IsCompiledForMac` |
 | What the system reads and fills for a call are plain loads and stores of the calling thread, and each of its steps on what threads share has a place in the order of memory | `Reads`, `Fills` and `Calls` of `arm` |
 | With a `dmb ish` before and after it, a call of libSystem has the place in the order of memory that `arm` gives it | `Calls` of `arm`. That each call has the two barriers is no assumption: `IsCallDefined` in `M/Machine/Process` asks for them, so a file without them doesn't meet the claim (`tests/src/NoBarrier.antt`). See [Calls that order nothing](../../../../../a64-model/README.md#calls-that-order-nothing) |
-| Each store reaches the other threads in finite time | `IsFair` of `arm`, which `is_allowed` uses |
+| Each store reaches the other threads in finite time | `IsFair` of `arm`, which the same three fields use |
 | FPCR is 0 at the start and in new threads, and functions keep it | `HasFirstThread.fpcr` in `M/Start`, `Birth.fpcr` in `M/Machine/Step`, `IsKept.fpcr` in `M/Machine/Process` |
 | Pages of 16 KiB | `IsMacHost.has_pages` |
 | macOS 14.4 or later | `IsMacHost.is_new_enough` |
@@ -142,10 +164,11 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | Descriptors 0 to 2 are open | `IsLaunch.has_standard_files` |
 | No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that has none in the model would be one: `sigaction` for SIGPIPE, a wake with a sleeper, and the address of `errno` |
 | Signals | `kill` of `RawStep` with `Environment.is_deadly`, `Loaded.signals` and `ends_by_default` in `M/Numbers`. SIGPIPE is one of them until `sigaction` ignores it. The signals of faults, such as SIGSEGV, aren't: nobody may send one. That none comes with a handler or stops the process for good is said nowhere |
+| The parent has neither blocked nor ignored SIGTRAP and SIGILL | `IsLaunch.lets_faults_in`. Else a stack overflow or a panic doesn't end the process: its thread runs the same instruction for ever, and the others go on (`launches.py` in the tests of the model) |
 | New memory is used after the call returned | Not assumed: `RunsAs.waits_for_return` demands it |
 | The first stack | `HasFirstThread.has_stack`: 256 KiB below the first `sp` |
 | The clock | The row of `clock_gettime`: any 16 bytes |
-| Threads go on, waits with a limit end, stores arrive | `IsFair` in `M/Machine/Run`, which only `is_allowed` uses |
+| Threads go on, waits with a limit end, a stopped process continues, stores arrive | `IsFair` in `M/Machine/Run`, which only `is_allowed` uses, and in `MeetsClaim` `has_cause` and `ends` |
 
 These weren't in the plan, and are assumed too:
 
@@ -158,6 +181,8 @@ These weren't in the plan, and are assumed too:
 | Nothing is ever mapped below 4 GiB, and none of the program's pages lies above 2^47 | `refuses_byte` and `IsFree` in `M/Machine/Environment`, `Loaded.are_low` and `are_high` |
 | A wait compares and falls asleep in one step, as to wakes at its address, and sees what those threads had done that woke others there before | `sleep` of `Serves` in `M/Machine/Step` |
 | A wake fails only if nobody sleeps there | `wake_there` in `M/Contracts/Contract` |
+| What libSystem writes or opens by itself isn't in the trace | Said nowhere. With a variable such as `OBJC_HELP=YES` libobjc writes to descriptor 2 before the program's first instruction, whatever `main` promises |
+| An access to a page that is there never fails, and the file stays readable | `access` of `RawStep` in `M/Machine/Step` always gives an answer. On a Mac a page of the file is read when it is first used, so a disk that is gone ends the process |
 | The program can't read libSystem's code | `HasFile.are_outside`. A read there is undefined, so this only takes programs away |
 | No listed function ends the process by itself, as libpthread does if it can't allocate a port for a new thread | `contract` in `M/Contracts/Contract`: only `_exit` has an `exit` |
 | The first thread's function doesn't return | Not assumed: `IsNextDefined` demands it |

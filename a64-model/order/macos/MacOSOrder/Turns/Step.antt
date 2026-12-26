@@ -1,0 +1,364 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each thread that has started and not ended can take a step wherever the model says what happens, and one in which it
+-- loads nothing old. Where a function may refuse, it refuses here.
+
+use A64.Machine.Program
+from A64.Machine.Program use
+    Answer, Program, Request, ret, stuck, trap as trap_exit, undefined as undefined_exit
+from A64.Machine.State use State
+from ByteOrder.Promising use Memory
+from ByteOrder.Proofs.Within use Within
+from MacOS.Bytes use repeat
+from MacOS.Function use Function
+from MacOS.Machine.Environment use
+    Sleeper, any_sleeper, are_new as are_all_new, change as change_at, is_asleep_at, is_sleeper
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use
+    IsNextDefined, IsThreadDefined, Next, Pin, Process, Verdict, allowed, calling, faults, is_kept,
+    next_at, ready, running, unclear, verdict
+use MacOS.Machine.Service as Service
+from MacOS.Machine.Service use Ask, Gives, Service
+from MacOS.Machine.Step use
+    IsReturn, RawStep, Serves, access, commit, enter, exit, fault, fault_at_code, finish,
+    has_result, illegal, leave, progress, serve, start, trap
+from MacOS.Numbers use room
+from MacOS.Proofs.GoesOn use CanGive, GoesOn, can_give, result_fits_there
+from MacOS.Proofs.Reading use length_repeat
+from MacOSOrder.Model use Calls, View, arm
+from MacOSOrder.Proofs.Calling use calls_within, can_call
+from MacOSOrder.Proofs.Usable use compares_within
+from MacOSOrder.Turns.Late use
+    TookLate, answers_late, calls_late, compares_late, errno_so, fills_so, reads_late,
+    reads_string_late
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- No thread but the one that steps learns anything.
+abbrev pub AllLate : (now after : Process arm) → Type 0
+AllLate now after = (id : ThreadId) → TookLate now.memory (now.views id) (after.views id)
+
+pub record Steps (now : Process arm) (id : ThreadId) : Type 0 where
+  pub event : Option Event
+  pub after : Process arm
+  pub raw : RawStep now (record { activity = progress id; event = event }) after
+  pub late : AllLate now after
+
+mod _ (now : Process arm) (id : ThreadId) where
+  set_late : (view : View)
+      → TookLate now.memory (now.views id) view
+      → (other : ThreadId)
+      → TookLate now.memory (now.views other) (change_at now.views id view other)
+  set_late view late other = go (eqb other id) refl
+    where
+      go : (is_it : Bool)
+          → eqb other id ≡ is_it
+          → TookLate now.memory (now.views other) (cond is_it view (now.views other))
+      go true same =
+          subst (λ id. TookLate now.memory (now.views id) view) (sym ((eqb-eq-true_iff _ _).0 same))
+            late
+      go false _ = inl refl
+
+  -- ## In a function
+
+  who_sleeps : (test : Sleeper → Bool) (sleepers : List Sleeper)
+      → any_sleeper test sleepers ≡ true
+      → (other : ThreadId) × (any_sleeper (λ it. test it && is_sleeper other it) sleepers ≡ true)
+  who_sleeps _ [] never = absurd (false≢true never)
+  who_sleeps test (first ∷ rest) there = go (test first) refl there (who_sleeps test rest)
+    where
+      Whom : List Sleeper → Type 0
+      Whom sleepers =
+          (other : ThreadId) × (any_sleeper (λ it. test it && is_sleeper other it) sleepers ≡ true)
+
+      go : (is_it : Bool)
+          → test first ≡ is_it
+          → is_it || any_sleeper test rest ≡ true
+          → (any_sleeper test rest ≡ true → Whom rest)
+          → Whom (first ∷ rest)
+      go true is_it _ _ = (first.thread, grind is_it)
+      go false _ there later = let (other, is_there) = later there in (other, grind is_there)
+
+  still_late : {memory between : Memory} {before called looked view : View}
+      → memory.length ≤ between.length
+      → called.loads ≡ before.loads
+      → TookLate between called looked
+      → (view.loads ≡ looked.loads) × (view.is_late ≡ looked.is_late)
+      → TookLate memory before view
+  still_late _ one (inl two) (three, _) = inl (three ∙ two ∙ one)
+  still_late longer _ (inr late) (_, same) = inr λ time early.
+      ap (λ (is_late : ℕ → Bool). is_late time) same ∙ late time (omega (early, longer))
+
+  abbrev CanServe : (asked : Ask) → Type 0
+  CanServe asked =
+      (given : Gives asked) × (event : Option Event) × (after : Process arm) × Serves now id asked
+        given event after
+      × AllLate now after
+
+  mod _ (within : Within now.memory.length (now.views id).views) where
+    here : View
+    here = now.views id
+
+    serves_late : (asked : Ask) → CanGive id asked → CanServe asked
+    serves_late (Service.read address size) _ =
+        let (bytes, view, size_so, goes, late) =
+          reads_late {id = id} (now.views id) within address size in
+        (_, _, _, Serves.read size_so goes, set_late view late)
+    serves_late (Service.read_string address) _ =
+        let (_, _, view, is_string, goes, late) =
+          reads_string_late {id = id} (now.views id) within address in
+        (_, _, _, Serves.read_string is_string goes, set_late view late)
+    serves_late (Service.lend address size) _ = (_, _, _, Serves.lend, λ _. inl refl)
+    serves_late (Service.fill address bytes) _ =
+        let (_, view, goes, _, same) = fills_so {id = id} (now.views id) within address bytes in
+        (_, _, _, Serves.fill goes, set_late view (inl same))
+    serves_late (Service.request asked) _ =
+        let (_, view, goes) = can_call false id within in
+        (_, _, _, Serves.request goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.answer asked) (reply, row, is_its, is_allowed, none_new) =
+        let (_, view, goes) = can_call false id within in
+        (_, _, _,
+          Serves.answer {reply = reply}
+            (record {
+              row = row;
+              is_its_row = is_its;
+              is_allowed = is_allowed;
+              are_new = ap (are_all_new now.environment.is_open) none_new;
+            })
+            goes,
+          set_late view (inl (calls_late goes).0))
+    serves_late (Service.show asked reply) _ =
+        let (_, view, goes) = can_call false id within in
+        (_, _, _, Serves.show goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.choose test) (number, right) =
+        (_, _, _, Serves.choose right, λ _. inl refl)
+    serves_late Service.look _ =
+        let (_, view, goes) = can_call false id within in
+        (_, _, _, Serves.look goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.change f) _ =
+        let (_, view, goes) = can_call false id within in
+        (_, _, _, Serves.change goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.notify notice) _ =
+        let (_, view, goes) = can_call false id within in
+        (_, _, _, Serves.notify goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.unmap first count) _ =
+        let (_, view, goes) = can_call true id within in
+        (_, _, _, Serves.unmap goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.forbid first count) _ =
+        let (_, view, goes) = can_call true id within in
+        (_, _, _, Serves.forbid goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.map _ _) _ = (_, _, _, Serves.refuse_map, λ _. inl refl)
+    serves_late Service.open_up _ =
+        let (_, view, goes) = can_call true id within in
+        (_, _, _, Serves.open_up goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.spawn _ _) _ = (_, _, _, Serves.refuse_spawn, λ _. inl refl)
+    serves_late (Service.sleep address value) _ =
+        let (between, called, first) = can_call false id within in
+        let (within_first, longer) = calls_within within first in
+        let (number, looked, compared, late) =
+          compares_late {id = id} called within_first address in
+        let (_, view, last) = can_call false id (compares_within within_first compared).0 in
+        (_, _, _, Serves.sleep {value = value} first compared last,
+          set_late view (
+            still_late {memory = now.memory} {between = between} {before = now.views id}
+              {called = called} {looked = looked} {view = view} longer (calls_late first).0 late
+              (calls_late last)))
+    serves_late (Service.wait has_limit) _ =
+        let (_, view, goes) = can_call false id within in
+        (_, _, _, Serves.wait refl goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.wake address true) _ =
+        let (_, view, goes) = can_call true id within in
+        (_, _, _, Serves.wake_all goes, set_late view (inl (calls_late goes).0))
+    serves_late (Service.wake address false) _ =
+        let (_, view, goes) = can_call true id within in
+        by_sleeper goes (any_sleeper (is_asleep_at address) now.environment.sleepers) refl
+      where
+        by_sleeper : {memory : Memory} {view : View}
+            → Calls true id now.memory (now.views id) memory view
+            → (is_any : Bool) → any_sleeper (is_asleep_at address) now.environment.sleepers ≡ is_any
+            → CanServe (Service.wake address false)
+        by_sleeper {view} goes true there =
+            let (other, is_there) =
+              who_sleeps (is_asleep_at address) now.environment.sleepers there in
+            (_, _, _, Serves.wake_one other goes is_there, set_late view (inl (calls_late goes).0))
+        by_sleeper {view} goes false none_there =
+            (_, _, _, Serves.wake_nobody goes none_there, set_late view (inl (calls_late goes).0))
+
+    -- ## Back to the caller
+
+    abbrev back : (before : State) (result : ℕ) → State
+    back before result = record {
+      x = λ n. cond (is_kept n || leb 31 n) (before.x n) (cond (eqb n 0) result 0);
+      sp = before.sp;
+      pc = before.x 30;
+      flags = record { n = false; z = false; c = false; v = false };
+      v = λ n. cond (leb 32 n) (before.v n) (cond (leb 8 n && leb n 15) (before.v n % 2 ^ 64) 0);
+      fpcr = before.fpcr;
+      fpsr = 0;
+    }
+
+    returns_so : (before : State) (is_int : Bool) (result : ℕ)
+        → result < cond is_int (2 ^ 32) (2 ^ 64)
+        → IsReturn before is_int result (back before result)
+    returns_so before is_int result low = record {
+      at_caller = refl;
+      gives = by_kind is_int low;
+      keeps = record {
+        registers = λ n from to. grind (from, to);
+        stack = refl;
+        vectors = λ n from to. grind (from, to);
+        fpcr = refl;
+      };
+      no_others = (λ n other. grind other, λ n other. grind other);
+      are_words = record {
+        general = λ n. word_there (is_kept n || leb 31 n) (eqb n 0);
+        vectors = λ n. vector_there (leb 32 n) (leb 8 n && leb n 15);
+        stack = omega;
+        status = omega;
+      };
+    }
+      where
+        by_kind : (is_int : Bool)
+            → result < cond is_int (2 ^ 32) (2 ^ 64)
+            → has_result is_int result result ≡ true
+        by_kind true low = grind low
+        by_kind false low = grind_qf
+
+        is_word : result < 2 ^ 64
+        is_word = go is_int low
+          where
+            go : (is_int : Bool) → result < cond is_int (2 ^ 32) (2 ^ 64) → result < 2 ^ 64
+            go true low = omega low
+            go false low = low
+
+        word_there : {n : ℕ} (is_same is_first : Bool)
+            → cond is_same 0 (cond is_same (before.x n) (cond is_first result 0)) < 2 ^ 64
+        word_there true _ = omega
+        word_there false true = is_word
+        word_there false false = omega
+
+        vector_there : {n : ℕ} (is_other is_kept : Bool)
+            → cond is_other 0 (cond is_other (before.v n) (cond is_kept (before.v n % 2 ^ 64) 0))
+              < 2 ^ 128
+        vector_there true _ = omega
+        vector_there false true = omega
+        vector_there false false = omega
+
+    -- ## Any thread
+
+    abbrev Can : Type 0
+    Can = Steps now id
+
+    unknowns : {verdict : Verdict} → ¬ (verdict ≡ unclear) → verdict ≡ unclear → ⊥
+    unknowns not it = not it
+
+    pub ready_steps : (s : State) (next : Next)
+        → now.threads id ≡ ready s
+        → next_at now.environment id s.pc ≡ next
+        → IsNextDefined now id s next
+        → Can
+    ready_steps s (Next.instruction i) is_it at _ = record {
+      event = none;
+      after = _;
+      raw = start is_it at;
+      late = set_late _ (inl refl);
+    }
+    ready_steps s (Next.call function) is_it at _ = record {
+      event = none;
+      after = _;
+      raw = enter is_it at;
+      late = set_late _ (inl refl);
+    }
+    ready_steps s Next.finish is_it at _ =
+        let (_, view, goes) = can_call true id within in
+        record {
+          event = _;
+          after = _;
+          raw = finish is_it at goes;
+          late = set_late view (inl (calls_late goes).0);
+        }
+    ready_steps s Next.no_code is_it at _ = record {
+      event = none;
+      after = _;
+      raw = fault_at_code is_it at (inl refl);
+      late = λ _. inl refl;
+    }
+    ready_steps s Next.unknown _ _ never = absurd never
+
+    asks_step : (s : State) (asked : Request) (rest : Answer asked → Program State)
+        → now.threads id ≡ running s (A64.Machine.Program.ask asked rest)
+        → (verdict_so : Verdict) → verdict now.environment id asked ≡ verdict_so
+        → ¬ (verdict now.environment id asked ≡ unclear)
+        → Can
+    asks_step s asked rest is_it allowed so _ =
+        let (_, _, view, goes, late) = answers_late {id = id} (now.views id) within asked in
+        record { event = none; after = _; raw = access is_it so goes; late = set_late view late }
+    asks_step s asked rest is_it faults so _ = record {
+      event = none;
+      after = _;
+      raw = fault is_it so (inl refl);
+      late = λ _. inl refl;
+    }
+    asks_step s asked rest is_it unclear so clear = absurd (clear so)
+
+    pub running_steps : (s : State) (rest : Program State)
+        → now.threads id ≡ running s rest
+        → IsThreadDefined now id (running s rest)
+        → Can
+    running_steps s (ret after) is_it _ = record {
+      event = none;
+      after = _;
+      raw = commit is_it;
+      late = set_late _ (inl refl);
+    }
+    running_steps s (A64.Machine.Program.exit (trap_exit code)) is_it _ = record {
+      event = none;
+      after = _;
+      raw = trap is_it;
+      late = λ _. inl refl;
+    }
+    running_steps s (A64.Machine.Program.exit (undefined_exit code)) is_it _ = record {
+      event = none;
+      after = _;
+      raw = illegal is_it;
+      late = λ _. inl refl;
+    }
+    running_steps s (A64.Machine.Program.exit (stuck _)) _ never = absurd never
+    running_steps s (A64.Machine.Program.ask asked rest) is_it (clear, _) =
+        asks_step s asked rest is_it (verdict now.environment id asked) refl clear
+
+    pub calling_steps : (function : Function) (s : State) (pins : List Pin) (rest : Service)
+        → now.threads id ≡ calling function s pins rest
+        → GoesOn id rest
+        → IsThreadDefined now id (calling function s pins rest)
+        → Can
+    calling_steps function s pins (Service.ask asked rest) is_it goes _ =
+        let (_, event, _, serves, late) = serves_late asked (can_give id asked rest goes) in
+        record { event = event; after = _; raw = serve is_it serves; late = late }
+    calling_steps function s pins (Service.give is_int result errno) is_it goes _ =
+        let (_, between, stores, within_there, same) =
+          fills_so {id = id} (now.views id) within (s.sp - room) (repeat room 0) in
+        let (_, seen, sets, same_too) =
+          errno_so {id = id} between within_there (now.environment.errno_at id) errno in
+        record {
+          event = none;
+          after = _;
+          raw =
+              leave is_it
+                (returns_so s is_int result (result_fits_there id is_int result errno goes))
+                (length_repeat room 0) stores sets;
+          late = set_late _ (inl (same_too ∙ same));
+        }
+    calling_steps function s pins (Service.exit code) is_it _ _ = record {
+      event = none;
+      after = _;
+      raw = exit is_it;
+      late = λ _. inl refl;
+    }
+    calling_steps function s pins Service.undefined _ _ never = absurd never

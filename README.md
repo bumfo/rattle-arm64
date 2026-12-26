@@ -10,6 +10,12 @@ Research preview. Not maintained and not accepting contributions.
 >
 > The latest `dev` also has changes to the x86-64 Linux compiler that aren't fully checked: its proofs pass on a Mac, but the independent recheck and upstream's full tests haven't been repeated. So don't call it verified. The last commit whose compiler has been through all of these is `8029c1450` ([what that covers](ARM64-BOOTSTRAP.md#follow-up-the-x86-64-proofs)).
 
+<!-- NOT IN FORCE. The wording for the second warning's first paragraph, for the day on which all proofs, readers and tests
+agree on one commit. Until then the paragraph above holds, and this one is no result.
+
+> This is a fork that also builds programs for macOS on Apple silicon ([ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md)). At the baseline, `rattle build` for macOS proves that a program without foreign code keeps the contract of its `main`, and a theorem that AnTT has checked says that the file does what was proved, on our model of an Apple processor and of macOS. Read [what is assumed and what isn't claimed](ARM64-PROOF.md#what-may-be-said) first: we trust a contract for each of 58 functions of macOS, where upstream trusts a model of Linux. Such programs are slow, 23 to 206 times as long as LLVM's on our show cases. No theorem covers the files of dev, which is the default, and of O3, and building one checks none of the program's proofs. Plain Rattle code then has nothing that stops a wrong index or an overflow. [Check its proofs first](ARM64-BOOTSTRAP.md#checking-a-programs-proofs-on-a-mac).
+-->
+
 Rattle is a Rust-like, dependently-typed language with the following goals:
 
 - **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.
