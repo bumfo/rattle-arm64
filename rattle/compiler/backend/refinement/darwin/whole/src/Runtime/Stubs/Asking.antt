@@ -1,0 +1,352 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A routine calls a function of libSystem, which asks the kernel for one service, and goes on with the answer.
+
+from A64.Machine.State use State
+from MacOS.Function use Function as MacFunction, create_thread, mmap, munmap
+from MacOS.Numbers use page_bytes
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip, byte_or_zero, code_only, word_at
+from Rattle.assembler.specs.Assembler use Binds, Fragment, HasLabels, Is, Label, Placement, ◌▹◌
+from Rattle.assembler.specs.Encoding use encode
+from Rattle.assembler.specs.Instructions use Instruction, R8, R9, Rax, Rcx, Rdi, Rdx, Rsi, Rsp
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.runtime.specs.Mac use CallsFunction, Orders
+use Rattle.runtime.types.{macos-library-Function as Listed}
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleRacesA64.Steps use has_word
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use Service, unmaps, whole_pages
+from RattleThreads.Stubs use Condition
+from RattleWhole.Convention use InOrder, has_its_region, with_notes
+from RattleWhole.Host use child_ends, gives_up_region, has_words, is_granted, later_service, resumed
+use RattleWhole.Libsystem.{Home}
+from RattleWhole.Libsystem use
+    Fixed, Ghost, Home, back_with, comes_back, is_outside, mac_chip, may_change, none_yet,
+    of_first_thread, of_other_thread, refused, returns, room_of
+from RattleWhole.Runtime.Calling use Covers, isnt_true
+from RattleWhole.Runtime.Placed use IsBuilt, Parts, function_of
+from RattleWhole.Runtime.Stubs.Calm use fits_notes
+from RattleWhole.Runtime.Stubs.Routine use
+    HasFrame, IsCalling, IsWithin, as_shown, calls_function, segment, still_within
+from RattleWhole.Runtime.Stubs.Rules use Performs
+from RattleWhole.Runtime.Stubs.Serving use Asks, ComesBack, outside_room, serves_later
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The first byte of this code.
+abbrev pub Begins : ℕ → Fragment → Type 0
+Begins byte Code = (at : Placement) (from to : ℕ) → Code at from to → at.image.text from ≡ some byte
+
+pub begins_with : {i : Instruction} {Rest : Fragment} (byte : ℕ)
+    → (0 < length (encode i)) × (get_or (encode i) 0 0 ≡ byte)
+    → Begins byte (Is i ▹ Rest)
+begins_with _ (isnt_empty, is) at from _ code =
+    subst (λ address. at.image.text address ≡ some _) {x = from + 0} {y = from} (omega only)
+      (code.first.has_text.byte 0 isnt_empty ∙ ap some is)
+
+pub begins_after : {label : Label} {Rest : Fragment} {byte : ℕ}
+    → Begins byte Rest
+    → Begins byte (Binds label ▹ Rest)
+begins_after begins at from _ code =
+    subst (λ address. at.image.text address ≡ some _) code.first.0
+      (begins at code.middle _ code.rest)
+
+pub begins_first :
+    {First Rest : Fragment} {byte : ℕ} → Begins byte First → Begins byte (First ▹ Rest)
+begins_first begins at from _ code = begins at from _ code.first
+
+fails_second : (a b c : Bool) {d e : Bool} → d ≡ false → a && b && (c && d && e) ≡ false
+fails_second true true true fails = rw fails refl
+fails_second true true false _ = refl
+fails_second true false _ _ = refl
+fails_second false _ _ _ = refl
+
+fails_next : (before : Bool) {after : Bool} → before && false && after ≡ false
+fails_next true = refl
+fails_next false = refl
+
+second_differs : (image : Image) (at first second : ℕ) (rest : List ℕ)
+    → eqb (word_at (code_only image) (at + 4)) second ≡ false
+    → has_words image at (first ∷ second ∷ rest) ≡ false
+second_differs image at one two rest fails =
+    fails_second (has_word image at) (eqb (word_at (code_only image) at) one)
+      (has_word image (at + 4)) {e = has_words image (at + 4 + 4) rest} fails
+
+third_differs : (image : Image) (at first second third : ℕ) (rest : List ℕ)
+    → eqb (word_at (code_only image) (at + 4 + 4)) third ≡ false
+    → has_words image at (first ∷ second ∷ third ∷ rest) ≡ false
+third_differs image at one two three rest fails =
+    fails_later (has_word image at && eqb (word_at (code_only image) at) one)
+      (second_differs image (at + 4) two three rest fails)
+  where
+    fails_later : (before : Bool) {after : Bool} → after ≡ false → before && after ≡ false
+    fails_later true fails = fails
+    fails_later false _ = refl
+
+-- A new thread ends with `mov x0, #0`, whose first byte is 0, and `cbz x24, +4`, whose first byte is 56.
+isnt_restoring : (image : Image) (at byte : ℕ)
+    → (code_only image).bytes (at + 4) ≡ some byte
+    → ¬ (byte % 256 ≡ 0)
+    → has_words image at child_ends ≡ false
+unfolding word_at
+isnt_restoring image at byte is_there isnt_zero =
+    second_differs image at 0xd5033bbf 0xd2800000 (drop 2 child_ends)
+      (isnt_true _ λ same. isnt_zero (grind_qf only (same, ap byte_or_zero is_there)))
+
+isnt_ending : (image : Image) (at byte : ℕ)
+    → (code_only image).bytes (at + 4 + 4) ≡ some byte
+    → ¬ (byte % 256 ≡ 56)
+    → has_words image at child_ends ≡ false
+unfolding word_at
+isnt_ending image at byte is_there differs =
+    third_differs image at 0xd5033bbf 0xd2800000 0xb4000038 (drop 3 child_ends)
+      (isnt_true _ λ same. differs (grind_qf only (same, ap byte_or_zero is_there)))
+
+-- `munmap` may end the thread, and `pthread_create` stores a word for its caller.
+abbrev pub is_simple : MacFunction → Bool
+is_simple munmap = false
+is_simple create_thread = false
+is_simple _ = true
+
+mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Linked} {parts : Parts}
+    {build : Build (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))}
+    (built : IsBuilt fixed region_start interface linked parts build) {entry : ℕ}
+    {labels : Label → ℕ} (has_label : HasLabels linked entry labels)
+    (scratch : (address : ℕ) → Bool) (first : Core) where
+  abbrev abi : Abi (mac_chip fixed)
+  abi = with_notes fixed (abi_for a64_chip interface)
+
+  pub resumes_simply : (function : MacFunction) (registers : State) (ghost : Ghost) (result : ℤ)
+      → is_simple function ≡ true
+      → has_its_region ghost.home ≡ true
+      → fixed.entries registers.pc ≡ some function
+      → resumed fixed region_start registers ghost result ≡ record ghost { doing = returns result }
+  resumes_simply mmap registers ghost result _ has_region is_there =
+      rw is_there (by_home ghost.home has_region)
+    where
+      by_home : (home : Home)
+          → has_its_region home ≡ true
+          → elim home [
+            | none_yet ↦
+                cond
+                  (is_granted result)
+                  (record ghost {
+                    doing = returns (pos region_start);
+                    home = of_first_thread region_start;
+                  })
+                  (record ghost { doing = returns (negsuc 0); home = refused })
+            | _ ↦ record ghost { doing = returns result }
+          ]
+            ≡ record ghost { doing = returns result }
+      by_home none_yet never = absurd (false≢true never)
+      by_home refused never = absurd (false≢true never)
+      by_home (of_first_thread _) _ = refl
+      by_home of_other_thread _ = refl
+  resumes_simply munmap _ _ _ never _ _ = absurd (false≢true never)
+  resumes_simply _ _ _ _ _ _ is_there = rw is_there refl
+
+  pub changes_the_room : (function : MacFunction) (registers : State) (result : ℤ) (address : ℕ)
+      → is_simple function ≡ true
+      → may_change (comes_back function result) registers address ≡ true
+      → in_range (room_of registers) address ≡ true
+  changes_the_room create_thread _ _ _ never _ = absurd (false≢true never)
+  changes_the_room _ _ _ _ _ changes = changes
+
+  -- `s` is the core before the arguments go to C's registers.
+  pub record HasPassed (s : Core) (state : State) : Type 0 where
+    pub x0 : state.x 0 ≡ s.register Rdi
+    pub x1 : state.x 1 ≡ s.register Rsi
+    pub x2 : state.x 2 ≡ s.register Rdx
+    pub x3 : state.x 3 ≡ s.register Rcx
+    pub x4 : state.x 4 ≡ s.register R8
+    pub x5 : state.x 5 ≡ s.register R9
+    pub stack : state.sp ≡ s.register Rsp
+    pub outside : (part : Range)
+        → ((address : ℕ) → in_range part address ≡ true → scratch address ≡ false)
+        → is_outside state part ≡ true
+
+  mod _ {readable writable : ℕ → Bool} {base : ℕ → ℕ}
+      (covers : Covers build scratch readable writable) {kept : Ghost} {Rest : Fragment} where
+    pub asks : {After : ℤ → Condition build} {s : Core} {depth : ℕ} {clean : Bool}
+        → HasFrame scratch first
+        → (function : Listed) (service : Service) → is_simple (function_of function) ≡ true
+        → IsWithin scratch first base depth s
+        → depth % 16 ≡ 8
+        → depth ≤ 2 ^ 16
+        → InOrder kept
+        → ((state : State) (ghost : Ghost)
+            → HasPassed s state
+            → later_service fixed region_start state ghost (function_of function) ≡ some service)
+        → ((state : State)
+            → HasPassed s state
+            → (result : ℤ) (readable writable : ℕ → Bool) → Covers build scratch readable writable
+            → (base : ℕ → ℕ) (t : Core) (errno : ℕ)
+            → ComesBack built has_label scratch first
+                (function_of function)
+                result state base depth s t errno
+            → Performs fixed abi build
+                (segment built has_label scratch readable writable base (After result))
+                (back_with kept errno)
+                true Rest t)
+        → Performs fixed abi build
+            (segment built has_label scratch readable writable base
+              (Asks built has_label scratch first service After))
+            kept clean
+            (CallsFunction function ▹ Rest)
+            s
+    asks {s} {depth} frame function service simple within is_aligned is_low in_order is next =
+        calls_function built has_label scratch covers function
+          (omega only (within.stack, frame.has_room, is_low))
+          λ registers ghost address calling.
+            let shown = as_shown calling.fits.are_words calling.shows in
+            let given : HasPassed s registers.state = record {
+              x0 = shown.register Rax refl;
+              x1 = shown.register Rcx refl;
+              x2 = shown.register Rdx refl;
+              x3 = shown.register Rsi refl;
+              x4 = shown.register Rdi refl;
+              x5 = shown.register R8 refl;
+              stack = shown.stack;
+              outside =
+                  outside_room built has_label scratch first {state = registers.state} frame
+                    (ap (λ sp. sp + depth) shown.stack ∙ within.stack) is_low;
+            } in
+            (within.outside,
+              serves_later built has_label scratch first frame (function_of function) service
+                calling (still_within scratch first _ within refl refl refl refl) is_aligned is_low
+                in_order (is registers.state ghost given)
+                (λ result.
+                  resumes_simply (function_of function) registers.state ghost result simple
+                    (ap has_its_region (fits_notes calling.fits).home ∙ in_order.has_region)
+                    calling.is_there)
+                (λ result address.
+                  changes_the_room (function_of function) registers.state result address simple)
+                λ result readable writable covers base t errno back.
+                  next registers.state given result readable writable covers base t errno (record {
+                    within = back.within;
+                    finds = back.finds;
+                    same_bytes = back.same_bytes;
+                    is_word = back.is_word;
+                  }))
+
+  abbrev its : Placement
+  its = record { image = linked; base = entry; offset = labels; has_label = has_label }
+
+  -- This code behind a call of `munmap` isn't the end of a new thread.
+  abbrev pub IsntEnd : Fragment → Type 0
+  IsntEnd Rest =
+      (from to : ℕ) → (Orders ▹ Rest) its from to → has_words fixed.image from child_ends ≡ false
+
+  in_image : {address byte : ℕ}
+      → linked.text address ≡ some byte
+      → (code_only fixed.image).bytes address ≡ some byte
+  in_image {address} here =
+      let (is_byte, is_code) = built.has_constants.has_code _ _ here in
+      ap (λ (bytes : ℕ → Option ℕ). bytes address) (sym built.same_code) ∙ rw is_code is_byte
+
+  pub isnt_end : {Rest : Fragment} (byte : ℕ) → Begins byte Rest → ¬ (byte % 256 ≡ 0) → IsntEnd Rest
+  isnt_end byte begins differs from _ code =
+      isnt_restoring fixed.image from byte
+        (in_image (
+          subst (λ address. linked.text address ≡ some byte) code.first.ends
+            (begins _ _ _ code.rest)))
+        differs
+
+  pub isnt_end_later : {label : Label} {i : Instruction} {Next : Fragment} (byte : ℕ)
+      → length (encode i) ≡ 4
+      → Begins byte Next
+      → ¬ (byte % 256 ≡ 56)
+      → IsntEnd (Binds label ▹ Is i ▹ Next)
+  isnt_end_later byte is_word begins differs from _ code =
+      isnt_ending fixed.image from byte
+        (in_image (
+          subst (λ address. linked.text address ≡ some byte)
+            (omega only (code.first.ends, code.rest.first, code.rest.rest.first.ends, is_word))
+            (begins _ _ _ code.rest.rest.rest)))
+        differs
+
+  -- What the thread runs after `munmap` isn't its end, so it keeps its region.
+  keeps_region : {kept : Ghost} {Rest : Fragment} {s : Core} {registers : Registers} {ghost : Ghost}
+      → IsntEnd Rest
+      → IsCalling built has_label scratch munmap kept Rest s (registers, ghost)
+      → gives_up_region fixed region_start registers.state ghost ≡ false
+  keeps_region {registers} {ghost} isnt calling =
+      let link : registers.state.x 30 ≡ calling.back =
+        omega only (calling.shows.link, calling.fits.are_words.general 30 omega omega) in
+      let isnt = isnt _ _ calling.rest in
+      rw (link, isnt)
+        (fails_next (
+          elim ghost.home [ of_other_thread ↦ true | _ ↦ false ]
+          && eqb registers.state.sp ghost.c_stack
+          && eqb (registers.state.x 24) ghost.c_stack))
+
+  mod _ {readable writable : ℕ → Bool} {base : ℕ → ℕ}
+      (covers : Covers build scratch readable writable) {kept : Ghost} {Rest : Fragment} where
+    pub asks_unmap : {After : ℤ → Condition build} {s : Core} {depth : ℕ} {clean : Bool}
+        → IsntEnd Rest
+        → HasFrame scratch first
+        → IsWithin scratch first base depth s
+        → depth % 16 ≡ 8
+        → depth ≤ 2 ^ 16
+        → InOrder kept
+        → (start size : ℕ) → s.register Rdi ≡ start
+        → s.register Rsi ≡ size
+        → start % page_bytes ≡ 0
+        → 0 < size
+        → ((address : ℕ)
+            → in_range (whole_pages (range start size)) address ≡ true
+            → scratch address ≡ false)
+        → ((state : State) (result : ℤ) (readable writable : ℕ → Bool)
+            → Covers build scratch readable writable
+            → (base : ℕ → ℕ) (t : Core) (errno : ℕ)
+            → ComesBack built has_label scratch first munmap result state base depth s t errno
+            → Performs fixed abi build
+                (segment built has_label scratch readable writable base (After result))
+                (back_with kept errno)
+                true Rest t)
+        → Performs fixed abi build
+            (segment built has_label scratch readable writable base
+              (Asks built has_label scratch first (unmaps (range start size)) After))
+            kept clean
+            (CallsFunction Listed.Unmap ▹ Rest)
+            s
+    asks_unmap {s} {depth} isnt frame within is_aligned is_low in_order start size is_start is_size
+          on_page isnt_empty is_apart next =
+        calls_function built has_label scratch covers Listed.Unmap
+          (omega only (within.stack, frame.has_room, is_low))
+          λ registers ghost address calling.
+            let shown = as_shown calling.fits.are_words calling.shows in
+            let keeps = keeps_region isnt calling in
+            let x0 : registers.state.x 0 ≡ start = shown.register Rax refl ∙ is_start in
+            let x1 : registers.state.x 1 ≡ size = shown.register Rcx refl ∙ is_size in
+            let is_fine : (eqb (start % page_bytes) 0 ≡ true) × (ltb 0 size ≡ true) =
+              grind_qf only (on_page, isnt_empty) in
+            let outside =
+              outside_room built has_label scratch first {state = registers.state} frame
+                (ap (λ sp. sp + depth) shown.stack ∙ within.stack) is_low
+                (whole_pages (range start size)) is_apart in
+            (within.outside,
+              serves_later built has_label scratch first frame munmap (unmaps (range start size))
+                calling (still_within scratch first _ within refl refl refl refl) is_aligned is_low
+                in_order
+                (rw (x0, x1, calling.fits.still_clean refl, is_fine.0, is_fine.1, keeps, outside)
+                  refl)
+                (λ result. rw (calling.is_there, keeps) refl) (λ result address changes. changes)
+                λ result readable writable covers base t errno back.
+                  next registers.state result readable writable covers base t errno (record {
+                    within = back.within;
+                    finds = back.finds;
+                    same_bytes = back.same_bytes;
+                    is_word = back.is_word;
+                  }))

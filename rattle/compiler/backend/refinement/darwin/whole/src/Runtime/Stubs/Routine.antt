@@ -1,0 +1,390 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What every routine of the runtime does: it stores the return address, makes room, calls functions of libSystem
+-- through the words that dyld fills in, and returns. `IsWithin` says what stays all that time.
+
+from A64.Machine.State use State
+from MacOS.Bytes use text
+from MacOS.Function use Function as MacFunction, symbol as symbol_of
+from MacOS.Numbers use room
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Aarch64.Registers use is_sp, x_number
+from Rattle.assembler.specs.Assembler use Fragment, HasLabels, Label, Placement, ◌▹◌
+from Rattle.assembler.specs.Follows use Allows, Shows
+from Rattle.assembler.specs.Instructions use
+    R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, load, register_number, set_register
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.base.specs.Text use Text
+from Rattle.runtime.specs.Mac use CallsFunction, CallsSlot, Orders, PassesArguments, slot_of
+use Rattle.runtime.types.{macos-library-Function as Listed}
+from Rattle.runtime.types use macos-library-Function as Listed, system_library-Slots as Slots
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleFunction.Processor use plain, reads, writes
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleTableAssembly.Reserve use stack_reserve
+from RattleThreads.Build use Build
+from RattleThreads.Stubs use Condition, HasImage
+from RattleWhole.Convention use with_notes
+from RattleWhole.Frames use or_left, or_right
+from RattleWhole.InWords use InWords
+from RattleWhole.Libsystem use Fixed, Ghost, is_at_code, mac_chip
+from RattleWhole.Runtime.Calling use Covers, SameOutside
+from RattleWhole.Runtime.Placed use IsBuilt, Parts, constants, function_of, names_of, slot_address
+from RattleWhole.Runtime.Stubs.Calm use Fits
+from RattleWhole.Runtime.Stubs.Names use same_function
+from RattleWhole.Runtime.Stubs.Rules use
+    Performs, Task, calls, fences, finds_image, loads, moves, regroups, takes_marker, ◌◁◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Which of the six arguments is in which register.
+abbrev pub to_c : Core → Core
+to_c s = set_register R8 (s.register R9) (
+    set_register Rdi (s.register R8) (
+      set_register Rax (s.register Rdi) (
+        set_register Rcx (s.register Rsi)
+          (set_register Rsi (s.register Rcx) (set_register R11 (s.register Rsi) s)))))
+
+-- ## Registers as macOS reads them
+
+pub record AreAsShown (state : State) (register_of : Register → ℕ) : Type 0 where
+  pub register : (r : Register) → is_sp r ≡ false → state.x (x_number r) ≡ register_of r
+  pub stack : state.sp ≡ register_of Rsp
+
+pub as_shown : {registers : Registers} {pc : ℕ} {s : Core}
+    → InWords registers.state
+    → Shows a64_chip registers pc s
+    → AreAsShown registers.state s.register
+as_shown {registers} {s} words shows = record {
+  register = λ r isnt_sp.
+      let is : s.register r ≡ registers.state.x (x_number r) % 2 ^ 64 =
+        ap (λ it. it r) (sym shows.register) ∙ rw isnt_sp refl in
+      let small = is_small r isnt_sp in omega only (is, small);
+  stack = omega only (ap (λ it. it Rsp) shows.register, words.stack);
+}
+  where
+    is_small : (r : Register) → is_sp r ≡ false → registers.state.x (x_number r) < 2 ^ 64
+    is_small r isnt_sp =
+        words.general (x_number r) (by_register r isnt_sp).0 (by_register r isnt_sp).1
+      where
+        by_register : (r : Register) → is_sp r ≡ false → (x_number r < 31) × ¬ (x_number r ≡ 18)
+        by_register Rax _ = (omega only, omega only)
+        by_register Rcx _ = (omega only, omega only)
+        by_register Rdx _ = (omega only, omega only)
+        by_register Rsi _ = (omega only, omega only)
+        by_register Rdi _ = (omega only, omega only)
+        by_register R8 _ = (omega only, omega only)
+        by_register R9 _ = (omega only, omega only)
+        by_register R10 _ = (omega only, omega only)
+        by_register R11 _ = (omega only, omega only)
+        by_register Rbx _ = (omega only, omega only)
+        by_register R12 _ = (omega only, omega only)
+        by_register R13 _ = (omega only, omega only)
+        by_register R14 _ = (omega only, omega only)
+        by_register R15 _ = (omega only, omega only)
+        by_register Rbp _ = (omega only, omega only)
+        by_register Rsp never = absurd (true≢false never)
+
+set_twice : (r : Register) (before after : ℕ) (s : Core)
+    → (set_register r after (set_register r before s)).register ≡ (set_register r after s).register
+set_twice r before after s =
+    λ i other. once (eqb (register_number other) (register_number r)) (s.register other) i
+  where
+    once :
+        (is_it : Bool) (old : ℕ) → cond is_it after (cond is_it before old) ≡ cond is_it after old
+    once true _ = refl
+    once false _ = refl
+
+-- ## The frame
+
+-- One routine's own bytes: `scratch` is its part of the stack. `first` is its core once the return address is stored.
+mod _ (scratch : (address : ℕ) → Bool) (first : Core) where
+  pub record HasFrame : Type 0 where
+    pub floor : ℕ
+    pub is_aligned : first.register Rsp % 16 ≡ 8
+    pub is_low : first.register Rsp + 8 < 2 ^ 47
+    pub has_room : floor + stack_reserve ≤ first.register Rsp + 8
+    pub is_scratch :
+        (address : ℕ) → floor ≤ address → address < first.register Rsp + 8 → scratch address ≡ true
+    pub can_return : IsUserAddress (load 8 (first.register Rsp) first.bytes)
+
+  -- `depth` bytes below the return address the stack ends, outside `scratch` memory is as `base` has it, and the
+  -- registers that a function keeps are the caller's.
+  pub record IsWithin (base : ℕ → ℕ) (depth : ℕ) (s : Core) : Type 0 where
+    pub stack : s.register Rsp + depth ≡ first.register Rsp
+    pub returns : load 8 (first.register Rsp) s.bytes ≡ load 8 (first.register Rsp) first.bytes
+    pub outside : (address : ℕ) → scratch address ≡ false → s.bytes address ≡ base address
+    pub registers : map s.register callee_saved ≡ map first.register callee_saved
+    pub unnamed : s.unnamed ≡ first.unnamed
+
+  pub still_within : {base : ℕ → ℕ} {depth : ℕ} {s : Core} (t : Core)
+      → IsWithin base depth s
+      → t.register Rsp ≡ s.register Rsp
+      → t.bytes ≡ s.bytes
+      → map t.register callee_saved ≡ map s.register callee_saved
+      → t.unnamed ≡ s.unnamed
+      → IsWithin base depth t
+  still_within t it same_stack same_bytes same_registers same_unnamed = record {
+    stack = rw same_stack it.stack;
+    returns = rw same_bytes it.returns;
+    outside = rw same_bytes it.outside;
+    registers = same_registers ∙ it.registers;
+    unnamed = same_unnamed ∙ it.unnamed;
+  }
+
+  -- The frame's bytes are the routine's.
+  mod _ (frame : HasFrame) {readable writable : ℕ → Bool} where
+    pub may_store : (address size : ℕ)
+        → ((address : ℕ) → scratch address ≡ true → writable address ≡ true)
+        → frame.floor ≤ address
+        → address + size ≤ first.register Rsp + 8
+        → Allows (plain readable writable) (some (writes (range address size)))
+    may_store address size writes_there above below = record {
+      each = λ a from to.
+          writes_there a (frame.is_scratch a (omega only (from, above)) (omega only (to, below)));
+      is_low = omega only (below, frame.is_low);
+    }
+
+    pub may_load : (address size : ℕ)
+        → ((address : ℕ) → scratch address ≡ true → readable address ≡ true)
+        → frame.floor ≤ address
+        → address + size ≤ first.register Rsp + 8
+        → Allows (plain readable writable) (some (reads (range address size)))
+    may_load address size reads_there above below = record {
+      each = λ a from to.
+          reads_there a (frame.is_scratch a (omega only (from, above)) (omega only (to, below)));
+      is_low = omega only (below, frame.is_low);
+    }
+
+    -- libSystem may use the room below this `sp`, which leaves the return address as it is.
+    pub in_scratch : (sp address : ℕ)
+        → sp ≤ first.register Rsp
+        → first.register Rsp ≤ sp + 2 ^ 16
+        → in_range (range (sp - room) room) address ≡ true
+        → scratch address ≡ true
+    in_scratch sp address below above inside =
+        let (from, to) : (sp - room ≤ address) × (address < sp - room + room) =
+          grind_qf only inside in
+        frame.is_scratch address (omega only (from, above, frame.has_room))
+          (omega only (to, below, above, frame.has_room))
+
+-- ## The runtime's own slots
+
+pub record IsListed (parts : Parts) (function : Listed) : Type 0 where
+  pub name : Text
+  pub is_named : get_elem? (names_of parts) (slot_of function) ≡ some name
+  pub has_symbol : text (symbol_of (function_of function)) ≡ 95 ∷ name
+
+is_listed : (parts : Parts) (function : Listed) → IsListed parts function
+unfolding text
+is_listed _ Listed.Exit = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.Map = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.Unmap = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.Protect = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.PrepareAttributes = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.SetDetached = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.CreateThread = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.Wait = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.WaitWithTimeout = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.WakeOne = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.WakeAll = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.Yield = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.SetAction = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.Configuration = record { name = _; is_named = refl; has_symbol = refl }
+is_listed _ Listed.Write = record { name = _; is_named = refl; has_symbol = refl }
+
+-- ## A build that has the runtime
+
+found_inside : {A : Type 0} (list : List A) (index : ℕ) {it : A}
+    → get_elem? list index ≡ some it
+    → index < length list
+found_inside [] _ never = absurd (none-ne-some _ never)
+found_inside (_ ∷ _) zero _ = omega
+found_inside (_ ∷ rest) (suc index) is = omega only (found_inside rest index is)
+
+mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Linked} {parts : Parts}
+    {build : Build (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))}
+    (built : IsBuilt fixed region_start interface linked parts build) where
+  abbrev abi : Abi (mac_chip fixed)
+  abi = with_notes fixed (abi_for a64_chip interface)
+
+  -- Memory has the image's words.
+  pub constant_holds : (address : ℕ) {bytes : ℕ → ℕ}
+      → ((i : ℕ) → i < 8 → is_some (build.host.image.bytes (address + i)) ≡ true)
+      → HasImage build bytes
+      → load 8 address bytes ≡ load 8 address (constants linked build.host.image)
+  constant_holds address {bytes} is_there has =
+      load_cong 8 address address (constants linked build.host.image) bytes
+        λ i inside. ap (λ byte. byte % 256) (same (address + i) (is_there i inside))
+    where
+      same : (a : ℕ)
+          → is_some (build.host.image.bytes a) ≡ true
+          → bytes a ≡ constants linked build.host.image a
+      same a = by_byte (build.host.image.bytes a) (has.1 a)
+        where
+          by_byte : (found : Option ℕ)
+              → ((n : ℕ) → found ≡ some n → bytes a ≡ n)
+              → is_some found ≡ true
+              → bytes a ≡ elim found [ some byte ↦ byte | none ↦ 0 ]
+          by_byte (some n) holds _ = holds n refl
+          by_byte none _ never = absurd (false≢true never)
+
+  -- A function's address, as the slot for it says.
+  slot_holds : (slot : ℕ) (name : Text) {bytes : ℕ → ℕ}
+      → get_elem? (names_of parts) slot ≡ some name
+      → HasImage build bytes
+      → load 8 (slot_address linked slot) bytes
+        ≡ load 8 (slot_address linked slot) (constants linked build.host.image)
+  slot_holds slot name is_named = constant_holds (slot_address linked slot) λ i inside.
+      let listed = found_inside (names_of parts) slot is_named in
+      built.has_constants.slots_are_there.each (slot_address linked slot + i) (omega only)
+        (omega only (inside, listed))
+
+  pub no_code_at : {registers : Registers} {function : MacFunction}
+      → fixed.entries registers.state.pc ≡ some function
+      → is_at_code build.host.image registers ≡ false
+  no_code_at {registers} is_there = ap is_some (
+      ap (λ (bytes : ℕ → Option ℕ). bytes registers.state.pc) built.same_code
+      ∙ built.functions_are_outside registers.state.pc _ is_there)
+
+  mod _ {entry : ℕ} {labels : Label → ℕ} (has_label : HasLabels linked entry labels)
+      (scratch : (address : ℕ) → Bool) where
+    abbrev at : Placement
+    at = record { image = linked; base = entry; offset = labels; has_label = has_label }
+
+    -- A part of a routine with no service in it.
+    abbrev pub segment : (readable writable : ℕ → Bool) (base : ℕ → ℕ) (Done : Condition build)
+        → Task fixed abi build
+    segment readable writable base Done = record {
+      at = at;
+      has_code = built.has_constants.has_code;
+      are_image_bytes = built.has_constants.are_bytes;
+      readable = readable;
+      writable = writable;
+      Then = SameOutside build scratch base Done;
+    }
+
+    -- The thread is at a function's first address, with nothing stored since the barrier before the call. `s` has the
+    -- arguments, and behind the barrier after the call the routine goes on with `Rest`.
+    pub record IsCalling (function : MacFunction) (kept : Ghost) (Rest : Fragment) (s : Core)
+        (it : Registers × Ghost) : Type 0 where
+      pub is_there : fixed.entries it.0.state.pc ≡ some function
+      pub back : ℕ
+      pub to : ℕ
+      pub rest : (Orders ▹ Rest) at back to
+      pub is_aligned : back % 4 ≡ 0
+      pub address : ℕ
+      pub shows : Shows a64_chip it.0 address (record s { link = back })
+      pub fits : Fits kept true it
+
+    mod _ {readable writable : ℕ → Bool} {base : ℕ → ℕ} {Done : Condition build}
+        (covers : Covers build scratch readable writable) {kept : Ghost} {Rest : Fragment} where
+      abbrev its_task : Task fixed abi build
+      its_task = segment readable writable base Done
+
+      reads_image :
+          (address : ℕ) → is_some (build.host.image.bytes address) ≡ true → readable address ≡ true
+      reads_image address is_there =
+          covers.reads address (or_left _ (or_right (writable address) is_there))
+
+      pub passes_arguments : {Next : Fragment} {s : Core} {clean : Bool}
+          → Performs fixed abi build its_task kept false Next (to_c s)
+          → Performs fixed abi build its_task kept clean (PassesArguments ▹ Next) s
+      passes_arguments next =
+          regroups fixed abi build
+          ◁ moves fixed abi build
+          ◁ regroups fixed abi build
+          ◁ moves fixed abi build
+          ◁ regroups fixed abi build
+          ◁ moves fixed abi build
+          ◁ regroups fixed abi build
+          ◁ moves fixed abi build
+          ◁ regroups fixed abi build
+          ◁ moves fixed abi build
+          ◁ moves fixed abi build
+          ◁ next
+
+      pub calls_slot : {s : Core} {clean : Bool} (slot : ℕ) (name : Text)
+          → get_elem? (names_of parts) slot ≡ some name
+          → 8 ≤ s.register Rsp
+          → ((function : MacFunction) (registers : Registers) (ghost : Ghost) (address : ℕ)
+              → text (symbol_of function) ≡ 95 ∷ name
+              → IsCalling function kept Rest (set_register R11 address s) (registers, ghost)
+              → its_task.Then (record { registers = (registers, ghost); bytes = s.bytes }))
+          → Performs fixed abi build its_task kept clean (CallsSlot Slots.Page slot ▹ Rest) s
+      calls_slot {s} slot name is_named has_room next =
+          regroups fixed abi build
+          ◁ takes_marker fixed abi build
+          ◁ regroups fixed abi build
+          ◁ finds_image fixed abi build λ has.
+            let from = slot_address linked slot in
+            let inside = found_inside (names_of parts) slot is_named in
+            let there = built.has_constants.slots_are_there in
+            let holds = slot_holds slot name is_named has in
+            let it = built.has_constants.has_slots slot name is_named in
+            let is_entry : fixed.entries (load 8 from s.bytes) ≡ some it.function =
+              ap fixed.entries holds ∙ it.is_entry in
+            loads fixed abi build from (omega only (there.is_low, inside))
+              (record {
+                each = λ a above below.
+                    reads_image a (there.each a (omega only above) (omega only (below, inside)));
+                is_low = omega only (there.is_low, inside);
+              })
+              refl
+            ◁ regroups fixed abi build
+            ◁ fences fixed abi build
+            ◁ regroups fixed abi build
+            ◁ calls fixed abi build (built.functions_are_low _ _ is_entry) has_room
+                λ registers ghost found. next it.function registers ghost _ it.has_name (record {
+                  is_there = ap fixed.entries found.shows.is_at ∙ is_entry;
+                  back = found.back;
+                  to = found.to;
+                  rest = found.rest;
+                  is_aligned = found.is_aligned;
+                  address = _;
+                  shows = record {
+                    is_at = found.shows.is_at;
+                    register = found.shows.register ∙ set_twice R11 _ _ s;
+                    xmm = found.shows.xmm;
+                    wide = found.shows.wide;
+                    link = found.shows.link;
+                    unnamed = found.shows.unnamed;
+                    flags = found.shows.flags;
+                  };
+                  fits = found.fits;
+                })
+
+      pub calls_function : {s : Core} {clean : Bool} (function : Listed)
+          → 8 ≤ s.register Rsp
+          → ((registers : Registers) (ghost : Ghost) (address : ℕ)
+              → IsCalling
+                  (function_of function)
+                  kept Rest
+                  (set_register R11 address (to_c s))
+                  (registers, ghost)
+              → its_task.Then (record { registers = (registers, ghost); bytes = s.bytes }))
+          → Performs fixed abi build its_task kept clean (CallsFunction function ▹ Rest) s
+      calls_function {s} function has_room next =
+          let it = is_listed parts function in
+          regroups fixed abi build
+          ◁ passes_arguments
+          ◁ calls_slot {s = to_c s} (slot_of function) it.name it.is_named has_room
+              λ found registers ghost address has_symbol calling.
+                let same : found ≡ function_of function =
+                  same_function _ _ (has_symbol ∙ sym it.has_symbol) in
+                next registers ghost address (
+                  subst
+                    (λ it.
+                      IsCalling it kept Rest (set_register R11 address (to_c s)) (registers, ghost))
+                    same calling)

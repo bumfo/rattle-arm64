@@ -1,0 +1,309 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a started file has of the runtime: each routine is at its symbol's address, dyld has put the addresses of
+-- libSystem's functions into their slots, and the image that the routines may read has the slots and the first four
+-- words of the settings as constants.
+--
+-- `HasRoutines` and `HasSlots` follow from the linker's `HasProgram` and the driver's `IsMacRuntime`. The proof that the
+-- routines are what the thread library asks for starts from `IsBuilt`.
+
+use MacOS.Bytes
+from MacOS.Function use Function as MacFunction, symbol as symbol_of
+use MacOS.Function
+from Prim.Native.Nat use max, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Aarch64.Chip use a64_chip, code_only
+from Rattle.assembler.specs.Assembler use Contains, HasFragment
+from Rattle.assembler.specs.Follows use AllPass, HasCode
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use processor_of
+from Rattle.base.specs.Item use item_id
+from Rattle.base.specs.Text use Text
+from Rattle.object.types use
+    FirstLocal, IgnoreAction, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, MapPages, Overflow,
+    Panic, RemapPages, Settings, Spawn, Start, UnmapPages, Wait, Wake, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime.specs.Mac use
+    MapCode, OverflowCode, PanicCode, RemapCode, ReportCode, ServiceCode, UnmapCode, WaitCode,
+    WakeCode, slot_of
+from Rattle.runtime.specs.MacLaunch use SpawnCode, StartCode
+from Rattle.runtime.specs.MacObject use Service, runtime_names, services
+from Rattle.runtime.specs.Object use call_named, ignore_action
+from Rattle.runtime.specs.Routines use FillsTables, Hole
+from Rattle.runtime.types use
+    macos-library-Function as Listed, system_library-Slots as Slots
+from Rattle.x64_refinement.specs.Convention use CountsAgree, HasDescriptor, reserved_stack
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for, symbol_in
+from RattleBehavior.TheTarget use the_target
+from RattleDarwin.Calls use darwin_calls
+from RattleDenotation.Operations use Builtin
+from RattleFunction.Cache use Updates
+from RattleFunction.Processor use Image, Routine, in_cache
+from RattleFunction.Simulation use HoldsTables, the_cache
+from RattleInstances.Behavior use MayReach
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Value, to_function
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Text use codes
+from RattleThreads.Build use Build, Region, setting_of, source_in
+from RattleThreads.Stubs use HasImage, IsPublicIn, Knowledge
+from RattleWhole.Convention use with_notes
+from RattleWhole.Host use mac_kernel
+from RattleWhole.Libsystem use Fixed, mac_chip
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## What the driver gave the runtime
+
+pub record Parts : Type 0 where
+  -- The functions of libSystem for which the program has a routine, by the number of their name.
+  pub wanted : (id : ℕ) → Bool
+  pub main : Symbol
+  -- The default size of a thread's stack, in bytes, and what lies below a stack's limit.
+  pub stack : ℕ
+  pub reserve : ℕ
+  -- The room for tables of generic arguments.
+  pub tables : ℕ
+  pub ids : List ℕ
+  pub holes : List Hole
+  -- The names that dyld looks up besides the runtime's own.
+  pub others : List Text
+
+abbrev pub names_of : Parts → List Text
+names_of parts = runtime_names ++ parts.others
+
+-- ## Where things are
+
+mod _ (linked : Linked) where
+  -- The page after the first has the words that dyld fills in.
+  abbrev pub slot_address : (slot : ℕ) → ℕ
+  slot_address slot = linked.address (Symbols.Marker LoadAddress) + (16384 + 8 * slot)
+
+  abbrev pub settings_at : ℕ
+  settings_at = linked.address (Symbols.Runtime Settings)
+
+  -- The `pthread_attr_t` with which every thread is made.
+  abbrev pub attribute_in : ℕ
+  attribute_in = settings_at + 32
+
+  abbrev pub locals_start : ℕ
+  locals_start = linked.address (Symbols.Marker LocalsStart)
+
+  abbrev pub locals_size : ℕ
+  locals_size = linked.address (Symbols.Marker LocalsEnd) - locals_start
+
+  abbrev pub first_local : ℕ
+  first_local = linked.address (Symbols.Marker FirstLocal)
+
+  abbrev pub locals_align : ℕ
+  locals_align =
+      linked.address (Symbols.Marker LocalsAlign) - linked.address (Symbols.Marker LoadAddress)
+
+  -- A thread's room starts at a page, so a smaller alignment makes no difference (`Aligned.same_start`).
+  abbrev pub region_align : ℕ
+  region_align = max 16384 locals_align
+
+  abbrev pub HasAlign : Type 0
+  HasAlign =
+      (0 < locals_align) × ((16384 % locals_align ≡ 0) ⊎ (locals_align % 16384 ≡ 0))
+
+  -- ## The code
+
+  -- The routine by which the program calls this function of libSystem.
+  pub record HasService (names : List Text) (service : Service) : Type 0 where
+    pub slot : ℕ
+    pub is_named : get_elem? names slot ≡ some service.symbol
+    pub has_code :
+        (is_write : Bool)
+        → (is_write ≡ true ↔ service.name ≡ codes "write")
+        → HasFragment linked
+            (linked.address (Symbols.Runtime (call_named service.name)))
+            (ServiceCode Slots.Page slot is_write service.fixed service.answer)
+
+  pub record HasRoutines (parts : Parts) : Type 0 where
+    pub has_page : 4096 ≤ parts.tables
+    pub start :
+        HasFragment linked
+          (linked.address (Symbols.Runtime Start))
+          (StartCode parts.main parts.stack parts.tables
+            (pos parts.reserve)
+            (FillsTables parts.ids parts.holes))
+    pub overflow : HasFragment linked (linked.address (Symbols.Runtime Overflow)) OverflowCode
+    pub panic : HasFragment linked (linked.address (Symbols.Runtime Panic)) PanicCode
+    pub map : HasFragment linked (linked.address (Symbols.Runtime MapPages)) MapCode
+    pub unmap : HasFragment linked (linked.address (Symbols.Runtime UnmapPages)) UnmapCode
+    pub remap : HasFragment linked (linked.address (Symbols.Runtime RemapPages)) RemapCode
+    pub spawn :
+        HasFragment linked (linked.address (Symbols.Runtime Spawn)) (SpawnCode (pos parts.reserve))
+    pub wait : HasFragment linked (linked.address (Symbols.Runtime Wait)) WaitCode
+    pub wake : HasFragment linked (linked.address (Symbols.Runtime Wake)) WakeCode
+    pub action :
+        HasFragment linked (linked.address (Symbols.Runtime IgnoreAction)) (Contains ignore_action)
+    pub report :
+        parts.wanted (item_id [ codes "report" ]) ≡ true
+        → HasFragment linked
+            (linked.address (Symbols.Runtime (call_named (codes "report"))))
+            ReportCode
+    pub calls :
+        All
+          (λ service.
+            parts.wanted (item_id [ service.name ]) ≡ true → HasService (names_of parts) service)
+          services
+
+  -- ## The slots
+
+  -- One slot, in memory with these bytes. A symbol has one more `_` than C's name.
+  pub record HasFunction (entries : (address : ℕ) → Option MacFunction) (bytes : ℕ → ℕ)
+      (slot : ℕ) (name : Text) : Type 0 where
+    pub function : MacFunction
+    pub has_name : MacOS.Bytes.text (symbol_of function) ≡ 95 ∷ name
+    pub is_entry : entries (load 8 (slot_address slot) bytes) ≡ some function
+
+  abbrev pub HasSlots :
+      (names : List Text) (entries : (address : ℕ) → Option MacFunction) (bytes : ℕ → ℕ) → Type 0
+  HasSlots names entries bytes =
+      (slot : ℕ) (name : Text)
+      → get_elem? names slot ≡ some name
+      → HasFunction entries bytes slot name
+
+  -- ## The constants
+
+  abbrev pub is_constant : Image → (address : ℕ) → Bool
+  is_constant image address = is_some (image.bytes address)
+
+  abbrev pub constants : Image → (address : ℕ) → ℕ
+  constants image address = elim (image.bytes address) [ some byte ↦ byte | none ↦ 0 ]
+
+  -- Of the settings, the start code writes the first three words, and the attribute lies behind the fourth. No thread
+  -- of the thread library has the attribute's bytes.
+  pub record HasConstants (image : Image) (parts : Parts)
+      (entries : (address : ℕ) → Option MacFunction) : Type 0 where
+    pub has_code : HasCode image linked
+    pub are_bytes : (address byte : ℕ) → image.bytes address ≡ some byte → byte < 256
+    pub slots_are_there :
+        AllPass (is_constant image) (range (slot_address 0) (8 * length (names_of parts)))
+    pub has_slots : HasSlots (names_of parts) entries (constants image)
+    pub settings_are_there : AllPass (is_constant image) (range settings_at 32)
+    pub has_tables :
+        (load 8 settings_at (constants image) ≡ settings_at + 128)
+        × (load 8 (settings_at + 8) (constants image) ≡ parts.tables)
+    pub has_stack : load 8 (settings_at + 16) (constants image) ≡ parts.stack
+    pub not_attribute : (address : ℕ)
+        → in_range (range attribute_in 64) address ≡ true
+        → image.bytes address ≡ none
+
+-- The function at each of the runtime's own slots.
+abbrev pub function_of : Listed → MacFunction
+function_of Listed.Exit = MacFunction.exit
+function_of Listed.Map = MacFunction.mmap
+function_of Listed.Unmap = MacFunction.munmap
+function_of Listed.Protect = MacFunction.mprotect
+function_of Listed.PrepareAttributes = MacFunction.attribute_init
+function_of Listed.SetDetached = MacFunction.attribute_set_detached
+function_of Listed.CreateThread = MacFunction.create_thread
+function_of Listed.Wait = MacFunction.wait_on
+function_of Listed.WaitWithTimeout = MacFunction.wait_on_with_timeout
+function_of Listed.WakeOne = MacFunction.wake_any
+function_of Listed.WakeAll = MacFunction.wake_all
+function_of Listed.Yield = MacFunction.sched_yield
+function_of Listed.SetAction = MacFunction.sigaction
+function_of Listed.Configuration = MacFunction.sysconf
+function_of Listed.Write = MacFunction.write
+
+-- ## A build that has the runtime
+
+-- What a spawn maps: `FindsRegionSize` and `RoundsUpToPages`. Asking for 0 means the default.
+abbrev pub region_size_for : (default overhead asked : ℕ) → ℕ
+region_size_for default overhead asked =
+    (min (cond (eqb asked 0) default asked) (2 ^ 47) + overhead + 16383) / 16384 * 16384
+
+abbrev pub overhead_of : Linked → Parts → ℕ
+overhead_of linked parts = locals_size linked + parts.reserve + 16
+
+mod _ (fixed : Fixed) (region_start : ℕ) (interface : Interface) (linked : Linked) (parts : Parts)
+    (build : Build
+      (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))) where
+  -- As `IsDescriptor` and `HasDescriptors` of the runtime's theory: the word before a function pointer's target is a
+  -- way into the function.
+  pub record IsDescriptor (known : Knowledge build) (bytes : ℕ → ℕ) (origin : ℕ) (callee : Callee)
+      : Type 0 where
+    pub way : ℕ
+    pub symbol : Symbols
+    pub has_symbol :
+        symbol_in interface (Routine.function callee (scalar Ty.unit) (suc way)) ≡ some symbol
+    pub has_code : load 8 (origin - 8) bytes ≡ linked.address symbol
+    pub has_room : 8 ≤ origin
+    pub is_readable :
+        AllPass
+          (λ address.
+            is_some (build.host.image.bytes address)
+            || in_cache build.host.image address
+              && (interface.cache).is_fixed known.tables address)
+          (range (origin - 8) 8)
+    pub is_in_cache :
+        CountsAgree build.source.program callee
+        → HasDescriptor (interface.view known.tables callee) callee origin
+
+  abbrev pub HasDescriptors : Type 0
+  HasDescriptors =
+      (region : Region) (known : Knowledge build) (bytes : ℕ → ℕ) (origin : ℕ) (callee : Callee)
+      → Updates interface.cache (λ _. true) interface.cache.empty known.tables
+        → HoldsTables
+            (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))
+            (setting_of build region)
+            known.tables bytes
+        → HasImage build bytes
+        → IsPublicIn build known (to_function origin callee)
+        → IsDescriptor known bytes origin callee
+
+  pub record IsBuilt : Type 1 where
+    pub is_kernel :
+        build.host.kernel
+        ≡ mac_kernel fixed region_start (with_notes fixed (abi_for a64_chip interface))
+    -- The kernel's part looks at the code of the image that the process starts with.
+    pub same_code : (code_only build.host.image).bytes ≡ (code_only fixed.image).bytes
+    pub functions_are_outside : (address : ℕ) (function : MacFunction)
+        → fixed.entries address ≡ some function
+        → (code_only fixed.image).bytes address ≡ none
+    pub functions_are_low : (address : ℕ) (function : MacFunction)
+        → fixed.entries address ≡ some function
+        → address < 2 ^ 47
+    pub has_attribute : fixed.attribute_at ≡ attribute_in linked
+    pub is_for_target : build.source.program.declarations.target ≡ the_target
+    pub has_calls : build.source.program.system_calls ≡ darwin_calls
+    pub entry : (routine : Routine) {symbol : Symbol}
+        → symbol_in interface routine ≡ some symbol
+        → build.host.image.entry routine ≡ some (linked.address symbol)
+    -- Compiled code names its system calls as the runtime does.
+    pub names_calls : (name : String) → interface.system_call_id name ≡ item_id [ codes name ]
+    pub routines : HasRoutines linked parts
+    pub has_constants : HasConstants linked build.host.image parts fixed.entries
+    pub counts_reserve : parts.reserve ≡ reserved_stack build.source.program
+    pub has_enough : (name : String) (operands : List Value)
+        → MayReach (source_in build) (Builtin.system_call name operands)
+        → parts.wanted (item_id [ codes name ]) ≡ true
+    pub has_descriptors : HasDescriptors
+    pub has_locals :
+        (build.locals_size ≡ locals_size linked)
+        × (0 < locals_size linked)
+        × (locals_size linked % 16384 ≡ 0)
+    pub has_align : (build.locals_align ≡ region_align linked) × HasAlign linked
+    pub least_region_size : build.least_region_size ≡ overhead_of linked parts
+    pub region_size : (asked : ℕ)
+        → build.region_size asked ≡ region_size_for parts.stack (overhead_of linked parts) asked
+    pub thread_pointer_offset : build.thread_pointer_offset ≡ 2 ^ 64 - first_local linked
+    pub has_slots :
+        (build.slots ≡ settings_at linked + 112)
+        × (build.slots % 8 ≡ 0)
+        × IsUserAddress (build.slots + 16)

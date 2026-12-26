@@ -1,0 +1,475 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program's arguments and variables: the start code first measures the two lists and their strings, and later copies
+-- them to where the main stack ends. One piece of code does both.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, RefersToLabel, When, label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Instructions use
+    Add, Address, Alu, Bits64, Bits8, Cmp, Equal, Imm, Jump, JumpIf, Load, Mem, Mov, NotEqual, R10,
+    R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, Rsi, Rsp, Store, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong, stored_writes
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, byte_count, effective, load, stored
+from Rattle.runtime.specs.Mac use PassesList
+from Rattle.runtime.specs.Routines use offset_from
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use range
+from RattleWhole.Libsystem use Ghost
+from RattleWhole.Runtime.Start.Bridge use From, Task
+from RattleWhole.Runtime.Start.Functions use File
+from RattleWhole.Runtime.Start.Rules use
+    Goes, adds, branches, branches_to, compares, does_nothing, jumps_to, labeled_first, last, later,
+    loads, loads_part, marks, regroups, stores, within, ◌◁◌
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What they are
+
+mod _ (source : (address : ℕ) → Bool) (bytes : ℕ → ℕ) where
+  -- A string of C at this address, with a zero after it. `text` is without the zero.
+  abbrev pub HasString : (address : ℕ) (text : List ℕ) → Type 0
+  HasString address [] = AllPass source (range address 1) × (load 1 address bytes ≡ 0)
+  HasString address (byte ∷ rest) =
+      AllPass source (range address 1)
+      × (load 1 address bytes ≡ byte)
+      × ¬ (byte ≡ 0)
+      × HasString (address + 1) rest
+
+  -- A list of their addresses, with a null after it.
+  abbrev pub HasList : (list : ℕ) (texts : List (List ℕ)) → Type 0
+  HasList list [] = AllPass source (range list 8) × (load 8 list bytes ≡ 0)
+  HasList list (text ∷ rest) =
+      AllPass source (range list 8)
+      × ¬ (load 8 list bytes ≡ 0)
+      × HasString (load 8 list bytes) text
+      × HasList (list + 8) rest
+
+pub list_is_low : (source : (address : ℕ) → Bool) (bytes : ℕ → ℕ) (list : ℕ) (texts : List (List ℕ))
+    → HasList source bytes list texts
+    → IsUserAddress (list + 8)
+list_is_low _ _ _ [] has = has.0.is_low
+list_is_low _ _ _ (_ ∷ _) has = has.0.is_low
+
+-- With a zero after each.
+abbrev pub size_of_all : List (List ℕ) → ℕ
+size_of_all [] = 0
+size_of_all (text ∷ rest) = length text + 1 + size_of_all rest
+
+-- ## What the copy leaves
+
+abbrev pub with_string : (address : ℕ) (text : List ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_string address [] bytes = stored 1 address 0 bytes
+with_string address (byte ∷ rest) bytes =
+    with_string (address + 1) rest (stored 1 address byte bytes)
+
+-- The strings follow each other from `address`, and `list` gets their addresses. No null is written after those.
+abbrev pub with_list : (list address : ℕ) (texts : List (List ℕ)) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_list _ _ [] bytes = bytes
+with_list list address (text ∷ rest) bytes =
+    with_list (list + 8) (address + (length text + 1)) rest
+      (with_string address text (stored 8 list address bytes))
+
+-- A copy after a copy: both, or neither.
+once : (copies : Bool) (more : (ℕ → ℕ) → ℕ → ℕ) (new old : ℕ → ℕ)
+    → cond copies (more (cond copies new old)) (cond copies new old) ≡ cond copies (more new) old
+once true _ _ _ = refl
+once false _ _ _ = refl
+
+same_either : (copies : Bool) (bytes : ℕ → ℕ) → cond copies bytes bytes ≡ bytes
+same_either true _ = refl
+same_either false _ = refl
+
+-- ## Bytes that stay
+
+-- What the code may read isn't changed by its stores.
+abbrev pub SameAt : (source : (address : ℕ) → Bool) (old new : ℕ → ℕ) → Type 0
+SameAt source old new = (address : ℕ) → source address ≡ true → new address ≡ old address
+
+mod _ {source : (address : ℕ) → Bool} {old new : ℕ → ℕ} (same : SameAt source old new) where
+  pub same_load : (count address : ℕ)
+      → AllPass source (range address count)
+      → load count address new ≡ load count address old
+  same_load count address are_there = load_cong count address address old new λ i inside.
+      ap (λ byte. byte % 256) (same (address + i) (are_there.each (address + i) omega omega))
+
+  pub still_string : (address : ℕ) (text : List ℕ)
+      → HasString source old address text
+      → HasString source new address text
+  still_string address [] (are_there, is_zero) =
+      (are_there, same_load 1 address are_there ∙ is_zero)
+  still_string address (_ ∷ rest) (are_there, is_byte, isnt_zero, has_rest) = (are_there,
+      same_load 1 address are_there ∙ is_byte, isnt_zero, still_string (address + 1) rest has_rest)
+
+  pub still_list : (list : ℕ) (texts : List (List ℕ))
+      → HasList source old list texts
+      → HasList source new list texts
+  still_list list [] (are_there, is_null) = (are_there, same_load 8 list are_there ∙ is_null)
+  still_list list (text ∷ rest) (are_there, isnt_null, has_text, has_rest) =
+      let same_word = same_load 8 list are_there in
+      (are_there, λ is_null. isnt_null (sym same_word ∙ is_null),
+        subst⁻¹ (λ address. HasString source new address text) same_word
+          (still_string (load 8 list old) text has_text),
+        still_list (list + 8) rest has_rest)
+
+-- ## The code
+
+-- The registers that the code leaves alone.
+abbrev pub others : File → List ℕ
+others file = [ file Rsp, file Rbx, file Rbp, file R12, file R13, file R14, file R15, file R9,
+    file R10, file Rcx, file Rdx ]
+
+pub record Passed (copies : Bool) (source : (address : ℕ) → Bool) (texts : List (List ℕ))
+    (s t : Core) : Type 0 where
+  pub null : t.register R8 ≡ 0
+  pub at_null : t.register Rdi ≡ s.register Rdi + 8 * (length texts + 1)
+  pub list : t.register R11 ≡ s.register R11 + 8 * (length texts + 1)
+  pub address : t.register Rsi ≡ s.register Rsi + size_of_all texts
+  pub keeps : others t.register ≡ others s.register
+  pub bytes :
+      t.bytes ≡ cond copies (with_list (s.register R11) (s.register Rsi) texts s.bytes) s.bytes
+  pub stays : SameAt source s.bytes t.bytes
+
+-- The bytes of one string have been passed, and the zero after them.
+record PassedString (copies : Bool) (source : (address : ℕ) → Bool) (text : List ℕ) (s t : Core)
+    : Type 0 where
+  address : t.register Rsi ≡ s.register Rsi + (length text + 1)
+  same_rdi : t.register Rdi ≡ s.register Rdi
+  same_r11 : t.register R11 ≡ s.register R11
+  keeps : others t.register ≡ others s.register
+  bytes : t.bytes ≡ cond copies (with_string (s.register Rsi) text s.bytes) s.bytes
+  stays : SameAt source s.bytes t.bytes
+
+abbrev PassesBytes : (copies : Bool) (next_string next_byte done : Label) → Fragment
+PassesBytes copies next_string next_byte done =
+    Is (Load Rax Bits8 (offset_from R8 (pos 0)))
+    ▹ When copies (Is (Store Bits8 (offset_from Rsi (pos 0)) Rax))
+    ▹ Is (Alu Add R8 (Imm (pos 1)))
+    ▹ Is (Alu Add Rsi (Imm (pos 1)))
+    ▹ Is (Alu Cmp Rax (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf NotEqual) next_byte
+    ▹ RefersToLabel Jump next_string
+    ▹ Binds done
+
+abbrev PassesStrings : (copies : Bool) (next_string next_byte done : Label) → Fragment
+PassesStrings copies next_string next_byte done =
+    Is (Alu Add Rdi (Imm (pos 8)))
+    ▹ Is (Alu Add R11 (Imm (pos 8)))
+    ▹ Is (Mov R8 (Mem (offset_from Rdi (pos 0))))
+    ▹ Is (Alu Cmp R8 (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ When copies (Is (Store Bits64 (offset_from R11 (negsuc 7)) Rsi))
+    ▹ Binds next_byte
+    ▹ PassesBytes copies next_string next_byte done
+
+mod _ {task : Task} {noted : Ghost} {Rest : Fragment} (copies : Bool)
+    (source target : (address : ℕ) → Bool)
+    (may_read : (address : ℕ) → source address ≡ true → task.readable address ≡ true)
+    (may_write : (address : ℕ) → target address ≡ true → task.writable address ≡ true)
+    (are_apart : (address : ℕ) → target address ≡ true → source address ≡ false) where
+  abbrev Runs : Fragment → Core → Type 0
+  Runs = Goes task noted
+
+  -- What the copy takes there.
+  abbrev pub Takes : (address count : ℕ) → Type 0
+  Takes address count = copies ≡ true → AllPass target (range address count)
+
+  part_of : {address all : ℕ} (at count : ℕ)
+      → address ≤ at
+      → at + count ≤ address + all
+      → Takes address all
+      → Takes at count
+  part_of at count above below takes copies_so =
+      let there = takes copies_so in
+      record {
+        each = λ byte from to. there.each byte (omega only (from, above)) (omega only (to, below));
+        is_low = let low = there.is_low in omega only (low, below);
+      }
+
+  reads_there : {address count : ℕ}
+      → AllPass source (range address count)
+      → AllPass task.readable (range address count)
+  reads_there are_there = record {
+    each = λ address from to. may_read address (are_there.each address from to);
+    is_low = are_there.is_low;
+  }
+
+  writes_there : {address count : ℕ}
+      → AllPass target (range address count)
+      → AllPass task.writable (range address count)
+  writes_there are_there = record {
+    each = λ address from to. may_write address (are_there.each address from to);
+    is_low = are_there.is_low;
+  }
+
+  -- A store there leaves what the code reads.
+  pub still_there : (count address word : ℕ) (bytes : ℕ → ℕ)
+      → Takes address count
+      → SameAt source bytes (cond copies (stored count address word bytes) bytes)
+  still_there count address word bytes takes = by_copy copies takes
+    where
+      by_copy : (b : Bool)
+          → (b ≡ true → AllPass target (range address count))
+          → SameAt source bytes (cond b (stored count address word bytes) bytes)
+      by_copy false _ _ _ = refl
+      by_copy true there at is_source =
+          (stored_writes count address word bytes).keeps at
+            (by_test (leb address at && ltb at (address + count)) refl)
+        where
+          by_test : (inside : Bool)
+              → (leb address at && ltb at (address + count)) ≡ inside
+              → (at < address) ⊎ (address + count ≤ at)
+          by_test true inside = absurd (false≢true (
+                sym (are_apart at ((there refl).each at (grind only inside) (grind only inside)))
+                ∙ is_source))
+          by_test false outside = grind only outside
+
+  -- The store that only a copy does.
+  stores_if : {More : Fragment} {s : Core} (w : Width) (a : Address) (r : Register) (address : ℕ)
+      → effective a s ≡ address
+      → Takes address (byte_count w)
+      → Runs More (record s {
+        bytes = cond copies (stored (byte_count w) address (s.register r) s.bytes) s.bytes;
+      })
+      → Runs (When copies (Is (Store w a r)) ▹ More) s
+  stores_if {More} {s} w a r address is_at takes next = by_copy copies takes next
+    where
+      by_copy : (b : Bool)
+          → (b ≡ true → AllPass target (range address (byte_count w)))
+          → Runs More (record s {
+            bytes = cond b (stored (byte_count w) address (s.register r) s.bytes) s.bytes;
+          })
+          → Runs (When b (Is (Store w a r)) ▹ More) s
+      by_copy false _ then = does_nothing then
+      by_copy true there then = stores address is_at (writes_there (there refl)) then
+
+  mod _ (next_string next_byte done : Label)
+      (again_byte : (t : Core)
+        → Runs (PassesBytes copies next_string next_byte done ▹ Rest) t
+        → From task noted (label_address task.at next_byte) t) where
+    record PassedOne (byte : ℕ) (s t : Core) : Type 0 where
+      address : t.register Rsi ≡ s.register Rsi + 1
+      pointer : t.register R8 ≡ s.register R8 + 1
+      same_rdi : t.register Rdi ≡ s.register Rdi
+      same_r11 : t.register R11 ≡ s.register R11
+      keeps : others t.register ≡ others s.register
+      bytes : t.bytes ≡ cond copies (stored 1 (s.register Rsi) byte s.bytes) s.bytes
+      stays : SameAt source s.bytes t.bytes
+
+    passes_one : (byte : ℕ) (s : Core)
+        → AllPass source (range (s.register R8) 1)
+        → load 1 (s.register R8) s.bytes ≡ byte
+        → Takes (s.register Rsi) 1
+        → s.register Rsi + 1 < 2 ^ 64
+        → (byte ≡ 0
+            → (t : Core) → PassedOne byte s t
+            → From task noted (label_address task.at next_string) t)
+        → (¬ (byte ≡ 0)
+            → (t : Core) → PassedOne byte s t
+            → Runs (PassesBytes copies next_string next_byte done ▹ Rest) t)
+        → Runs (PassesBytes copies next_string next_byte done ▹ Rest) s
+    passes_one byte s are_there is_byte takes is_low at_zero at_byte =
+        let low = are_there.is_low in
+        regroups
+        ◁ loads_part (s.register R8) (omega only low) (reads_there are_there) is_byte
+        ◁ regroups
+        ◁ stores_if Bits8 (offset_from Rsi (pos 0)) Rax (s.register Rsi) (omega only is_low) takes
+        ◁ regroups
+        ◁ adds (s.register R8 + 1) refl (omega only low) λ _.
+          regroups
+          ◁ adds (s.register Rsi + 1) refl (omega only is_low) λ _.
+            regroups
+            ◁ compares refl
+            ◁ regroups
+            ◁ branches_to refl
+                (λ isnt_zero. again_byte _ (
+                  at_byte (grind only isnt_zero) _ (record {
+                    address = refl;
+                    pointer = refl;
+                    same_rdi = refl;
+                    same_r11 = refl;
+                    keeps = refl;
+                    bytes = refl;
+                    stays = still_there 1 (s.register Rsi) byte s.bytes takes;
+                  })))
+                λ is_zero.
+                  regroups
+                  ◁ jumps_to (
+                      at_zero (grind only is_zero) _ (record {
+                        address = refl;
+                        pointer = refl;
+                        same_rdi = refl;
+                        same_r11 = refl;
+                        keeps = refl;
+                        bytes = refl;
+                        stays = still_there 1 (s.register Rsi) byte s.bytes takes;
+                      }))
+
+    passes_bytes : (text : List ℕ) (s : Core)
+        → HasString source s.bytes (s.register R8) text
+        → Takes (s.register Rsi) (length text + 1)
+        → s.register Rsi + (length text + 1) < 2 ^ 64
+        → ((t : Core)
+            → PassedString copies source text s t
+            → From task noted (label_address task.at next_string) t)
+        → Runs (PassesBytes copies next_string next_byte done ▹ Rest) s
+    passes_bytes [] s (are_there, is_zero) takes is_low next =
+        passes_one 0 s are_there is_zero takes is_low
+          (λ _ t one. next t (record {
+            address = one.address;
+            same_rdi = one.same_rdi;
+            same_r11 = one.same_r11;
+            keeps = one.keeps;
+            bytes = one.bytes;
+            stays = one.stays;
+          }))
+          λ never. absurd (never refl)
+    passes_bytes (byte ∷ rest) s (are_there, is_byte, isnt_zero, has_rest) takes is_low next =
+        passes_one byte s are_there is_byte (part_of (s.register Rsi) 1 omega omega takes)
+          (omega only is_low) (λ is_zero. absurd (isnt_zero is_zero))
+          λ _ t one.
+            passes_bytes rest t
+              (subst⁻¹ (λ (at : ℕ). HasString source t.bytes at rest) one.pointer
+                (still_string one.stays (s.register R8 + 1) rest has_rest))
+              (let at = one.address in
+                part_of (t.register Rsi) (length rest + 1) (omega only at) (omega only at) takes)
+              (rw one.address (omega only is_low))
+              λ u all. next u (record {
+                address = all.address ∙ rw one.address omega;
+                same_rdi = all.same_rdi ∙ one.same_rdi;
+                same_r11 = all.same_r11 ∙ one.same_r11;
+                keeps = all.keeps ∙ one.keeps;
+                bytes =
+                    all.bytes
+                    ∙ rw (one.address, one.bytes)
+                        (once copies (with_string (s.register Rsi + 1) rest)
+                          (stored 1 (s.register Rsi) byte s.bytes) s.bytes);
+                stays = λ address is. all.stays address is ∙ one.stays address is;
+              })
+
+  mod _ (next_string next_byte done : Label)
+      (again_string : (t : Core)
+        → Runs (PassesStrings copies next_string next_byte done ▹ Rest) t
+        → From task noted (label_address task.at next_string) t) where
+    passes_strings : (texts : List (List ℕ)) (s : Core)
+        → HasList source s.bytes (s.register Rdi + 8) texts
+        → Takes (s.register R11) (8 * length texts)
+        → Takes (s.register Rsi) (size_of_all texts)
+        → s.register R11 + 8 * (length texts + 1) < 2 ^ 64
+        → s.register Rsi + size_of_all texts < 2 ^ 64
+        → ((t : Core) → Passed copies source texts s t → Runs Rest t)
+        → Runs (PassesStrings copies next_string next_byte done ▹ Rest) s
+    passes_strings [] s (are_there, is_null) _ _ list_is_low _ next =
+        let low = are_there.is_low in
+        regroups
+        ◁ adds (s.register Rdi + 8) refl (omega only low) λ _.
+          regroups
+          ◁ adds (s.register R11 + 8) refl (omega only list_is_low) λ _.
+            regroups
+            ◁ loads (s.register Rdi + 8) (omega only low) (reads_there are_there) is_null
+            ◁ regroups
+            ◁ compares refl
+            ◁ regroups
+            ◁ branches {Other = Nothing ▹ Rest}
+                (within (later (later (later (later (later (later (later (later
+                    (later last))))))))))
+                refl
+                (λ _. does_nothing (
+                  next _ (record {
+                    null = refl;
+                    at_null = refl;
+                    list = refl;
+                    address = omega;
+                    keeps = refl;
+                    bytes = sym (same_either copies s.bytes);
+                    stays = λ _ _. refl;
+                  })))
+                λ never. absurd (true≢false never)
+    passes_strings (text ∷ rest) s (are_there, isnt_null, has_text, has_rest) takes_list
+          takes_strings list_is_low strings_are_low next =
+        let low = are_there.is_low in
+        let list = s.register R11 in
+        let address = s.register Rsi in
+        let takes_word : Takes list 8 = part_of list 8 omega omega takes_list in
+        let with_word = cond copies (stored 8 list address s.bytes) s.bytes in
+        regroups
+        ◁ adds (s.register Rdi + 8) refl (omega only low) λ _.
+          regroups
+          ◁ adds (list + 8) refl (omega only list_is_low) λ _.
+            regroups
+            ◁ loads (s.register Rdi + 8) (omega only low) (reads_there are_there) refl
+            ◁ regroups
+            ◁ compares refl
+            ◁ regroups
+            ◁ branches_to refl (λ is_null. absurd (isnt_null (grind only is_null)))
+                λ _.
+                  regroups
+                  ◁ stores_if Bits64 (offset_from R11 (negsuc 7)) Rsi list (omega only list_is_low)
+                      takes_word
+                  ◁ regroups
+                  ◁ marks λ again_byte.
+                    passes_bytes next_string next_byte done again_byte text _
+                      (still_string (still_there 8 list address s.bytes takes_word)
+                        (load 8 (s.register Rdi + 8) s.bytes) text has_text)
+                      (part_of address (length text + 1) omega omega takes_strings)
+                      (omega only strings_are_low)
+                      λ t one. again_string t (
+                        passes_strings rest t
+                          (subst⁻¹ (λ at. HasList source t.bytes (at + 8) rest) one.same_rdi
+                            (still_list
+                              (λ at is.
+                                one.stays at is
+                                ∙ still_there 8 list address s.bytes takes_word at is)
+                              (s.register Rdi + 8 + 8) rest has_rest))
+                          (let at = one.same_r11 in
+                            part_of (t.register R11) (8 * length rest) (omega only at)
+                              (omega only at) takes_list)
+                          (let at = one.address in
+                            part_of (t.register Rsi) (size_of_all rest) (omega only at)
+                              (omega only at) takes_strings)
+                          (rw one.same_r11 (omega only list_is_low))
+                          (rw one.address (omega only strings_are_low))
+                          λ u all. next u (record {
+                            null = all.null;
+                            at_null = all.at_null ∙ rw one.same_rdi omega;
+                            list = all.list ∙ rw one.same_r11 omega;
+                            address = all.address ∙ rw one.address omega;
+                            keeps = all.keeps ∙ one.keeps;
+                            bytes =
+                                all.bytes
+                                ∙ rw (one.same_r11, one.address, one.bytes)
+                                    (once copies
+                                        (with_list (list + 8) (address + (length text + 1)) rest)
+                                        (with_string address text with_word) with_word
+                                      ∙ once copies
+                                          (λ bytes.
+                                            with_list (list + 8) (address + (length text + 1)) rest
+                                              (with_string address text bytes))
+                                          (stored 8 list address s.bytes) s.bytes);
+                            stays = λ at is.
+                                all.stays at is
+                                ∙ one.stays at is
+                                ∙ still_there 8 list address s.bytes takes_word at is;
+                          }))
+
+  pub passes_list : (texts : List (List ℕ)) (s : Core)
+      → HasList source s.bytes (s.register Rdi + 8) texts
+      → Takes (s.register R11) (8 * length texts)
+      → Takes (s.register Rsi) (size_of_all texts)
+      → s.register R11 + 8 * (length texts + 1) < 2 ^ 64
+      → s.register Rsi + size_of_all texts < 2 ^ 64
+      → ((t : Core) → Passed copies source texts s t → Runs Rest t)
+      → Runs (PassesList copies ▹ Rest) s
+  passes_list texts s has takes_list takes_strings list_is_low strings_are_low next =
+      labeled_first λ next_string. labeled_first λ next_byte. labeled_first λ done.
+        regroups
+        ◁ marks λ again.
+          passes_strings next_string next_byte done again texts s has takes_list takes_strings
+            list_is_low strings_are_low next
