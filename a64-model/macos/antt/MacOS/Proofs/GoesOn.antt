@@ -1,0 +1,532 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No listed function gets stuck by its contract: whatever its steps so far have given it, there is something that
+-- its next step can give, and a result that fits its register.
+
+from A64.Machine.State use State
+from MacOS.Bytes use number_of
+from MacOS.Contracts.Allowed use allows, are_done, fits, is_int, new_descriptors, result_end, rooms
+from MacOS.Contracts.Contract use
+    Taken, ask_outside, by_row, contract, fill_all, ignore_signal, int_in, lend_all, make_attribute,
+    make_thread, map_memory, mark_of, protect_memory, read_all, receive_message, result_after,
+    send_message, set_detached, take, take_filled, take_from, take_list, take_name, take_output,
+    take_sent, unmap_memory, wait_there, wake_there, with_attribute, with_size
+from MacOS.Contracts.Message use Header, header_of, written_back
+use MacOS.Contracts.Param.{Extent, Param, Result}
+from MacOS.Contracts.Param use
+    Extent, Param, Result, any_int, any_long, filled, filled_list, fixed, flag, input, int, items,
+    named, optional, output, path, same_as, sent_list, small, stacked, stored, update, used,
+    zero_or_told
+from MacOS.Contracts.Table use Row, row_of
+from MacOS.Function use Function
+use MacOS.Machine.Interface.{Arg}
+from MacOS.Machine.Interface use Arg, Reply, Request, ThreadId, value
+from MacOS.Machine.Process use arguments
+use MacOS.Machine.Service.{Service}
+from MacOS.Machine.Service use
+    Ask, Errno, Gives, Service, answer, ask, choose, exit, give, look, map, undefined
+from MacOS.Numbers use is_error
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a step may give
+
+mod _ (id : ThreadId) where
+  -- What is known of it, whatever the outside or the system chose.
+  abbrev pub IsRight : (asked : Ask) → Gives asked → Type 0
+  IsRight (choose test) number = test number ≡ true
+  IsRight (answer asked) reply =
+      (row : Row) × (row_of asked.function ≡ some row) × (allows row asked.arguments reply ≡ true)
+  IsRight look now = now.errno_at id < 2 ^ 64
+  IsRight (map _ _) (some address) = address < 2 ^ 64
+  IsRight _ _ = Unit
+
+  -- Something that it can give, for the steps that ask for a choice. A new descriptor would have to be one that isn't
+  -- open, so this answer gives none.
+  abbrev pub CanGive : Ask → Type 0
+  CanGive (choose test) = (number : ℕ) × (test number ≡ true)
+  CanGive (answer asked) =
+      (reply : Reply) × (row : Row) × (row_of asked.function ≡ some row)
+      × (allows row asked.arguments reply ≡ true)
+      × (new_descriptors asked.function asked.arguments reply ≡ [])
+  CanGive _ = Unit
+
+  abbrev pub result_limit : (is_int : Bool) → ℕ
+  result_limit is_int = cond is_int (2 ^ 32) (2 ^ 64)
+
+  unfoldable pub GoesOn : Service → Type 0
+  GoesOn (ask asked rest) =
+      CanGive asked × ((given : Gives asked) → IsRight asked given → GoesOn (rest given))
+  GoesOn (give is_int result _) = result < result_limit is_int
+  GoesOn (exit _) = Unit
+  GoesOn undefined = Unit
+
+  if_goes : (test : Bool) (yes no : Service) → GoesOn yes → GoesOn no → GoesOn (cond test yes no)
+  if_goes true _ _ it _ = it
+  if_goes false _ _ _ it = it
+
+  -- `GoesOn` stays closed below, so that antt can read the parts of a service from it.
+  then : (asked : Ask) (rest : Gives asked → Service)
+      → CanGive asked
+      → ((given : Gives asked) → IsRight asked given → GoesOn (rest given))
+      → GoesOn (ask asked rest)
+  unfolding GoesOn
+  then _ _ can it = (can, it)
+
+  gives : (is_int : Bool) (result : ℕ) (errno : Errno)
+      → result < result_limit is_int
+      → GoesOn (give is_int result errno)
+  unfolding GoesOn
+  gives _ _ _ low = low
+
+  says_nothing : GoesOn undefined
+  unfolding GoesOn
+  says_nothing = tt
+
+  exits : (code : ℕ) → GoesOn (exit code)
+  unfolding GoesOn
+  exits _ = tt
+
+-- ## The outside always has an answer
+
+-- What fails, or is 0 if the function can't fail.
+abbrev refused : Result → ℕ
+refused (same_as _) = 0
+refused flag = 0
+refused any_int = 0
+refused any_long = 0
+refused kind = result_end kind - 1
+
+abbrev is_sure : Result → Bool
+is_sure flag = true
+is_sure any_int = true
+is_sure any_long = true
+is_sure _ = false
+
+abbrev nothing_in : (sizes : List ℕ) → List (List ℕ)
+nothing_in [] = []
+nothing_in (_ ∷ rest) = [] ∷ nothing_in rest
+
+abbrev refusal : Result → List Arg → Reply
+refusal kind arguments = record {
+  result = refused kind;
+  error = 1;
+  outputs = nothing_in (rooms arguments);
+}
+
+nothing_fits : (sizes : List ℕ) → fits sizes (nothing_in sizes) ≡ true
+nothing_fits [] = refl
+nothing_fits (size ∷ rest) = grind (nothing_fits rest)
+
+-- A function that can't fail has no buffer.
+abbrev has_no_buffer : List Param → Bool
+has_no_buffer [] = true
+has_no_buffer [ int ] = true
+has_no_buffer _ = false
+
+sure_has_none : (function : Function)
+    → elim (row_of function) [
+      | some row ↦ not (is_sure row.result) || has_no_buffer row.params
+      | none ↦ true
+    ]
+      ≡ true
+sure_has_none function = grind_qf
+
+makes_none : (function : Function) (arguments : List Arg) → elim (row_of function) [
+  | some row ↦ new_descriptors function arguments (refusal row.result arguments) ≡ []
+  | none ↦ Unit
+]
+makes_none function arguments = grind_qf
+
+-- With the row that this function has.
+of_row : {A : Row → Type 0} {B : Type 0} (found : Option Row) {row : Row}
+    → found ≡ some row
+    → elim found [ some row ↦ A row | none ↦ B ]
+    → A row
+of_row {A} (some _) same it = subst A (some-injective _ _ same) it
+of_row none same _ = absurd (none-ne-some _ same)
+
+-- Whatever was taken for them.
+none_to_fill : (params : List Param) (taken : List Arg) (given : List (List ℕ))
+    → has_no_buffer params ≡ true
+    → are_done params taken given ≡ true
+none_to_fill [] _ _ _ = refl
+none_to_fill (_ ∷ _) [] _ _ = refl
+none_to_fill [ int ] (_ ∷ _) _ _ = refl
+none_to_fill (param ∷ params) (arg ∷ args) given no_buffer = grind_qf
+
+is_allowed_so : (kind : Result) (params : List Param) (taken : List Arg)
+    → not (is_sure kind) || has_no_buffer params ≡ true
+    → allows (record { params = params; result = kind }) taken (refusal kind taken) ≡ true
+is_allowed_so Result.zero _ taken _ = grind (nothing_fits (rooms taken))
+is_allowed_so zero_or_told _ taken _ = grind (nothing_fits (rooms taken))
+is_allowed_so small _ taken _ = grind (nothing_fits (rooms taken))
+is_allowed_so Result.long _ taken _ = grind (nothing_fits (rooms taken))
+is_allowed_so (used _) _ taken _ = grind (nothing_fits (rooms taken))
+is_allowed_so (same_as _) _ taken _ = grind (nothing_fits (rooms taken))
+is_allowed_so flag params taken no_buffer =
+    grind
+      (nothing_fits (rooms taken), none_to_fill params taken (nothing_in (rooms taken)) no_buffer)
+is_allowed_so any_int params taken no_buffer =
+    grind
+      (nothing_fits (rooms taken), none_to_fill params taken (nothing_in (rooms taken)) no_buffer)
+is_allowed_so any_long params taken no_buffer =
+    grind
+      (nothing_fits (rooms taken), none_to_fill params taken (nothing_in (rooms taken)) no_buffer)
+
+can_answer : (id : ThreadId) (asked : Request) (row : Row)
+    → row_of asked.function ≡ some row
+    → CanGive id (answer asked)
+can_answer _ asked row is_its = (refusal row.result asked.arguments, row, is_its,
+    is_allowed_so row.result row.params asked.arguments
+      (grind_qf only (sure_has_none asked.function, is_its)),
+    of_row (row_of asked.function) is_its (makes_none asked.function asked.arguments))
+
+-- ## Rows
+
+mod _ (id : ThreadId) (function : Function) (s : State) (are_words : (n : ℕ) → s.x n < 2 ^ 64) where
+  abbrev Then : (Arg → List ℕ → Service) → Type 0
+  Then next = (arg : Arg) (places : List ℕ) → GoesOn id (next arg places)
+
+  sized : (extent : Extent) (next : ℕ → Service)
+      → ((size : ℕ) → GoesOn id (next size))
+      → GoesOn id (with_size function s extent next)
+  unfolding GoesOn
+  sized (fixed size) _ it = it size
+  sized (items _ _) _ it = it _
+  sized (stored _) _ it = (tt, λ _ _. it _)
+
+  list_goes : (address count : ℕ) (next : List ℕ → List ℕ → Service)
+      → ((places sizes : List ℕ) → GoesOn id (next places sizes))
+      → GoesOn id (take_list function s address count next)
+  unfolding GoesOn
+  list_goes _ zero _ it = it [] []
+  list_goes address (suc count) _ it =
+      (tt, λ _ _. (tt, λ _ _. list_goes (address + 16) count _ λ _ _. it _ _))
+
+  reads_go : (places sizes : List ℕ) (next : List (List ℕ) → Service)
+      → ((all : List (List ℕ)) → GoesOn id (next all))
+      → GoesOn id (read_all function s places sizes next)
+  unfolding GoesOn
+  reads_go (_ ∷ places) (_ ∷ sizes) _ it = (tt, λ _ _. reads_go places sizes _ λ _. it _)
+  reads_go [] _ _ it = it []
+  reads_go (_ ∷ _) [] _ it = it []
+
+  lends_go : (places sizes : List ℕ) (next : Service)
+      → GoesOn id next
+      → GoesOn id (lend_all function s places sizes next)
+  unfolding GoesOn
+  lends_go (_ ∷ places) (_ ∷ sizes) _ it = (tt, λ _ _. lends_go places sizes _ it)
+  lends_go [] _ _ it = it
+  lends_go (_ ∷ _) [] _ it = it
+
+  fills_go : (places : List ℕ) (contents : List (List ℕ)) (next : Service)
+      → GoesOn id next
+      → GoesOn id (fill_all function s places contents next)
+  unfolding GoesOn
+  fills_go (_ ∷ places) (_ ∷ contents) _ it = (tt, λ _ _. fills_go places contents _ it)
+  fills_go [] _ _ it = it
+  fills_go (_ ∷ _) [] _ it = it
+
+  sent_goes : (address count : ℕ) (next : Arg → List ℕ → Service)
+      → Then next
+      → GoesOn id (take_sent function s address count next)
+  sent_goes address count _ it =
+      if_goes id (leb count 1024) _ _
+        (list_goes address count _ λ places sizes. reads_go places sizes _ λ _. it _ _) (it _ _)
+
+  filled_goes : (address count : ℕ) (next : Arg → List ℕ → Service)
+      → Then next
+      → GoesOn id (take_filled function s address count next)
+  filled_goes address count _ it =
+      if_goes id (leb count 1024) _ _
+        (list_goes address count _ λ places sizes. lends_go places sizes _ (it _ _)) (it _ _)
+
+  output_goes : (extent : Extent) (address : ℕ) (next : Arg → List ℕ → Service)
+      → Then next
+      → GoesOn id (take_output function s extent address next)
+  unfolding GoesOn
+  output_goes extent _ _ it = sized extent _ λ _. (tt, λ _ _. it _ _)
+
+  takes_go : (param : Param) (register : ℕ) (next : Arg → List ℕ → Service)
+      → Then next
+      → GoesOn id (take function s param register next)
+  unfolding GoesOn
+  takes_go int _ _ it = it _ _
+  takes_go Param.long _ _ it = it _ _
+  takes_go path _ _ it = (tt, λ _ _. it _ _)
+  takes_go (input extent) _ _ it = sized extent _ λ _. (tt, λ _ _. it _ _)
+  takes_go (output extent) _ _ it = output_goes extent _ _ it
+  takes_go (filled extent) _ _ it = output_goes extent _ _ it
+  takes_go (named extent) register _ it =
+      if_goes id (eqb (s.x register) 0) _ _ tt (output_goes extent _ _ it)
+  takes_go (update extent) _ _ it = sized extent _ λ _. (tt, λ _ _. (tt, λ _ _. it _ _))
+  takes_go (optional param) register _ it =
+      if_goes id (eqb (s.x register) 0) _ _ (it _ _) (takes_go param register _ it)
+  takes_go stacked _ _ it =
+      if_goes id (MacOS.Contracts.Contract.has_stacked function s) _ _ (tt, λ _ _. it _ _) (it _ _)
+  takes_go sent_list register _ it = sent_goes _ _ _ it
+  takes_go filled_list register _ it = filled_goes _ _ _ it
+
+  all_go : (params : List Param) (register : ℕ) (so_far : Taken) (next : Taken → Service)
+      → ((taken : Taken) → GoesOn id (next taken))
+      → GoesOn id (take_from function s register params so_far next)
+  all_go [] _ _ _ it = it _
+  all_go (param ∷ params) register _ _ it =
+      takes_go param register _ λ _ _. all_go params (suc register) _ _ it
+
+  -- The result fits, since the row bounds it. For `same_as` it is an argument.
+  result_fits : (kind : Result) (reply : Reply)
+      → reply.result < result_end kind
+      → result_after function s kind reply < result_limit id (is_int kind)
+  result_fits (same_as argument) reply _ = go (eqb reply.result 0)
+    where
+      go : (is_failure : Bool) → cond is_failure 0 (s.x argument) < 2 ^ 64
+      go true = omega
+      go false = are_words argument
+  result_fits Result.zero _ low = low
+  result_fits zero_or_told _ low = low
+  result_fits small _ low = low
+  result_fits Result.long _ low = low
+  result_fits (used _) _ low = low
+  result_fits flag _ low = low
+  result_fits any_int _ low = low
+  result_fits any_long _ low = low
+
+  asks_outside : (params : List Param) (row : Row) (taken : Taken)
+      → row_of function ≡ some row
+      → GoesOn id (ask_outside function s params row.result taken)
+  unfolding GoesOn
+  asks_outside params row taken is_its =
+      let asked : Request = record {
+        function = function;
+        arguments = taken.arguments;
+        mark = mark_of function s params;
+      } in
+      (tt,
+        λ _ _. (can_answer id asked row is_its,
+          λ reply (its, same, allowed). (tt,
+            λ _ _. fills_go taken.places reply.outputs _ (
+              result_fits row.result reply (
+                is_low {row = row} {arguments = taken.arguments} {reply = reply} (
+                  subst (λ row. allows row taken.arguments reply ≡ true)
+                    (some-injective _ _ (sym same ∙ is_its)) allowed))))))
+    where
+      is_low : {row : Row} {arguments : List Arg} {reply : Reply}
+          → allows row arguments reply ≡ true
+          → reply.result < result_end row.result
+      is_low allowed = grind only allowed
+
+  by_row_goes : GoesOn id (by_row function s)
+  unfolding GoesOn
+  by_row_goes = go (row_of function) refl
+    where
+      go : (found : Option Row)
+          → row_of function ≡ found
+          → GoesOn id (elim found [
+            | some row ↦ MacOS.Contracts.Contract.as_row_says function s row
+            | none ↦ undefined
+          ])
+      go (some row) is_its =
+          all_go row.params 0 _ _ λ taken. asks_outside row.params row taken is_its
+      go none _ = tt
+
+  -- ## Messages
+
+  name_goes : (is_filled : Bool) (it : Header) (next : Arg → List ℕ → Service)
+      → Then next
+      → GoesOn id (take_name function s is_filled it next)
+  unfolding GoesOn
+  name_goes true it _ goes = if_goes id (eqb it.name 0) _ _ (goes _ _) (tt, λ _ _. goes _ _)
+  name_goes false it _ goes = if_goes id (eqb it.name 0) _ _ (goes _ _) (tt, λ _ _. goes _ _)
+
+  asks_a_list : (row : Row) (taken : Taken)
+      → row_of function ≡ some row
+      → row.result ≡ used 2
+      → GoesOn id (ask_outside function s [ int ] (used 2) taken)
+  asks_a_list row taken is_its same =
+      subst (λ kind. GoesOn id (ask_outside function s [ int ] kind taken)) same
+        (asks_outside [ int ] row taken is_its)
+
+  sends_go : (row : Row)
+      → row_of function ≡ some row
+      → row.result ≡ used 2
+      → GoesOn id (send_message function s)
+  sends_go row is_its same = then id _ _ tt λ bytes _. if_goes id _ _ _ (says_nothing id) (
+      name_goes false (header_of bytes) _ λ name _.
+        sent_goes (header_of bytes).list (header_of bytes).list_count
+          (λ list _. ask_outside function s [ int ] (used 2) (record {
+            arguments = [ value (int_in s 0), value (int_in s 2), list, name ];
+            places = [];
+          }))
+          λ list _.
+            asks_a_list row
+              (record {
+                arguments = [ value (int_in s 0), value (int_in s 2), list, name ];
+                places = [];
+              })
+              is_its same)
+
+  receives_go : (row : Row)
+      → row_of function ≡ some row
+      → row.result ≡ used 2
+      → GoesOn id (receive_message function s)
+  receives_go row is_its same = then id _ _ tt λ _ _. then id _ _ tt λ bytes _.
+      if_goes id _ _ _ (says_nothing id) (
+        name_goes true (header_of bytes) _ λ name name_places.
+          filled_goes (header_of bytes).list (header_of bytes).list_count
+            (λ list list_places. ask_outside function s [ int ] (used 2) (record {
+              arguments = [ value (int_in s 0), value (int_in s 2), list, name, Arg.output 8,
+                  Arg.output 8, Arg.output 8 ];
+              places = list_places ++ name_places ++ written_back (s.x 1);
+            }))
+            λ _ _. asks_a_list row _ is_its same)
+
+-- ## Functions that the model answers
+
+mod _ (id : ThreadId) (s : State) (are_words : (n : ℕ) → s.x n < 2 ^ 64) where
+  maps_go : GoesOn id (map_memory s)
+  maps_go =
+      if_goes id _ _ _
+        (then id _ _ tt (elim [
+          | some address ↦ λ low. then id _ _ tt λ _ _. then id _ _ tt λ _ _. gives id _ _ _ low
+          | none ↦ λ _. then id _ _ tt λ _ _. then id _ _ (1, refl) λ _ _. gives id _ _ _ omega
+        ]))
+        (says_nothing id)
+
+  unmaps_go : GoesOn id (unmap_memory s)
+  unmaps_go =
+      if_goes id _ _ _
+        (then id _ _ (0, refl)
+          λ _ _.
+            if_goes id _ _ _ (then id _ _ tt λ _ _. then id _ _ tt λ _ _. gives id _ _ _ omega)
+              (gives id _ _ _ omega))
+        (says_nothing id)
+
+  protects_go : GoesOn id (protect_memory s)
+  protects_go =
+      if_goes id _ _ _
+        (then id _ _ (0, refl)
+          λ _ _.
+            if_goes id _ _ _ (then id _ _ tt λ _ _. then id _ _ tt λ _ _. gives id _ _ _ omega)
+              (then id _ _ tt λ _ _. gives id _ _ _ omega))
+        (says_nothing id)
+
+  makes_attribute : GoesOn id (make_attribute s)
+  makes_attribute = then id _ _ tt λ _ _.
+      then id _ _ (0, refl)
+        λ refusal right.
+          if_goes id _ _ _
+            (then id _ _ (0, refl)
+              λ _ _. then id _ _ tt λ _ _. then id _ _ tt λ _ _. gives id _ _ _ omega)
+            (gives id _ _ _ (is_small right))
+    where
+      is_small : {number : ℕ} → eqb number 0 || is_error number ≡ true → number < 2 ^ 32
+      is_small {number} right = grind only right
+
+  has_attribute : (address : ℕ) (next : List ℕ → (is_detached : Bool) → Service)
+      → ((bytes : List ℕ) (is_detached : Bool) → GoesOn id (next bytes is_detached))
+      → GoesOn id (with_attribute s address next)
+  has_attribute address next it =
+      then id _ _ tt λ bytes _. then id look _ tt λ now _. go bytes (now.attributes address)
+    where
+      go : (bytes : List ℕ) (found : Option (List ℕ × Bool))
+          → GoesOn id (elim found [
+            | some (known, is_detached) ↦
+                cond (eqb (number_of known) (number_of bytes)) (next bytes is_detached) undefined
+            | none ↦ undefined
+          ])
+      go bytes (some (_, is_detached)) = if_goes id _ _ _ (it bytes is_detached) (says_nothing id)
+      go _ none = says_nothing id
+
+  sets_detached : GoesOn id (set_detached s)
+  sets_detached =
+      if_goes id _ _ _
+        (then id _ _ tt λ _ _. has_attribute _ _ λ _ _.
+          then id _ _ (0, refl)
+            λ _ _. then id _ _ tt λ _ _. then id _ _ tt λ _ _. gives id _ _ _ omega)
+        (says_nothing id)
+
+  makes_thread : GoesOn id (make_thread s)
+  makes_thread = then id _ _ tt λ _ _. has_attribute _ _ λ _ is_detached.
+      if_goes id _ _ _
+        (then id _ _ tt λ has_started _.
+          if_goes id _ _ _ (then id _ _ (0, refl) λ _ _. then id _ _ tt λ _ _. gives id _ _ _ omega)
+            (then id _ _ tt λ _ _.
+              then id _ _ (0, refl)
+                λ _ _.
+                  then id _ _ tt
+                    λ _ _. then id _ _ (1, refl) λ error right. gives id _ _ _ (is_small right)))
+        (says_nothing id)
+    where
+      is_small : {number : ℕ} → is_error number ≡ true → number < 2 ^ 32
+      is_small {number} right = grind only right
+
+  waits_there : (has_limit : Bool) → GoesOn id (wait_there s has_limit)
+  waits_there has_limit =
+      then id _ _ (0, refl)
+        λ _ _.
+          if_goes id _ _ _
+            (then id _ _ tt λ is_asleep _.
+              if_goes id _ _ _
+                (then id _ _ tt λ was_woken _.
+                  if_goes id _ _ _ done
+                    (then id _ _ (0, refl) λ _ _. if_goes id _ _ _ done (gives id _ _ _ omega)))
+                done)
+            (gives id _ _ _ omega)
+    where
+      done :
+          GoesOn id (ask (choose λ left. ltb left (2 ^ 31)) λ left. give true left Errno.anything)
+      done = then id _ _ (0, refl) λ left right. gives id _ _ _ (is_low right)
+        where
+          is_low : {left : ℕ} → ltb left (2 ^ 31) ≡ true → left < 2 ^ 32
+          is_low {left} right = grind only right
+
+  wakes_there : (all : Bool) → GoesOn id (wake_there s all)
+  wakes_there all =
+      if_goes id _ _ _
+        (then id _ _ tt λ _ _.
+          if_goes id _ _ _ (gives id _ _ _ omega)
+            (then id _ _ (1, refl) λ _ _. gives id _ _ _ omega))
+        (says_nothing id)
+
+  ignores_signal : GoesOn id (ignore_signal s)
+  ignores_signal =
+      if_goes id _ _ _
+        (then id _ _ tt λ _ _.
+          if_goes id _ _ _ (then id _ _ tt λ _ _. then id _ _ tt λ _ _. gives id _ _ _ omega)
+            (says_nothing id))
+        (says_nothing id)
+
+-- ## All of them
+
+pub contract_goes : (function : Function) (id : ThreadId) (s : State)
+    → ((n : ℕ) → s.x n < 2 ^ 64)
+    → GoesOn id (contract function id s)
+contract_goes Function.fcntl id s words =
+    if_goes id _ _ _ (by_row_goes id Function.fcntl s words) (says_nothing id)
+contract_goes Function.sendmsg id s words = sends_go id Function.sendmsg s words _ refl refl
+contract_goes Function.recvmsg id s words = receives_go id Function.recvmsg s words _ refl refl
+contract_goes Function.exit id s _ = exits id _
+contract_goes Function.mmap id s words = maps_go id s words
+contract_goes Function.munmap id s words = unmaps_go id s words
+contract_goes Function.mprotect id s words = protects_go id s words
+contract_goes Function.attribute_init id s words = makes_attribute id s words
+contract_goes Function.attribute_set_detached id s words = sets_detached id s words
+contract_goes Function.create_thread id s words = makes_thread id s words
+contract_goes Function.wait_on id s words =
+    if_goes id _ _ _ (waits_there id s words false) (says_nothing id)
+contract_goes Function.wait_on_with_timeout id s words =
+    if_goes id _ _ _ (waits_there id s words true) (says_nothing id)
+contract_goes Function.wake_any id s words = wakes_there id s words false
+contract_goes Function.wake_all id s words = wakes_there id s words true
+contract_goes Function.sched_yield id s words =
+    then id _ _ (0, refl) λ result right. gives id _ _ _ (grind only right)
+contract_goes Function.sigaction id s words = ignores_signal id s words
+contract_goes Function.errno_address id s words = then id look _ tt λ now low. gives id _ _ _ low
+contract_goes function id s words = by_row_goes id function s words
