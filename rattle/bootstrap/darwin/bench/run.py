@@ -11,8 +11,9 @@
 #   --level LEVEL     baseline (the default), dev or o3, for build-target.py
 #   --rattle PATH     the compiler: by default RATTLE from the environment, or the tree's build/rattle
 #   --library DIR     the library's files, by default the tree's build/stage2
-#   --side NAME=LEVEL[,RATTLE[,LIBRARY]]   a Rattle build to compare, in place of the three options above. It can be
-#                     given many times, as for an old and a new compiler. The ratios are always over LLVM's
+#   --side NAME=LEVEL[,RATTLE[,LIBRARY[,TREE]]]   a Rattle build to compare, in place of the three options above. It can
+#                     be given many times, as for an old and a new compiler. The ratios are always over LLVM's. With TREE,
+#                     that tree's sources and scripts make the program, as an old compiler may need its own
 #   --only NAMES      benchmarks or groups, with commas between them. A name also takes in those that start with it
 #   --quick           smaller inputs and fewer runs: under a minute, once all is built
 #   --runs N          runs of each side, by default 10 (5 with --quick). A slow side stops earlier, see --seconds
@@ -276,8 +277,12 @@ def file_digest(path):
 CHECKED = 'LLVM with checks'
 
 class Side:
-    def __init__(self, name, level, rattle, library):
+    def __init__(self, name, level, rattle, library, tree):
         self.name, self.level, self.rattle, self.library = name, level, os.path.realpath(rattle), os.path.realpath(library)
+        darwin = os.path.join(os.path.realpath(tree), 'bootstrap/darwin')
+        self.tree, self.target_script = os.path.realpath(tree), os.path.join(darwin, 'build-target.py')
+        parts = [self.target_script] + [os.path.join(darwin, it) for it in ('link-image.sh', 'start.c', 'sys.c')]
+        self.link_digest = digest(*map(file_digest, parts))
         if level not in ('baseline', 'dev', 'o3'):
             sys.exit('error: a level is baseline, dev or o3, and not ' + level)
         for path in (self.rattle, os.path.join(self.library, 'std.object')):
@@ -300,19 +305,15 @@ class Builder:
         shim = os.path.join(here, 'shim')
         tools = [os.path.join(here, 'to-rust.py')] + [os.path.join(shim, it) for it in sorted(os.listdir(shim))]
         self.rust_digest = digest(self.rustc_version, self.checks, self.heap, *map(file_digest, tools))
-        darwin = os.path.join(self.tree, 'bootstrap/darwin')
-        self.target_script = os.path.join(darwin, 'build-target.py')
-        parts = [self.target_script, os.path.join(darwin, 'link-image.sh'), os.path.join(darwin, 'start.c'), os.path.join(darwin, 'sys.c')]
-        self.link_digest = digest(*map(file_digest, parts))
 
     def folder(self, benchmark):
         return os.path.join(self.work, 'rust', '-'.join([re.sub(r'\W+', '-', benchmark.label.rpartition('/')[2])]
                                                        + [it.partition('=')[2] for it in benchmark.defines] + [self.checks]
                                                        + (['malloc'] if self.heap == 'system' else [])))
 
-    def sources_digest(self, benchmark):
+    def sources_digest(self, benchmark, tree=None):
         with open(os.path.join(self.folder(benchmark), 'sources.txt')) as file:
-            paths = [os.path.join(self.tree, it) for it in file.read().split('\n') if it]
+            paths = [os.path.join(tree or self.tree, it) for it in file.read().split('\n') if it]
         return digest(*[file_digest(it) if os.path.exists(it) else it for it in paths])
 
     def finish(self, command, environment, what):
@@ -354,12 +355,12 @@ class Builder:
     # The program's path, or None if it can't be built
     def with_rattle(self, benchmark, side):
         # Benchmarks with the same program share its build.
-        key = digest(side.digest, self.link_digest, benchmark.label, *benchmark.defines, self.sources_digest(benchmark))
+        key = digest(side.digest, side.link_digest, benchmark.label, *benchmark.defines, self.sources_digest(benchmark, side.tree))
         program = os.path.join(self.work, 'rattle', key)
         if os.path.exists(program):
             return program
         os.makedirs(os.path.dirname(program), exist_ok=True)
-        words = [sys.executable, self.target_script, '--level', side.level, '--library', side.library]
+        words = [sys.executable, side.target_script, '--level', side.level, '--library', side.library]
         words += [word for it in benchmark.defines for word in ('--define', it)] + [benchmark.label, program + '.new']
         if not self.finish(words, dict(os.environ, RATTLE=side.rattle), '%s with %s' % (benchmark.name, side.name)):
             return None
@@ -400,10 +401,25 @@ class Runner:
                 self.few_threads = os.path.join(self.scratch, 'few-threads.dylib')
                 subprocess.run(['clang', '-O2', '-dynamiclib', os.path.join(here, 'few-threads.c'), '-o', self.few_threads], check=True)
             environment.update({'DYLD_INSERT_LIBRARIES': self.few_threads, 'THREADS_AT_ONCE': '1'})
-        result = run_process([self.programs[side]] + arguments, stdin, output, environment)
+        result = run_process([self.program(side)] + arguments, stdin, output, environment)
+        # Threads beside each other would run on the slower cores too, and count as more time.
+        if self.benchmark.one_thread and result.cpu > 0.02 and result.wall < 0.8 * result.cpu:
+            raise RuntimeError('%s ran more than one thread at a time' % side)
         if row.writes:
             result.files = arguments
         return result
+
+    # The signature of the files that `rattle` writes asks for the hardened runtime, and then dyld doesn't load
+    # few-threads.dylib. So a copy gets another signature. Its code is the same.
+    def program(self, side):
+        path = self.programs[side]
+        if not self.benchmark.one_thread:
+            return path
+        copy = os.path.join(self.scratch, 'signed-%s-%s' % (self.benchmark.name, re.sub(r'\W+', '-', side)))
+        if not os.path.exists(copy):
+            shutil.copy(path, copy)
+            subprocess.run(['codesign', '--force', '--sign', '-', copy], check=True, stderr=subprocess.DEVNULL)
+        return copy
 
     # The first run of each side warms the caches up, and its output is compared.
     def output_of(self, side, row):
@@ -525,7 +541,8 @@ def main():
     for text in options.side or ['%s=%s' % (options.level, options.level)]:
         name, _, rest = text.partition('=')
         words = rest.split(',')
-        sides.append(Side(name, words[0], words[1] if len(words) > 1 else rattle, words[2] if len(words) > 2 else library))
+        sides.append(Side(name, words[0], words[1] if len(words) > 1 else rattle, words[2] if len(words) > 2 else library,
+                          words[3] if len(words) > 3 else options.tree))
     if len({side.name for side in sides} | {'LLVM', CHECKED}) != len(sides) + 2:
         sys.exit('error: each side needs a name of its own, other than LLVM')
 
