@@ -1,0 +1,312 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The premises of `Goals.Instructions.Settings` hold together, as the first thread calls `pthread_attr_init` and in the
+-- call. It returns to `brk #1`. Whatever the thread does beside, no state is unsound and none has a race
+-- (`Pages/Kept`).
+
+from A64.Machine.State use State
+use ByteOrder.Buffers as Small
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use attribute_init
+from MacOS.Machine.Environment use Page, is_in, is_some, page_of, read_write
+from MacOS.Machine.Interface use ThreadId, mapped as mapped_pages, noticed
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Pin, Process, Thread, arguments, calling
+from MacOS.Machine.Service use Service as MacService, lend
+from MacOS.Machine.Step use
+    RawStep, Serves, Step, pins_after, progress, set_all, set_thread, takes as takes_step
+from MacOS.Numbers use address_end, attribute_bytes, page_bytes, room
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use but_x18
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use Abi
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use mapped_bytes, new_threads, unmappings
+from RattleLanguage.Bytes use in_range, range
+use RattleThreads.Machine as Middle
+from RattleWhole.Calls use IsQuiet
+from RattleWhole.Examples use P, both_of, registers_with, takes
+use RattleWhole.Examples.Mapping as First
+from RattleWhole.Frames use or_left
+from RattleWhole.Goals.Setting use Setting, relation_of
+from RattleWhole.Kept use host
+from RattleWhole.Lands use Mirrors
+from RattleWhole.Libsystem use Ghost, mac_chip, makes_attribute, of_first_thread
+from RattleWhole.Memory use is_live
+from RattleWhole.Pages.Kept use ComesBack, IsAt, first_fine, keeps_near
+from RattleWhole.Positions use Position
+from RattleWhole.Scene use
+    code_at, constants, data_at, first_are_small, first_bytes, fixed, isnt_own, loading, on_mac,
+    open_page, pages, pages_fit, place, region_at, region_bytes
+from RattleWhole.Services use to_make_or_not
+from RattleWhole.Settings.Whole use settings_follow
+from RattleWhole.Sides use Keeps, Next
+from RattleWhole.Stage use Stage, has_asked, owes
+from RattleWhole.World use world_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The region's pages, from its first on. macOS has made them, and the thread's stores have all come to memory.
+abbrev regions : (page : ℕ) → Option Page
+regions page = cond (is_in 786432 8 page) (some open_page) none
+
+low : (page : ℕ) (it : Page) → regions page ≡ some it → page * page_bytes < address_end
+low page it = by_test (is_in 786432 8 page) refl
+  where
+    by_test : (test : Bool)
+        → is_in 786432 8 page ≡ test
+        → cond test (some open_page) none ≡ some it
+        → page * page_bytes < address_end
+    by_test true same _ = grind only same
+    by_test false _ never = absurd (none-ne-some _ never)
+
+none_opens : (page : ℕ) (it : Page) → regions page ≡ some it → is_some it.opened_by ≡ false
+none_opens page it = by_test (is_in 786432 8 page)
+  where
+    by_test :
+        (test : Bool) → cond test (some open_page) none ≡ some it → is_some it.opened_by ≡ false
+    by_test true same = sym (ap (λ (page : Page). is_some page.opened_by) (some-injective _ _ same))
+    by_test false never = absurd (none-ne-some _ never)
+
+-- Beside, the lowest page isn't there.
+abbrev has_beside : (address : ℕ) → Bool
+has_beside = in_range (range (region_at + 2 ^ 14) (7 * 2 ^ 14))
+
+are_open :
+    (address : ℕ) → has_beside address ≡ true → pages regions (page_of address) ≡ some open_page
+are_open address is =
+    let page = page_of address in
+    let not_1 : eqb page 262144 ≡ false = grind only is in
+    let not_2 : eqb page 262145 ≡ false = grind only is in
+    let not_3 : is_in 524224 65 page ≡ false = grind only is in
+    let not_4 : is_in 2097152 17 page ≡ false = grind only is in
+    let one : is_in 786432 8 page ≡ true = grind only is in
+    rw (not_1, not_2, not_3, not_4, one) refl
+
+mod _ (abi : Abi (mac_chip fixed)) where
+  -- The first thread at a function of libSystem whose first argument is the attribute. It returns to `brk #1`.
+  abbrev caller : (pc : ℕ) → State
+  caller pc = record (First.caller abi) {
+    x = λ n. cond (eqb n 0) data_at (cond (eqb n 30) (code_at + 48) 0);
+    pc = pc;
+  }
+
+  abbrev ghost : Ghost
+  ghost = record (First.early_ghost abi) { home = of_first_thread region_at }
+
+  abbrev start : (pc : ℕ) → (P abi).Registers
+  start pc = (registers_with (caller pc) refl, ghost)
+
+  abbrev its_pin : (pc : ℕ) → List Pin
+  its_pin pc = [ record { address = (caller pc).sp - room; size = room; is_lent = true } ]
+
+  mod _ (thread : Thread) (owes_none : owes thread ≡ false)
+      (has_asked_ : has_asked thread ghost ≡ true) where
+    abbrev threads : ThreadId → Thread
+    threads = both_of thread Mac.absent Mac.absent
+
+    only_first : (id : ThreadId) → is_live (threads id) ≡ true → id < 2
+    only_first zero _ = omega
+    only_first (suc zero) _ = omega
+    only_first (suc (suc _)) never = absurd (false≢true never)
+
+    abbrev there : Process buffers
+    there =
+        on_mac regions (λ _. none) [] threads 1 (both_of [] [] [])
+          [ noticed 0 (mapped_pages region_bytes) ]
+
+    abbrev here : Middle.Process (P abi)
+    here = record {
+      tasks = both_of (Middle.ready (start 32768)) Middle.absent Middle.absent;
+      task_count = 1;
+      memory = record { ram = first_bytes; buffers = both_of [] [] [] };
+      mapped = has_beside;
+      leaving = λ _. false;
+      stable = λ _ _. false;
+      trace = [];
+      ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+      is_set_up = false;
+      has_stack = true;
+      main_stack = range (region_at + 2 ^ 14) (7 * 2 ^ 14);
+      ended = none;
+    }
+
+    alike :
+        Position loading.fixed abi place.start 0
+          (world_of loading.fixed.attribute_at true there 0)
+          2000 thread
+          (Middle.ready (start 32768))
+        → Stage loading abi takes true place there here
+    unfolding load Small.through
+    alike first = record {
+      left = λ _. 2000;
+      positions = elim [
+        | zero ↦ first
+        | suc zero ↦ Position.isnt_there (refl, refl)
+        | suc (suc _) ↦ Position.isnt_there (refl, refl)
+      ];
+      memory = record {
+        ram = λ _ _. refl;
+        stores = elim [
+          | zero ↦ Mirrors.nothing
+          | suc zero ↦ Mirrors.nothing
+          | suc (suc _) ↦ Mirrors.nothing
+        ];
+        apart =
+            isnt_own regions (λ _. none) [] threads 1 (both_of [] [] [])
+              [ noticed 0 (mapped_pages region_bytes) ] only_first has_beside are_open
+              λ address is. (grind only is, grind only is);
+      };
+      constants = constants;
+      have_bytes = elim [ zero ↦ tt | suc zero ↦ tt | suc (suc _) ↦ tt ];
+      stable = λ _ _ never. absurd (false≢true never);
+      same_count = refl;
+      none_beyond = elim [
+        | zero ↦ λ never. absurd (omega only never)
+        | suc zero ↦ λ _. refl
+        | suc (suc _) ↦ λ _. refl
+      ];
+      runs = refl;
+      same_trace = refl;
+      ledger = record {
+        asked = elim [
+          | mapped_bytes ↦ omega
+          | unmappings ↦ rw owes_none omega
+          | new_threads ↦ omega
+        ];
+        starts = λ never. absurd (false≢true (sym never ∙ has_asked_));
+        refused_maps = λ _. omega;
+        refused_threads = omega;
+      };
+      are_bytes = first_are_small;
+      is_early = λ never. absurd (false≢true (sym never));
+      pages =
+          pages_fit regions (λ _. none) [] threads has_beside true only_first are_open
+            (λ _. (read_write, refl)) (λ address is same. grind only (is, same))
+            (λ page it is opens. absurd (false≢true (sym (none_opens page it is) ∙ opens))) low;
+    }
+
+  -- ## The thread calls it
+
+  comes_from_it : ComesBack abi (start 32768)
+  comes_from_it = record {
+    what = makes_attribute;
+    is_quiet = refl;
+    asks_none = refl;
+    isnt_code = refl;
+    stores = λ _ is. is;
+    at_trap = λ _ goes. goes.0.at_caller;
+  }
+
+  abbrev s : State
+  s = but_x18 7 (caller 32768)
+
+  abbrev about_to_call : Thread
+  about_to_call = Mac.ready s
+
+  abbrev setting : Setting
+  setting = record {
+    loading = loading;
+    abi = abi;
+    start_takes = takes;
+    some_place = place;
+    first = λ _. here about_to_call refl refl;
+    region_fits = omega;
+  }
+
+  before_it :
+      Stage loading abi takes true place
+        (there about_to_call refl refl)
+        (here about_to_call refl refl)
+  unfolding load Small.through
+  before_it = alike about_to_call refl refl (
+      Position.in_code (record {
+        alike = (7, refl);
+        runs = refl;
+        usual = record {
+          owns = record { errno = refl; home = (refl, refl, refl); place = tt; sleeps = refl };
+          attribute = refl;
+          is_clean = λ never. absurd (false≢true never);
+        };
+        has_left = omega;
+      }))
+
+  keeps : Keeps (host abi) (here about_to_call refl refl)
+  keeps = keeps_near abi (record {
+    first = IsAt.returning comes_from_it;
+    no_others = elim [ zero ↦ refl | suc _ ↦ refl ];
+    fine = first_fine abi [] tt;
+  })
+
+  abbrev in_call : MacService → Thread
+  in_call rest =
+      calling attribute_init s [ record { address = s.sp - room; size = room; is_lent = true } ]
+        rest
+
+  abbrev has_called : Process buffers
+  has_called =
+      set_all (there about_to_call refl refl) 0 (in_call (contract attribute_init 0 (arguments s)))
+        (there about_to_call refl refl).memory []
+
+  calls_it :
+      Step
+        (there about_to_call refl refl)
+        (record { activity = progress 0; event = none })
+        has_called
+  calls_it = takes_step refl (RawStep.enter refl refl) tt
+
+  it_calls : (may_hang : HangingCalls)
+      → Next
+          (relation_of setting)
+          may_hang before_it
+          (record { activity = progress 0; event = none })
+          has_called none
+  unfolding calls_it
+  it_calls may_hang =
+      (settings_follow setting may_hang).next before_it keeps refl calls_it refl refl tt
+
+  -- ## In the call, as it lends the attribute
+
+  abbrev called : Thread
+  called = in_call (contract attribute_init 0 (arguments s))
+
+  in_it : Stage loading abi takes true place (there called refl refl) (here called refl refl)
+  unfolding load Small.through
+  in_it = alike called refl refl (
+      Position.in_quiet_call (record {
+        in_function = record { alike = (7, refl); is_there = refl; may_call = refl };
+        runs = refl;
+        what = makes_attribute;
+        is_quiet = refl;
+        pins_fit = (λ address inside. or_left _ (or_left _ (or_left _ inside)), tt);
+        keeps_attribute = true;
+        goes_on = IsQuiet.lends_attribute omega;
+        owns = record { errno = refl; home = (refl, refl, refl); place = tt; sleeps = refl };
+        attribute = refl;
+      }))
+
+  still_keeps : Keeps (host abi) (here called refl refl)
+  still_keeps = keeps
+
+  abbrev lent : Process buffers
+  lent = set_thread (there called refl refl) 0 (
+      calling attribute_init s (pins_after (lend data_at attribute_bytes) tt (its_pin 32768))
+        (to_make_or_not s))
+
+  lends_it : Step (there called refl refl) (record { activity = progress 0; event = none }) lent
+  lends_it = takes_step refl (RawStep.serve refl Serves.lend) tt
+
+  it_lends : (may_hang : HangingCalls)
+      → Next
+          (relation_of setting)
+          may_hang in_it
+          (record { activity = progress 0; event = none })
+          lent none
+  unfolding lends_it
+  it_lends may_hang =
+      (settings_follow setting may_hang).next in_it still_keeps refl lends_it refl refl tt

@@ -2,7 +2,8 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 """Checks the statement about programs for macOS, the proof about the linker's files, the lemmas about the
-statement, that a verdict is its premise, and the examples in tests, with plain antt.
+statement, that a verdict is its premise, the step from store buffers to Arm's memory in order, and the examples in
+tests, with plain antt.
 
 usage: check.py [arguments of `antt check`]
        check.py --calls FILE [COUNT]
@@ -208,7 +209,7 @@ antt = os.environ.get("ANTT", os.path.join(RATTLE, "../antt/target/release/antt"
 if sys.argv[1:2] == ["--calls"]:
     sys.exit(compare_calls(antt, sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0))
 # Beside `file/src` are the crates' definitions, and some of those need types that only the compiler makes.
-for folder in (".", "file/src", "lemmas", "verdicts", "order", "tests"):
+for folder in (".", "file/src", "lemmas", "verdicts", "order", "tests", "order/tests"):
     result = subprocess.run([antt, "check", "-j", os.environ.get("JOBS", "4"), *sys.argv[1:], "."], cwd=os.path.join(HERE, folder))
     if result.returncode:
         sys.exit(result.returncode)

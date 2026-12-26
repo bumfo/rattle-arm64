@@ -1,0 +1,229 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+from A64.Machine.Program use ask, load, plain, ret, update
+from A64.Machine.State use State
+use ByteOrder.Buffers as Small
+from ByteOrder.Buffers use holds, holds_unordered
+from MacOS.Function use wait_on
+from MacOS.Machine.Interface use ThreadId
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Process, Thread
+from MacOS.Numbers use room
+from MacOSOrder.Buffers use Buffer, buffers
+use MacOSOrder.Runs.Calm.{Changes, LoadsNext}
+from MacOSOrder.Runs.Calm use Changes, IsCalm, LoadsNext
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use but_x18
+from Rattle.assembler.specs.Machine use load as load_from
+from Rattle.assembler.specs.Running use Abi
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Log
+from RattleThreads.Kernel use waits
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, entered, executing, in_kernel
+use RattleThreads.Races as Races
+from RattleThreads.Runs use is_buffered
+from RattleWhole.Calls use IsServed
+from RattleWhole.Ends.Wrong use first_of_four
+from RattleWhole.Examples use
+    P, first_ghost, first_state, here, other_c_stack, other_ghost, registers_with, saved_there,
+    saves, saves_are_own, stage_with, takes, there, words_have_bytes
+from RattleWhole.Host use mac_host
+use RattleWhole.Kept as Kept
+from RattleWhole.Lands use Mirrors, store_of
+from RattleWhole.Libsystem use mac_chip
+from RattleWhole.Memory use hidden_behind
+from RattleWhole.Positions use Position
+from RattleWhole.Saved use saved_words
+from RattleWhole.Scene use
+    data_at, first_bytes, fixed, loading, other_region, place, registers_at_start
+from RattleWhole.Services use to_sleep
+from RattleWhole.Stage use Stage
+from RattleWhole.Stores use is_within, plain_store
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- What `Goals.Calm` would say with less, and that each of these is false: a byte may be two threads' own; plain
+-- stores may wait for a word that another thread is about to sleep on; another thread's atomic operation
+-- never changes what a thread is about to load.
+
+-- ## A byte that is two threads' own
+
+-- `Stores.stores_alone` without the premise that a byte has one owner.
+pub record ManyOwners : Type 1 where
+  pub stores_alone :
+      {processor : Processor} (host : Middle.Host processor) (beside : Middle.Process processor)
+      (own : ThreadId → ℕ → Bool) (views : ThreadId → Buffer)
+      → ((id : ThreadId) → Mirrors (own id) false (views id) (beside.memory.buffers id))
+      → ((id other : ThreadId) (address : ℕ)
+          → is_buffered beside.memory id address ≡ true
+          → own other address ≡ false)
+      → Races.StoresAlone host beside
+      → (id other : ThreadId) (address : ℕ) → ¬ (other ≡ id)
+      → holds_unordered address (views id) ≡ true
+      → ¬ (holds address (views other) ≡ true)
+
+abbrev one_store : Small.Store
+one_store = plain_store 1000 8 5
+
+mod _ (abi : Abi (mac_chip fixed)) where
+  -- Both threads have a store to the same bytes, which only the Mac has. Nothing waits beside.
+  abbrev drained : Middle.Process (P abi)
+  drained = record (Kept.beside abi) { memory.buffers = λ _. [] }
+
+  abbrev both_own : ThreadId → ℕ → Bool
+  both_own _ = in_range (range 1000 8)
+
+  pub one_owner_is_needed : ¬ ManyOwners
+  unfolding ByteOrder.Language.covers ByteOrder.Language.in_part holds_unordered holds
+  one_owner_is_needed many =
+      many.stores_alone (mac_host loading abi place) drained both_own (λ _. [ one_store ])
+        (λ _. Mirrors.only_there (is_within 1000 8 5 (both_own 0) λ _ is. is) Mirrors.nothing)
+        (λ _ _ _ never. absurd (false≢true never)) (λ _ _ _ never. absurd (false≢true never)) 0 1
+        1000 (λ never. absurd (omega only never)) refl refl
+
+  -- ## A thread that is about to sleep on a word that another one is changing
+
+  abbrev word : ℕ
+  word = data_at + 1024
+
+  abbrev word_store : Small.Store
+  word_store = plain_store word 4 1
+
+  abbrev waiter : State
+  waiter = record first_state {
+    sp = other_region + 2 ^ 17;
+    pc = 8192;
+    x = λ n. cond (eqb n 0) word (cond (eqb n 2) 4 0);
+  }
+
+  abbrev sleeps_next : Thread
+  sleeps_next =
+      Mac.calling wait_on (but_x18 9 waiter)
+        [ record { address = waiter.sp - room; size = room; is_lent = true } ]
+        (to_sleep (but_x18 9 waiter) false)
+
+  abbrev between : Thread
+  between = Mac.ready (but_x18 7 first_state)
+
+  abbrev waits_next : Task (P abi)
+  waits_next = in_kernel (registers_with waiter refl, other_ghost) (waits word 0 none) entered
+
+  abbrev now : Process buffers
+  now = there [] [] between sleeps_next [ word_store ] saves
+
+  abbrev beside : Middle.Process (P abi)
+  beside =
+      here [] abi (Middle.ready (registers_with first_state refl, first_ghost)) waits_next
+        [ store_of word_store ] []
+
+  pub is_related : Stage loading abi takes true place now beside
+  unfolding load_from Small.through ByteOrder.Language.covers ByteOrder.Language.in_part
+      ByteOrder.Language.byte replicate
+  is_related =
+      stage_with [] abi [] (λ id. cond (eqb id 0) 100 3000) (λ _. refl)
+        (Position.in_code (record {
+          alike = (7, refl);
+          runs = refl;
+          usual = record {
+            owns = record { errno = refl; home = (refl, refl, refl); place = tt; sleeps = refl };
+            attribute = record { known = replicate 64 0; is_noted = refl; is_there = refl };
+            is_clean = λ never. absurd (false≢true never);
+          };
+          has_left = omega;
+        }))
+        (Position.in_call (record {
+          in_function = record { alike = (9, refl); is_there = refl; may_call = refl };
+          runs = refl;
+          asked = waits word 0 none;
+          asks = refl;
+          is_asked = refl;
+          pins_fit = (λ address inside. first_of_four _ _ _ _ inside, tt);
+          has_place = false;
+          asleep = [];
+          is_served = IsServed.sleeps_next (inl refl) omega;
+          owns = record {
+            errno = refl;
+            home = (omega, refl, saved_there _ first_bytes refl refl);
+            place = tt;
+            sleeps = refl;
+          };
+          attribute = record { known = replicate 64 0; is_noted = refl; is_there = refl };
+        }))
+        (Mirrors.both word_store Mirrors.nothing)
+        (hidden_behind (saves_are_own [] [] between sleeps_next [ word_store ] saves refl)
+          Mirrors.nothing)
+        (omega, tt) (words_have_bytes abi other_c_stack (saved_words (registers_at_start 1)) [] tt)
+        refl (refl, refl) λ _. refl
+
+  -- On the Mac the thread is about to load a word for which a plain store of another one waits.
+  pub isnt_calm : ¬ (IsCalm now)
+  unfolding ByteOrder.Language.covers ByteOrder.Language.in_part holds_unordered
+  isnt_calm calm = calm.unseen 0 1 word false refl refl (LoadsNext.by_sleep refl refl)
+
+  abbrev the_host : Middle.Host (P abi)
+  the_host = mac_host loading abi place
+
+  -- Nobody is inside an instruction beside.
+  none_executes : (id : ThreadId) {start : (P abi).Registers} {log : Log}
+      → ¬ (beside.tasks id ≡ executing start log)
+  none_executes zero never = absurd cc
+  none_executes (suc zero) never = absurd cc
+  none_executes (suc (suc _)) never = absurd cc
+
+  only_first : (id : ThreadId) (address : ℕ) → is_buffered beside.memory id address ≡ true → id ≡ 0
+  only_first zero _ _ = refl
+  only_first (suc zero) _ never = absurd (false≢true never)
+  only_first (suc (suc _)) _ never = absurd (false≢true never)
+
+  loose_first :
+      (id : ThreadId) (address : ℕ) → Races.holds_unordered beside.memory id address ≡ true → id ≡ 0
+  loose_first zero _ _ = refl
+  loose_first (suc zero) _ never = absurd (false≢true never)
+  loose_first (suc (suc _)) _ never = absurd (false≢true never)
+
+  -- Of what the thread library proves about races, only `unseen_by_waits` refuses this state.
+  pub all_but_waits :
+      Races.StoresAlone the_host beside
+      × Races.Unseen the_host beside
+      × Races.PlainlyApart the_host beside
+      × Races.LocksNothing the_host beside
+      × Races.RemapsApart the_host beside
+  all_but_waits =
+      (λ id other address one two. only_first other address two ∙ sym (loose_first id address one),
+        λ _ other _ _ _ _ is _. absurd (none_executes other is),
+        λ id _ _ _ _ is _ _. absurd (none_executes id is),
+        λ id _ _ _ _ _ _ _ _ is _ _ _ _ _ _. absurd (none_executes id is),
+        λ id _ _ _ _ _ _ _ is _ _ _ _. absurd (none_executes id is))
+
+  pub waits_refuse : ¬ (Races.UnseenByWaits the_host beside)
+  unfolding ByteOrder.Language.covers ByteOrder.Language.in_part
+  waits_refuse apart = absurd let never = apart 0 1 word refl refl in omega only never
+
+  -- ## Another thread's atomic operation
+
+  -- No store waits. The first thread is about to load the word, and the second to swap 7 into it.
+  abbrev loads_word : Thread
+  loads_word = Mac.running first_state (ask (load plain word 8) λ _. ret first_state)
+
+  abbrev swaps_word : Thread
+  swaps_word = Mac.running first_state (ask (update word 8 λ _. some 7) λ _. ret first_state)
+
+  abbrev swapping : Process buffers
+  swapping = there [] [] loads_word swaps_word [] []
+
+  pub swapping_isnt_calm : ¬ (IsCalm swapping)
+  unfolding ByteOrder.Language.covers ByteOrder.Language.in_part ByteOrder.Language.byte
+  swapping_isnt_calm calm =
+      absurd
+        let never : 7 ≡ 0 =
+            calm.loads_alone 0 1 word _ refl (LoadsNext.by_request refl refl)
+              (Changes.exchanges refl) in
+          omega only never
