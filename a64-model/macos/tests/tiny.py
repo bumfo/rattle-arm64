@@ -29,19 +29,17 @@ def segment(name, address, size, at, file_size, rights):
     return struct.pack("<II16sQQQQIIII", 0x19, 72, name, address, size, at, file_size, rights, rights, 0, 0)
 
 
+FENCE = 0xD5033BBF  # dmb ish
+
+
 def call(slot):
-    """adrp x16, SLOTS; ldr x16, [x16, #8 * slot]; blr x16"""
-    return [0xB0000010, 0xF9400210 | slot << 10, 0xD63F0200]
+    """adrp x16, SLOTS; ldr x16, [x16, #8 * slot]; dmb ish; blr x16; dmb ish. The model asks for both barriers."""
+    return [0xB0000010, 0xF9400210 | slot << 10, FENCE, 0xD63F0200, FENCE]
 
 
-def ordered_call(slot):
-    """The same with a `dmb ish` directly before and after the call."""
-    return call(slot)[:2] + [0xD5033BBF, 0xD63F0200, 0xD5033BBF]
-
-
-# In "threaded", whose first instruction is at 0x3f58 of the file.
+# In "threaded", whose first instruction is at 0x3f20 of the file.
 def adr(register, index, to):
-    away = to - (0x3F58 + 4 * index)
+    away = to - (0x3F20 + 4 * index)
     return 0x10000000 | (away & 3) << 29 | (away >> 2 & 0x7FFFF) << 5 | register
 
 
@@ -52,10 +50,10 @@ def cbnz(index, to):
 
 # The functions that each imports, by their symbols, its instructions, and the data after them.
 PROGRAMS = {
-    # mov x0, #42, and `_exit`. Its call is ordered as the model asks. Those of the others aren't.
-    "tiny": ([b"__exit"], [0xD2800540] + ordered_call(0), b""),
+    # mov x0, #42, and `_exit`
+    "tiny": ([b"__exit"], [0xD2800540] + call(0), b""),
     # mov x0, #1; adr x1, TEXT; mov x2, #4, and `write`; then `_exit` with its result
-    "hello": ([b"_write", b"__exit"], [0xD2800020, 0x10000101, 0xD2800082] + call(0) + call(1), b"hi!\n"),
+    "hello": ([b"_write", b"__exit"], [0xD2800020, 0x10000181, 0xD2800082] + call(0) + call(1), b"hi!\n"),
     # `mmap` of a page: mov x0, #0; mov x1, #0x4000; mov x2, #3; mov x3, #0x1002; mov w4, #-1; mov x5, #0
     # tbnz x0, #63 to the last call; mov x8, #42; str x8, [x0]; ldr x0, [x0]; and `_exit` with that
     "maps": ([b"_mmap", b"__exit"],
@@ -68,18 +66,18 @@ PROGRAMS = {
     # adr x0, NAME; adr x1, ATTRIBUTE; adr x2, THREAD; mov x3, #0, and `pthread_create`; cbnz w0 to the second end
     # adr x0, WORD; mov x1, #0; mov x2, #4; mov x3, #0, and `os_sync_wait_on_address`
     # mov x0, #42, and `_exit`; mov x0, #255, and `_exit`; brk #1
-    # THREAD: adr x0, WORD; mov w8, #1; stlr w8, [x0]; mov x1, #4; mov x2, #0, and a jump, with no return
-    # address of its own, to `os_sync_wake_by_address_all`
+    # THREAD: dmb ish; adr x0, WORD; mov w8, #1; stlr w8, [x0]; mov x1, #4; mov x2, #0, and a jump to
+    # `os_sync_wake_by_address_all`, with no return address of its own: the thread ends where the function returns
     "threaded": ([b"_pthread_attr_init", b"_pthread_attr_setdetachstate", b"_pthread_create",
                   b"_os_sync_wait_on_address", b"_os_sync_wake_by_address_all", b"__exit"],
-                 [adr(0, 0, 0x4800)] + call(0) + [cbnz(4, 33)]
-                 + [adr(0, 5, 0x4800), 0xD2800041] + call(1)
-                 + [adr(0, 10, 0x4900), adr(1, 11, 0x4800), adr(2, 12, 0x3F58 + 4 * 34), 0xD2800003] + call(2)
-                 + [cbnz(17, 29)]
-                 + [adr(0, 18, 0x4A00), 0xD2800001, 0xD2800082, 0xD2800003] + call(3)
+                 [adr(0, 0, 0x4800)] + call(0) + [cbnz(6, 45)]
+                 + [adr(0, 7, 0x4800), 0xD2800041] + call(1)
+                 + [adr(0, 14, 0x4900), adr(1, 15, 0x4800), adr(2, 16, 0x3F20 + 4 * 46), 0xD2800003] + call(2)
+                 + [cbnz(23, 39)]
+                 + [adr(0, 24, 0x4A00), 0xD2800001, 0xD2800082, 0xD2800003] + call(3)
                  + [0xD2800540] + call(5) + [0xD2801FE0] + call(5) + [0xD4200020]
-                 + [adr(0, 34, 0x4A00), 0x52800028, 0x889FFC08, 0xD2800081, 0xD2800002]
-                 + call(4)[:2] + [0xD61F0200], b""),
+                 + [FENCE, adr(0, 47, 0x4A00), 0x52800028, 0x889FFC08, 0xD2800081, 0xD2800002]
+                 + call(4)[:3] + [0xD61F0200], b""),
 }
 
 

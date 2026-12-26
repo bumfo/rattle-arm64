@@ -10,7 +10,6 @@ from MacOS.Function use mmap
 from MacOS.Machine.Interface use ThreadId
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
 from Rattle.assembler.specs.Running use Abi
-from RattleBehavior.Behavior use overflowed
 from RattleFunction.Processor use Rights, plain
 from RattleFunction.Proofs.Blocks use by_test
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -32,6 +31,7 @@ use RattleThreads.Races as Races
 from RattleThreads.Runs use
     IsDelivered, IsSound, MayRead, MayWrite, ProcessSteps, is_being_filled, is_buffered, is_leaving,
     is_pinned, is_unmapping, is_waiting_on, service_of, stays, then_steps
+from RattleWhole.AtFence use asks_none_there, fence_at, gets_to_trap, is_code_there, may_run_there
 from RattleWhole.Calling.Quieting use is_byte
 from RattleWhole.Examples use P, both_of, registers_with
 use RattleWhole.Examples.Mapping as First
@@ -66,19 +66,22 @@ mod _ (abi : Abi (mac_chip fixed)) where
   coming_back result = (start.0, resumed fixed region_at caller start.1 result)
 
   asks : (host abi).kernel.service_at start ≡ some (claims_stack region_at)
+  unfolding Rattle.assembler.specs.Aarch64.Chip.word_at
   asks = refl
 
   is_quiet : (result : ℤ)
       → quiet_at fixed caller (coming_back result).1 ≡ some (comes_back mmap (given result))
+  unfolding Rattle.assembler.specs.Aarch64.Chip.word_at
   is_quiet result = by_test (is_granted result) (λ is. rw is refl) λ isnt. rw isnt refl
 
   no_service : (result : ℤ) → (host abi).kernel.service_at (coming_back result) ≡ none
+  unfolding Rattle.assembler.specs.Aarch64.Chip.word_at
   no_service result = by_test (is_granted result) (λ is. rw is refl) λ isnt. rw isnt refl
 
   abbrev may_write : (address : ℕ) → Bool
   may_write = in_range (room_of caller)
 
-  -- The thread is at a function of libSystem and asks the kernel for nothing. It comes back to `brk #1`, and stores
+  -- The thread is at a function of libSystem and asks the kernel for nothing. It comes back to `dmb ish`, and stores
   -- only in the room below `sp`.
   pub record ComesBack (from : (P abi).Registers) : Type 0 where
     pub what : Quiet
@@ -87,8 +90,17 @@ mod _ (abi : Abi (mac_chip fixed)) where
     pub isnt_code : is_at_code image from.0 ≡ false
     pub stores :
         (address : ℕ) → may_change what from.0.state address ≡ true → may_write address ≡ true
-    pub at_trap :
-        (after : (P abi).Registers) → Goes what from after → after.0.state.pc ≡ code_at + 48
+    pub at_fence : (after : (P abi).Registers) → Goes what from after → after.0.state.pc ≡ fence_at
+
+  -- Until it is at the `brk #1`, it is in the function or at the `dmb ish`.
+  pub data IsOnItsWay (from : (P abi).Registers) : Type 0 where
+    in_function : ComesBack from → IsOnItsWay from
+    behind_it : from.0.state.pc ≡ fence_at → IsOnItsWay from
+
+  asks_nothing :
+      {from : (P abi).Registers} → IsOnItsWay from → (host abi).kernel.service_at from ≡ none
+  asks_nothing (in_function back) = back.asks_none
+  asks_nothing {from} (behind_it there) = asks_none_there abi from there
 
   comes_from_mmap : (result : ℤ) → ComesBack (coming_back result)
   comes_from_mmap result = record {
@@ -97,7 +109,7 @@ mod _ (abi : Abi (mac_chip fixed)) where
     asks_none = no_service result;
     isnt_code = refl;
     stores = λ _ is. is;
-    at_trap = λ _ goes. goes.0.at_caller;
+    at_fence = λ _ goes. goes.0.at_caller;
   }
 
   abbrev is_code : (address : ℕ) → Bool
@@ -111,11 +123,11 @@ mod _ (abi : Abi (mac_chip fixed)) where
 
   no_code : (address : ℕ) → is_first_stack address ≡ true → is_code address ≡ false
   no_code address is =
-      let outside : in_range (range code_at 68) address ≡ false = grind only is in rw outside refl
+      let outside : in_range (range code_at 76) address ≡ false = grind only is in rw outside refl
 
   is_loaded : (address : ℕ) → is_code address ≡ true → loading.is_loaded address ≡ true
   is_loaded address is =
-      by_test (in_range (range code_at 68) address) (λ inside. grind only inside)
+      by_test (in_range (range code_at 76) address) (λ inside. grind only inside)
         λ outside. absurd (false≢true (sym (rw outside refl) ∙ is))
 
   in_stack :
@@ -255,9 +267,9 @@ mod _ (abi : Abi (mac_chip fixed)) where
     told : {result : ℤ}
         → IsAt memory has_stack (in_kernel start (claims_stack region_at) (answered result))
     returning :
-        {from : (P abi).Registers} → ComesBack from → IsAt memory has_stack (Middle.ready from)
+        {from : (P abi).Registers} → IsOnItsWay from → IsAt memory has_stack (Middle.ready from)
     leaving : {from : (P abi).Registers} {log : Log}
-        → ComesBack from
+        → IsOnItsWay from
         → Fits memory log
         → IsAt memory has_stack (Middle.executing from log)
     at_end : {task : Task (P abi)} → Is abi 0 task → IsAt memory has_stack task
@@ -309,10 +321,10 @@ mod _ (abi : Abi (mac_chip fixed)) where
   second_of false never = absurd (false≢true never)
 
   runs_alone : {memory : Buffered} {from : (P abi).Registers} {log : Log} (stable : ℕ → Bool)
-      → ComesBack from
+      → IsOnItsWay from
       → (fits : Fits memory log) → MayBeAlone the_host stable from log rights fits.bytes
-  runs_alone stable back fits = record {
-    may_run = inr (back.isnt_code, (back.what, back.is_quiet, tt, back.stores));
+  runs_alone {from} stable way fits = record {
+    may_run = may_run way;
     can_read = λ address may. or_left _ (
         by_test (may_write address) (λ is. in_stack_too address (in_room address is))
           λ isnt. is_loaded address (sym (rw isnt refl) ∙ may));
@@ -322,6 +334,13 @@ mod _ (abi : Abi (mac_chip fixed)) where
     has_image = fits.has_image;
     replays = fits.replays;
   }
+    where
+      may_run :
+          IsOnItsWay from
+          → (P abi).MayRun image rights (record { registers = from; bytes = fits.bytes })
+      may_run (in_function back) = inr (back.isnt_code, (back.what, back.is_quiet, tt, back.stores))
+      may_run (behind_it there) =
+          inl (is_code_there from.0 there, may_run_there from.0 there may_read may_write fits.bytes)
 
   -- The thread uses no byte in the kernel, and has none of another's.
   record UsesNothing (task : Task (P abi)) (address : ℕ) : Type 0 where
@@ -403,7 +422,7 @@ mod _ (abi : Abi (mac_chip fixed)) where
   -- What the thread runs is the function's return.
   in_return : {memory : Buffered} {has_stack : Bool} {from : (P abi).Registers} {log : Log}
       → IsAt memory has_stack (Middle.executing from log)
-      → ComesBack from × Fits memory log
+      → IsOnItsWay from × Fits memory log
   in_return (leaving back fits) = (back, fits)
   in_return (at_end is) = elim is [ ]
 
@@ -674,23 +693,33 @@ mod _ (abi : Abi (mac_chip fixed)) where
   goes_back :
       {memory : Buffered} {from registers : (P abi).Registers} {log : Log} {last : Action}
       (stable : ℕ → Bool)
-      → ComesBack from
+      → IsOnItsWay from
       → Fits memory log
       → CanAct memory 0 last
       → Middle.MayRetire the_host stable from log last registers
       → IsWithin (written_by last) is_first_stack
-        × (the_host.kernel.service_at registers ≡ some (ends_process overflowed))
-  goes_back {from = from} {registers = registers} {last = last} stable back fits can may =
-      let (permits, step) = may rights fits.bytes (runs_alone stable back fits) in
+        × ((later : Buffered) (has_stack : Bool) → IsAt later has_stack (Middle.ready registers))
+  goes_back {from = from} {registers = registers} {last = last} stable way fits can may =
+      let (permits, step) = may rights fits.bytes (runs_alone stable way fits) in
       let (reads, writes) = permitted last permits in
-      (writes,
-        elim (step (replays_after can reads fits)) [
-          | inl (never, _, _) ↦ absurd (false≢true (sym back.isnt_code ∙ never))
-          | inr (_, (what, is, goes, _)) ↦ traps abi registers (
-              back.at_trap registers (
-                subst (λ what. Goes what from registers)
-                  (some-injective _ _ (sym is ∙ back.is_quiet)) goes))
-        ])
+      (writes, λ _ _. comes_to way (step (replays_after can reads fits)))
+    where
+      comes_to : {bytes left : ℕ → ℕ} {later : Buffered} {has_stack : Bool}
+          → IsOnItsWay from
+          → (P abi).Step image rights
+              (record { registers = from; bytes = bytes })
+              (record { registers = registers; bytes = left })
+          → IsAt later has_stack (Middle.ready registers)
+      comes_to (in_function back) (inl (never, _, _)) =
+          absurd (false≢true (sym back.isnt_code ∙ never))
+      comes_to (in_function back) (inr (_, (what, is, goes, _))) = returning (behind_it (
+            back.at_fence registers (
+              subst (λ what. Goes what from registers) (some-injective _ _ (sym is ∙ back.is_quiet))
+                goes)))
+      comes_to (behind_it there) (inl (_, _, done)) =
+          at_end (is_ready (traps abi registers (gets_to_trap from.0 there done)))
+      comes_to (behind_it there) (inr (never, _)) =
+          absurd (false≢true (sym never ∙ is_code_there from.0 there))
 
   by_task :
       {now : Middle.Process (P abi)} {task : Task (P abi)} {label : Label}
@@ -712,14 +741,14 @@ mod _ (abi : Abi (mac_chip fixed)) where
       after_own near can writes (leaving back (fits_after can reads fits))
   by_task (UserStep.acts _ _ _) _ (at_end is) = elim is [ ]
   by_task {now} (UserStep.retires _ _ can may) near (leaving back fits) =
-      let (writes, ends_it) = goes_back (now.stable 0) back fits can may in
-      after_own near can writes (at_end (is_ready ends_it))
+      let (writes, is_there) = goes_back (now.stable 0) back fits can may in
+      after_own near can writes (is_there _ _)
   by_task (UserStep.retires _ _ _ _) _ (at_end is) = elim is [ ]
   by_task {now} (UserStep.fails _ _ _ _ may) _ (leaving back fits) =
       absurd (may rights fits.bytes (runs_alone (now.stable 0) back fits)).0
   by_task (UserStep.fails _ _ _ _ _) _ (at_end is) = elim is [ ]
   by_task (UserStep.enters never) _ (returning back) =
-      absurd (none-ne-some _ (sym back.asks_none ∙ never))
+      absurd (none-ne-some _ (sym (asks_nothing back) ∙ never))
   by_task {now} (UserStep.enters {registers} found) near (at_end is) = with_state near (
       at_end (
         subst
@@ -728,7 +757,7 @@ mod _ (abi : Abi (mac_chip fixed)) where
           (some-injective _ _ (sym (Kept.asks abi is) ∙ found)) has_trapped))
   by_task {now} (UserStep.resumes {after} {result} (same, goes)) near told = with_state near (
       subst⁻¹ (λ registers. IsAt now.memory now.has_stack (Middle.ready registers))
-        (λ i. (same i, goes i)) (returning (comes_from_mmap result)))
+        (λ i. (same i, goes i)) (returning (in_function (comes_from_mmap result))))
   by_task (UserStep.resumes _) _ (at_end is) = elim is [ ]
   by_task UserStep.leaves _ (at_end is) = elim is [ ]
 
@@ -856,11 +885,11 @@ mod _ (abi : Abi (mac_chip fixed)) where
 
   first_are_bytes : (address : ℕ) → first_bytes address < 256
   first_are_bytes address =
-      by_test (in_range (range code_at 68) address) (λ is. rw is (grind only)) λ isnt. rw isnt omega
+      by_test (in_range (range code_at 76) address) (λ is. rw is (grind only)) λ isnt. rw isnt omega
 
   first_has_image : Holds first_bytes (code_bytes image)
   first_has_image address n is_there =
-      by_test (in_range (range code_at 68) address)
+      by_test (in_range (range code_at 76) address)
         (λ is. rw is (some-injective _ _ (sym (rw is refl) ∙ is_there)))
         λ isnt. absurd (none-ne-some _ (sym (rw isnt refl) ∙ is_there))
 
