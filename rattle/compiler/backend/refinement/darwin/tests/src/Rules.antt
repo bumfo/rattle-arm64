@@ -6,15 +6,17 @@
 use A64.Machine.Program as Code
 from A64.Machine.State use State, change as set_register
 from A64.Meaning.Instruction use step
-from A64.Syntax.Instruction use Instruction
+use A64.Meaning.Integer
+from A64.Syntax.Instruction use Instruction, integer
+from A64.Syntax.Integer use all, barrier
 from MacOS.Bytes use bytes_at, bytes_of, number_of, repeat
 from MacOS.Contracts.Contract use contract
 from MacOS.Function use Function
 from MacOS.Machine.Environment use Environment, IsFree, map_pages, may_write, open_pages
 from MacOS.Machine.Interface use Event, Notice, Reply, Request
 from MacOS.Machine.Process use
-    Next, Pin, Thread, allowed, arguments, call, calling, instruction, next_at, ready, running,
-    verdict
+    Next, Pin, Thread, allowed, arguments, call, calling, instruction, may_come_back_to, next_at,
+    ready, running, stays_fenced, verdict
 use MacOS.Machine.Service
 from MacOS.Machine.Service use Errno, Service
 from MacOS.Machine.Step use IsReturn, MayAnswer, after_answer, new_page
@@ -26,14 +28,15 @@ from RattleBehavior.Behavior use HangingCalls, Source
 from RattleDarwin.Executable use may_wait
 from RattleDarwinLemmas.Simulates use ExplainsAt, Moves, Point, Rests, stays
 from RattleDarwinTests.Fine use
-    Body, EndsWell, Fine, IsNextClear, IsOpen, IsOutsideRoom, MayTake, Onward, seen_with
+    Body, EndsWell, Fine, FineIf, IsNextClear, IsOpen, IsOutsideRoom, MayTake, Onward, lose,
+    seen_with
 from RattleDarwinTests.OneThread use KeepsOthers, Local, after_next, with_x18
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
 
 -- ## What is known of the registers
 
@@ -86,6 +89,14 @@ abbrev pub after_store : Code.Program State → (before : State) → State
 after_store (Code.ask (Code.store _ _ _ _) rest) before = after_step (rest tt) before
 after_store _ before = before
 
+abbrev pub after_fence : Code.Program State → (before : State) → State
+after_fence (Code.ask (Code.barrier _) rest) before = after_step (rest tt) before
+after_fence _ before = before
+
+-- `dmb ish`
+abbrev pub dmb_ish : Instruction
+dmb_ish = integer (barrier all)
+
 -- What a call may write to from its start.
 abbrev pub room_below : State → List Pin
 room_below s = [ record { address = s.sp - room; size = room; is_lent = true } ]
@@ -107,49 +118,72 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
     abbrev Later : Thread → Type 0
     Later thread = Fine source may_hang left (with_thread thread) mir
 
+    abbrev LaterIf : Thread → (is_fenced : Bool) → Type 0
+    LaterIf thread is_fenced = FineIf source may_hang left (with_thread thread) is_fenced mir
+
     -- Those that the loss of x18 doesn't change.
-    settled : (thread : Thread)
+    settled_if : (thread : Thread) (is_fenced : Bool)
         → ((value : ℕ) → with_x18 value thread ≡ thread)
-        → Body source may_hang (Fine source may_hang left) (with_thread thread) mir
-        → Fine source may_hang (suc left) (with_thread thread) mir
-    settled _ _ body none = body
-    settled thread same body (some value) =
-        subst (λ thread. Body source may_hang (Fine source may_hang left) (with_thread thread) mir)
+        → Body source may_hang (FineIf source may_hang left) (with_thread thread) is_fenced mir
+        → FineIf source may_hang (suc left) (with_thread thread) is_fenced mir
+    settled_if _ _ _ body none = body
+    settled_if thread is_fenced same body (some value) =
+        subst
+          (λ thread.
+            Body source may_hang (FineIf source may_hang left) (with_thread thread) is_fenced mir)
           (sym (same value)) body
 
-    begins : {s : State} {next : Next}
+    settled : (thread : Thread)
+        → ((value : ℕ) → with_x18 value thread ≡ thread)
+        → ((is_fenced : Bool)
+            → Body source may_hang (FineIf source may_hang left) (with_thread thread) is_fenced mir)
+        → Fine source may_hang (suc left) (with_thread thread) mir
+    settled thread same body is_fenced = settled_if thread is_fenced same (body is_fenced)
+
+    begins : {s : State} {next : Next} {is_fenced : Bool}
         → next_at environment 0 s.pc ≡ next
-        → IsNextClear environment s next
+        → IsNextClear environment is_fenced s next
         → after_next
-            (Onward source may_hang (Fine source may_hang left) mir)
+            (Onward source may_hang (FineIf source may_hang left) mir)
             (EndsWell source may_hang trace mir)
             (with_thread (ready s))
-            s next
-        → Body source may_hang (Fine source may_hang left) (with_thread (ready s)) mir
-    begins {s} found clear after = record {
-      is_clear = subst (IsNextClear environment s) (sym found) clear;
+            is_fenced s next
+        → Body source may_hang (FineIf source may_hang left) (with_thread (ready s)) is_fenced mir
+    begins {s} {is_fenced = is_fenced} found clear after = record {
+      is_clear = subst (IsNextClear environment is_fenced s) (sym found) clear;
       looks = looks;
       hangs = tt;
       steps =
           subst
-            (after_next (Onward source may_hang (Fine source may_hang left) mir)
-              (EndsWell source may_hang trace mir) (with_thread (ready s)) s)
+            (after_next (Onward source may_hang (FineIf source may_hang left) mir)
+              (EndsWell source may_hang trace mir) (with_thread (ready s)) is_fenced s)
             (sym found) after;
     }
 
     -- An instruction starts.
+    pub starts_if : {pc sp : ℕ} (known : List (ℕ × ℕ)) {i : Instruction} (is_fenced : Bool)
+        → leaves_x18 known ≡ true
+        → next_at environment 0 pc ≡ instruction i
+        → ((s : State)
+            → At pc sp known s
+            → LaterIf (running s (step i s)) (stays_fenced i is_fenced))
+        → (s : State) → At pc sp known s
+        → FineIf source may_hang (suc left) (with_thread (ready s)) is_fenced mir
+    starts_if known _ _ found later s it none =
+        begins (ap (next_at environment 0) it.0 ∙ found) tt (mir, stays, later s it)
+    starts_if known _ fine found later s it (some value) =
+        let changed : State = record s { x = set_register s.x 18 value } in
+        begins (ap (next_at environment 0) it.0 ∙ found) tt
+          (mir, stays, later changed (it.0, it.1, still_has 18 known s.x value fine it.2))
+
     pub starts : {pc sp : ℕ} (known : List (ℕ × ℕ)) {i : Instruction}
         → leaves_x18 known ≡ true
         → next_at environment 0 pc ≡ instruction i
         → ((s : State) → At pc sp known s → Later (running s (step i s)))
         → (s : State) → At pc sp known s
         → Fine source may_hang (suc left) (with_thread (ready s)) mir
-    starts known _ found later s it none =
-        begins (ap (next_at environment 0) it.0 ∙ found) tt (mir, stays, later s it)
-    starts known fine found later s it (some value) =
-        let changed : State = record s { x = set_register s.x 18 value } in
-        begins (ap (next_at environment 0) it.0 ∙ found) tt
-          (mir, stays, later changed (it.0, it.1, still_has 18 known s.x value fine it.2))
+    starts known {i} fine found later s it is_fenced =
+        starts_if known is_fenced fine found (λ s it. later s it (stays_fenced i is_fenced)) s it
 
     abbrev pub HasRoom : (sp : ℕ) → Type 0
     HasRoom sp =
@@ -158,30 +192,62 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
         × ((room ≡ 0)
             ⊎ ((sp - room + room ≤ tagged_from) × (may_write environment (sp - room) room ≡ true)))
 
-    -- The thread is at a function's address.
-    pub enters : {pc sp : ℕ} (known : List (ℕ × ℕ)) {function : Function}
+    -- The thread is at a function's address, with the barriers around the call.
+    pub enters : {pc sp back : ℕ} (known : List (ℕ × ℕ)) {function : Function}
         → leaves_x18 known ≡ true
         → next_at environment 0 pc ≡ call function
         → HasRoom sp
+        → may_come_back_to (next_at environment 0 back) ≡ true
         → ((s : State)
-            → At pc sp known s
+            → At pc sp ((30, back) ∷ known) s
             → Later (calling function s (room_below s) (contract function 0 (arguments s))))
-        → (s : State) → At pc sp known s
-        → Fine source may_hang (suc left) (with_thread (ready s)) mir
-    enters known _ found has_room later s it none =
-        begins (ap (next_at environment 0) it.0 ∙ found) (subst HasRoom (sym it.1) has_room)
-          (mir, stays, later s it)
-    enters known fine found has_room later s it (some value) =
-        let changed : State = record s { x = set_register s.x 18 value } in
-        begins (ap (next_at environment 0) it.0 ∙ found) (subst HasRoom (sym it.1) has_room)
-          (mir, stays, later changed (it.0, it.1, still_has 18 known s.x value fine it.2))
+        → (s : State) → At pc sp ((30, back) ∷ known) s
+        → FineIf source may_hang (suc left) (with_thread (ready s)) true mir
+    enters {sp = sp} {back} known {function} fine found has_room comes_back later s it value =
+        by_value value
+      where
+        clear : (s : State) → s.sp ≡ sp → s.x 30 ≡ back → IsNextClear environment true s (call function)
+        clear _ same_sp same_back =
+            let (aligned, high, may) = subst HasRoom (sym same_sp) has_room in
+            (aligned, high, may, refl,
+              ap (λ to. may_come_back_to (next_at environment 0 to)) same_back ∙ comes_back)
+
+        by_value : (value : Option ℕ)
+            → Body source may_hang (FineIf source may_hang left)
+                (with_thread (lose source may_hang value (ready s)))
+                true mir
+        by_value none =
+            begins (ap (next_at environment 0) it.0 ∙ found) (clear s it.1 it.2.0)
+              (mir, stays, later s it false)
+        by_value (some value) =
+            let changed : State = record s { x = set_register s.x 18 value } in
+            begins (ap (next_at environment 0) it.0 ∙ found) (clear changed it.1 it.2.0)
+              (mir, stays,
+                later changed
+                  (it.0, it.1, still_has 18 ((30, back) ∷ known) s.x value fine it.2) false)
+
+    pub is_done_if : {s after : State} (is_fenced : Bool)
+        → LaterIf (ready after) is_fenced
+        → FineIf source may_hang (suc left) (with_thread (running s (Code.ret after))) is_fenced mir
+    is_done_if is_fenced later =
+        settled_if _ is_fenced (λ _. refl)
+          (record { is_clear = tt; looks = looks; hangs = tt; steps = (mir, stays, later) })
 
     pub is_done : {s after : State}
         → Later (ready after)
         → Fine source may_hang (suc left) (with_thread (running s (Code.ret after))) mir
-    is_done later =
-        settled _ (λ _. refl)
-          (record { is_clear = tt; looks = looks; hangs = tt; steps = (mir, stays, later) })
+    is_done later is_fenced = is_done_if is_fenced (later is_fenced)
+
+    -- A barrier.
+    orders : {s : State} {kind : _} {rest : Unit → Code.Program State} (is_fenced : Bool)
+        → LaterIf (running s (rest tt)) is_fenced
+        → FineIf source may_hang
+            (suc left)
+            (with_thread (running s (Code.ask (Code.barrier kind) rest)))
+            is_fenced mir
+    orders is_fenced later =
+        settled_if _ is_fenced (λ _. refl)
+          (record { is_clear = tt; looks = looks; hangs = tt; steps = (refl, (mir, stays, later)) })
 
     pub loads : {s : State} {kind : _} {address size : ℕ} {rest : ℕ → Code.Program State}
         → verdict environment 0 (Code.load kind address size) ≡ allowed
@@ -193,11 +259,11 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
             mir
     loads fine is_open later =
         settled _ (λ _. refl)
-          (record {
+          (λ is_fenced. record {
             is_clear = is_open;
             looks = looks;
             hangs = tt;
-            steps = (fine, (mir, stays, later));
+            steps = (fine, (mir, stays, later is_fenced));
           })
 
     pub stores : {s : State} {kind : _} {address size value : ℕ} {rest : Unit → Code.Program State}
@@ -217,11 +283,11 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
             mir
     stores fine is_open later =
         settled _ (λ _. refl)
-          (record {
+          (λ is_fenced. record {
             is_clear = is_open;
             looks = looks;
             hangs = tt;
-            steps = (fine, (mir, stays, later));
+            steps = (fine, (mir, stays, later is_fenced));
           })
 
     -- ## In a call
@@ -240,11 +306,11 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       reads may apart later =
           settled _ (λ _. refl)
-            (record {
+            (λ is_fenced. record {
               is_clear = (may, apart);
               looks = looks;
               hangs = tt;
-              steps = (mir, stays, later);
+              steps = (mir, stays, later is_fenced);
             })
 
       -- The outside gives any reply that its row allows, or none if the call may hang.
@@ -266,11 +332,11 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       waits hangs later =
           settled _ (λ _. refl)
-            (record {
+            (λ is_fenced. record {
               is_clear = tt;
               looks = looks;
               hangs = hangs;
-              steps = λ reply may. (mir, stays, later reply may);
+              steps = λ reply may. (mir, stays, later reply may is_fenced);
             })
 
       -- The call returns.
@@ -292,12 +358,12 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       gives later =
           settled _ (λ _. refl)
-            (record {
+            (λ is_fenced. record {
               is_clear = tt;
               looks = looks;
               hangs = tt;
               steps =
-                  λ after memory' returns keeps. (mir, stays, later after memory' returns keeps);
+                  λ after memory' returns keeps. (mir, stays, later after memory' returns keeps is_fenced);
             })
 
       -- Any number that passes the test.
@@ -309,11 +375,11 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       chooses later =
           settled _ (λ _. refl)
-            (record {
+            (λ is_fenced. record {
               is_clear = tt;
               looks = looks;
               hangs = tt;
-              steps = λ number passes. (mir, stays, later number passes);
+              steps = λ number passes. (mir, stays, later number passes is_fenced);
             })
 
       -- It gets free pages, which are zeros, or none.
@@ -335,11 +401,11 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       gets_pages given refused =
           settled _ (λ _. refl)
-            (record {
+            (λ is_fenced. record {
               is_clear = tt;
               looks = looks;
               hangs = tt;
-              steps = (λ first is_free. (mir, stays, given first is_free), (mir, stays, refused));
+              steps = (λ first is_free. (mir, stays, given first is_free is_fenced), (mir, stays, refused is_fenced));
             })
 
       -- ## Where MIR moves too
@@ -360,7 +426,7 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       notices moved later =
           settled _ (λ _. refl)
-            (record { is_clear = tt; looks = looks; hangs = tt; steps = (_, moved, later) })
+            (λ is_fenced. record { is_clear = tt; looks = looks; hangs = tt; steps = (_, moved, later is_fenced) })
 
       -- What it has mapped is now for all threads.
       pub opens_up : {rest : Unit → Service}
@@ -378,7 +444,7 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       opens_up later =
           settled _ (λ _. refl)
-            (record { is_clear = tt; looks = looks; hangs = tt; steps = (mir, stays, later) })
+            (λ is_fenced. record { is_clear = tt; looks = looks; hangs = tt; steps = (mir, stays, later is_fenced) })
 
       pub requests : {asked : Request} {rest : Unit → Service} {point : Point source}
           → Moves source mir point
@@ -396,7 +462,7 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       requests moved later =
           settled _ (λ _. refl)
-            (record { is_clear = tt; looks = looks; hangs = tt; steps = (_, moved, later) })
+            (λ is_fenced. record { is_clear = tt; looks = looks; hangs = tt; steps = (_, moved, later is_fenced) })
 
       pub shows : {asked : Request} {reply : Reply} {rest : Unit → Service} {point : Point source}
           → (may_wait may_hang asked ≡ false) ⊎ Rests may_hang mir.0
@@ -415,7 +481,7 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               mir
       shows hangs moved later =
           settled _ (λ _. refl)
-            (record { is_clear = tt; looks = looks; hangs = hangs; steps = (_, moved, later) })
+            (λ is_fenced. record { is_clear = tt; looks = looks; hangs = hangs; steps = (_, moved, later is_fenced) })
 
       pub exits : {code : ℕ}
           → EndsWell source may_hang trace mir code
@@ -424,7 +490,7 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
               (with_thread (calling function s pins (Service.exit code)))
               mir
       exits ends =
-          settled _ (λ _. refl) (record { is_clear = tt; looks = looks; hangs = tt; steps = ends })
+          settled _ (λ _. refl) (λ is_fenced. record { is_clear = tt; looks = looks; hangs = tt; steps = ends })
 
   -- ## Whole instructions
 
@@ -446,6 +512,45 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
         starts {left = suc left} looks known fine found λ s it.
           subst (λ rest. Fine source may_hang (suc left) (with_thread (running s rest)) mir)
             (sym (is_ret s)) (is_done looks (later _ (moves s it)))
+
+    -- `dmb ish`, after which the thread is fenced. `after` is the state behind it.
+    pub fences :
+        {left pc sp : ℕ} (known : List (ℕ × ℕ)) (pc' : ℕ)
+        → leaves_x18 known ≡ true
+        → next_at environment 0 pc ≡ instruction dmb_ish
+        → ((s : State) → At pc sp known s → At pc' sp known (after_fence (step dmb_ish s) s))
+        → ((s : State)
+            → At pc' sp known s
+            → FineIf source may_hang left (with_thread (ready s)) true mir)
+        → (s : State) → At pc sp known s
+        → Runs (suc (suc (suc left))) s
+    unfolding step A64.Meaning.Integer.integer_step
+    fences {left} known _ fine found moves later s it is_fenced =
+        starts_if {left = suc (suc left)} looks known is_fenced fine found
+          (λ s it.
+            orders {left = suc left} looks {s = s} true
+              (is_done_if {left = left} looks {s = s} true (later _ (moves s it))))
+          s it
+
+    -- One that keeps the thread fenced.
+    pub steps_fenced :
+        {left pc sp : ℕ} (known : List (ℕ × ℕ)) {i : Instruction} (pc' : ℕ) (known' : List (ℕ × ℕ))
+        → leaves_x18 known ≡ true
+        → next_at environment 0 pc ≡ instruction i
+        → stays_fenced i true ≡ true
+        → ((s : State) → step i s ≡ Code.ret (after_step (step i s) s))
+        → ((s : State) → At pc sp known s → At pc' sp known' (after_step (step i s) s))
+        → ((s : State)
+            → At pc' sp known' s
+            → FineIf source may_hang left (with_thread (ready s)) true mir)
+        → (s : State) → At pc sp known s
+        → FineIf source may_hang (suc (suc left)) (with_thread (ready s)) true mir
+    steps_fenced {left} known {i} _ _ fine found stays_so is_ret moves later =
+        starts_if {left = suc left} looks known true fine found λ s it.
+          subst₂
+            (λ rest is_fenced.
+              FineIf source may_hang (suc left) (with_thread (running s rest)) is_fenced mir)
+            (sym (is_ret s)) (sym stays_so) (is_done_if looks true (later _ (moves s it)))
 
     -- One that loads.
     pub steps_loading :
@@ -526,15 +631,15 @@ mod _ (source : Source) (may_hang : HangingCalls) (environment : Environment) (m
                   thread = running s (Code.ret after);
                 })
                 mir
-        settled_in _ later none = record {
+        settled_in _ later is_fenced none = record {
           is_clear = tt;
           looks = looks;
           hangs = tt;
-          steps = (mir, stays, later);
+          steps = (mir, stays, later is_fenced);
         }
-        settled_in _ later (some _) = record {
+        settled_in _ later is_fenced (some _) = record {
           is_clear = tt;
           looks = looks;
           hangs = tt;
-          steps = (mir, stays, later);
+          steps = (mir, stays, later is_fenced);
         }

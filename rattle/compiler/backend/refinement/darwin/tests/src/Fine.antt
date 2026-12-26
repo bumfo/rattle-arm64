@@ -11,8 +11,8 @@ use MacOS.Machine.Interface as Mac
 from MacOS.Machine.Process use
     IsAskDefined, IsDefined, IsNextDefined, IsThreadDefined, IsUndisturbed,
     MayLend as ProcessMayLend, MayTake as ProcessMayTake, Next as NextStep, Pin, Process, Thread,
-    absent, allowed, call, calling, disturbs_any, ended, instruction, next_at, pins_of, ready,
-    running, unclear, verdict
+    absent, allowed, call, calling, disturbs_any, ended, instruction, may_come_back_to, next_at,
+    pins_of, ready, running, unclear, verdict
 use MacOS.Machine.Run
 use MacOS.Machine.Service
 from MacOS.Machine.Service use Ask, Service
@@ -64,10 +64,15 @@ mod _ (now : Environment) where
       → now.pages (page_of address) ≡ some page
       → ¬ (page.opened_by ≡ some (suc other))
 
-  abbrev pub IsNextClear : State → NextStep → Type 0
-  IsNextClear _ (instruction _) = Unit
-  IsNextClear s (call _) = (s.sp % 16 ≡ 0) × (room ≤ s.sp) × MayLend (s.sp - room) room
-  IsNextClear _ _ = ⊥
+  abbrev pub IsNextClear : (is_fenced : Bool) → State → NextStep → Type 0
+  IsNextClear _ _ (instruction _) = Unit
+  IsNextClear is_fenced s (call _) =
+      (s.sp % 16 ≡ 0)
+      × (room ≤ s.sp)
+      × MayLend (s.sp - room) room
+      × (is_fenced ≡ true)
+      × (may_come_back_to (next_at now 0 (s.x 30)) ≡ true)
+  IsNextClear _ _ _ = ⊥
 
   abbrev IsAskClear : (caller : State) → Ask → Type 0
   IsAskClear caller (Service.read address size) =
@@ -77,12 +82,12 @@ mod _ (now : Environment) where
   IsAskClear _ _ = Unit
 
   -- `After` excludes what is missing here.
-  abbrev pub IsClear : Thread → Type 0
-  IsClear (ready s) = IsNextClear s (next_at now 0 s.pc)
-  IsClear (running _ (Code.ask (Code.load _ address size) _)) = IsOpen address size
-  IsClear (running _ (Code.ask (Code.store _ address size _) _)) = IsOpen address size
-  IsClear (calling _ caller _ (Service.ask asked _)) = IsAskClear caller asked
-  IsClear _ = Unit
+  abbrev pub IsClear : (is_fenced : Bool) → Thread → Type 0
+  IsClear is_fenced (ready s) = IsNextClear is_fenced s (next_at now 0 s.pc)
+  IsClear _ (running _ (Code.ask (Code.load _ address size) _)) = IsOpen address size
+  IsClear _ (running _ (Code.ask (Code.store _ address size _) _)) = IsOpen address size
+  IsClear _ (calling _ caller _ (Service.ask asked _)) = IsAskClear caller asked
+  IsClear _ _ = Unit
 
 abbrev pub is_between : Thread → Bool
 is_between (ready _) = true
@@ -119,15 +124,18 @@ mod _ (source : Source) (may_hang : HangingCalls) where
     pub looks : ExplainsAt source point (seen_with (Mir.exited code) events)
     pub rests : Rests may_hang point.0
 
-  abbrev pub Onward : (Later : Local → Point source → Type 0) → Point source → Local → Type 0
-  Onward Later mir there = (point : Point source) × Moves source mir point × Later there point
+  abbrev pub Onward :
+      (Later : Local → Bool → Point source → Type 0)
+      → Point source → Local → (is_fenced : Bool) → Type 0
+  Onward Later mir there is_fenced =
+      (point : Point source) × Moves source mir point × Later there is_fenced point
 
-  pub record Body (Later : Local → Point source → Type 0) (here : Local) (mir : Point source)
-      : Type 0 where
-    pub is_clear : IsClear here.environment here.thread
+  pub record Body (Later : Local → Bool → Point source → Type 0) (here : Local) (is_fenced : Bool)
+      (mir : Point source) : Type 0 where
+    pub is_clear : IsClear here.environment is_fenced here.thread
     pub looks : ExplainsAt source mir (seen_with Mir.running here.trace)
     pub hangs : Hangs here.thread mir
-    pub steps : After (Onward Later mir) (EndsWell here.trace mir) here
+    pub steps : After (Onward Later mir) (EndsWell here.trace mir) here is_fenced
 
   abbrev pub lose : Option ℕ → Thread → Thread
   lose (some value) thread = with_x18 value thread
@@ -135,25 +143,36 @@ mod _ (source : Source) (may_hang : HangingCalls) where
 
   -- The thread runs well from here on, and ends in fewer steps than this. The system may change x18 before
   -- any of them.
+  abbrev pub FineIf : (left : ℕ) → Local → (is_fenced : Bool) → Point source → Type 0
+  FineIf zero _ _ _ = ⊥
+  FineIf (suc left) here is_fenced mir =
+      (value : Option ℕ)
+      → Body (FineIf left) (record here { thread = lose value here.thread }) is_fenced mir
+
+  -- Whether it is fenced or not.
   abbrev pub Fine : (left : ℕ) → Local → Point source → Type 0
-  Fine zero _ _ = ⊥
-  Fine (suc left) here mir =
-      (value : Option ℕ) → Body (Fine left) (record here { thread = lose value here.thread }) mir
+  Fine left here mir = (is_fenced : Bool) → FineIf left here is_fenced mir
 
   -- ## It holds in every state
 
   data Related (left : ℕ) (now : Process simple) (mir : Point source) : Type 0 where
     is_alive :
-        {here : Local} → At now here → now.status ≡ none → Fine left here mir → Related left now mir
-    has_ended : {here : Local} {function : Function} {s : State} {pins : List Pin} {code : ℕ}
-        → At now here
+        {here : Local} {is_fenced : Bool}
+        → At now here is_fenced
+        → now.status ≡ none
+        → FineIf left here is_fenced mir
+        → Related left now mir
+    has_ended :
+        {here : Local} {is_fenced : Bool} {function : Function} {s : State} {pins : List Pin}
+        {code : ℕ}
+        → At now here is_fenced
         → here.thread ≡ calling function s pins (Service.exit code)
         → now.status ≡ some (Mac.Status.exited code)
         → ExplainsAt source mir (seen_with (Mir.exited code) here.trace)
         → Rests may_hang mir.0
         → Related left now mir
 
-  mod _ {now : Process simple} {here : Local} (it : At now here) where
+  mod _ {now : Process simple} {here : Local} {is_fenced : Bool} (it : At now here is_fenced) where
     undisturbed : (writes : Bool) (address size : ℕ) → IsUndisturbed now 0 writes address size
     undisturbed _ _ _ zero other = absurd (other refl)
     undisturbed writes address size (suc id) _ =
@@ -179,18 +198,20 @@ mod _ (source : Source) (may_hang : HangingCalls) where
     not_unclear {asked} fine never = cc (fine, ap (λ e. verdict e 0 asked) it.environment, never)
 
     next_is_defined : (s : State) (next : NextStep)
-        → IsNextClear here.environment s next
+        → IsNextClear here.environment is_fenced s next
         → IsNextDefined now 0 s next
     next_is_defined _ (instruction _) _ = tt
-    next_is_defined _ (call _) (aligned, has_room, may) = (aligned, has_room, may_lend may)
+    next_is_defined s (call _) (aligned, has_room, may, fences, back) = (aligned, has_room,
+        may_lend may, it.fenced ∙ fences,
+        ap (λ e. may_come_back_to (next_at e 0 (s.x 30))) it.environment ∙ back)
     next_is_defined _ _ never = absurd never
 
-    mod _ (Then : Local → Type 0) (Ends : (code : ℕ) → Type 0) where
+    mod _ (Then : Local → Bool → Type 0) (Ends : (code : ℕ) → Type 0) where
       ask_is_defined :
           {function : Function} {s : State} {pins : List Pin} (asked : Ask)
           (rest : Service.Gives asked → Service)
           → IsAskClear here.environment s asked
-          → after_thread Then Ends here (calling function s pins (Service.ask asked rest))
+          → after_thread Then Ends here is_fenced (calling function s pins (Service.ask asked rest))
           → IsAskDefined now 0 s asked
       ask_is_defined (Service.read _ _) _ (may, apart) _ = (may_take may, apart)
       ask_is_defined (Service.lend _ _) _ (may, apart) _ = (may_lend may, apart)
@@ -198,11 +219,12 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       ask_is_defined (Service.unmap _ _) _ _ never = absurd never
       ask_is_defined (Service.forbid _ _) _ _ never = absurd never
       ask_is_defined (Service.sleep _ _) _ _ never = absurd never
+      ask_is_defined (Service.spawn _ _) _ _ never = absurd never
       ask_is_defined _ _ _ _ = tt
 
       thread_is_defined : (thread : Thread)
-          → IsClear here.environment thread
-          → after_thread Then Ends here thread
+          → IsClear here.environment is_fenced thread
+          → after_thread Then Ends here is_fenced thread
           → IsThreadDefined now 0 thread
       thread_is_defined (ready s) clear _ =
           subst (IsNextDefined now 0 s) (sym (ap (λ e. next_at e 0 s.pc) it.environment))
@@ -214,6 +236,8 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       thread_is_defined (running _ (Code.ask (Code.store kind address size value) _)) _ (fine, _) =
           (not_unclear {asked = Code.store kind address size value} fine,
             undisturbed true address size)
+      thread_is_defined (running _ (Code.ask (Code.barrier kind) _)) _ (fine, _) =
+          (not_unclear {asked = Code.barrier kind} fine, tt)
       thread_is_defined (running _ (Code.ask _ _)) _ (_, never) = absurd never
       thread_is_defined (calling _ _ _ (Service.ask asked rest)) clear after =
           ask_is_defined asked rest clear after
@@ -224,7 +248,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       -- The thread is neither at its end nor asleep.
       isnt_stuck : (thread : Thread)
           → now.threads 0 ≡ thread
-          → after_thread Then Ends here thread
+          → after_thread Then Ends here is_fenced thread
           → is_stuck now 0 ≡ false
       isnt_stuck (calling _ _ _ (Service.ask (Service.wait _) _)) _ never = absurd never
       isnt_stuck (calling _ _ _ (Service.ask _ _)) own _ = rw own refl
@@ -234,7 +258,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       isnt_stuck _ _ never = absurd never
 
       is_seen :
-          After Then Ends here → now.status ≡ none → snapshot now ≡ seen_with Mir.running here.trace
+          After Then Ends here is_fenced → now.status ≡ none → snapshot now ≡ seen_with Mir.running here.trace
       is_seen after runs = λ i. record {
         status =
             ((λ i. status_of now (runs i))
@@ -249,7 +273,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       -- Whether it may wait.
       goes_on : (thread : Thread) (mir : Point source)
           → now.threads 0 ≡ thread
-          → after_thread Then Ends here thread
+          → after_thread Then Ends here is_fenced thread
           → Hangs thread mir
           → Rests may_hang mir.0 ⊎ (MacOS.Machine.Run.may_wait (may_wait may_hang) now 0 ≡ false)
       goes_on (calling _ _ _ (Service.ask (Service.wait _) _)) _ _ never _ = absurd never
@@ -266,15 +290,17 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       goes_on _ _ _ never _ = absurd never
 
       next_is_ours :
-          (s : State) (next : NextStep) → IsNextClear here.environment s next → IsOurs now next
+          (s : State) (next : NextStep)
+          → IsNextClear here.environment is_fenced s next
+          → IsOurs now next
       next_is_ours _ (instruction _) _ = tt
       next_is_ours _ (call _) _ = tt
       next_is_ours _ _ never = absurd never
 
       nobody_waits :
           (s : State) (asked : Code.Request) (rest : Code.Answer asked → Code.Program State)
-          → IsClear here.environment (running s (Code.ask asked rest))
-          → after_access Then Ends here s asked rest
+          → IsClear here.environment is_fenced (running s (Code.ask asked rest))
+          → after_access Then Ends here is_fenced s asked rest
           → (address : ℕ) (page : Page) (other : ℕ) → NeedsByte now asked address
           → here.environment.pages (page_of address) ≡ some page
           → ¬ (page.opened_by ≡ some (suc other))
@@ -282,12 +308,13 @@ mod _ (source : Source) (may_hang : HangingCalls) where
           clear address page other needs.0 needs.1 found
       nobody_waits _ (Code.store _ _ _ _) _ clear _ address page other needs found =
           clear address page other needs.0 needs.1 found
+      nobody_waits _ (Code.barrier _) _ _ _ _ _ _ never _ = absurd never
       nobody_waits _ _ _ _ never _ _ _ _ _ = absurd never
 
       keeps : (thread : Thread)
           → now.threads 0 ≡ thread
-          → IsClear here.environment thread
-          → after_thread Then Ends here thread
+          → IsClear here.environment is_fenced thread
+          → after_thread Then Ends here is_fenced thread
           → Keeps now
       keeps thread own clear after = (subset, rights, waits)
         where
@@ -295,13 +322,13 @@ mod _ (source : Source) (may_hang : HangingCalls) where
           subset (suc id) _ found = no_way (ap is_between (sym (it.others id) ∙ found))
           subset zero s found =
               subst (IsOurs now) (sym (ap (λ e. next_at e 0 s.pc) it.environment))
-                (next_is_ours s _ (subst (IsClear here.environment) (sym own ∙ found) clear))
+                (next_is_ours s _ (subst (IsClear here.environment is_fenced) (sym own ∙ found) clear))
 
           rights : HasRights now
           rights (suc id) _ _ _ found = no_way (ap is_inside (sym (it.others id) ∙ found))
           rights zero _ asked _ found =
               ap (λ e. verdict e 0 asked) it.environment
-              ∙ (subst (after_thread Then Ends here) (sym own ∙ found) after).0
+              ∙ (subst (after_thread Then Ends here is_fenced) (sym own ∙ found) after).0
 
           waits : WaitsForReturn now
           waits (suc id) _ _ _ _ _ _ _ found _ _ =
@@ -309,8 +336,8 @@ mod _ (source : Source) (may_hang : HangingCalls) where
           waits zero zero _ _ _ _ _ other _ _ _ = absurd (other refl)
           waits zero (suc other) s asked rest address page _ found needs there =
               let same = sym own ∙ found in
-              nobody_waits s asked rest (subst (IsClear here.environment) same clear)
-                (subst (after_thread Then Ends here) same after).1 address page other needs
+              nobody_waits s asked rest (subst (IsClear here.environment is_fenced) same clear)
+                (subst (after_thread Then Ends here is_fenced) same after).1 address page other needs
                 (sym (ap (λ (e : Environment). e.pages (page_of address)) it.environment) ∙ there)
 
     -- A thread in a call runs no instruction.
@@ -353,15 +380,18 @@ mod _ (source : Source) (may_hang : HangingCalls) where
   again none first thread = (some first, refl)
   again (some value) first thread = (some value, twice value first thread)
 
-  still_fine : {left : ℕ} {here : Local} {mir : Point source} (first : ℕ)
-      → Fine (suc left) here mir
-      → Fine (suc left) (record here { thread = with_x18 first here.thread }) mir
-  still_fine {left} {here} {mir} first fine value =
+  still_fine :
+      {left : ℕ} {here : Local} {is_fenced : Bool} {mir : Point source} (first : ℕ)
+      → FineIf (suc left) here is_fenced mir
+      → FineIf (suc left) (record here { thread = with_x18 first here.thread }) is_fenced mir
+  still_fine {left} {here} {is_fenced} {mir} first fine value =
       let (which, same) = again value first here.thread in
-      subst (λ thread. Body (Fine left) (record here { thread = thread }) mir) same (fine which)
+      subst (λ thread. Body (FineIf left) (record here { thread = thread }) is_fenced mir) same (fine which)
 
-  at_end : {now : Process simple} {here : Local} (it : At now here) {status : Option Mac.Status}
-      → At (record now { status = status }) here
+  at_end :
+      {now : Process simple} {here : Local} {is_fenced : Bool} (it : At now here is_fenced)
+      {status : Option Mac.Status}
+      → At (record now { status = status }) here is_fenced
   at_end it = record {
     environment = it.environment;
     memory = it.memory;
@@ -369,6 +399,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
     own = it.own;
     others = it.others;
     is_only = it.is_only;
+    fenced = it.fenced;
   }
 
   follows :
@@ -381,12 +412,13 @@ mod _ (source : Source) (may_hang : HangingCalls) where
   follows (has_ended _ _ is_over _ _) (takes runs _ _) _ =
       absurd (none-ne-some _ (sym runs ∙ is_over))
   follows {left = zero} (is_alive _ _ never) _ _ = absurd never
-  follows {left = suc left} {now} {mir} {label} (is_alive {here} it runs fine) (takes _ raw _)
-        lives =
-      by_result (one_step _ _ here it (fine none).steps raw) lives
+  follows {left = suc left} {now} {mir} {label} (is_alive {here} {is_fenced} it runs fine)
+        (takes _ raw _) lives =
+      by_result (one_step _ _ here is_fenced it (fine none).steps raw) lives
     where
       by_result : {activity : Activity} {after : Process simple}
-          → Result (Onward (Fine left) mir) (EndsWell here.trace mir) here now activity after
+          → Result (Onward (FineIf left) mir) (EndsWell here.trace mir) here is_fenced now activity
+              after
           → was_killed after ≡ false
           → Next {M = simple} source may_hang Related (suc left) (is_active activity) after mir
       by_result (Result.goes_on at (point, moved, more) same) _ = record {
@@ -413,24 +445,25 @@ mod _ (source : Source) (may_hang : HangingCalls) where
         fewer = suc left;
         point = mir;
         moved = stays;
-        related = is_alive at (same ∙ runs) (still_fine {here = here} {mir = mir} value fine);
+        related = is_alive at (same ∙ runs) (still_fine {here = here} {is_fenced = is_fenced} {mir = mir} value fine);
         is_less = omega;
         gets_on = λ never. no_way never;
       }
       by_result Result.dies never = no_way (sym never)
 
-  pub simulates : {start : Process simple} {left : ℕ} {here : Local} (first : MirState)
+  pub simulates :
+      {start : Process simple} {left : ℕ} {here : Local} {is_fenced : Bool} (first : MirState)
       → Mir.StartsIn source first
-      → At start here
+      → At start here is_fenced
       → start.status ≡ none
       → Fine left here (first, λ _. 0)
       → Simulates source may_hang start
-  simulates {left} first starts it runs fine = record {
+  simulates {left} {is_fenced = is_fenced} first starts it runs fine = record {
     Related = Related;
     most = left;
     first = first;
     starts = starts;
-    begins = is_alive it runs fine;
+    begins = is_alive it runs (fine is_fenced);
     goes_on = follows;
     is_defined = defined;
     keeps = kept;
@@ -445,7 +478,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       defined {left = zero} (is_alive _ _ never) = absurd never
       defined {left = suc left} {now} {mir} (is_alive {here} it _ fine) = λ _. elim [
         | zero ↦ subst (IsThreadDefined now 0) (sym it.own) (
-            thread_is_defined it (Onward (Fine left) mir) (EndsWell here.trace mir) here.thread
+            thread_is_defined it (Onward (FineIf left) mir) (EndsWell here.trace mir) here.thread
               (fine none).is_clear (fine none).steps)
         | suc id ↦ subst (IsThreadDefined now (suc id)) (sym (it.others id)) tt
       ]
@@ -455,7 +488,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       kept (has_ended it same _ _ _) = keeps_in_call it (it.own ∙ same)
       kept {left = zero} (is_alive _ _ never) = absurd never
       kept {left = suc left} {mir} (is_alive {here} it _ fine) =
-          keeps it (Onward (Fine left) mir) (EndsWell here.trace mir) here.thread it.own
+          keeps it (Onward (FineIf left) mir) (EndsWell here.trace mir) here.thread it.own
             (fine none).is_clear (fine none).steps
 
       looks_like : {left : ℕ} {now : Process simple} {mir : Point source}
@@ -473,7 +506,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       looks_like {left = suc left} {mir} (is_alive {here} it runs fine) =
           subst (ExplainsAt source mir)
             (sym (
-              is_seen it (Onward (Fine left) mir) (EndsWell here.trace mir) (fine none).steps runs))
+              is_seen it (Onward (FineIf left) mir) (EndsWell here.trace mir) (fine none).steps runs))
             (fine none).looks
 
       waits_or_not : {left : ℕ} {now : Process simple} {mir : Point source}
@@ -484,7 +517,7 @@ mod _ (source : Source) (may_hang : HangingCalls) where
       waits_or_not (has_ended _ _ _ _ rests) = inl rests
       waits_or_not {left = zero} (is_alive _ _ never) = absurd never
       waits_or_not {left = suc left} {mir} (is_alive {here} it runs fine) =
-          elim (goes_on it (Onward (Fine left) mir) (EndsWell here.trace mir) here.thread mir it.own
+          elim (goes_on it (Onward (FineIf left) mir) (EndsWell here.trace mir) here.thread mir it.own
             (fine none).steps (fine none).hangs) [
               | inl rests ↦ inl rests
               | inr no_wait ↦ inr (runs, 0, no_wait)
