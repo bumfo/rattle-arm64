@@ -57,7 +57,7 @@ cases = [
     ("its own theorem from Linux, and macOS's library", opens[:-1] + linux_opens[-1:], r'do not show one build'),
     ('a dev build', without(writes, '--baseline'), r'takes only `--baseline`'),
     ('an O3 build', without(writes, '--baseline') + ['-O3'], r'takes only `--baseline`'),
-    ('an image for a program with foreign code', writes + ['--image', os.devnull], r'takes only the target x86_64-linux'),
+    ('an image for a program with foreign code', writes + ['--image', os.devnull], r'calls foreign code has no verdict'),
 ]
 
 wrong = 0
