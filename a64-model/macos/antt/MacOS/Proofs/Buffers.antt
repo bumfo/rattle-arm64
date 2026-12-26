@@ -1,33 +1,45 @@
 -- Copyright 2026 The rattle-arm64 authors
 -- SPDX-License-Identifier: Apache-2.0
 
--- What is defined, by examples: a call may not use the 64 KiB below its caller's `sp`, and a thread may
--- not end while another's call uses its stack.
+-- What is defined, by examples: a call may not use the 64 KiB below its caller's `sp`, it stands between two barriers,
+-- and a thread may not end while another's call uses its stack.
 
+use A64.Encoding.Field
+use A64.Encoding.Instruction
+use A64.Encoding.Layout
+use A64.Encoding.Part
 use A64.Machine.Program.{Program}
 from A64.Machine.Program use LoadKind, StoreKind, load, store, update
-from A64.Machine.State use State
+from A64.Machine.State use State, change as change_register
+use A64.Meaning.Instruction as Meaning
+use A64.Meaning.Integer
+from MacOS.Bytes use text
 use MacOS.Contracts.Contract.{contract}
 use MacOS.Function.{Function}
-from MacOS.Function use munmap, read, write
+from MacOS.Function use create_thread, munmap, read, write
 from MacOS.Machine.Environment use Page, is_of_thread, is_ours, is_some, of_thread, ours, read_write
 from MacOS.Machine.Process use
     IsCallDefined, IsKept, IsNextDefined, IsThreadDefined, IsUndisturbed, Process, Thread, absent,
-    allowed, calling, disturbs_any, finish, pins_of, ready, running, verdict
-from MacOS.Machine.Service use anything, ask, give, unmap
+    allowed, calling, disturbs_any, finish, may_come_back_to, next_at, pins_of, ready, running,
+    verdict
+from MacOS.Machine.Run use Reachable, at_start, later
+from MacOS.Machine.Service use anything, ask, give, spawn, unmap
+from MacOS.Machine.Step use access, commit, start, takes
 from MacOS.Numbers use page_bytes, room
 from MacOS.Proofs.Loading use left
 from MacOS.Proofs.Running use first
-from MacOS.Proofs.Simple use simple, updates
+from MacOS.Proofs.Simple use simple, updates, waits
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Bool use
+    eqb, eqb-eq-false_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
--- The tiny program with 64 pages from `mmap`, and a thread with its `sp` in the middle of them.
+-- The tiny program with 64 pages from `mmap`, and a thread with its `sp` in the middle of them. The thread is fenced,
+-- and calls from the tiny program's code.
 abbrev mapped : ℕ
 mapped = 2 ^ 20
 
@@ -41,14 +53,20 @@ now = record first {
         cond (leb mapped page && ltb page (mapped + 64)) (some our_page)
           (first.environment.pages page);
   };
+  fenced = λ id. eqb id 0;
 }
 
 abbrev sp : ℕ
 sp = (mapped + 32) * page_bytes
 
+-- Where the tiny program's five last instructions are: `ldr`, `dmb ish`, `blr`, `dmb ish`.
+abbrev code_at : ℕ
+code_at = 2 ^ 32 + 0x3ff0
+
 abbrev calls_with : (x0 x1 x2 : ℕ) → State
 calls_with x0 x1 x2 = record {
-  x = λ n. cond (eqb n 0) x0 (cond (eqb n 1) x1 (cond (eqb n 2) x2 0));
+  x = λ n.
+      cond (eqb n 0) x0 (cond (eqb n 1) x1 (cond (eqb n 2) x2 (cond (eqb n 30) (code_at + 12) 0)));
   sp = sp;
   pc = 0;
   flags = record { n = false; z = false; c = false; v = false };
@@ -72,7 +90,8 @@ undisturbed writes address size other _ = go (eqb other 0)
     go false = refl
 
 room_is_there : (x0 x1 x2 : ℕ) → IsCallDefined now 0 (calls_with x0 x1 x2)
-room_is_there _ _ _ = (refl, omega, inr (omega, refl, undisturbed true _ room))
+unfolding text Instruction.decode Part.decode_among Layout.read Field.read_item
+room_is_there _ _ _ = (refl, omega, inr (omega, refl, undisturbed true _ room), refl, refl)
 
 -- ## Allowed
 
@@ -102,6 +121,84 @@ pub reads_to_the_room : ¬ Is read (calls_with 0 (sp - 65552) 17)
 reads_to_the_room (_, (_, inl e)) = absurd omega
 reads_to_the_room (_, (_, inr (inl h))) = absurd omega
 reads_to_the_room (_, (_, inr (inr h))) = absurd omega
+
+-- ## The barriers
+
+abbrev unfenced : Process simple
+unfenced = record now { fenced = λ _. false }
+
+pub calls_without_a_barrier : ¬ IsCallDefined unfenced 0 (calls_with 0 0 0)
+calls_without_a_barrier (_, _, _, never, _) = false≢true never
+
+-- It would come back to the `blr`.
+abbrev returns_elsewhere : State
+returns_elsewhere =
+    let s = calls_with 0 0 0 in record s { x = change_register s.x 30 (code_at + 8) }
+
+pub comes_back_to_no_barrier : ¬ IsCallDefined now 0 returns_elsewhere
+unfolding text Instruction.decode Part.decode_among Layout.read Field.read_item
+comes_back_to_no_barrier (_, _, _, _, never) = false≢true never
+
+abbrev exit_at : ℕ
+exit_at = 2 ^ 40
+
+-- `br` to a function, by which the thread ends. Its return address is the one that it began with.
+pub ends_with_a_call :
+    (s : State) → s.x 30 ≡ 2 ^ 41 → may_come_back_to (next_at now.environment 0 (s.x 30)) ≡ true
+ends_with_a_call _ x30 = rw x30 refl
+
+-- The tiny program's `blr`, reached from the `dmb ish` before it, and by a jump past it. All its words are right.
+abbrev tiny_at : (pc : ℕ) → Process simple
+tiny_at pc = record now {
+  threads = λ id.
+      let s = calls_with 0 0 0 in
+      cond (eqb id 0) (ready (record s { x = change_register s.x 16 exit_at; pc = pc })) absent;
+  fenced = λ _. false;
+}
+
+-- The thread comes to `_exit`, and there `IsSo` holds of what `IsThreadDefined` says.
+abbrev Exits : (pc : ℕ) (IsSo : Type 0 → Type 0) → Type 0
+Exits pc IsSo =
+    (after : Process simple) × (s : State) × Reachable (tiny_at pc) after
+    × (after.threads 0 ≡ ready s)
+    × (s.pc ≡ exit_at)
+    × IsSo (IsThreadDefined after 0 (ready s))
+
+pub runs_the_barrier : Exits (code_at + 4) λ Is. Is
+unfolding text Instruction.decode Meaning.step Part.decode_among Layout.read Field.read_item
+    Integer.integer_step
+runs_the_barrier = (_, _,
+    later
+      (later
+        (later
+          (later (later at_start (takes refl (start {id = 0} refl refl) tt))
+            (takes refl (access {id = 0} refl refl waits) tt))
+          (takes refl (commit {id = 0} refl) tt))
+        (takes refl (start {id = 0} refl refl) tt))
+      (takes refl (commit {id = 0} refl) tt),
+    refl, refl, (refl, omega,
+    inr (omega, refl, λ other differs. rw ((eqb-eq-false_iff other 0).1 differs) refl), refl, refl))
+
+pub jumps_past_the_barrier : Exits (code_at + 8) λ Is. ¬ Is
+unfolding text Instruction.decode Meaning.step Part.decode_among Layout.read Field.read_item
+    Integer.integer_step
+jumps_past_the_barrier = (_, _,
+    later (later at_start (takes refl (start {id = 0} refl refl) tt))
+      (takes refl (commit {id = 0} refl) tt),
+    refl, refl, λ (_, _, _, never, _). false≢true never)
+
+abbrev Spawns : (at : ℕ) → Type 0
+Spawns at =
+    IsThreadDefined now 0
+      (calling create_thread (calls_with 0 0 0) [] (ask (spawn at 0) λ _. give true 0 anything))
+
+pub new_thread_has_a_barrier : Spawns (code_at + 12)
+unfolding text Instruction.decode Part.decode_among Layout.read Field.read_item
+new_thread_has_a_barrier = refl
+
+pub new_thread_without_a_barrier : ¬ Spawns (code_at + 8)
+unfolding text Instruction.decode Part.decode_among Layout.read Field.read_item
+new_thread_without_a_barrier = false≢true
 
 -- ## `munmap`, once it isn't to fail
 
@@ -211,7 +308,8 @@ ends_beside_a_buffer = (λ e. absurd (cc e), kept, is_free)
     others address true _ h =
         ap
           (λ b.
-            (b && ltb (2 ^ 33) (address + page_bytes) && ltb 0 page_bytes && ltb 0 16) && true || false)
+            (b && ltb (2 ^ 33) (address + page_bytes) && ltb 0 page_bytes && ltb 0 16) && true
+            || false)
           ((ltb-eq-false_iff address (2 ^ 33 + 16)).1 omega)
     others _ false true _ = refl
     others _ false false _ = refl
@@ -243,11 +341,14 @@ pub stores_over_an_empty_buffer :
 stores_over_an_empty_buffer = (λ never. cc (fine, never), λ other _. others _ _)
   where
     fine :
-        verdict (while_reading (sp - 60) 0).environment 1 (store StoreKind.plain (sp - 64) 8 0) ≡ allowed
+        verdict (while_reading (sp - 60) 0).environment 1 (store StoreKind.plain (sp - 64) 8 0)
+        ≡ allowed
     fine = refl
 
     others : (is_first is_second : Bool)
-        → disturbs_any true (sp - 64) 8
+        → disturbs_any true
+            (sp - 64)
+            8
             (pins_of (cond is_first (reads_to (sp - 60) 0) (cond is_second (ready last) absent)))
           ≡ false
     others true _ = refl
