@@ -1,0 +1,697 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's operands of a call and the registers with which the runtime calls libSystem stand for the same transfer. This
+-- goes through the parameters of the function one by one.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_at, number_of
+use MacOS.Contracts.Param.{Extent, Param}
+from MacOS.Contracts.Param use
+    Extent, Param, filled, filled_list, fixed, input, items, named, optional, output, path,
+    sent_list, stacked, stored, update
+from MacOS.Function use Function as MacFunction
+from MacOS.Machine.Interface use Arg
+from MacOS.Numbers use path_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌^◌, ◌≤◌
+from RattleDarwin.Calls use kind_of, kinds_of
+from RattleDarwin.Observe use arguments_in, is_list
+from RattleDenotation.Platform use Buffer, Footprint
+from RattleFunction.Operations use IsShared
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use all, any, bind, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use u32, u64, u8
+from RattleLanguage.Value use Value, int, ptr
+use RattleLinux.Translation.{Kind}
+from RattleLinux.Translation use
+    Kind, add_operands, ends_at_first_zero, has_forms, is_path, number_at
+from RattleMemory.Memory use Memory
+from RattleThreads.Kernel use bytes_in, in_ranges
+from RattleThreads.Stubs use AllShared, AreMapped
+from RattleWhole.Finding use
+    Site, contents, fills, gathered, has_stacked, sends, site, sites, string_from
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Strings
+
+length_of_bytes : (bytes : ℕ → ℕ) (start size : ℕ) → length (bytes_in bytes start size) ≡ size
+length_of_bytes _ _ zero = refl
+length_of_bytes bytes start (suc size) = ap suc (length_of_bytes bytes (suc start) size)
+
+has_string : (bytes : ℕ → ℕ) (size left start : ℕ)
+    → ends_at_first_zero (bytes_in bytes start size) ≡ true
+    → size ≤ left
+    → suc (length (string_from bytes left start)) ≡ size
+has_string _ zero _ _ never _ = cc only never
+has_string _ (suc _) zero _ _ never = absurd (omega only never)
+has_string bytes (suc size) (suc left) start ends is_short =
+    by_test (eqb (bytes start) 0)
+      (λ is_zero.
+        let is_last : eqb (length (bytes_in bytes (suc start) size)) 0 ≡ true =
+          rw is_zero at ends in
+        rw is_zero (ap suc (grind_qf only (is_last, length_of_bytes bytes (suc start) size))))
+      λ isnt_zero. rw isnt_zero (
+        ap suc
+          (has_string bytes size left (suc start) (rw isnt_zero at ends) (omega only is_short)))
+
+is_a_path : (bytes : ℕ → ℕ) (size word address : ℕ)
+    → word ≡ address
+    → is_path (bytes_in bytes address size) ≡ true
+    → (suc (length (string_from bytes path_bytes word)) ≡ size)
+      × (ltb (length (string_from bytes path_bytes word)) path_bytes ≡ true)
+is_a_path bytes size word address same accepted =
+    let ends : ends_at_first_zero (bytes_in bytes address size) ≡ true = grind_qf only accepted in
+    let is_short : leb (length (bytes_in bytes address size)) 4096 ≡ true =
+      grind_qf only accepted in
+    let has_length =
+      has_string bytes size path_bytes address ends
+        (grind_qf only (is_short, length_of_bytes bytes address size)) in
+    rw same (has_length, grind_qf only (has_length, is_short, length_of_bytes bytes address size))
+
+-- A buffer at 0 is on no page that a process has. An empty one is at 1.
+pub isnt_null : (size word address : ℕ) (counts : Bool)
+    → word ≡ address
+    → (ltb 0 size || (counts && eqb address 1)) ≡ true
+    → AreMapped [ range address size ]
+    → not (eqb word 0) ≡ true
+isnt_null size word address counts same may_be mapped =
+    by_test (ltb 0 size)
+      (λ (isnt_empty : ltb 0 size ≡ true).
+        let is_inside : in_ranges [ range address size ] address ≡ true =
+          grind_qf only isnt_empty in
+        grind_qf only (mapped address is_inside, same))
+      λ (is_empty : ltb 0 size ≡ false). grind_qf only (rw is_empty at may_be, same)
+
+-- ## One parameter
+
+abbrev pub ranges : List Buffer → List Range
+ranges = map λ (it : Buffer). range it.start.address it.size
+
+pub ranges-append : (a b : List Buffer) → ranges (a ++ b) ≡ ranges a ++ ranges b
+ranges-append [] _ = refl
+ranges-append (first ∷ rest) b = ap (range first.start.address first.size ∷◌) (ranges-append rest b)
+
+abbrev joined : Footprint → Footprint → Footprint
+joined a b = record {
+  arguments = a.arguments ++ b.arguments;
+  sent = a.sent ++ b.sent;
+  filled = a.filled ++ b.filled;
+}
+
+-- A register holds the operand. What is above a `u8` or a `u32` may be anything.
+abbrev pub IsHeldAs : Memory → (word : ℕ) → Value → Type 0
+IsHeldAs _ word (int u8 (pos n)) = word % 2 ^ 8 ≡ n
+IsHeldAs _ word (int u32 (pos n)) = word % 2 ^ 32 ≡ n
+IsHeldAs _ word (int u64 (pos n)) = word ≡ n
+IsHeldAs memory word (ptr p) = (word ≡ p.address) × IsShared memory p
+IsHeldAs _ _ _ = Unit
+
+abbrev is_plain_extent : Extent → Bool
+is_plain_extent (stored _) = false
+is_plain_extent _ = true
+
+-- Lists have a rule of their own, and `_NSGetExecutablePath` too.
+abbrev pub is_plain : Param → Bool
+is_plain (input extent) = is_plain_extent extent
+is_plain (output extent) = is_plain_extent extent
+is_plain (filled extent) = is_plain_extent extent
+is_plain (named extent) = is_plain_extent extent
+is_plain (optional (input (fixed _))) = true
+is_plain (optional (output (fixed _))) = true
+is_plain (optional _) = false
+is_plain (update _) = false
+is_plain sent_list = false
+is_plain filled_list = false
+is_plain _ = true
+
+abbrev no_footprint : Footprint
+no_footprint = record { arguments = []; sent = []; filled = [] }
+
+joins_nothing : (it : Footprint) → joined it no_footprint ≡ it
+joins_nothing it i = record {
+  arguments = append-nil it.arguments i;
+  sent = append-nil it.sent i;
+  filled = append-nil it.filled i;
+}
+
+joins_later : (a b c : Footprint) → joined a (joined b c) ≡ joined (joined a b) c
+joins_later a b c i = record {
+  arguments = sym (append_assoc a.arguments b.arguments c.arguments) i;
+  sent = sym (append_assoc a.sent b.sent c.sent) i;
+  filled = sym (append_assoc a.filled b.filled c.filled) i;
+}
+
+was_added :
+    (test : Bool) (buffer : Buffer) (add : Buffer → Footprint) (next : Footprint → Option Footprint)
+    (last : Footprint)
+    → bind (bind (only_if test buffer) λ it. some (add it)) next ≡ some last
+    → (test ≡ true) × (next (add buffer) ≡ some last)
+was_added true _ _ _ _ found = (refl, found)
+was_added false _ _ _ last never = absurd (none-ne-some last never)
+
+-- MIR's meaning takes a buffer that a call may read for sent even if it is null, so nothing follows one.
+abbrev pub may_precede : Param → List Kind → Bool
+may_precede (optional (input _)) (_ ∷ _) = false
+may_precede _ _ = true
+
+abbrev pub are_plain : List Param → Bool
+are_plain [] = true
+are_plain (param ∷ rest) = is_plain param && may_precede param (kinds_of rest) && are_plain rest
+
+nothing_follows : {extent : Extent} (kinds : List Kind) (rest : List (List ℕ))
+    → may_precede (optional (input extent)) kinds ≡ true
+    → has_forms kinds rest ≡ true
+nothing_follows [] _ _ = refl
+nothing_follows (_ ∷ _) _ never = absurd (false≢true never)
+
+mod _ (memory : Memory) (bytes : ℕ → ℕ) (function : MacFunction) (s : State)
+    (operands : List Value) where
+  abbrev stored_in : List Buffer → List (List ℕ)
+  stored_in parts = map (λ (part : Range). bytes_in bytes part.start part.size) (ranges parts)
+
+  abbrev the_site : Param → (register : ℕ) → Site
+  the_site = site bytes function s
+
+  -- The operand with the count of a buffer's items is in its register.
+  abbrev pub HasCount : Extent → Type 0
+  HasCount (items argument _) = number_at operands argument ≡ s.x argument
+  HasCount _ = Unit
+
+  -- A variable argument is on the stack if the function reads it, and else 0.
+  abbrev pub IsFine : Param → Value → Type 0
+  IsFine (input extent) _ = HasCount extent
+  IsFine (output extent) _ = HasCount extent
+  IsFine (filled extent) _ = HasCount extent
+  IsFine (named extent) _ = HasCount extent
+  IsFine (optional param) it = IsFine param it
+  IsFine stacked (int _ (pos n)) = elim (has_stacked bytes function s) [
+    | true ↦ number_of (bytes_at bytes s.sp 4) ≡ n
+    | false ↦ n ≡ 0
+  ]
+  IsFine _ _ = Unit
+
+  abbrev hidden_by : Param → List Range
+  hidden_by stacked = cond (has_stacked bytes function s) [ range s.sp 4 ] []
+  hidden_by _ = []
+
+  -- What one parameter adds.
+  record One (param : Param) (register : ℕ) (own : Footprint) : Type 0 where
+    arguments : (args : List Arg) (kinds : List Kind)
+        → arguments_in ((the_site param register).arg ∷ args) (kind_of param ∷ kinds)
+          ≡ own.arguments ++ arguments_in args kinds
+    no_list : is_list (the_site param register).arg ≡ false
+    hidden : (the_site param register).hidden ≡ hidden_by param
+    filled : (the_site param register).filled ≡ ranges own.filled
+    shared : AllShared memory own.sent × AllShared memory own.filled
+    if_accepted : (kinds : List Kind) (rest : List (List ℕ))
+        → may_precede param kinds ≡ true
+        → has_forms (kind_of param ∷ kinds) (stored_in own.sent ++ rest) ≡ true
+        → ((the_site param register).shown ≡ ranges own.sent)
+          × (has_forms kinds rest ≡ true)
+          × (AreMapped (ranges own.filled) → (the_site param register).is_valid ≡ true)
+
+  abbrev Steps :
+      Param → (register : ℕ) → List Kind → List Value → (before last : Footprint) → Type 0
+  Steps param register kinds values before last =
+      (own : Footprint) × (size_index : ℕ) × (add_operands operands size_index kinds values
+          (joined before own)
+        ≡ some last)
+      × One param register own
+
+  none_shared : AllShared memory []
+  none_shared _ _ never = cc only never
+
+  one_shared : (buffer : Buffer) → IsShared memory buffer.start → AllShared memory [ buffer ]
+  one_shared buffer is_shared zero it found =
+      subst (λ (own : Buffer). IsShared memory own.start) (some-injective buffer it found) is_shared
+  one_shared _ _ (suc _) _ never = cc only never
+
+  abbrev only_number : ℕ → Footprint
+  only_number n = record { arguments = [ n ]; sent = []; filled = [] }
+
+  -- If a pointer may be null, a 1 shows that it isn't.
+  abbrev only_sent : (front : List ℕ) → Buffer → Footprint
+  only_sent front buffer = record { arguments = front; sent = [ buffer ]; filled = [] }
+
+  abbrev only_filled : (front : List ℕ) → Buffer → Footprint
+  only_filled front buffer = record { arguments = front; sent = []; filled = [ buffer ] }
+
+  joins_number : (before : Footprint) (n : ℕ)
+      → record before { arguments = before.arguments ++ [ n ] } ≡ joined before (only_number n)
+  joins_number before n i = record {
+    arguments = before.arguments ++ [ n ];
+    sent = sym (append-nil before.sent) i;
+    filled = sym (append-nil before.filled) i;
+  }
+
+  -- A number shows as it is.
+  number_steps :
+      (param : Param) (register i n : ℕ) (kinds : List Kind) (values : List Value)
+      (before last : Footprint)
+      → One param register (only_number n)
+      → add_operands operands i kinds values
+          (record before { arguments = before.arguments ++ [ n ] })
+        ≡ some last
+      → Steps param register kinds values before last
+  number_steps _ _ i n kinds values before last one found = (only_number n, i,
+      subst (λ it. add_operands operands i kinds values it ≡ some last) (joins_number before n)
+        found,
+      one)
+
+  sent_steps :
+      (param : Param) (register i : ℕ) (kinds : List Kind) (values : List Value)
+      (before last : Footprint) (now front : List ℕ) (test : Bool) (buffer : Buffer)
+      → One param register (only_sent front buffer)
+      → now ≡ before.arguments ++ front
+      → bind
+          (bind
+            (only_if test buffer)
+            λ it. some (record before { arguments = now; sent = before.sent ++ [ it ] }))
+          (add_operands operands i kinds values)
+        ≡ some last
+      → Steps param register kinds values before last
+  sent_steps _ _ i kinds values before last now front test buffer one is_now found =
+      let (_, next) =
+        was_added test buffer
+          (λ it. record before { arguments = now; sent = before.sent ++ [ it ] })
+          (add_operands operands i kinds values) last found in
+      (only_sent front buffer, i,
+        subst (λ it. add_operands operands i kinds values it ≡ some last)
+          (λ k. record {
+            arguments = is_now k;
+            sent = before.sent ++ [ buffer ];
+            filled = sym (append-nil before.filled) k;
+          })
+          next,
+        one)
+
+  filled_steps :
+      (param : Param) (register i : ℕ) (kinds : List Kind) (values : List Value)
+      (before last : Footprint) (now front : List ℕ) (test : Bool) (buffer : Buffer)
+      → (test ≡ true → One param register (only_filled front buffer))
+      → now ≡ before.arguments ++ front
+      → bind
+          (bind
+            (only_if test buffer)
+            λ it. some (record before { arguments = now; filled = before.filled ++ [ it ] }))
+          (add_operands operands i kinds values)
+        ≡ some last
+      → Steps param register kinds values before last
+  filled_steps _ _ i kinds values before last now front test buffer one is_now found =
+      let (passes, next) =
+        was_added test buffer
+          (λ it. record before { arguments = now; filled = before.filled ++ [ it ] })
+          (add_operands operands i kinds values) last found in
+      (only_filled front buffer, i,
+        subst (λ it. add_operands operands i kinds values it ≡ some last)
+          (λ k. record {
+            arguments = is_now k;
+            sent = sym (append-nil before.sent) k;
+            filled = before.filled ++ [ buffer ];
+          })
+          next,
+        one passes)
+
+  -- What the site of a buffer has to be.
+  sent_one : (param : Param) (register : ℕ) (front : List ℕ) (buffer : Buffer) (part : Range)
+      → the_site param register ≡ sends bytes part
+      → part ≡ range buffer.start.address buffer.size
+      → IsShared memory buffer.start
+      → hidden_by param ≡ []
+      → ((sent : List ℕ) (args : List Arg) (kinds : List Kind)
+          → arguments_in (Arg.input sent ∷ args) (kind_of param ∷ kinds)
+            ≡ front ++ arguments_in args kinds)
+      → ((first : List ℕ) (kinds : List Kind) (rest : List (List ℕ))
+          → has_forms (kind_of param ∷ kinds) (first ∷ rest) ≡ has_forms kinds rest)
+      → One param register (only_sent front buffer)
+  sent_one param register front buffer part is_site is_part is_shared hides_none shows forms =
+      record {
+        arguments = λ args kinds.
+            ap (λ (it : Site). arguments_in (it.arg ∷ args) (kind_of param ∷ kinds)) is_site
+            ∙ shows (contents bytes part) args kinds;
+        no_list = ap (λ (it : Site). is_list it.arg) is_site;
+        hidden = ap (λ (it : Site). it.hidden) is_site ∙ sym hides_none;
+        filled = ap (λ (it : Site). it.filled) is_site;
+        shared = (one_shared buffer is_shared, none_shared);
+        if_accepted = λ kinds rest _ accepted.
+            (ap (λ (it : Site). it.shown) is_site ∙ ap (λ it. [ it ]) is_part,
+              sym (forms _ kinds rest) ∙ accepted, λ _. ap (λ (it : Site). it.is_valid) is_site);
+      }
+
+  filled_one :
+      (param : Param) (register : ℕ) (front : List ℕ) (buffer : Buffer) (part : Range)
+      (is_valid : Bool)
+      → the_site param register ≡ record (fills bytes part) { is_valid = is_valid }
+      → part ≡ range buffer.start.address buffer.size
+      → IsShared memory buffer.start
+      → hidden_by param ≡ []
+      → ((size : ℕ) (args : List Arg) (kinds : List Kind)
+          → arguments_in (Arg.output size ∷ args) (kind_of param ∷ kinds)
+            ≡ front ++ arguments_in args kinds)
+      → ((kinds : List Kind) (rest : List (List ℕ))
+          → has_forms (kind_of param ∷ kinds) rest ≡ has_forms kinds rest)
+      → (AreMapped [ range buffer.start.address buffer.size ] → is_valid ≡ true)
+      → One param register (only_filled front buffer)
+  filled_one param register front buffer part _ is_site is_part is_shared hides_none shows forms
+        valid =
+      record {
+        arguments = λ args kinds.
+            ap (λ (it : Site). arguments_in (it.arg ∷ args) (kind_of param ∷ kinds)) is_site
+            ∙ shows part.size args kinds;
+        no_list = ap (λ (it : Site). is_list it.arg) is_site;
+        hidden = ap (λ (it : Site). it.hidden) is_site ∙ sym hides_none;
+        filled = ap (λ (it : Site). it.filled) is_site ∙ ap (λ it. [ it ]) is_part;
+        shared = (none_shared, one_shared buffer is_shared);
+        if_accepted = λ kinds rest _ accepted. (ap (λ (it : Site). it.shown) is_site,
+            sym (forms kinds rest) ∙ accepted,
+            λ mapped. ap (λ (it : Site). it.is_valid) is_site ∙ valid mapped);
+      }
+
+  one_stacked :
+      (register n : ℕ) → IsFine stacked (int u32 (pos n)) → One stacked register (only_number n)
+  one_stacked register n fine =
+      by_test (has_stacked bytes function s)
+        (λ reads.
+          let is_n : number_of (bytes_at bytes s.sp 4) ≡ n = rw reads at fine in
+          record {
+            arguments = λ args kinds. rw reads (ap (◌∷ arguments_in args kinds) is_n);
+            no_list = rw reads refl;
+            hidden = rw reads refl;
+            filled = rw reads refl;
+            shared = (none_shared, none_shared);
+            if_accepted = λ _ _ _ forms. rw reads (refl, forms, λ _. refl);
+          })
+        λ skips.
+          let is_n : n ≡ 0 = rw skips at fine in
+          record {
+            arguments = λ args kinds. rw skips (ap (◌∷ arguments_in args kinds) (sym is_n));
+            no_list = rw skips refl;
+            hidden = rw skips refl;
+            filled = rw skips refl;
+            shared = (none_shared, none_shared);
+            if_accepted = λ _ _ _ forms. rw skips (refl, forms, λ _. refl);
+          }
+
+  steps :
+      (param : Param) (value : Value) (register size_index : ℕ) (kinds : List Kind)
+      (values : List Value) (before last : Footprint)
+      → is_plain param ≡ true
+      → IsHeldAs memory (s.x register) value
+      → IsFine param value
+      → add_operands operands size_index (kind_of param ∷ kinds) (value ∷ values) before ≡ some last
+      → Steps param register kinds values before last
+  steps Param.int (int u32 (pos n)) register i kinds values before last _ held _ found =
+      number_steps Param.int register i n kinds values before last
+        (record {
+          arguments = λ args kinds. ap (◌∷ arguments_in args kinds) held;
+          no_list = refl;
+          hidden = refl;
+          filled = refl;
+          shared = (none_shared, none_shared);
+          if_accepted = λ _ _ _ forms. (refl, forms, λ _. refl);
+        })
+        found
+  steps Param.long (int u64 (pos n)) register i kinds values before last _ held _ found =
+      number_steps Param.long register i n kinds values before last
+        (record {
+          arguments = λ args kinds. ap (◌∷ arguments_in args kinds) held;
+          no_list = refl;
+          hidden = refl;
+          filled = refl;
+          shared = (none_shared, none_shared);
+          if_accepted = λ _ _ _ forms. (refl, forms, λ _. refl);
+        })
+        found
+  steps stacked (int u32 (pos n)) register i kinds values before last _ _ fine found =
+      number_steps stacked register i n kinds values before last (one_stacked register n fine) found
+  steps path (ptr p) register i kinds values before last _ (same, is_shared) _ found =
+      let size = number_at operands i * 1 in
+      sent_steps path register (suc i) kinds values before last before.arguments [] _
+        (record { start = p; size = size })
+        (record {
+          arguments = λ _ _. refl;
+          no_list = refl;
+          hidden = refl;
+          filled = refl;
+          shared = (one_shared _ is_shared, none_shared);
+          if_accepted = λ kinds rest _ accepted.
+              let has_path =
+                is_a_path bytes size (s.x register) p.address same (grind_qf only accepted) in
+              (λ k. [ range (same k) (has_path.0 k) ], grind_qf only accepted, λ _. has_path.1);
+        })
+        (sym (append-nil before.arguments)) found
+  steps (input (fixed size)) (ptr p) register i kinds values before last _ (same, is_shared) _
+        found =
+      sent_steps (input (fixed size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = size })
+        (sent_one _ register [] _ (range (s.x register) size) refl (ap (λ it. range it size) same)
+          is_shared refl (λ _ _ _. refl) λ _ _ _. refl)
+        (sym (append-nil before.arguments)) found
+  steps (input (items a size)) (ptr p) register i kinds values before last _ (same, is_shared) count
+        found =
+      sent_steps (input (items a size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = number_at operands a * size })
+        (sent_one _ register [] _ (range (s.x register) (s.x a * size)) refl
+          (λ k. range (same k) (sym count k * size)) is_shared refl (λ _ _ _. refl) λ _ _ _. refl)
+        (sym (append-nil before.arguments)) found
+  steps (output (fixed size)) (ptr p) register i kinds values before last _ (same, is_shared) _
+        found =
+      filled_steps (output (fixed size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = size })
+        (λ _.
+          filled_one _ register [] _ (range (s.x register) size) true refl
+            (ap (λ it. range it size) same) is_shared refl (λ _ _ _. refl) (λ _ _. refl) λ _. refl)
+        (sym (append-nil before.arguments)) found
+  steps (output (items a size)) (ptr p) register i kinds values before last _ (same, is_shared)
+        count found =
+      filled_steps (output (items a size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = number_at operands a * size })
+        (λ passes.
+          filled_one _ register [] _ (range (s.x register) (s.x a * size)) true refl
+            (λ k. range (same k) (sym count k * size)) is_shared refl (λ _ _ _. refl) (λ _ _. refl)
+            λ _. refl)
+        (sym (append-nil before.arguments)) found
+  steps (filled (fixed size)) (ptr p) register i kinds values before last _ (same, is_shared) _
+        found =
+      filled_steps (filled (fixed size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = size })
+        (λ _.
+          filled_one _ register [] _ (range (s.x register) size) true refl
+            (ap (λ it. range it size) same) is_shared refl (λ _ _ _. refl) (λ _ _. refl) λ _. refl)
+        (sym (append-nil before.arguments)) found
+  steps (filled (items a size)) (ptr p) register i kinds values before last _ (same, is_shared)
+        count found =
+      filled_steps (filled (items a size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = number_at operands a * size })
+        (λ passes.
+          filled_one _ register [] _ (range (s.x register) (s.x a * size)) true refl
+            (λ k. range (same k) (sym count k * size)) is_shared refl (λ _ _ _. refl) (λ _ _. refl)
+            λ _. refl)
+        (sym (append-nil before.arguments)) found
+  steps (named (fixed size)) (ptr p) register i kinds values before last _ (same, is_shared) _
+        found =
+      filled_steps (named (fixed size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = size })
+        (λ passes.
+          filled_one _ register [] _ (range (s.x register) size) _ refl
+            (ap (λ it. range it size) same) is_shared refl (λ _ _ _. refl) (λ _ _. refl)
+            (isnt_null size (s.x register) p.address false same passes))
+        (sym (append-nil before.arguments)) found
+  steps (named (items a size)) (ptr p) register i kinds values before last _ (same, is_shared) count
+        found =
+      filled_steps (named (items a size)) register i kinds values before last before.arguments [] _
+        (record { start = p; size = number_at operands a * size })
+        (λ passes.
+          filled_one _ register [] _ (range (s.x register) (s.x a * size)) _ refl
+            (λ k. range (same k) (sym count k * size)) is_shared refl (λ _ _ _. refl) (λ _ _. refl)
+            (isnt_null (number_at operands a * size) (s.x register) p.address (eqb size 1) same
+              passes))
+        (sym (append-nil before.arguments)) found
+  steps (optional (input (fixed size))) (ptr p) register i kinds values before last _
+        (same, is_shared) _ found =
+      by_test (eqb p.address 0)
+        (λ is_null.
+          let null_too : eqb (s.x register) 0 ≡ true = rw same is_null in
+          number_steps _ register i 0 kinds values before last
+            (record {
+              arguments = λ _ _. rw null_too refl;
+              no_list = rw null_too refl;
+              hidden = rw null_too refl;
+              filled = rw null_too refl;
+              shared = (none_shared, none_shared);
+              if_accepted = λ kinds rest is_last accepted.
+                  rw null_too
+                    (refl, nothing_follows {extent = fixed size} kinds rest is_last, λ _. refl);
+            })
+            (rw is_null at found))
+        λ isnt_null.
+          let there_too : eqb (s.x register) 0 ≡ false = rw same isnt_null in
+          sent_steps _ register i kinds values before last (before.arguments ++ [ 1 ]) [ 1 ] _
+            (record { start = p; size = size })
+            (sent_one _ register [ 1 ] _ (range (s.x register) size) (rw there_too refl)
+              (ap (λ it. range it size) same) is_shared refl (λ _ _ _. refl) λ _ _ _. refl)
+            refl (rw isnt_null at found)
+  steps (optional (output (fixed size))) (ptr p) register i kinds values before last _
+        (same, is_shared) _ found =
+      by_test (eqb p.address 0)
+        (λ is_null.
+          let null_too : eqb (s.x register) 0 ≡ true = rw same is_null in
+          number_steps _ register i 0 kinds values before last
+            (record {
+              arguments = λ _ _. rw null_too refl;
+              no_list = rw null_too refl;
+              hidden = rw null_too refl;
+              filled = rw null_too refl;
+              shared = (none_shared, none_shared);
+              if_accepted = λ kinds rest _ accepted. rw null_too (refl, accepted, λ _. refl);
+            })
+            (rw is_null at found))
+        λ isnt_null.
+          let there_too : eqb (s.x register) 0 ≡ false = rw same isnt_null in
+          filled_steps _ register i kinds values before last (before.arguments ++ [ 1 ]) [ 1 ] _
+            (record { start = p; size = size })
+            (λ _.
+              filled_one _ register [ 1 ] _ (range (s.x register) size) true (rw there_too refl)
+                (ap (λ it. range it size) same) is_shared refl (λ _ _ _. refl) (λ _ _. refl)
+                λ _. refl)
+            refl (rw isnt_null at found)
+  steps (update _) _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+  steps sent_list _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+  steps filled_list _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+  steps (input (stored _)) _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+  steps (output (stored _)) _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+  steps (filled (stored _)) _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+  steps (named (stored _)) _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+  steps (named (fixed _)) _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps (named (items _ _)) _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps Param.int _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps Param.long _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps stacked _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps path _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps (input _) _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps (output _) _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps (filled _) _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps (optional (input (fixed _))) _ _ _ _ _ _ last _ _ _ never = absurd (none-ne-some last never)
+  steps (optional (output (fixed _))) _ _ _ _ _ _ last _ _ _ never =
+      absurd (none-ne-some last never)
+  steps (optional _) _ _ _ _ _ _ _ never _ _ _ = absurd (false≢true never)
+
+  -- ## All parameters
+
+  abbrev pub all_hidden : List Param → List Range
+  all_hidden [] = []
+  all_hidden (param ∷ rest) = hidden_by param ++ all_hidden rest
+
+  abbrev pub AreFine : (register : ℕ) → List Param → List Value → Type 0
+  AreFine register (param ∷ params) (it ∷ rest) =
+      IsHeldAs memory (s.x register) it × IsFine param it × AreFine (suc register) params rest
+  AreFine _ _ _ = Unit
+
+  abbrev the_sites : (register : ℕ) → List Param → List Site
+  the_sites = sites bytes function s
+
+  pub record Together (params : List Param) (register : ℕ) (own : Footprint) : Type 0 where
+    pub arguments :
+        arguments_in (map (λ (it : Site). it.arg) (the_sites register params)) (kinds_of params)
+        ≡ own.arguments
+    pub no_list : any (λ (it : Site). is_list it.arg) (the_sites register params) ≡ false
+    pub hidden : gathered (λ it. it.hidden) (the_sites register params) ≡ all_hidden params
+    pub filled : gathered (λ it. it.filled) (the_sites register params) ≡ ranges own.filled
+    pub shared : AllShared memory own.sent × AllShared memory own.filled
+    pub if_accepted :
+        has_forms (kinds_of params) (stored_in own.sent) ≡ true
+        → (gathered (λ it. it.shown) (the_sites register params) ≡ ranges own.sent)
+          × (AreMapped (ranges own.filled)
+              → all (λ (it : Site). it.is_valid) (the_sites register params) ≡ true)
+
+  all_shared :
+      (a b : List Buffer) → AllShared memory a → AllShared memory b → AllShared memory (a ++ b)
+  all_shared [] _ _ others i it found = others i it found
+  all_shared (_ ∷ _) _ own _ zero it found = own 0 it found
+  all_shared (_ ∷ rest) b own others (suc i) it found =
+      all_shared rest b (λ j. own (suc j)) others i it found
+
+  stored-append : (a b : List Buffer) → stored_in (a ++ b) ≡ stored_in a ++ stored_in b
+  stored-append [] _ = refl
+  stored-append (first ∷ rest) b =
+      ap (bytes_in bytes first.start.address first.size ∷◌) (stored-append rest b)
+
+  in_front : (a b : List Buffer) (address : ℕ)
+      → in_ranges (ranges a) address ≡ true
+      → in_ranges (ranges (a ++ b)) address ≡ true
+  in_front [] _ _ never = absurd (false≢true never)
+  in_front (first ∷ rest) b address is =
+      by_test (in_range (range first.start.address first.size) address) (λ here. rw here refl)
+        λ isnt. rw isnt (in_front rest b address (rw isnt at is))
+
+  behind : (a b : List Buffer) (address : ℕ)
+      → in_ranges (ranges b) address ≡ true
+      → in_ranges (ranges (a ++ b)) address ≡ true
+  behind [] _ _ is = is
+  behind (first ∷ rest) b address is = let there = behind rest b address is in grind_qf only there
+
+  adds_up : {param : Param} {params : List Param} {register : ℕ} {first rest : Footprint}
+      → may_precede param (kinds_of params) ≡ true
+      → One param register first
+      → Together params (suc register) rest
+      → Together (param ∷ params) register (joined first rest)
+  adds_up {param} {params} {register} {first} {rest} precedes one others = record {
+    arguments = one.arguments _ _ ∙ ap (first.arguments ++◌) others.arguments;
+    no_list = rw one.no_list others.no_list;
+    hidden = λ k. one.hidden k ++ others.hidden k;
+    filled = (λ k. one.filled k ++ others.filled k) ∙ sym (ranges-append first.filled rest.filled);
+    shared = (all_shared first.sent rest.sent one.shared.0 others.shared.0,
+        all_shared first.filled rest.filled one.shared.1 others.shared.1);
+    if_accepted = λ accepted.
+        let (is_first, still, is_valid) =
+          one.if_accepted (kinds_of params) (stored_in rest.sent) precedes (
+            subst (λ sent. has_forms (kinds_of (param ∷ params)) sent ≡ true)
+              (stored-append first.sent rest.sent) accepted) in
+        let (are_others, are_valid) = others.if_accepted still in
+        ((λ k. is_first k ++ are_others k) ∙ sym (ranges-append first.sent rest.sent),
+          λ mapped.
+            rw (is_valid λ address is. mapped address (in_front first.filled _ address is))
+              (are_valid λ address is. mapped address (behind first.filled _ address is)));
+  }
+
+  none_given : (i : ℕ) (kind : Kind) (kinds : List Kind) (before : Footprint)
+      → add_operands operands i (kind ∷ kinds) [] before ≡ none
+  none_given _ Kind.path _ _ = refl
+  none_given _ _ _ _ = refl
+
+  pub agrees :
+      (params : List Param) (values : List Value) (register i : ℕ) (before last : Footprint)
+      → are_plain params ≡ true
+      → AreFine register params values
+      → add_operands operands i (kinds_of params) values before ≡ some last
+      → (own : Footprint) × (joined before own ≡ last) × Together params register own
+  agrees [] values register i before last _ _ found = (no_footprint,
+      joins_nothing before ∙ (only_if_found (eqb (length operands) i) before found).1,
+      record {
+        arguments = refl;
+        no_list = refl;
+        hidden = refl;
+        filled = refl;
+        shared = (none_shared, none_shared);
+        if_accepted = λ _. (refl, λ _. refl);
+      })
+  agrees (param ∷ params) [] _ i before last _ _ never =
+      absurd
+        (none-ne-some last (sym (none_given i (kind_of param) (kinds_of params) before) ∙ never))
+  agrees (param ∷ params) (it ∷ values) register i before last plain (held, fine, rest) found =
+      let (first, j, next, one) =
+        steps param it register i (kinds_of params) values before last (grind_qf only plain) held
+          fine found in
+      let (own, same, others) =
+        agrees params values (suc register) j (joined before first) last (grind_qf only plain) rest
+          next in
+      (joined first own, joins_later before first own ∙ same,
+        adds_up (grind_qf only plain) one others)

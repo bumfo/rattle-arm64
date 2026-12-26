@@ -1,0 +1,561 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `SpawnCode` does with a region that it has mapped: it leaves three words for the new thread, starts it, and
+-- gives the region back if that fails.
+
+from A64.Encoding.Instruction use encode as word_bits
+from A64.Machine.State use State
+from MacOS.Function use create_thread
+from MacOS.Numbers use room
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip
+from Rattle.assembler.specs.Aarch64.Sequences use materialize, start_filling
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, HasLabels, Is, Label, Placement, RefersToLabel, label_address, ◌▹◌
+from Rattle.assembler.specs.Encoding use encode
+from Rattle.assembler.specs.Follows use Allows
+from Rattle.assembler.specs.Instructions use
+    Add, Alu, Imm, Lea, Mem, Mov, Rax, Rcx, Rdi, Rdx, Rsi, Rsp
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong, load_unchanged, stored_writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, set_bytes, stored
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.assembler.types use LoadAddress
+from Rattle.object.specs.Distances use little_endian
+from Rattle.object.types use Settings, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Mac use
+    CallsFunction, JumpsIfError, Leaves, LeavesRecord, LoadsAttributes, Unmaps
+from Rattle.runtime.specs.MacLaunch use RunsChild
+from Rattle.runtime.specs.Routines use offset_from
+use Rattle.runtime.types.{macos-library-Function as Listed}
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleDenotation.Operations use Invocation, call
+from RattleFunction.Processor use Cpu, Routine, plain, reads
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Syntax use Ty, u64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Pointer, Value, bool, int, ptr, to_function
+from RattleThreads.Build use ArePages, Build, IsRegion, Region, region_in, setting_of
+from RattleThreads.Kernel use starts_thread, unmaps
+from RattleThreads.Stubs use AreApart, Condition, IsCalled, IsPublicIn, Knowledge, encoding_in
+from RattleWhole.Convention use InOrder, SameNotes, still_in_order, then_same, with_notes
+from RattleWhole.Libsystem use FindsAfter, Fixed, Ghost, mac_chip
+from RattleWhole.Runtime.Calling use Covers, runs_further, weakens
+from RattleWhole.Runtime.Placed use IsBuilt, Parts, attribute_in
+from RattleWhole.Runtime.Stubs.Asking use asks_unmap, begins_first, begins_with, isnt_end_later
+from RattleWhole.Runtime.Stubs.Called use
+    first, gives_bool, has_frame, has_pointer, is_word, leaves_frame, scratch_with
+from RattleWhole.Runtime.Stubs.Calm use back_is_same
+from RattleWhole.Runtime.Stubs.Child use child_runs, sizes
+from RattleWhole.Runtime.Stubs.Creating use Passes, asks_thread
+from RattleWhole.Runtime.Stubs.InImage use begins_there
+from RattleWhole.Runtime.Stubs.Leaving use IsLeft, Next, is_left, leaves_next, still_left
+from RattleWhole.Runtime.Stubs.Regions use finds_stack_end, symbol_is_low
+from RattleWhole.Runtime.Stubs.Routine use HasFrame, IsWithin, may_load, segment, still_within
+from RattleWhole.Runtime.Stubs.Rules use
+    Performs, adds, branches, compares, cuts, ends_here, finds, here, knows_code, later, loads,
+    passes, regroups, sets, takes_address, takes_label, ◌◁◌
+from RattleWhole.Runtime.Stubs.Serving use Asks, ComesBack
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Linked} {parts : Parts}
+    {build : Build
+      (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))} where
+  abbrev its_abi : Abi (mac_chip fixed)
+  its_abi = with_notes fixed (abi_for a64_chip interface)
+
+  pub weakens_performs :
+      (built : IsBuilt fixed region_start interface linked parts build) {entry : ℕ}
+      {labels : Label → ℕ} (has_label : HasLabels linked entry labels) (scratch : ℕ → Bool)
+      {readable writable : ℕ → Bool} {base : ℕ → ℕ} {One Other : Condition build} {kept : Ghost}
+      {clean : Bool} {Code : Fragment} {s : Core}
+      → ((last : Cpu (Registers × Ghost)) → One last → Other last)
+      → Performs fixed its_abi build
+          (segment built has_label scratch readable writable base One)
+          kept clean Code s
+      → Performs fixed its_abi build
+          (segment built has_label scratch readable writable base Other)
+          kept clean Code s
+  weakens_performs _ _ _ implies performs = record {
+    from = λ code registers ghost shows fits.
+        runs_further build (λ last (outside, is). (outside, implies last is))
+          (performs.from code registers ghost shows fits);
+  }
+
+mod _ (scratch : (address : ℕ) → Bool) (first : Core) where
+  pub within_itself : {base : ℕ → ℕ} {depth : ℕ} {s : Core}
+      → IsWithin scratch first base depth s
+      → IsWithin scratch first s.bytes depth s
+  within_itself it = record {
+    stack = it.stack;
+    returns = it.returns;
+    outside = λ _ _. refl;
+    registers = it.registers;
+    unnamed = it.unnamed;
+  }
+
+  -- A store into the routine's own part of its frame.
+  pub stored_within :
+      {base : ℕ → ℕ} {depth : ℕ} {s : Core} (word value : ℕ) (frame : HasFrame scratch first)
+      → (frame.floor ≤ word) × (word + 8 ≤ first.register Rsp)
+      → IsWithin scratch first base depth s
+      → IsWithin scratch first base depth (set_bytes 8 word value s)
+  stored_within {s} word value frame is_inside it = record {
+    stack = it.stack;
+    returns =
+        load_unchanged 8 (first.register Rsp) (stored_writes 8 word value s.bytes)
+          (omega only is_inside)
+        ∙ it.returns;
+    outside = λ address outside.
+        (stored_writes 8 word value s.bytes).keeps address (is_apart address outside)
+        ∙ it.outside address outside;
+    registers = it.registers;
+    unnamed = it.unnamed;
+  }
+    where
+      is_apart : (address : ℕ) → scratch address ≡ false → (address < word) ⊎ (word + 8 ≤ address)
+      is_apart address outside = omega only λ (above : word ≤ address) (below : address < word + 8).
+          false≢true (
+            sym outside
+            ∙ frame.is_scratch address (omega only (above, is_inside))
+                (omega only (below, is_inside)))
+
+-- `mov x0, #0` is one word, and `mov x16, sp` comes first where the routine leaves its frame.
+clears : length (encode (Mov Rax (Imm (pos 0)))) ≡ 4
+unfolding materialize start_filling little_endian word_bits
+clears = refl
+
+leaves_begin :
+    (0 < length (encode (Alu Add Rsp (Imm (pos 56)))))
+    × (get_or (encode (Alu Add Rsp (Imm (pos 56)))) 0 0 ≡ 240)
+unfolding little_endian word_bits
+leaves_begin = (omega, refl)
+
+-- The routine's code from its last parts on.
+abbrev pub Fails : (reserve : ℤ) (child failed : Label) → Fragment
+Fails reserve child failed =
+    Binds failed ▹ Is (Mov Rax (Imm (pos 0))) ▹ Leaves (pos 48) ▹ Binds child ▹ RunsChild reserve
+
+abbrev pub GivesUp : (reserve : ℤ) (child failed : Label) → Fragment
+GivesUp reserve child failed =
+    Is (Mov Rdi (Mem (offset_from Rsp (pos 24))))
+    ▹ Is (Mov Rsi (Mem (offset_from Rsp (pos 16))))
+    ▹ Unmaps
+    ▹ Fails reserve child failed
+
+abbrev pub Answers : (reserve : ℤ) (child refused failed : Label) → Fragment
+Answers reserve child refused failed =
+    JumpsIfError refused
+    ▹ Is (Mov Rax (Imm (pos 1)))
+    ▹ Leaves (pos 48)
+    ▹ Binds refused
+    ▹ GivesUp reserve child failed
+
+abbrev pub Creates : (reserve : ℤ) (child refused failed : Label) → Fragment
+Creates reserve child refused failed =
+    (Is (Lea Rdi (offset_from Rsp (pos 32)))
+      ▹ Is (Lea Rcx (offset_from Rsi (negsuc 31)))
+      ▹ LoadsAttributes Rsi
+      ▹ RefersToLabel (LoadAddress Rdx) child
+      ▹ CallsFunction Listed.CreateThread
+      ▹ JumpsIfError refused)
+    ▹ Is (Mov Rax (Imm (pos 1)))
+    ▹ Leaves (pos 48)
+    ▹ Binds refused
+    ▹ GivesUp reserve child failed
+
+mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Linked} {parts : Parts}
+    {build : Build (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))}
+    (built : IsBuilt fixed region_start interface linked parts build) (region : Region)
+    (is_region : IsRegion build region) (known : Knowledge build) (start : Cpu (Registers × Ghost))
+    {entry : ℕ} {labels : Label → ℕ} (has_label : HasLabels linked entry labels) {callee : Callee}
+    {origin : ℕ} {argument : Pointer} {asked : ℕ}
+    (called : IsCalled build
+      (setting_of build region)
+      known Routine.spawn
+      [ ptr (record { address = origin; provenance = to_function origin callee }), ptr argument,
+        int u64 (pos asked) ]
+      start) where
+  abbrev abi : Abi (mac_chip fixed)
+  abi = with_notes fixed (abi_for a64_chip interface)
+
+  abbrev pub arguments : List Value
+  arguments = [ ptr (record { address = origin; provenance = to_function origin callee }),
+      ptr argument, int u64 (pos asked) ]
+
+  abbrev pub invocation : Invocation
+  invocation = call callee [ ptr argument ] (scalar Ty.unit)
+
+  abbrev pub core : Core
+  core = first built region is_region known start
+
+  abbrev pub scratch : ℕ → Bool
+  scratch = scratch_with built region is_region known start 0
+
+  pub frame : HasFrame scratch core
+  frame = has_frame built region is_region known start 0 called.1.0 refl
+
+  pub in_order : InOrder start.registers.1
+  in_order = called.1.1
+
+  -- Where `sp` is, and the four words above it.
+  abbrev pub sp : ℕ
+  sp = core.register Rsp - 56
+
+  abbrev pub reserve : ℤ
+  reserve = pos parts.reserve
+
+  pub reads_frame : {readable writable : ℕ → Bool}
+      → Covers build scratch readable writable
+      → (word : ℕ) → sp ≤ word
+      → word + 8 ≤ core.register Rsp
+      → Allows (plain readable writable) (some (reads (range word 8)))
+  reads_frame {writable} covers word above below =
+      may_load scratch core frame {writable = writable} word 8
+        (λ address is. covers.reads address (rw (covers.writes address is) refl))
+        (omega only (above, frame.has_room)) (omega only below)
+
+  -- The routine returns whether there is a new thread.
+  abbrev pub Returned : Bool → Condition build
+  Returned b last =
+      (later : Knowledge build)
+      → (processor_of (mac_chip fixed) abi).Returns (setting_of build region)
+          (encoding_in build later) Routine.spawn arguments start (bool b) last
+
+  returns : {readable writable : ℕ → Bool} {base : ℕ → ℕ} {kept : Ghost} {clean : Bool} {s : Core}
+      → Covers build scratch readable writable
+      → SameNotes start.registers.1 kept
+      → (b : Bool) → s.register Rax ≡ cond b 1 0
+      → IsWithin scratch core base 56 s
+      → Performs fixed abi build
+          (segment built has_label scratch readable writable base (Returned b))
+          kept clean
+          (Leaves (pos 48))
+          s
+  returns covers same b is within =
+      leaves_frame built region is_region known start scratch frame covers 48 omega within
+        λ last left _ later. gives_bool built region is_region known start refl same left later b is
+
+  pub fails :
+      {readable writable : ℕ → Bool} {base : ℕ → ℕ} {kept : Ghost} {clean : Bool} {s : Core}
+      {Rest : Fragment}
+      → Covers build scratch readable writable
+      → SameNotes start.registers.1 kept
+      → IsWithin scratch core base 56 s
+      → Performs fixed abi build
+          (segment built has_label scratch readable writable base (Returned false))
+          kept clean
+          (Is (Mov Rax (Imm (pos 0))) ▹ Leaves (pos 48) ▹ Rest)
+          s
+  fails covers same within =
+      sets fixed abi build
+      ◁ ends_here fixed abi build
+      ◁ returns covers same false refl (still_within scratch core _ within refl refl refl refl)
+
+  -- What the routine has to find in its frame.
+  pub record KnowsCall (bytes : ℕ → ℕ) : Type 0 where
+    pub has_origin : load 8 sp bytes ≡ origin
+    pub has_argument : load 8 (sp + 8) bytes ≡ argument.address
+
+  pub record KnowsRegion (new : Range) (bytes : ℕ → ℕ) : Type 0 where
+    pub size : load 8 (sp + 16) bytes ≡ new.size
+    pub address : load 8 (sp + 24) bytes ≡ new.start
+
+  mod _ (new : Range) (are_pages : ArePages build new)
+      (is_apart : AreApart build region known Routine.spawn arguments start [ new ]) where
+    abbrev pub Unmapped : Condition build
+    Unmapped = Asks built has_label scratch core (unmaps new) λ _. Returned false
+
+    gives_up :
+        {readable writable : ℕ → Bool} {base : ℕ → ℕ} {kept : Ghost} {clean : Bool} {s : Core}
+        {child failed : Label}
+        → Covers build scratch readable writable
+        → SameNotes start.registers.1 kept
+        → IsWithin scratch core base 56 s
+        → KnowsRegion new s.bytes
+        → Performs fixed abi build
+            (segment built has_label scratch readable writable base Unmapped)
+            kept clean
+            (GivesUp reserve child failed)
+            s
+    gives_up {kept} {s} covers same within knows =
+        loads fixed abi build (sp + 24) (omega only (within.stack, frame.has_room, frame.is_low))
+          (reads_frame covers _ omega (omega only frame.has_room)) knows.address
+        ◁ loads fixed abi build (sp + 16) (omega only (within.stack, frame.has_room, frame.is_low))
+            (reads_frame covers _ omega (omega only frame.has_room)) knows.size
+        ◁ asks_unmap built has_label scratch core covers
+            (isnt_end_later built has_label scratch core 240 clears
+              (begins_first (begins_with 240 leaves_begin)) omega)
+            frame (still_within scratch core _ within refl refl refl refl) refl omega
+            (still_in_order same in_order) new.start new.size refl refl are_pages.0
+            (omega only (are_pages, built.least_region_size, built.has_locals))
+            (λ address inside. is_apart address (grind_qf only (inside, are_pages)))
+            λ _ result readable writable covers base t errno back.
+              passes fixed abi build
+              ◁ fails covers
+                  (then_same same (back_is_same kept errno (still_in_order same in_order).runs))
+                  back.within
+
+    -- What the routine still asks for once `pthread_create` has returned.
+    abbrev pub Created : ℤ → Condition build
+    Created (negsuc _) = Unmapped
+    Created (pos _) = Returned true
+
+    answers :
+        {readable writable : ℕ → Bool} {base : ℕ → ℕ} {kept : Ghost} {clean : Bool} {t : Core}
+        {child refused failed : Label} {state : State} (result : ℤ) (errno : ℕ)
+        → Covers build scratch readable writable
+        → SameNotes start.registers.1 kept
+        → IsWithin scratch core base 56 t
+        → KnowsRegion new t.bytes
+        → FindsAfter create_thread state result (t.register Rax) errno
+        → Performs fixed abi build
+            (segment built has_label scratch readable writable base (Created result))
+            kept clean
+            (Answers reserve child refused failed)
+            t
+    answers {t} (negsuc _) _ covers same within knows isnt_zero =
+        regroups fixed abi build
+        ◁ cuts fixed abi build
+        ◁ regroups fixed abi build
+        ◁ compares fixed abi build refl
+        ◁ branches fixed abi build (later (later here)) refl
+            (λ _.
+              gives_up covers same (still_within scratch core _ within refl refl refl refl) knows)
+            λ is_zero. absurd (isnt_zero (grind_qf only is_zero))
+    answers (pos _) _ covers same within knows is_zero =
+        regroups fixed abi build
+        ◁ cuts fixed abi build
+        ◁ regroups fixed abi build
+        ◁ compares fixed abi build refl
+        ◁ branches fixed abi build (later (later here)) refl
+            (λ isnt_zero. absurd (grind_qf only (isnt_zero, is_zero)))
+            λ _.
+              sets fixed abi build
+              ◁ ends_here fixed abi build
+              ◁ returns covers same true refl
+                  (still_within scratch core _ within refl refl refl refl)
+
+    abbrev its : Placement
+    its = record { image = linked; base = entry; offset = labels; has_label = has_label }
+
+    -- The end of the new stack.
+    abbrev new_top : ℕ
+    new_top = end_of (region_in build new).stack
+
+    abbrev Then : (count : ℕ) (left : ℕ → Option ℕ) → Condition build
+    Then = Next built has_label region known arguments start invocation new
+
+    as_started : {child to : ℕ} {left : ℕ → Option ℕ}
+        → RunsChild reserve its child to
+        → IsLeft left (new_top - 32) origin
+        → IsLeft left (new_top - 24) argument.address
+        → IsLeft left (new_top - 16) new.start
+        → (cpu : Cpu (Registers × Ghost))
+        → Asks built has_label scratch core starts_thread Created cpu
+          × Passes child (new_top - 32) cpu
+        → Then zero left cpu
+    as_started code has_origin has_argument has_start cpu ((is_service, answer), given) =
+        (is_service,
+          (λ number after resumes same.
+            weakens build (λ last is later _. is later)
+              (answer (pos (suc number)) after resumes same),
+          λ error after resumes same.
+            weakens build
+              (λ last (is_service, answer). (is_service,
+                λ result after resumes same.
+                  inl (
+                    weakens build (λ last is later _. is later)
+                      (answer result after resumes same))))
+              (answer (negsuc error) after resumes same),
+          λ n later child forks publics has.
+            child_runs built has_label new are_pages {n = n}
+              (publics (to_function origin callee) is_function)
+              (publics argument.provenance is_public) code forks given.at_child given.has_argument
+              given.attribute has_origin has_argument has_start has))
+      where
+        is_function : IsPublicIn build known (to_function origin callee)
+        is_function =
+            (has_pointer built region is_region known start Rdi called.1.0.has_arguments.0).1
+
+        is_public : IsPublicIn build known argument.provenance
+        is_public =
+            (has_pointer built region is_region known start Rsi called.1.0.has_arguments.1.0).1
+
+    -- A word of the frame that `pthread_create` leaves as it is.
+    keeps_word : {result : ℤ} {state : State} {base : ℕ → ℕ} {s t : Core} {errno : ℕ} (word : ℕ)
+        → (state.x 0 ≡ sp + 32) × (state.sp ≡ sp)
+        → ComesBack built has_label scratch core create_thread result state base 56 s t errno
+        → sp ≤ word
+        → word + 8 ≤ sp + 32
+        → load 8 word t.bytes ≡ load 8 word s.bytes
+    keeps_word {s} {t} word (x0, at_sp) back above below =
+        let is_high : room ≤ sp = omega only frame.has_room in
+        load_cong 8 word word s.bytes t.bytes λ i small.
+          ap (λ byte. byte % 256)
+            (back.same_bytes (word + i)
+              (frame.is_scratch (word + i) (omega only (above, frame.has_room))
+                (omega only (below, small, frame.has_room)))
+              (grind_qf only (x0, at_sp, above, below, small, is_high)))
+
+    creates :
+        {readable writable : ℕ → Bool} {base : ℕ → ℕ} {kept : Ghost} {clean : Bool} {s : Core}
+        {child refused failed : Label} {left : ℕ → Option ℕ}
+        → Covers build scratch readable writable
+        → SameNotes start.registers.1 kept
+        → IsWithin scratch core base 56 s
+        → KnowsRegion new s.bytes
+        → s.register Rsi ≡ new_top
+        → IsLeft left (new_top - 32) origin
+        → IsLeft left (new_top - 24) argument.address
+        → IsLeft left (new_top - 16) new.start
+        → Performs fixed abi build
+            (segment built has_label scratch readable writable base (Then zero left))
+            kept clean
+            (Creates reserve child refused failed)
+            s
+    creates {kept} {child} covers same within knows has_top has_origin has_argument has_start =
+        let in_order : InOrder kept = still_in_order same in_order in
+        knows_code fixed abi build λ _ _ code.
+          let child_code =
+            (later (later (later (later (later (later (later (later (later
+                  (later here)))))))))).find
+              code in
+          weakens_performs built has_label scratch
+            (as_started child_code has_origin has_argument has_start)
+            (regroups fixed abi build
+              ◁ finds fixed abi build (sp + 32)
+                  (omega only (within.stack, frame.has_room, frame.is_low))
+              ◁ regroups fixed abi build
+              ◁ finds fixed abi build (new_top - 32) (omega only (has_top, are_pages))
+              ◁ regroups fixed abi build
+              ◁ regroups fixed abi build
+              ◁ takes_address fixed abi build
+              ◁ adds fixed abi build (attribute_in linked) refl
+                  (omega only (symbol_is_low linked (Symbols.Runtime Settings)))
+                  λ _.
+                    regroups fixed abi build
+                    ◁ takes_label fixed abi build
+                    ◁ regroups fixed abi build
+                    ◁ asks_thread built has_label scratch core covers frame
+                        (still_within scratch core _ within refl refl refl refl) refl omega in_order
+                        (sp + 32) refl (omega only (within.stack, frame.has_room)) refl
+                        (label_address its child) refl
+                        ((begins_there built has_label child_code.first).0,
+                          child_code.first.first.is_aligned)
+                        λ state places result readable writable covers base t errno back.
+                          let there : (state.x 0 ≡ sp + 32) × (state.sp ≡ sp) =
+                            (places.0, omega only (places.1, within.stack)) in
+                          answers {state = state} result errno covers
+                            (then_same same (back_is_same kept errno in_order.runs)) back.within
+                            (record {
+                              size = keeps_word (sp + 16) there back omega omega ∙ knows.size;
+                              address = keeps_word (sp + 24) there back omega omega ∙ knows.address;
+                            })
+                            back.finds)
+
+  mod _ (new : Range) (are_pages : ArePages build new) where
+    abbrev its_top : ℕ
+    its_top = end_of (region_in build new).stack
+
+    pub leaves_record :
+        {readable writable : ℕ → Bool} {base : ℕ → ℕ} {kept : Ghost} {clean : Bool} {s : Core}
+        {child refused failed : Label} {Done : Condition build}
+        → ((cpu : Cpu (Registers × Ghost))
+            → (AreApart build region known Routine.spawn arguments start [ new ]
+                → Next built has_label region known arguments start invocation new 3
+                    (λ _. none)
+                    cpu)
+            → Done cpu)
+        → Covers build scratch readable writable
+        → SameNotes start.registers.1 kept
+        → IsWithin scratch core base 56 s
+        → KnowsCall s.bytes
+        → KnowsRegion new s.bytes
+        → Performs fixed abi build
+            (segment built has_label scratch readable writable base Done)
+            kept clean
+            (LeavesRecord ▹ Creates reserve child refused failed)
+            s
+    leaves_record done covers same within saved knows =
+        let sizes = sizes built has_label new are_pages in
+        let is_low : new.start + new.size < 2 ^ 47 = omega only are_pages in
+        regroups fixed abi build
+        ◁ loads fixed abi build (sp + 16) (omega only (within.stack, frame.has_room, frame.is_low))
+            (reads_frame covers _ omega (omega only frame.has_room)) knows.size
+        ◁ regroups fixed abi build
+        ◁ loads fixed abi build (sp + 24) (omega only (within.stack, frame.has_room, frame.is_low))
+            (reads_frame covers _ omega (omega only frame.has_room)) knows.address
+        ◁ regroups fixed abi build
+        ◁ finds_stack_end fixed abi build its_top built.has_locals.1 (omega only sizes.is_whole)
+            (omega only sizes.is_low)
+            λ s has_top keeps.
+              let within =
+                still_within scratch core s within keeps.same_stack keeps.same_bytes
+                  keeps.same_saved keeps.same_unnamed in
+              regroups fixed abi build
+              ◁ loads fixed abi build sp (omega only (within.stack, frame.has_room, frame.is_low))
+                  (reads_frame covers _ omega (omega only frame.has_room))
+                  (ap (load 8 sp) keeps.same_bytes ∙ saved.has_origin)
+              ◁ regroups fixed abi build
+              ◁ leaves_next built has_label region known arguments start invocation new 2
+                  (λ _. none) (its_top - 32) done within.outside
+                  (omega only (has_top, sizes.is_deep, is_low))
+                  (omega only (sizes.on_page, sizes.is_deep)) (omega only sizes.is_deep)
+                  (omega only sizes.is_low)
+                  λ is_apart one is_one readable writable covers.
+                    let within = within_itself scratch core within in
+                    let left_one = is_left is_one is_small_origin in
+                    regroups fixed abi build
+                    ◁ loads fixed abi build (sp + 8)
+                        (omega only (within.stack, frame.has_room, frame.is_low))
+                        (reads_frame covers _ omega (omega only frame.has_room))
+                        (ap (load 8 (sp + 8)) keeps.same_bytes ∙ saved.has_argument)
+                    ◁ regroups fixed abi build
+                    ◁ leaves_next built has_label region known arguments start invocation new 1 _
+                        (its_top - 24) (λ _ next. next tt) (λ _ _. refl)
+                        (omega only (has_top, sizes.is_deep, is_low))
+                        (omega only (sizes.on_page, sizes.is_deep)) (omega only sizes.is_deep)
+                        (omega only sizes.is_low)
+                        λ _ two is_two readable writable covers.
+                          let left_two = is_left is_two is_small_argument in
+                          leaves_next built has_label region known arguments start invocation new 0
+                            _ (its_top - 16) (λ _ next. next tt) (λ _ _. refl)
+                            (omega only (has_top, sizes.is_deep, is_low))
+                            (omega only (sizes.on_page, sizes.is_deep)) (omega only sizes.is_deep)
+                            (omega only sizes.is_low)
+                            λ _ three is_three readable writable covers.
+                              creates new are_pages is_apart covers same
+                                (still_within scratch core _ within refl refl refl refl)
+                                (record {
+                                  size = ap (load 8 (sp + 16)) keeps.same_bytes ∙ knows.size;
+                                  address = ap (load 8 (sp + 24)) keeps.same_bytes ∙ knows.address;
+                                })
+                                has_top
+                                (still_left (omega only sizes.is_deep)
+                                  (still_left (omega only sizes.is_deep) left_one))
+                                (still_left (omega only sizes.is_deep) left_two)
+                                (is_left
+                                  (is_three
+                                    ∙ ap (λ value. stored 8 (its_top - 16) value s.bytes)
+                                        keeps.same_rdx)
+                                  (omega only is_low))
+      where
+        is_small_origin : origin < 2 ^ 64
+        is_small_origin =
+            omega only
+              ((has_pointer built region is_region known start Rdi called.1.0.has_arguments.0).0,
+                is_word built region is_region known start Rdi)
+
+        is_small_argument : argument.address < 2 ^ 64
+        is_small_argument =
+            omega only
+              ((has_pointer built region is_region known start Rsi called.1.0.has_arguments.1.0).0,
+                is_word built region is_region known start Rsi)

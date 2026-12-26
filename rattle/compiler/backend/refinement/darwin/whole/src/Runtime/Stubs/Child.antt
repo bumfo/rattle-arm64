@@ -1,0 +1,525 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a new thread does, from the words by which it begins on libpthread's stack to its last call of `munmap`.
+
+from MacOS.Numbers use page_bytes, room
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip, register_of, unnamed_of
+from Rattle.assembler.specs.Assembler use Fragment, HasLabels, Is, Label, Placement, ◌▹◌
+from Rattle.assembler.specs.Follows use Allows, Shows, core_of
+from Rattle.assembler.specs.Instructions use
+    CallIndirect, Imm, Lea, Mem, Mov, R10, R14, R15, Rax, Rbx, Rcx, Rdi, Rsi, Rsp
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, entered, load, set_register, wrap
+from Rattle.assembler.specs.Processor use X24
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.object.types use LocalsEnd, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Mac use Unmaps
+from Rattle.runtime.specs.MacLaunch use LeavesChild, RestoresC, RunsChild
+from Rattle.runtime.specs.Routines use EntersRegion, offset_from
+use Rattle.runtime.types.{macos-library-Function as Listed}
+from Rattle.x64_refinement.specs.Convention use
+    CountsAgree, HasDescriptor, IsInCaller, IsStart, result_place
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for, signature_for
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_of_represents
+from RattleDenotation.Operations use call
+from RattleFunction.Agreement use is_private
+from RattleFunction.Processor use Cpu, Routine, plain, reads
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Pointer, ptr, to_function
+from RattleThreads.Build use ArePages, Build, Region, aligned_up, pages_under, region_in, setting_of
+from RattleThreads.Kernel use unmaps
+from RattleThreads.Stubs use
+    Begins, Condition, IsPublicIn, Knowledge, Leaves, RunsWithin, UnmapsOwn, encoding_in,
+    stack_below
+from RattleWhole.Convention use InOrder, still_in_order, with_notes
+use RattleWhole.Host
+from RattleWhole.Host use child_ends, gives_up_region, has_words
+from RattleWhole.InWords use InWords
+from RattleWhole.Libsystem use Fixed, Ghost, detached, in_code, mac_chip, of_other_thread
+from RattleWhole.Runtime.Aligned use same_start
+from RattleWhole.Runtime.Calling use Covers, leaves, weakens
+from RattleWhole.Runtime.Placed use IsBuilt, Parts, first_local, locals_align, locals_size
+from RattleWhole.Runtime.Stubs.CStack use returns_to_c
+from RattleWhole.Runtime.Stubs.Calm use fits_notes
+from RattleWhole.Runtime.Stubs.InImage use begins_there, ends_there, is_itself
+from RattleWhole.Runtime.Stubs.Leaving use IsLeft, finds_left
+from RattleWhole.Runtime.Stubs.Regions use enters_region, finds_locals_size, symbol_is_low
+from RattleWhole.Runtime.Stubs.Routine use as_shown, calls_function, segment
+from RattleWhole.Runtime.Stubs.Rules use
+    Performs, adds, calls_plainly, finds, finds_image, loads, moves, subtracts, ◌◁◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The child's code behind the words that it begins with.
+abbrev pub Continues : (reserve : ℤ) → Fragment
+Continues reserve =
+    Is (Mov R10 (Mem (offset_from Rax (pos 0))))
+    ▹ Is (Mov Rdi (Mem (offset_from Rax (pos 8))))
+    ▹ Is (Mov Rbx (Mem (offset_from Rax (pos 16))))
+    ▹ Is (Lea Rsi (offset_from Rax (pos 32)))
+    ▹ EntersRegion reserve
+    ▹ Is (Mov Rax (Mem (offset_from R10 (negsuc 7))))
+    ▹ Is (CallIndirect Rax)
+    ▹ LeavesChild
+
+mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Linked} {parts : Parts}
+    {build : Build (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))}
+    (built : IsBuilt fixed region_start interface linked parts build) {entry : ℕ}
+    {labels : Label → ℕ} (has_label : HasLabels linked entry labels) (new : Range)
+    (are_pages : ArePages build new) where
+  abbrev abi : Abi (mac_chip fixed)
+  abi = with_notes fixed (abi_for a64_chip interface)
+
+  abbrev region : Region
+  region = region_in build new
+
+  abbrev scratch : ℕ → Bool
+  scratch = stack_below build region (end_of region.stack)
+
+  abbrev its : Placement
+  its = record { image = linked; base = entry; offset = labels; has_label = has_label }
+
+  -- The end of the new stack.
+  abbrev top : ℕ
+  top = end_of region.stack
+
+  -- As upstream's `stack_fits`.
+  pub record Sizes : Type 0 where
+    pub has_room : new.start + parts.reserve + 16 ≤ top
+    pub is_deep : new.start + 4096 ≤ top
+    pub is_low : top + 16384 ≤ 2 ^ 47
+    pub is_whole : top + locals_size linked ≡ new.start + new.size
+    pub on_page : top % 16384 ≡ 0
+    pub is_high : 16384 ≤ new.start
+
+  pub sizes : Sizes
+  sizes = record {
+    has_room = omega only (are_pages, built.has_locals, built.least_region_size);
+    is_deep =
+        omega only (are_pages, built.has_locals, built.least_region_size, built.counts_reserve);
+    is_low = omega only (are_pages, built.has_locals, built.least_region_size);
+    is_whole = omega only (are_pages, built.has_locals, built.least_region_size);
+    on_page = omega only (are_pages, built.has_locals, built.least_region_size);
+    is_high = omega only are_pages;
+  }
+
+  -- What `pthread_create` promises of a new thread, once the first words have run.
+  pub record IsNew (c_stack : ℕ) (child : Registers × Ghost) : Type 0 where
+    pub are_words : InWords child.0.state
+    pub is_even : c_stack % 16 ≡ 0
+    pub has_room : room ≤ c_stack
+    pub is_word : c_stack < 2 ^ 64
+    pub in_x24 : child.0.state.x 24 ≡ c_stack
+    pub in_order : InOrder child.1
+    pub stack : child.1.c_stack ≡ c_stack
+    pub home : child.1.home ≡ of_other_thread
+
+  -- What the notes say of a new thread as long as it runs.
+  pub record IsChilds (c_stack : ℕ) (ghost : Ghost) : Type 0 where
+    pub runs : ghost.doing ≡ in_code
+    pub home : ghost.home ≡ of_other_thread
+    pub stack : ghost.c_stack ≡ c_stack
+
+  -- The last call. No stack is left afterwards, so nothing may run any more.
+  asks_last :
+      {readable writable : ℕ → Bool} (c_stack : ℕ) {base : ℕ → ℕ} {kept : Ghost} {clean : Bool}
+      {s : Core}
+      → Covers build scratch readable writable
+      → IsChilds c_stack kept
+      → (c_stack % 16 ≡ 0) × room ≤ c_stack
+      → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ base address)
+      → s.register Rdi ≡ new.start
+      → s.register Rsi ≡ new.size
+      → s.register Rsp ≡ c_stack
+      → s.unnamed X24 ≡ c_stack
+      → Performs fixed abi build
+          (segment built has_label scratch readable writable base λ cpu.
+            (build.host.kernel.service_at cpu.registers ≡ some (unmaps new))
+            × ((result : ℤ) (after : Registers × Ghost)
+                → build.host.kernel.Resumes cpu.registers result after
+                → Leaves build after))
+          kept clean
+          (Unmaps ▹ Is (Mov Rax (Imm (pos 0))) ▹ RestoresC)
+          s
+  asks_last c_stack {kept} {s} covers is_childs fits same_outside in_rdi in_rsi in_rsp in_x24 =
+      calls_function built has_label scratch covers Listed.Unmap (omega only (in_rsp, fits))
+        λ registers ghost address calling.
+          let shown = as_shown calling.fits.are_words calling.shows in
+          let same = fits_notes calling.fits in
+          let x0 : registers.state.x 0 ≡ new.start = shown.register Rax refl ∙ in_rdi in
+          let x1 : registers.state.x 1 ≡ new.size = shown.register Rcx refl ∙ in_rsi in
+          let at_sp : registers.state.sp ≡ c_stack = shown.stack ∙ in_rsp in
+          let x24 : registers.state.x 24 ≡ c_stack =
+            sym (mod-eq_of_lt (calling.fits.are_words.general 24 omega omega))
+            ∙ ap (λ unnamed. unnamed X24) calling.shows.unnamed
+            ∙ in_x24 in
+          let link : registers.state.x 30 ≡ calling.back =
+            omega only (calling.shows.link, calling.fits.are_words.general 30 omega omega) in
+          let ends : has_words fixed.image (registers.state.x 30) child_ends ≡ true =
+            subst⁻¹ (λ at. has_words fixed.image at child_ends ≡ true) link
+              (ends_there built has_label calling.rest) in
+          let is_even : registers.state.x 30 % 4 ≡ 0 =
+            subst⁻¹ (λ at. at % 4 ≡ 0) link calling.is_aligned in
+          let home : ghost.home ≡ of_other_thread = same.home ∙ is_childs.home in
+          let stack : ghost.c_stack ≡ c_stack = same.c_stack ∙ is_childs.stack in
+          let runs : ghost.doing ≡ in_code = same.doing ∙ is_childs.runs in
+          let gives : gives_up_region fixed region_start registers.state ghost ≡ true =
+            rw (home, stack, at_sp, x24, ends, is_even, is_itself c_stack) refl in
+          let is_fine : (eqb (new.start % page_bytes) 0 ≡ true)
+              × (ltb 0 new.size ≡ true)
+              × (eqb (c_stack % 16) 0 ≡ true)
+              × (leb room c_stack ≡ true) =
+            grind_qf only (are_pages.0, sizes.has_room, sizes.is_whole, fits) in
+          let is_service : build.host.kernel.service_at (registers, ghost) ≡ some (unmaps new) =
+            ap (λ kernel. kernel.service_at (registers, ghost)) built.is_kernel
+            ∙ rw (calling.is_there, runs, home, at_sp, x0, x1, calling.fits.still_clean refl,
+                  is_fine.0, is_fine.1, is_fine.2, is_fine.3, stack, x24, ends, is_even,
+                  is_itself c_stack)
+                refl in
+          (same_outside, (is_service,
+            λ result after resumes.
+              leaves fixed region_start abi build built.is_kernel scratch result
+                (record { registers = (registers, ghost); bytes = s.bytes }) after calling.is_there
+                gives resumes))
+
+  -- What a function leaves that the thread has called, and the thread's region.
+  record HasEnded (c_stack back : ℕ) (last : Cpu (Registers × Ghost)) : Type 0 where
+    is_at : last.registers.0.state.pc ≡ back
+    are_words : InWords last.registers.0.state
+    has_top : register_of last.registers.0.state Rsp ≡ top
+    has_region : register_of last.registers.0.state Rbx ≡ new.start
+    in_x24 : unnamed_of last.registers.0.state X24 ≡ c_stack
+
+  -- The registers as the rules see them.
+  abbrev shown : Cpu (Registers × Ghost) → Core
+  shown cpu = core_of a64_chip (record { registers = cpu.registers.0; bytes = cpu.bytes })
+
+  starts_at :
+      {Code : Fragment} {Done : Condition build} {also : ℕ → Bool} {from to : ℕ}
+      {cpu : Cpu (Registers × Ghost)}
+      → Code its from to
+      → cpu.registers.0.state.pc ≡ from
+      → InWords cpu.registers.0.state
+      → ((readable writable : ℕ → Bool)
+          → Covers build scratch readable writable
+          → ((address : ℕ) → also address ≡ true → readable address ≡ true)
+          → Performs fixed abi build
+              (segment built has_label scratch readable writable cpu.bytes Done)
+              cpu.registers.1 false Code
+              (shown cpu))
+      → RunsWithin build scratch also Done cpu
+  starts_at {also} {cpu} code is_at words performs = λ readable writable may_write may_read.
+      let sees : (address : ℕ) → also address ≡ true → readable address ≡ true =
+        λ address is. may_read address (grind_qf only is) in
+      (performs readable writable
+          (record { writes = may_write; reads = λ address is. may_read address (grind_qf only is) })
+          sees).from
+        code cpu.registers.0 cpu.registers.1
+        (record {
+          is_at = is_at;
+          register = refl;
+          xmm = refl;
+          wide = refl;
+          link = refl;
+          unnamed = refl;
+          flags = λ _ never. absurd (false≢true never);
+        })
+        (record {
+          same = refl;
+          still_clean = λ never. absurd (false≢true never);
+          are_words = words;
+        })
+
+  ends_child : (c_stack : ℕ) {back to : ℕ} {last : Cpu (Registers × Ghost)}
+      → LeavesChild its back to
+      → (c_stack % 16 ≡ 0) × room ≤ c_stack
+      → IsChilds c_stack last.registers.1
+      → HasEnded c_stack back last
+      → UnmapsOwn build region last
+  ends_child c_stack {last = last} code fits is_childs ended =
+      weakens build {also = λ _. false}
+        (λ cpu asked. (asked.0 ∙ ap (λ pages. some (unmaps pages)) (sym same_pages), asked.1))
+        (starts_at code ended.is_at ended.are_words λ readable writable covers _.
+          moves fixed abi build
+          ◁ returns_to_c fixed abi build
+          ◁ moves fixed abi build
+          ◁ finds_locals_size fixed abi build built.has_locals.1 λ _.
+            adds fixed abi build (top + locals_size linked) refl
+              (omega only (ended.has_top, sizes.is_low, small))
+              λ _.
+                subtracts fixed abi build new.size refl
+                  (omega only (ended.has_region, sizes.is_whole, sizes.is_low, small))
+                  λ _.
+                    asks_last c_stack covers is_childs fits (λ _ _. refl) ended.has_region refl
+                      ended.in_x24 ended.in_x24)
+    where
+      small : IsUserAddress (linked.address (Symbols.Marker LocalsEnd))
+      small = symbol_is_low linked (Symbols.Marker LocalsEnd)
+
+      same_pages : pages_under build region ≡ new
+      same_pages =
+          ap (range new.start) (omega only (are_pages, built.has_locals, built.least_region_size))
+
+  -- ## The beginning
+
+  -- What the spawning thread has left at the end of the new stack.
+  pub record HasWords (origin argument : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+    pub first : load 8 (top - 32) bytes ≡ origin
+    pub second : load 8 (top - 24) bytes ≡ argument
+    pub third : load 8 (top - 16) bytes ≡ new.start
+
+  pointer_is :
+      wrap (setting_of build region).thread_pointer
+      ≡ wrap (aligned_up top (locals_align linked) + (2 ^ 64 - first_local linked))
+  pointer_is = ap wrap (
+      ap (λ offset. region.first_local + offset) built.thread_pointer_offset
+      ∙ ap (λ align. aligned_up top align + (2 ^ 64 - first_local linked)) built.has_align.0
+      ∙ ap (λ at. at + (2 ^ 64 - first_local linked))
+          (same_start linked built.has_align.1 top sizes.on_page))
+
+  mod _ {n : ℕ} {known : Knowledge build} {callee : Callee} {origin : ℕ} {argument : Pointer}
+      (is_function : IsPublicIn build known (to_function origin callee))
+      (is_public : IsPublicIn build known argument.provenance) where
+    abbrev routine : (way : ℕ) → Routine
+    routine way = Routine.function callee (scalar Ty.unit) (suc way)
+
+    -- As upstream's `is_start`.
+    is_start : {address back : ℕ} {s : Core} (start : Cpu (Registers × Ghost))
+        → Shows a64_chip start.registers.0 address (record s { link = back })
+        → InWords start.registers.0.state
+        → IsUserAddress back
+        → s.register Rsp ≡ top
+        → s.register Rdi ≡ argument.address
+        → s.register R14 ≡ wrap (setting_of build region).thread_pointer
+        → s.register R15 ≡ new.start + parts.reserve
+        → (way : ℕ)
+        → (CountsAgree build.source.program callee
+            → HasDescriptor (interface.view known.tables callee) callee (s.register R10))
+        → IsStart
+            (setting_of build region)
+            (signature_for interface (setting_of build region) (routine way) [ ptr argument ])
+            (entered (shown start))
+            (encoding_in build known)
+            (is_private (setting_of build region) known.memory)
+            (interface.view known.tables callee)
+            callee
+            [ ptr argument ]
+            (scalar Ty.unit)
+    is_start start shows words is_low in_rsp in_rdi in_r14 in_r15 way has_descriptor =
+        let now = entered (shown start) in
+        let register : register_of start.registers.0.state ≡ _ = shows.register in
+        let at_rsp : now.register Rsp ≡ top - 8 =
+          ap (λ of. of Rsp - 8) register ∙ omega only in_rsp in
+        let returns_to : load 8 (now.register Rsp) now.bytes ≡ (shown start).link =
+          load-stored 8 (now.register Rsp) (shown start).link start.bytes
+          ∙ omega only (shows.link, is_low) in
+        record {
+          has_arguments =
+              (holds_of_represents build.source.program.declarations built.is_for_target
+                  (λ it.
+                    (abi.cache build.source.program build.host.image).Describes known.tables it)
+                  known.memory (now.register Rdi) (ptr argument)
+                  (omega only (words.general 4 omega omega), ap (λ of. of Rdi) register ∙ in_rdi,
+                    is_public),
+                tt);
+          has_descriptor =
+              subst⁻¹
+                (λ at.
+                  CountsAgree build.source.program callee
+                  → HasDescriptor (interface.view known.tables callee) callee at)
+                (ap (λ of. of R10) register) has_descriptor;
+          has_result_place =
+              let place =
+                result_place (setting_of build region)
+                  (signature_for interface (setting_of build region) (routine way) [ ptr argument ])
+                  now (scalar Ty.unit) in
+              let no_place : place ≡ range (now.register Rsp + 8 + 8 * 0) 0 =
+                by_test interface.returns_by_size (λ is. rw is refl) λ is. rw is refl in
+              subst⁻¹
+                (λ place.
+                  IsInCaller (setting_of build region)
+                    (signature_for interface (setting_of build region) (routine way)
+                      [ ptr argument ])
+                    now (encoding_in build known)
+                    (is_private (setting_of build region) known.memory) place)
+                no_place
+                (record {
+                  is_above = omega only (at_rsp, sizes.is_low, sizes.has_room);
+                  each = λ _ inside. absurd (grind_qf only inside);
+                });
+          can_return = omega only (returns_to, shows.link, is_low);
+          is_aligned = omega only (at_rsp, sizes.on_page, sizes.has_room, sizes.is_high);
+          has_thread_pointer = ap (λ of. of R14) register ∙ in_r14;
+          has_limit = ap (λ of. of R15) register ∙ in_r15 ∙ ap (new.start +◌) built.counts_reserve;
+          is_above_limit = omega only (at_rsp, ap (λ of. of R15) register ∙ in_r15, sizes.has_room);
+        }
+
+    begins_child : {child : Cpu (Registers × Ghost)} {back to : ℕ} (c_stack : ℕ)
+        → Continues (pos parts.reserve) its back to
+        → child.registers.0.state.pc ≡ back
+        → IsNew c_stack child.registers
+        → child.registers.0.state.x 0 ≡ top - 32
+        → HasWords origin argument.address child.bytes
+        → Begins build (suc n) region known (call callee [ ptr argument ] (scalar Ty.unit)) child
+    begins_child {child} c_stack code is_at is_new in_x0 words is_reachable holds_tables =
+        starts_at code is_at is_new.are_words λ readable writable covers sees.
+          let own : (place : ℕ)
+              → new.start ≤ place
+              → place + 8 ≤ top
+              → Allows (plain readable writable) (some (reads (range place 8))) =
+            λ place above below. record {
+              each = λ address from until.
+                  let is : writable address ≡ true =
+                    covers.writes address (grind_qf only (from, until, above, below)) in
+                  covers.reads address (rw is refl);
+              is_low = omega only (below, sizes.is_low);
+            } in
+          finds_image fixed abi build λ has_image.
+            let it =
+              built.has_descriptors region known child.bytes origin callee is_reachable holds_tables
+                has_image is_function in
+            loads fixed abi build (top - 32) (omega only (in_x0, sizes.is_low))
+              (own _ (omega only sizes.is_deep) (omega only sizes.is_deep)) words.first
+            ◁ loads fixed abi build (top - 24) (omega only (in_x0, sizes.is_low, sizes.is_deep))
+                (own _ (omega only sizes.is_deep) (omega only sizes.is_deep)) words.second
+            ◁ loads fixed abi build (top - 16) (omega only (in_x0, sizes.is_low, sizes.is_deep))
+                (own _ (omega only sizes.is_deep) (omega only sizes.is_deep)) words.third
+            ◁ finds fixed abi build top (omega only (in_x0, sizes.is_low, sizes.is_deep))
+            ◁ enters_region fixed abi build new.start parts.reserve top refl refl
+                built.has_align.1.0 (sizes.has_room, omega only sizes.is_low)
+                λ s now.
+                  loads fixed abi build (origin - 8)
+                    (omega only (now.same_r10, it.has_room, it.is_readable.is_low))
+                    (record {
+                      each = λ address from until.
+                          by_test (is_some (build.host.image.bytes address))
+                            (λ is. covers.reads address (grind_qf only is))
+                            λ isnt.
+                              sees address (rw isnt at (it.is_readable.each address from until));
+                      is_low = it.is_readable.is_low;
+                    })
+                    (rw now.same_bytes it.has_code)
+                  ◁ calls_plainly fixed abi build (symbol_is_low linked it.symbol)
+                      (omega only (now.has_stack, sizes.has_room, sizes.is_high))
+                      λ registers ghost called. (rw now.same_bytes λ _ _. refl, (suc it.way,
+                        ((built.entry (routine it.way) it.has_symbol
+                            ∙ ap some (sym called.shows.is_at),
+                          (is_start {s = set_register Rax (linked.address it.symbol) s}
+                            (record { registers = (registers, ghost); bytes = s.bytes })
+                            called.shows called.fits.are_words called.is_low now.has_stack
+                            now.same_rdi (now.has_thread_pointer ∙ sym pointer_is) now.has_limit
+                            it.way
+                            λ counts.
+                              subst⁻¹ (HasDescriptor (interface.view known.tables callee) callee)
+                                now.same_r10 (it.is_in_cache counts),
+                          still_in_order (fits_notes called.fits) is_new.in_order,
+                          called.fits.are_words)),
+                        λ later result last returned.
+                          let start = entered (shown
+                              (record { registers = (registers, ghost); bytes = s.bytes })) in
+                          let at_rsp : start.register Rsp ≡ top - 8 =
+                            ap (λ of. of Rsp - 8) called.shows.register
+                            ∙ omega only now.has_stack in
+                          let link : load 8 (start.register Rsp) start.bytes ≡ called.back =
+                            load-stored 8 (start.register Rsp) (a64_chip.link registers) s.bytes
+                            ∙ omega only (called.shows.link, called.is_low) in
+                          inl (
+                            ends_child c_stack called.rest (is_new.is_even, is_new.has_room)
+                              (record {
+                                runs =
+                                    returned.1.doing
+                                    ∙ (fits_notes called.fits).doing
+                                    ∙ is_new.in_order.runs;
+                                home =
+                                    returned.1.home ∙ (fits_notes called.fits).home ∙ is_new.home;
+                                stack =
+                                    returned.1.c_stack
+                                    ∙ (fits_notes called.fits).c_stack
+                                    ∙ is_new.stack;
+                              })
+                              (record {
+                                is_at = returned.0.is_back.0 ∙ link;
+                                are_words = returned.2;
+                                has_top =
+                                    omega only
+                                      (returned.0.is_back.1, at_rsp, sizes.has_room, sizes.is_high);
+                                has_region =
+                                    ap (λ saved. get_or saved 0 0) returned.0.keeps_registers
+                                    ∙ ap (λ of. of Rbx) called.shows.register
+                                    ∙ now.has_region;
+                                in_x24 =
+                                    ap (λ of. of X24) returned.0.keeps_unnamed
+                                    ∙ ap (λ of. of X24) called.shows.unnamed
+                                    ∙ ap (λ of. of X24) now.same_unnamed
+                                    ∙ mod-eq_of_lt (is_new.are_words.general 24 omega omega)
+                                    ∙ is_new.in_x24;
+                              })))))
+
+    -- From what a successful `pthread_create` says, and from what the spawning thread has left there.
+    pub child_runs :
+        {parent : Registers × Ghost} {child : Cpu (Registers × Ghost)} {from to : ℕ}
+        {left : ℕ → Option ℕ}
+        → RunsChild (pos parts.reserve) its from to
+        → build.host.kernel.Forks parent child.registers
+        → parent.0.state.x 2 ≡ from
+        → parent.0.state.x 3 ≡ top - 32
+        → parent.1.attribute ≡ detached
+        → IsLeft left (top - 32) origin
+        → IsLeft left (top - 24) argument.address
+        → IsLeft left (top - 16) new.start
+        → ((address value : ℕ)
+            → in_range region.stack address ≡ true
+            → left address ≡ some value
+            → child.bytes address ≡ value)
+        → Begins build (suc n) region known (call callee [ ptr argument ] (scalar Ty.unit)) child
+    child_runs {parent} {child} {left} code forks at_label has_record attribute has_origin
+          has_argument has_start has =
+        let (_, ends) = begins_there built has_label code.first in
+        let begins : Host.Begins fixed region_start parent.0.state parent.1 child.registers.0
+            child.registers.1 =
+          subst (λ kernel. kernel.Forks parent child.registers) built.is_kernel forks in
+        let small : child.registers.0.state.sp < 2 ^ 64 = begins.are_words.stack in
+        let same : child.registers.0.state.x 24 ≡ child.registers.0.state.sp = begins.has_stack.1 in
+        let finds : (word value : ℕ)
+            → IsLeft left word value
+            → new.start ≤ word
+            → word + 8 ≤ top
+            → load 8 word child.bytes ≡ value =
+          λ _ _ is above below. finds_left is λ address byte inside is_left.
+            has address byte (grind_qf only (inside, above, below)) is_left in
+        begins_child child.registers.0.state.sp code.rest
+          (omega only (begins.at_start, at_label, ends))
+          (record {
+            are_words = begins.are_words;
+            is_even = begins.has_stack.0;
+            has_room = begins.has_stack.2;
+            is_word = small;
+            in_x24 = same;
+            in_order = record {
+              runs = begins.runs;
+              has_region = rw begins.home refl;
+              attribute = begins.attribute ∙ attribute;
+            };
+            stack = begins.c_stack;
+            home = begins.home;
+          })
+          (begins.has_argument ∙ has_record)
+          (record {
+            first = finds _ _ has_origin (omega only sizes.is_deep) (omega only sizes.is_deep);
+            second = finds _ _ has_argument (omega only sizes.is_deep) (omega only sizes.is_deep);
+            third = finds _ _ has_start (omega only sizes.is_deep) (omega only sizes.is_deep);
+          })
