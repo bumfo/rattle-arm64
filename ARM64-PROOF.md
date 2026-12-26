@@ -45,6 +45,51 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 | Threads | The same, for programs with threads | Not yet. Proved so far: a linked program that can't fault has no races in any state it comes to, on the machine with store buffers for A64 ([`races`](rattle/compiler/backend/refinement/races)). The example that meets all premises is a tiny one, made by hand. The theorem about memory order has another premise: as we read Arm's text, a plain return gives no order. The baseline and the runtime now write one more instruction before each return and each jump through a register, so that their code can meet it. That a whole file does isn't proved in this version |
 | `rattle build` | "It proves the contract of `main`, and the file does what was proved." | Not yet. The first half works at the baseline: [`prove.py`](rattle/bootstrap/darwin/prove.py)` --target aarch64-darwin` proves the contract of `main` against our description of macOS, and says that no theorem covers the file. [std for macOS](rattle/library/darwin) has proofs for this, but for `io::messages` |
 
+## What may be said when all checks have passed
+
+> [!IMPORTANT]
+> **Not in force.** This is the wording for the day on which all proofs, readers and tests agree on one commit. Until then the warning at the top of this page holds, and nothing in this section is a result.
+
+**The sentence:** At the baseline, `rattle build` for macOS proves that a program without foreign code keeps the contract of its `main`, and a theorem that AnTT has checked says that the file does what was proved.
+
+"The file does what was proved" is about our model of an Apple processor and of macOS. In it, for any arguments and variables, whatever macOS answers and however the threads take turns, a process that runs the file
+
+- never does anything undefined, such as using memory that isn't its own;
+- makes only calls to macOS that the program allows, in an order that it allows and with the same bytes, and they keep what `main` promises of them;
+- ends with a status only if `ensures` holds of it, and panics only if the contract says that it may. It may also stop because it runs out of stack, memory or threads;
+- ends in every run, if `main` is `total` and macOS answers the calls that it waits for.
+
+**What is assumed.** Nothing checks these at run time. [The full list](rattle/compiler/backend/refinement/darwin/README.md#where-each-assumption-stands) names the line that states each of the last eleven, or says that none does.
+
+1. AnTT accepts only correct proofs, and the scripts around it pass on what it says.
+2. The front end reads the source and its contracts as you do. The theorem begins at the MIR that it makes.
+3. The contracts of the standard library say what you take them to say.
+4. The program `rattle` does what its source says. That source is proved for this step, but no theorem covers `rattle` itself, which also has AnTT in it.
+5. The Mac has an Apple processor, M1 or later, that acts as our model says, also in the order in which threads see each other's stores.
+6. It runs macOS 14.4 or later, and each of the 58 functions of libSystem that a program may call keeps the contract that we wrote for it. Apple promises only part of what these say. We tested macOS 27.2.1 and 27.3.1 on an M1 Max and an M5 Max.
+7. A memory barrier before and after such a call orders what the call does for the thread as it orders the thread's own loads and stores.
+8. macOS loads the file as described, or doesn't start it.
+9. Nobody else touches the memory of the process: no debugger, no code that another program puts into it.
+10. The file stays as it is, and can be read, as long as the process runs.
+11. The program doesn't open its own memory, its own file for writing, or special files such as most devices, also not through a link. No proof checks this.
+12. Descriptors 0, 1 and 2 are open at the start, and whoever starts the program has neither blocked nor ignored SIGTRAP and SIGILL.
+13. Nobody sends the process a signal that stands for a fault, such as SIGSEGV, SIGILL or SIGTRAP.
+14. No sandbox profile makes a call fail in a way that its contract excludes.
+15. Only for "ends": each thread gets to run again and again, a wait with a limit ends, a stopped process is continued, and a store reaches the other threads at some time.
+
+**What isn't claimed:**
+
+- **That the program is of use.** It may run out of stack at any call, even at the first, and a file that always does so meets the theorem. macOS may refuse to start a file, for example one that was downloaded. Only running it shows that it starts and works. In a shell, status 133 means that it ran out of stack or couldn't start its runtime, and 132 that it panicked.
+- **Memory and threads.** macOS may refuse either. The theorem bounds only how much a process asks for in total, and the start may ask for a stack of 4 GiB besides, which costs memory only where it is used.
+- **Time,** and what can be learned from it.
+- **What becomes of the calls.** The theorem speaks of what the program asks and what it is told, not of what a file holds afterwards or what arrives elsewhere. After a call that failed, the program knows the error's number, and its buffer may be partly filled.
+- **That a call returns.** It may wait for ever, unless the contract of `main` assumes that it doesn't.
+- **A process that is killed.** What it did before keeps what `main` promises at all times, but `ensures` says nothing of it.
+- **What Apple's libraries do by themselves.** If the variable `OBJC_HELP` is set to `YES`, for example, one of them writes to descriptor 2 before the program begins.
+- **Programs that aren't proved,** or that have foreign code or an `asm fn`. If a program can fault, nothing is said of its file. `rattle build` refuses programs that use `getpwuid_r` or one of two kinds of vector operations.
+- **Dev and O3.** Their files are tested only, and dev is the default. The baseline's programs are slow: on the show cases they take 23 to 206 times as long as LLVM's.
+- **The compiler.** That its own file does what its source says isn't proved for the Mac.
+
 ## What will still be trusted
 
 - **AnTT,** as for x86-64 Linux, and that the front end reads the source correctly.

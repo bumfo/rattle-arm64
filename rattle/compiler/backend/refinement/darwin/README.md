@@ -119,6 +119,26 @@ What `is_allowed`, `has_cause` and `ends` say, they say of fair runs. By `is_on_
 
 For the file with two threads, `Threads` says what a step of any thread may lead to. In `Crew`, `RunsWith` says that a thread runs well for every state that the other may have left, and which bytes each may use, so that neither disturbs a call of the other. `Together` shows that two such threads make a process that runs as its MIR says: every step, that no use of memory is undefined, and that one of them is always awake. `Pair` names the stages of the two and what holds of the shared memory in each, `Turns` and `Slots` have the rules, and `BothRun` follows both threads. `Pair`, `Turns` and `Crew` are written for this one file. A proof about generated code needs the same with an invariant of its own.
 
+## What a user may take from it
+
+> [!IMPORTANT]
+> **Not in force:** that a compiler meets the claim. The first paragraph is the wording for the day on which all proofs, readers and tests agree on one commit. What follows it is about the claim itself and holds today.
+
+`mac_program::compile` in [`bootstrap/proof-a64`](../../../../bootstrap/proof-a64/mac_program), which `rattle build` for the Mac calls at the baseline, promises `Compiles` of each file that it returns: `IsBuiltForMac` with Arm's memory, upstream's `IsClosed`, a stack of 8 MiB and the reserve of our runtime. So each claim that is verified of a program holds of its file. [ARM64-PROOF.md](../../../../../ARM64-PROOF.md) has the sentence that may be said, with what is assumed in fifteen lines.
+
+What the claim doesn't say:
+
+| One may believe | The claim |
+|---|---|
+| A file that meets it does something | A stack overflow is allowed at each call of a function whose frame MIR reserves, at the first too. `Stops` in [`trial`](trial/src/Stops.antt) proves it of a file that only traps. A file that macOS never starts meets it as well. The same holds of upstream's, but for the start |
+| A process that is killed has done nothing wrong, and nothing is known of it | Each of its states has the first five fields, `is_explained`, and `always` and the limit of `main`. Only `is_allowed`, `has_cause` and `ensures` say nothing |
+| A total program ends | Each fair run does, if the calls that the claim names return. An end by overflow counts |
+| The claim could hold because some states are on no fair run | No: with Arm's memory each state that can be reached, and in which nobody has killed the process, is one of a fair run (`is_on_fair_run`, see above) |
+| A rule asked only of settled states leaves a gap | No. `is_defined`, `keeps_to_subset`, `has_rights` and `waits_for_return` are asked when each promised store is made. From each real state steps lead to such a state with the same environment and trace (`can_settle` in the order model), and what a process shows is asked of every state |
+| The trace is what happens in the world | It has the calls, the bytes that are handed over and the answers. A failed call shows `-errno`, and the bytes that it had filled before |
+| All output is the program's | With variables such as `OBJC_HELP=YES` libobjc writes before `main`, and no trace has it |
+| A program that can fault is covered in part | No: without `IsSafe`, nothing is said of any run |
+
 ## Where each assumption stands
 
 `M` is `a64-model/macos/antt/MacOS`.
