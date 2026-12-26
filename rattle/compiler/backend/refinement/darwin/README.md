@@ -1,6 +1,6 @@
 # The claim about an executable for macOS
 
-`IsCompiledForMac` in [`specs/Executable.antt`](specs/Executable.antt) says what a compiler for the Mac is to prove of each file that it writes. It is upstream's `IsCompiledFrom` ([`../linux/specs/Executable.antt`](../linux/specs/Executable.antt)) for macOS on arm64, field by field, and holds or fails for any generator. The claim is written down, and four small files that no compiler wrote meet it, with a simple model of memory. No compiler is proved to meet it.
+`IsCompiledForMac` in [`specs/Executable.antt`](specs/Executable.antt) says what a compiler for the Mac is to prove of each file that it writes. It is upstream's `IsCompiledFrom` ([`../linux/specs/Executable.antt`](../linux/specs/Executable.antt)) for macOS on arm64, field by field, and holds or fails for any generator. At the baseline, `mac_program::compile` is proved to keep it for each file that it returns ([below](#what-a-user-may-take-from-it)).
 
 | Folder | |
 |---|---|
@@ -8,6 +8,7 @@
 | [`lemmas`](lemmas/src) | What a proof about generated code can start from. It holds for every program and every model of memory |
 | [`tests`](tests/src) | Examples, and wrong statements that are refused |
 | [`order`](order/src) | That the claim holds with Arm's memory if it holds with store buffers and the code keeps two rules. [`order/tests`](order/tests/src) applies it to a file |
+| [`whole`](whole/src) | That each run of a file from the baseline follows the machine on which upstream's theorem about threads stands |
 | [`file`](file/src) | That a file which the linker's crate `macho` writes is one of the model's plain files |
 
 It uses upstream's semantics of MIR and upstream's `Behavior`, not copies. The process is the one of [`a64-model/macos`](../../../../../a64-model/macos/README.md). `Behavior.antt` names its target in one line, so `check.py` builds the same library with `lp64 16384` in place of `x86_64` and leaves everything else as it is.
@@ -43,7 +44,7 @@ What a snapshot shows differs in these points ([`specs/Observe.antt`](specs/Obse
 - The runtime's own calls are left out of the trace, as on Linux: memory, threads, waiting, `sigaction` for SIGPIPE, the address of `errno`, and `sysconf` for the size of a page.
 - The ledger counts what `mmap` was asked for. It leaves out the stack that `pthread_create` maps for a thread by itself, whose size Apple doesn't promise. Of `mprotect` it has only the refusals: each excuses one refused thread, since the runtime starts no thread whose stack has no page below it that no one may touch.
 - Before `main` begins, the start may map a region for the first thread: a stack of 4 GiB, the overhead of a thread, and a copy of the strings (`start_takes` in [`specs/Settings.antt`](specs/Settings.antt)). `without_start` takes these bytes off the ledger, so at any time a process may have asked for that much more than its MIR. On Linux the kernel makes the first stack, and upstream doesn't count it either.
-- `darwin_calls` ([`specs/Calls.antt`](specs/Calls.antt)) makes each call's meaning from the row of the model's table, so MIR expects no more than the model allows. `fcntl` has a name for each command. The size of each path follows the arguments, since MIR has no strings that end with a zero.
+- `darwin_calls` ([`logic/darwin/calls`](../../../../logic/darwin/calls)) makes each call's meaning from the row of the model's table, so MIR expects no more than the model allows. `fcntl` has a name for each command. The size of each path follows the arguments, since MIR has no strings that end with a zero.
 
 ## What `main` promises
 
@@ -91,7 +92,7 @@ Which items the body holds is the linker's part. [`link/a64`](../../link/a64/tre
 
 `link/a64/check.py` proves this and refuses 23 wrong statements and lines of code. It holds of the source in that tree. There the branches for Linux and for the runtime that is made into a program by clang are left out, as `tree.py` shows. It doesn't say that `link` gives a file for each list of objects that `CanLink` allows, as upstream's contract does for Linux: the file may be too large for `macho`, an item may want more alignment than a page, or the runtime's list may be missing.
 
-The runtime's `darwin::listed` writes such a list of names as `IsList` in [`runtime/specs/Names.antt`](../../runtime/specs/Names.antt) says, and by `reads_list` in [`link/lemmas/Bound.antt`](../../link/lemmas/Bound.antt) the linker reads the same names back, if none is empty or holds a zero. That the runtime's object has the list isn't proved: `macos::object` has no contract yet.
+The runtime's `darwin::listed` writes such a list of names as `IsList` in [`runtime/specs/Names.antt`](../../runtime/specs/Names.antt) says, and by `reads_list` in [`link/lemmas/Bound.antt`](../../link/lemmas/Bound.antt) the linker reads the same names back, if none is empty or holds a zero. The contract of `macos::object` in [`runtime`](../../runtime/src/macos.rt) says that the runtime's object has the list (`IsMacRuntime`).
 
 ## Arm's memory
 
@@ -100,7 +101,7 @@ A proof about a generator's code needs to know nothing of Arm's order. It proves
 - `is_race_free`: in each state that the process with store buffers reaches, no other thread is about to load a byte for which a plain store waits in a buffer, or has a store to it in its own, and nobody's next step changes a byte that another may load plainly next. What a function reads for a call counts as plain loads. Upstream's proof for x86-64 has the like among its invariants.
 - `waits`: later stores wait for what a CASAL compares, for what a jump's target rests on, and for `sp`. This is a property of the code.
 
-Nothing computes either for the generator's code here. `runs_as` in [`Runs.antt`](order/src/Runs.antt) says the same of one start.
+[`whole`](whole/src) proves both for the files of the baseline: `is_race_free` from upstream's invariant of the machine with store buffers, and `waits` by `waits_on_arm` in `File/Waits`. `runs_as` in [`Runs.antt`](order/src/Runs.antt) says the same of one start.
 
 The fields that are asked of a state with all promised stores made come from a state with store buffers that is the same in all but the buffers (`Defined`, `Transfers`). `is_explained` is asked of any state, and there a snapshot is the same (`Looks`, `Explained`). For `is_allowed` a fair run on Arm has a fair run with store buffers beside it that shows the same at each time (`Endless`).
 
@@ -110,7 +111,7 @@ What `is_allowed`, `has_cause` and `ends` say, they say of fair runs. By `is_on_
 
 - With store buffers it is compiled from `fn main() -> u8 { 42 }` (`tiny_is_compiled_with_buffers`), and no start of it leads to a race (`tiny_has_no_races`).
 - Each start meets `waits` (`tiny_waits` in `Examples/Ordered.antt` of the order model). The file loads the address of `_exit` and calls it between two `dmb ish`, as the compiler's runtime does. The barrier before the call is what makes later stores wait for the load.
-- So with Arm's memory it is compiled from that program (`tiny_is_compiled_on_arm`), with nothing left to assume about the file. It is the only file of which this is proved. It has one thread, which stores nothing.
+- So with Arm's memory it is compiled from that program (`tiny_is_compiled_on_arm`), with nothing left to assume about the file. It has one thread, which stores nothing.
 - With Arm's memory it isn't compiled from the program that returns 41 (`tiny_is_not_compiled_from_41_on_arm`). For that a run on Arm up to the exit is written down (`Examples/Tiny.antt` of the order model).
 
 ## One file at a time
@@ -120,9 +121,6 @@ What `is_allowed`, `has_cause` and `ends` say, they say of fair runs. By `is_on_
 For the file with two threads, `Threads` says what a step of any thread may lead to. In `Crew`, `RunsWith` says that a thread runs well for every state that the other may have left, and which bytes each may use, so that neither disturbs a call of the other. `Together` shows that two such threads make a process that runs as its MIR says: every step, that no use of memory is undefined, and that one of them is always awake. `Pair` names the stages of the two and what holds of the shared memory in each, `Turns` and `Slots` have the rules, and `BothRun` follows both threads. `Pair`, `Turns` and `Crew` are written for this one file. A proof about generated code needs the same with an invariant of its own.
 
 ## What a user may take from it
-
-> [!IMPORTANT]
-> **Not in force:** that a compiler meets the claim. The first paragraph is the wording for the day on which all proofs, readers and tests agree on one commit. What follows it is about the claim itself and holds today.
 
 `mac_program::compile` in [`bootstrap/proof-a64`](../../../../bootstrap/proof-a64/mac_program), which `rattle verdict --target aarch64-darwin --baseline` calls, promises `IsFileOf` of each file that it returns: `IsBuiltForMac` with Arm's memory, upstream's `IsClosed`, and the sizes that it was called with. Without `--stack-size` these are a stack of 8 MiB and the reserve of our runtime, and it refuses a stack of more than 2^46 bytes. So each claim that is verified of a program holds of its file. [ARM64-PROOF.md](../../../../../ARM64-PROOF.md) has the sentence that may be said, with what is assumed in fifteen lines.
 

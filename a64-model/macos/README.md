@@ -2,7 +2,7 @@
 
 What this fork assumes of macOS, written down in AnTT: how a process starts, what 58 functions of libSystem do, and which files the system loads. It has no kernel. A program of the model never makes a system call itself, so what a function of libSystem does inside is not said.
 
-What we assume of macOS is written down and tested on the builds 26B131 (macOS 27.2.1) and 26C91 (macOS 27.3.1), on an M1 Max and an M5 Max. The tests ran on no other build. No program for the Mac is proved.
+What we assume of macOS is written down and tested on the builds 26B131 (macOS 27.2.1) and 26C91 (macOS 27.3.1), on an M1 Max and an M5 Max. The tests ran on no other build. [ARM64-PROOF.md](../../ARM64-PROOF.md) says what is proved with this model.
 
 ## Contents
 

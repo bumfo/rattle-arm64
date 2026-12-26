@@ -2,10 +2,10 @@
 
 Design and cost estimate, December 2026. Fork: `bumfo/rattle-arm64`, branch `dev`. Upstream: `anthropics/rattle` at `3237c14`.
 
-How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md). How upstream's optimizers work, which this port builds on, is described in [rattle/docs/optimizers](rattle/docs/optimizers/README.md). What is done toward proofs for programs on a Mac is in [ARM64-PROOF.md](ARM64-PROOF.md).
+How fast the compiled programs are, version by version, is in [ARM64-BENCHMARKS.md](ARM64-BENCHMARKS.md). How upstream's optimizers work, which this port builds on, is described in [rattle/docs/optimizers](rattle/docs/optimizers/README.md). What is proved of programs for a Mac is in [ARM64-PROOF.md](ARM64-PROOF.md).
 
 > [!WARNING]
-> **Nobody checks the proofs of a program that you build for macOS.** Plain Rattle code doesn't test indices or overflow at run time, because its proofs are meant to rule out both. Without them a wrong index can silently read or overwrite other memory, even in safe code. [Check the program's proofs](#checking-a-programs-proofs-on-a-mac) before you rely on it.
+> **`rattle build` checks none of a program's proofs.** Plain Rattle code doesn't test indices or overflow at run time, because its proofs are meant to rule out both. Without them a wrong index can silently read or overwrite other memory, even in safe code. [Prove the program](#checking-a-programs-proofs-on-a-mac) before you rely on it.
 
 ## Goal
 
@@ -31,7 +31,7 @@ Since 2026-12-24:
 
 ### Not included
 
-- **Theorems.** That a file for macOS does what was proved of its program isn't claimed yet ([ARM64-PROOF.md](ARM64-PROOF.md)). `rattle build` requires `--unproved`.
+- **Theorems for `rattle build`'s files, for foreign code and for the compiler.** Only the file that `rattle verdict --target aarch64-darwin --baseline` writes has a theorem ([ARM64-PROOF.md](ARM64-PROOF.md)). `rattle build` requires `--unproved`.
 - **Vector operations, 16-byte atomics and the other operations that upstream's bootstrap backend already leaves out.** A function that uses one traps when called, as upstream does.
 - Calls from C to Rattle code (D4), and signals and sockets in `std` (D2).
 - `rattle build --incremental`.
@@ -116,7 +116,7 @@ Programs call macOS through libSystem, never with `svc`, since macOS has no stab
 
 **From stage 2 on (M3s): `std` for macOS.** [`rattle/library/darwin`](rattle/library/darwin/README.md) makes it from upstream's `std` with a patch and four new files. It declares libSystem's functions with `#[system_call = "openat"]` and the like, and uses Darwin's numbers, flags, structures and error codes. The upstream sources stay as they are, with their proofs. It is a patch because `.rt` files can't choose by operating system: they allow only `cfg(test)`, and so does the reference front end.
 
-- `compiler/backend/runtime/src/system_library.rt` lists the 46 functions that can be named, and how each reports an error. For each one that a program uses, `call` there writes a routine that moves the arguments to C's registers (and `openat`'s mode and `fcntl`'s argument to the stack, where Apple's ABI has variable arguments), calls the function through a slot, and gives minus `errno` if it failed.
+- `compiler/backend/runtime/src/system_library.rt` lists the 50 functions that can be named, and how each reports an error. For each one that a program uses, `call` there writes a routine that moves the arguments to C's registers (and `openat`'s mode and `fcntl`'s argument to the stack, where Apple's ABI has variable arguments), calls the function through a slot, and gives minus `errno` if it failed.
 - The runtime lists the names in a static. Of a program without foreign code, the linker makes them the imports of the executable, and dyld puts the functions' addresses in the slots. An image has the same list. `link-image.sh` writes a table of those symbols, Apple's linker finds them in libSystem, and `start.c` copies their addresses to the slots.
 - Signals, sockets and `std::os::linux` are left out. The README lists every difference.
 
@@ -141,7 +141,7 @@ Translating at the edge leaves the 302 intrinsics and the `std` code unchanged, 
 
 ### D3. The executable, and the descriptor image
 
-**A program without foreign code**, since 2026-12-25. The linker writes the executable itself, from one list of objects as for Linux (`compiler/backend/link/macho`). No clang, `ld` or `codesign` takes part. Tested, not proved.
+**A program without foreign code**, since 2026-12-25. The linker writes the executable itself, from one list of objects as for Linux (`compiler/backend/link/macho`). No clang, `ld` or `codesign` takes part. In a verdict's file this is part of [what is proved](ARM64-PROOF.md), in others it is tested.
 
 | Segment | Rights | Holds |
 |---|---|---|
@@ -156,8 +156,8 @@ Translating at the edge leaves the 302 intrinsics and the `std` code unchanged, 
 - Pages have 16 KiB, no segment is writable and executable, and macOS may load the program anywhere. dyld only fills the slots. The program itself adds the load address to the pointers in its statics, as on Linux.
 - The ad hoc signature has the SHA-256 of each page (`compiler/backend/link/sha256`), and the flag of the hardened runtime, so dyld inserts no other library. macOS kills a program that uses a page with a changed byte.
 - Nothing in the file depends on its name, its folder or the time. Where the code can panic, the file has the source's path as it was given to the compiler, as on Linux. The same program, given with the same path, has the same bytes on each Mac. Its UUID is made from the hashes, and the signature calls each program `rattle`.
-- It has no symbols and needs macOS 14.4. The bytes are those that the model of macOS defines (`File.Plain` on the branch `proof-macos`), but a program may have up to 4 GiB with its zeros, where the definition has 2.
-- The theorems of the two crates say that the writer doesn't panic, that each size and offset fits in its field, and, but for the parts that hash in parallel, that it ends. They don't say that macOS loads the file as meant.
+- It has no symbols and needs macOS 14.4. The bytes are those that [the model of macOS](a64-model/macos/README.md#the-plain-file) defines, and the file with its zeros has less than 4 GiB.
+- The theorems of the two crates say that the writer doesn't panic, that each size and offset fits in its field, and, but for the parts that hash in parallel, that it ends. That the file is one of the model's is proved [beside the claim](rattle/compiler/backend/refinement/darwin/README.md#the-linkers-file). That macOS loads such a file as the model says is assumed, and tested.
 
 **A program that calls foreign code, and the compiler itself**, go through an image. The plan was a writer of relocatable Mach-O objects for Apple's `ld`. What was built is simpler: for AArch64 code (`--target aarch64-darwin`), Rattle's own linker lays the program out as it does an ELF executable, but on 16 KiB pages, and writes the descriptor image that stage 1 already uses (D7, `compiler/backend/link/src/image.rt`). `bootstrap/darwin/link-image.sh` puts the image and `start.c` into a Mach-O program with `clang` and `ld`, which add dyld's load commands, libSystem and the ad-hoc signature. The image's code reaches everything by distances, so macOS may move it as a whole.
 
@@ -225,7 +225,7 @@ As built for M3, which keeps upstream's text far more than the per-target split 
 - `compiler/backend/a64_lower`: the A64 code for each operation that dev and O3 know from x86-64, and what A64's flags mean after it. Its `encode` has a function for each A64 instruction. In `compiler/` this crate and `a64_back` are empty, and their code is in `overlay/`.
 - `compiler/backend/codegen/quick` (dev): the steps before machine code are upstream's. `emit/a64.rt` and `encode/a64.rt` in `overlay/` write the A64 code, and make a jump that doesn't reach far enough longer. If the function is so large that a jump could still miss its target, dev declines it.
 - `compiler/backend/codegen/optimizing` (O3): the passes up to the allocation of registers are upstream's, with A64's registers (`x86/target`). `a64_back` in `overlay/` then turns the result into A64 code, improves that code, and lays it out. Shared generic code goes to the baseline if it uses a generic type or a witness in a way that O3 has no shared code for.
-- No theorem covers any of it. Proofs for the baseline are being worked on ([ARM64-PROOF.md](ARM64-PROOF.md)); dev and O3 will not have any for now. Each function that only AArch64 code needs has `requires { ⊥ }`, a condition that never holds, so the proofs of the x86-64 compiler show that it is never called there, and say nothing about what it does (see [the follow-up](#follow-up-the-x86-64-proofs)). Only tests stand behind the A64 code: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
+- No theorem covers dev and O3 here. The baseline's code, the linker and the runtime have proofs in a tree of their own ([ARM64-PROOF.md](ARM64-PROOF.md)). In the tree of the x86-64 compiler each function that only AArch64 code needs has `requires { ⊥ }`, a condition that never holds, so the proofs of the x86-64 compiler show that it is never called there, and say nothing about what it does (see [the follow-up](#follow-up-the-x86-64-proofs)). The A64 code of dev and O3 has only tests: encodings checked against clang (`bootstrap/darwin/tests/aarch64-encodings.py`), and programs whose output is compared with x86-64's.
 - That code stops with a panic at a bad index, an overflow or a number that doesn't fit in the field of an instruction. Plain Rattle tests none of these at run time. So the copies that a Mac compiles put each module with such code in the Rust dialect (`checked_modules` in `bootstrap/darwin/host.sh`), and `compiler/backend/aarch64` has a second version of `fields.rt`, like that of `choice.rt`. All modules of `overlay/` are in that dialect themselves, but for those of `compiler/cli/mac`, which `bootstrap/proof-a64` proves as they stand. The encoders of `a64_lower`, dev and O3 test each number against its field with that `fields.rt`. The files that the proofs read don't change. A lossy cast is not caught, and neither is a wrong argument to a function of upstream's whose `requires` nothing checks. `bootstrap/darwin/tests/checked.py` checks that the tests are in.
 
 ### D9. A development harness outside the trust chain
@@ -464,7 +464,7 @@ Running the mechanical packages (WP0, WP2, WP3, WP10, WP11, about 12% of turns) 
 
 The port broke some of Rattle's proofs, and they are repaired: since 2026-12-23 the fork's x86-64 Linux compiler passes upstream's own check again (see [the next section](#upstreams-run-on-x86-64-linux)). Upstream's x86-64 Linux compiler comes with machine-checked proofs, and the port changed code that they cover. `./bootstrap-darwin.sh`, `programs.py` and the encoding tests check no proof, so none of them notices when one breaks: after a change to a crate of the compiler, run `prove.py --verdicts --caches` and the recheck too, as in [the recheck on a Mac](#the-recheck-on-a-mac).
 
-What may be called verified is `compiler/cli/verified`, the compiler without its prover, for x86-64 Linux, at `4a1d62aeb` and at later commits that change none of its crates. **The last such commit on `dev` is `8029c1450`.** Those after it change some of them, for dev and O3 on a Mac, and [not every check has been repeated](#upstreams-run-on-x86-64-linux). The Mac's compiler is not verified, nor is any program that it writes for macOS, and no check here changes that. `rattle` itself is not verified on x86-64 Linux either, as upstream says of its own (see [what a pass covers](#what-a-pass-covers)). Upstream's repository is not affected.
+What may be called verified is `compiler/cli/verified`, the compiler without its prover, for x86-64 Linux, at `4a1d62aeb` and at later commits that change none of its crates. **The last such commit on `dev` is `8029c1450`.** Those after it change some of them, for dev and O3 on a Mac, and [not every check has been repeated](#upstreams-run-on-x86-64-linux). The Mac's compiler is not verified, and no check here changes that. Nor do these checks say anything about a program for macOS: [ARM64-PROOF.md](ARM64-PROOF.md) says what is proved of the files that `rattle verdict` writes. `rattle` itself is not verified on x86-64 Linux either, as upstream says of its own (see [what a pass covers](#what-a-pass-covers)). Upstream's repository is not affected.
 
 Results of `prove.py` on the M5 Max, 2026-12-22 (its limits are in the next section):
 
@@ -501,19 +501,21 @@ Checking the proofs doesn't need that machine. The compiler's steps `logic`, `co
 
 ## Checking a program's proofs on a Mac
 
-A build for macOS checks no proof, so do that before you rely on a program. It needs no x86-64 machine. Put the program in a folder below `rattle/` with a `BUILD.bazel` ([an example](rattle/tests/programs/quadratic/BUILD.bazel), whose `program_test` is `rattle_binary` for a program of your own), and run this in `rattle/` with the GNU tools first on `PATH`:
+`rattle build` checks no proof, so do that before you rely on a program. It needs no x86-64 machine. Put the program in a folder below `rattle/` with a `BUILD.bazel` ([an example](rattle/tests/programs/quadratic/BUILD.bazel), whose `program_test` is `rattle_binary` of `//bazel:rules.bzl` for a program of your own), and run this in `rattle/` with the GNU tools first on `PATH`:
 
 ```sh
-bootstrap/darwin/prove.py --verdicts //FOLDER:NAME
+bootstrap/darwin/prove.py --target aarch64-darwin --verdicts //FOLDER:NAME
 ```
 
-It proves the standard library first, which happens once and took 9 minutes on a busy M5 Max. A small program then takes seconds. `prove.py` checks that the source meets its contracts, that every index is in bounds and that no operator overflows, and it names each goal that is left open. Simple goals are proved by the default tactic, if `proofs/Lib.antt` has this line:
+The program is then `build/proofs/FOLDER/NAME.verdict`, and [ARM64-PROOF.md](ARM64-PROOF.md#what-may-be-said) says what is proved of this file. Without `--target` the script proves the program for x86-64 Linux, and the result says nothing of a file for a Mac.
+
+It first proves the crates of the standard library that the program uses. That happens once. All of them for x86-64 Linux took 9 minutes on a busy M5 Max. A small program then takes seconds. `prove.py` checks that the source meets its contracts, that every index is in bounds and that no operator overflows, and it names each goal that is left open. Simple goals are proved by the default tactic, if `proofs/Lib.antt` has this line:
 
 ```antt
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 ```
 
-What we saw on the M5 Max on 2026-12-24, with programs built at the baseline by `build-program.sh` (today `--level baseline`):
+What we saw on the M5 Max on 2026-12-24, with `prove.py` for x86-64 Linux, and programs built at the baseline by `build-program.sh` (today `--level baseline`):
 
 | Program | Plain Rattle, run on macOS | `prove.py` | With `#![dialect(Rust)]`, run on macOS | `prove.py` |
 |---|---|---|---|---|
@@ -522,7 +524,7 @@ What we saw on the M5 Max on 2026-12-24, with programs built at the baseline by 
 
 - **The Rust dialect tests both at run time,** in an unproved build too. A `.rs` file is in that dialect, and so is a `.rt` module with `#![dialect(Rust)]`. Code that the module calls in plain modules isn't tested, and neither is `unsafe` code.
 - **A pass isn't about the result.** For the Rust dialect it says only that the program is safe, so it may still panic. For plain Rattle it says as much as the contracts do.
-- **A pass is about the source, not the Mac program.** The proofs are those for x86-64 Linux. They don't cover the parts of `std` that call macOS (`library/darwin`), foreign code, or the generator that writes AArch64 code. Only tests stand behind those.
+- **A pass is about the file that the verdict writes.** It says nothing about one that `rattle build` makes of the same source.
 
 ## Follow-up: an independent check of the proofs
 
@@ -628,7 +630,7 @@ So the native compiler made the same x86-64 code and the same proofs as the x86-
 ### What a pass covers
 
 - **Only the x86-64 Linux compiler.** Its proofs are about source in which `aarch64::is_chosen` always says no, and they assume that no AArch64 code runs.
-- **Not the compiler that is built on a Mac, nor any program that it writes.** That one has the files below `bootstrap/darwin/overlay` in place of the proved ones, and runs the code that the proofs leave out. Only tests stand behind it, before and after this check. A theorem for it needs a model of AArch64 and macOS ([ARM64-PROOF.md](ARM64-PROOF.md)).
+- **Not the compiler that is built on a Mac, nor any program that it writes.** That one has the files below `bootstrap/darwin/overlay` in place of the proved ones, and runs the code that these proofs leave out. What is proved of the programs is in [ARM64-PROOF.md](ARM64-PROOF.md). The compiler itself has only tests.
 - **For x86-64 Linux, no more than upstream claims.** The full verdict is that of `compiler/cli/verified`, the compiler without its prover. `rattle` itself links AnTT as foreign code and has a weaker verdict, and the front end isn't proved correct (`rattle/docs/THREAT_MODEL_DETAILS.md`).
 - **Not whether the front end reads Rattle correctly.** The proofs start from MIR, and the front end makes that from the source. Upstream trusts this part, on x86-64 Linux too. The recheck's `listing` doesn't help here: it is built from the same front end's source, so it shows only that the Mac's build of the front end reads the source as that source says. If the source of the front end itself has a mistake, every proof can pass.
 
@@ -636,7 +638,7 @@ Tests are what looks for such mistakes: upstream's 4,092 (`bazel test --define c
 
 ## Later phases
 
-Theorems for programs on a Mac, built by the baseline, are being worked on since 2026-12-25: [ARM64-PROOF.md](ARM64-PROOF.md) has the plan and the state. Theorems for O3 and dev on a Mac, and for the Mac's compiler itself, would come after that.
+Theorems for programs on a Mac that the baseline builds are in [ARM64-PROOF.md](ARM64-PROOF.md). Theorems for O3 and dev on a Mac, and for the Mac's compiler itself, would come after that.
 
 ## Licensing
 
@@ -652,9 +654,9 @@ Rattle is under the Apache License 2.0, and the fork follows its section 4:
 
 ```
 ARM64-BOOTSTRAP.md                         this document
-ARM64-PROOF.md                             what is done toward proofs for programs on a Mac
+ARM64-PROOF.md                             what is proved of programs on a Mac, and what is assumed
 a64-model/                                 the models of the processor and of macOS, for those proofs
-rattle/bootstrap/proof-a64/                the beginning of the baseline's proof for A64
+rattle/bootstrap/proof-a64/                the proofs of the code that makes a verdict's file for a Mac
 rattle/bootstrap-darwin.sh                 D1
 rattle/bootstrap/darwin/sys.c              D2 (Linux system calls on macOS, for stage 1)
 rattle/bootstrap/darwin/start.c            D7 (runs an image; pages, threads, futexes)
@@ -670,7 +672,7 @@ rattle/bootstrap/darwin/bench/             speed against LLVM on the same source
 rattle/bootstrap/darwin/tests/             tests of D4, D7 and D8 (see Tests), of whether bad proofs are refused, and upstream's
                                            tests that run no compiled program. random/ and sources/ write the random
                                            programs, random-mir/ runs upstream's, and lowering/ is for a64_lower
-rattle/bootstrap/darwin/prove.py           checks the x86-64 proofs on a Mac (see the follow-ups)
+rattle/bootstrap/darwin/prove.py           checks proofs on a Mac, for x86-64 Linux or for macOS (see the follow-ups)
 rattle/compiler/backend/aarch64/           D8 (A64 encodings, the choice of target as the proofs have it)
 rattle/bootstrap/darwin/overlay/           D8 (what a compiler that is built on a Mac has in place of the proved files)
 rattle/compiler/backend/a64_lower/         D8 (an empty crate, whose files in overlay/ have the A64 code that dev and O3 share)

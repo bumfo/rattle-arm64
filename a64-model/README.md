@@ -2,7 +2,7 @@
 
 There is a formal model, in AnTT, of the A64 instructions that our compiler emits. It agreed with two Apple processors, an M1 Max and an M5 Max, on 411,066 cases. On 6,484 more it says nothing about what the processor does.
 
-That is a test, not a proof. Nothing is proved about any program for the Mac yet. The model has the words of the instructions, and what they do to one processor's registers and ask of memory.
+That is a test, not a proof. [ARM64-PROOF.md](../ARM64-PROOF.md) says what is proved with this model. The model has the words of the instructions, and what they do to one processor's registers and ask of memory.
 
 ## Contents
 
@@ -82,7 +82,7 @@ Calls of the outside are barriers there. [Below](#calls-that-order-nothing) is w
 
 `Examples/Allowed.antt` applies it to a flag and to a lock, `Examples/Fencing.antt` to two threads with `dmb ish`, and `Examples/Waiting.antt` to a loop that never ends. `Examples/Choosing.antt` has what waits for a `csel` and what doesn't, and `Examples/Jumping.antt` a jump without the second part of `RunWaits`. `Examples/Comparing.antt` and `Examples/Waiting.antt` show that it is false without the first part of `RunWaits`, without `SeesAll` and without two of the three parts of `IsRaceFree`. For the third, `StoresAlone`, no such program is known.
 
-The premises are meant to come from the invariants that the compiler's proof has for its machine with store buffers, in `rattle/compiler/backend/refinement`. Nothing of that is written yet:
+For the compiler's files the premises come from the invariants that its proof has for its machine with store buffers, in `rattle/compiler/backend/refinement`:
 
 | Premise | From |
 |---|---|
@@ -130,7 +130,7 @@ The theorem is false without any one of them: `without_waiting` in `Examples/Exc
 
 A plain RET at the end of a function that keeps its return address on the stack doesn't meet it. Nor is it enough that on the machine with store buffers no other thread ever has a store to that stack in its buffer: `stacking_shows_more` in `Examples/Stacking.antt` is such a program, and it shows more on Arm. On Arm the store at a wrong address can come first, and be the reason why the wrong address is on the stack.
 
-[`Proofs/Waiting.antt`](order/instructions/A64Order/Proofs/Waiting.antt) has two tests that can be computed, for each item of the code and each way from one to the next. They need a table of what is known at each address, such as that x3 rests on nothing that x9 doesn't. Code that passes them meets `RunWaits` in all its runs (`always_waits`). Nothing computes that table for the compiler's code yet.
+[`Proofs/Waiting.antt`](order/instructions/A64Order/Proofs/Waiting.antt) has two tests that can be computed, for each item of the code and each way from one to the next. They need a table of what is known at each address, such as that x3 rests on nothing that x9 doesn't. Code that passes them meets `RunWaits` in all its runs (`always_waits`). For the compiler's files `waits_on_arm` in `refinement/darwin/whole` proves the premise in another way, from the form of its sequences.
 
 The examples apply the theorem to a CASAL, to a jump, and to a thread that calls the outside to tell another that a number is there (`Examples/Calling.antt`).
 

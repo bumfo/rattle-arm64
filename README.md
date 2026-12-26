@@ -6,15 +6,9 @@ Research preview. Not maintained and not accepting contributions.
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
 > [!WARNING]
-> This is a fork that also builds programs for macOS on Apple silicon ([ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md)). No theorem covers those programs, and building one checks none of its proofs. Plain Rattle code then has nothing that stops a wrong index or an overflow. [Check its proofs first](ARM64-BOOTSTRAP.md#checking-a-programs-proofs-on-a-mac).
+> This is a fork that also builds programs for macOS on Apple silicon ([ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md)). At the baseline, `rattle verdict` for macOS proves that a program without foreign code keeps the contract of its `main`, and a theorem that AnTT has checked says that the file that it writes does what was proved, on our model of an Apple processor and of macOS. [`prove.py`](ARM64-BOOTSTRAP.md#checking-a-programs-proofs-on-a-mac) runs all steps for a program. Read [what is assumed and what isn't claimed](ARM64-PROOF.md#what-may-be-said) first: we trust a contract for each of 58 functions of macOS, where upstream trusts a model of Linux. Such programs are slow: on our show cases they take 23 to 206 times as long as LLVM's. `rattle build` checks none of a program's proofs, and no theorem covers its files, which are dev's by default. Plain Rattle code then has nothing that stops a wrong index or an overflow.
 >
 > The latest `dev` also has changes to the x86-64 Linux compiler that aren't fully checked: its proofs pass on a Mac, but the independent recheck and upstream's full tests haven't been repeated. So don't call it verified. The last commit whose compiler has been through all of these is `8029c1450` ([what that covers](ARM64-BOOTSTRAP.md#follow-up-the-x86-64-proofs)).
-
-<!-- NOT IN FORCE. The wording for the second warning's first paragraph, for the day on which all proofs, readers and tests
-agree on one commit. Until then the paragraph above holds, and this one is no result.
-
-> This is a fork that also builds programs for macOS on Apple silicon ([ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md)). At the baseline, `rattle verdict` for macOS proves that a program without foreign code keeps the contract of its `main`, and a theorem that AnTT has checked says that the file that it writes does what was proved, on our model of an Apple processor and of macOS. [`prove.py`](ARM64-BOOTSTRAP.md#checking-a-programs-proofs-on-a-mac) runs all steps for a program. Read [what is assumed and what isn't claimed](ARM64-PROOF.md#what-may-be-said) first: we trust a contract for each of 58 functions of macOS, where upstream trusts a model of Linux. Such programs are slow, 23 to 206 times as long as LLVM's on our show cases. `rattle build` checks none of a program's proofs, and no theorem covers its files, which are dev's by default. Plain Rattle code then has nothing that stops a wrong index or an overflow.
--->
 
 Rattle is a Rust-like, dependently-typed language with the following goals:
 

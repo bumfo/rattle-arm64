@@ -1,6 +1,6 @@
 # Benchmarks on Apple Silicon
 
-How fast programs run on a Mac when this fork's compiler builds them, compared with LLVM. [ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md) is about the port itself. No theorem covers any program here: all builds for macOS are unproved.
+How fast programs run on a Mac when this fork's compiler builds them, compared with LLVM. [ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md) is about the port itself. No theorem covers any program here: all of them were built without their proofs.
 
 **Goal:** Rattle's O3 is as fast as LLVM `-O3` on each of upstream's three show cases (zlib, the ray tracer, `exprc`), for the same source on the same machine. In every table, a ratio is Rattle's time divided by LLVM's, so 1.0 or less meets the goal.
 
@@ -26,7 +26,7 @@ Latest version: **O3 1** (2026-12-25). It isn't at the goal yet: zlib is, and `e
 | Ray tracer `fast`, stairs | 1.11 | No |
 | Ray tracer `fast`, desk | 1.28 | No |
 
-The two programs that we never tune on are at 0.80 to 0.94. Dev, the default, is meant to compile fast: its programs take 1.0 to 3.8 times LLVM's time on the show cases. The baseline's take 23 to 206 times. That matters for [proved programs](ARM64-PROOF.md), which will be built by the baseline.
+The two programs that we never tune on are at 0.80 to 0.94. Dev, the default, is meant to compile fast: its programs take 1.0 to 3.8 times LLVM's time on the show cases. The baseline's take 23 to 206 times. That matters for [proved programs](ARM64-PROOF.md), which the baseline builds.
 
 ## The machine
 
