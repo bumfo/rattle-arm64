@@ -7,7 +7,7 @@
 # //compiler/backend/link there. What `link` promises there is in specs/Memory.antt, under `IsProgram`.
 #
 # The files beside this one are added, or take the place of those with the same path. The other changes are below:
-# the pages, the place of the first item, and what leaves the crate because only Linux needs it.
+# the pages, the place of the first item, and what the contracts say.
 
 import os, re, shutil, sys
 
@@ -104,14 +104,10 @@ edit(L + 'specs/Internal/Sections.antt',
     (1, 'let pointers : ℕ = 4096 in', 'let pointers : ℕ = 32768 in'),
     (1, 'total + 8 * 4096', 'total + 9 * 16384'))
 edit(L + 'src/section.rt',
-    (1, '//! The executable\'s sections. Each one starts on a new page, after a page of headers.', '//! The executable\'s sections. Each one starts on a new page, after a page of headers and one of slots.'),
-    (1, '/// A page of headers, and a page of padding for each section.\nconst OVERHEAD_BYTES: u64 = 8 * PAGE_BYTES;', '/// A page of headers, one of slots, and a page of padding for each section.\nconst OVERHEAD_BYTES: u64 = 9 * aarch64::PAGE_BYTES;'),
-    (1, '        if aarch64::is_chosen() {\n            return self.start_in_image(section);\n        }\n        let pointers = PAGE_BYTES;', '        let pointers = macho::CONSTANTS;'),
-    (1, '        if aarch64::is_chosen() {\n            return self.padded_image();\n        }\n', ''),
-    (1, '    ensures { result ≡ (size / PAGE_BYTES + 1) * PAGE_BYTES }\n{\n    if aarch64::is_chosen() {\n        return in_image_pages(size);\n    }\n    (size / PAGE_BYTES + 1) * PAGE_BYTES', '    ensures { result ≡ (size / 16384 + 1) * 16384 }\n{\n    (size / aarch64::PAGE_BYTES + 1) * aarch64::PAGE_BYTES'))
-between(L + 'src/section.rt', '    /// The same for AArch64 code for macOS, whose pages are larger.', '    pub fn end(&self')
-between(L + 'src/section.rt', '\n    fn padded_image(&self)', '}\n\n/// A section\'s size')
-between(L + 'src/section.rt', 'fn in_image_pages(size', 'impl std::marker::Model for Widest')
+    (1, 'fn page() -> u64\n    ensures { result ≡ PAGE_BYTES }', 'fn page() -> u64\n    ensures { result ≡ 16384 }'),
+    (1, 'fn first() -> u64\n    ensures { result ≡ PAGE_BYTES }', 'fn first() -> u64\n    ensures { result ≡ 32768 }'),
+    (1, '    ensures { result ≡ 8 * PAGE_BYTES }', '    ensures { result ≡ 9 * 16384 }'),
+    (1, '    ensures { result ≡ (size / PAGE_BYTES + 1) * PAGE_BYTES }', '    ensures { result ≡ (size / 16384 + 1) * 16384 }'))
 edit(L + 'specs/Placement.antt',
     (1, "    -- The runtime's proof puts the two exceptions on Linux's stack.\n", "    -- The start code puts the two exceptions on the first thread's pages.\n"),
     (1, '--   LoadAddress      a page of headers', '--   LoadAddress      a page of headers, and a page of slots'),
@@ -158,7 +154,9 @@ edit(L + 'specs/Internal/Elf.antt',
     (1, 'from RattleLemmas.Lists use flat_map, get_or_zero\n', 'from RattleLemmas.Lists use flat_map\n'),
     (1, 'pub size : 4096 + length body', 'pub size : 32768 + length body'))
 
-# ---- The code: no file for Linux, no stubs, and no image for another runtime of macOS
+# ---- The contracts of the code. The code itself stays what the compiler on a Mac has: `is_chosen` says that the branches
+# for Linux are never taken. Only the image for foreign code is missing, and gives an error (same_code.txt in
+# bootstrap/proof-a64 has that difference).
 
 edit(L + 'src/elf.rt',
     (1, 'ghost { from Rattle.link.specs.Loading use FitsIn, IsStaticPie, WhenLoaded };\n', ''),
@@ -191,33 +189,7 @@ edit(L + 'src/lib.rt',
     ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram objects.now)) }
 """, """    ensures succeeds { IsOk result → CanLink objects.now }
     ensures loads { IfOk result (IsProgram objects.now) }
-"""),
-    (1, """    if reach::is_small(&layout) {
-        return write(objects, &layout, pool);
-    }
-    // The stubs are x86-64 code. A64 code needs none in an image under 4 GiB, which `adrp` reaches
-    // either way.
-    if aarch64::is_chosen() {
-        if layout.sizes().padded_total() > A64_REACH {
-            return Err(Error::TooLargeForMac);
-        }
-        return write(objects, &layout, pool);
-    }
-
-    let larger = stubs::added(objects, pool);
-    write(&larger, &Layout::new_in(&larger, pool)?, pool)
-""", """    if layout.sizes().padded_total() > A64_REACH {
-        return Err(Error::TooLargeForMac);
-    }
-    write(objects, &layout, pool)
-"""),
-    (1, """    if aarch64::is_chosen() {
-        return mac::write_for_mac(objects, layout, body, pool);
-    }
-    let symbols = elf::SymbolTable::new(layout, pool)?;
-    let entry = layout.address(Symbol::Runtime(Runtime::Start));
-    Ok(elf::write(layout.sizes(), entry, body, symbols, pool))
-""", '    mac::write_for_mac(objects, layout, body, pool)\n'))
+"""))
 os.remove(os.path.join(link, 'src/image.rt'))
 cut(L + 'src/mac.rt', "/// The other runtime for macOS defines the static of the program's inputs")
 edit(L + 'src/mac.rt',

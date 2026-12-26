@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+# Copyright 2026 The rattle-arm64 authors
+# SPDX-License-Identifier: Apache-2.0
+
+# same_code.py [--compiler FILE] [--work DIR] [--jobs N] [--show] TREE: compares the code that `rattle verdict` runs on a Mac
+# to write a program's file with the code that is proved, in the TREE that tree.sh made (its folder `rattle`).
+#
+# The compiler on a Mac is built of this tree with darwin/overlay over it, and the proofs are about TREE, which has other
+# contracts. So this compiles each crate below compiler/cli/mac in both to MIR, where contracts and proofs leave nothing, and
+# same_code/src/main.rt compares each item that `mac_file::write` reaches. The items that may differ are in same_code.txt,
+# each with the sums of the two versions that somebody has read and the reason why the difference is right. It fails if
+# any other item differs, if one of these has changed, or if one no longer differs.
+#
+# What only the compiler on a Mac reaches needs no line there: an item that is the same in both names the same others, so
+# the way to it goes through an item that differs.
+#
+# - The checked modules of darwin/host.sh get the line `#![dialect(Rust)]` in TREE's copies too. It only adds panics,
+#   and the proofs say that the code without them never gets there.
+# - Both are compiled with the std of macOS. The proofs are about Linux's.
+#
+#   --compiler FILE  by default build/rattle
+#   --work DIR       by default build/same-code
+#   --show           prints the lines for same_code.txt of all that differs, without a reason
+
+import collections, os, re, shutil, subprocess, sys, tempfile, threading
+
+here = os.path.dirname(os.path.realpath(__file__))
+own = os.path.realpath(os.path.join(here, '..', '..'))
+options, named, show = {'compiler': 'build/rattle', 'work': 'build/same-code', 'jobs': '8'}, [], False
+words = sys.argv[1:]
+while words:
+    word = words.pop(0)
+    if word[:2] == '--' and word[2:] in options and words:
+        options[word[2:]] = words.pop(0)
+        if word != '--jobs': options[word[2:]] = os.path.abspath(options[word[2:]])
+    elif word == '--show':
+        show = True
+    else:
+        named.append(os.path.abspath(word))
+if len(named) != 1 or not os.path.isdir(named[0] + '/bootstrap/proof-a64'):
+    sys.exit('usage: same_code.py [--compiler FILE] [--work DIR] [--jobs N] [--show] TREE')
+proved = os.path.realpath(named[0])
+if proved == own:
+    sys.exit('same_code.py: TREE has to be one of tree.sh')
+os.chdir(own)
+compiler, work = os.path.realpath(options['compiler']), os.path.abspath(options['work'])
+TOP, FUNCTION = 'compiler/cli/mac:mac_file', 'write'
+LIBRARY = 'core,os,access,heap,global,alloc,std'
+
+def shell(script, *arguments):
+    subprocess.run(['bash', '-c', 'set -euo pipefail; source bootstrap/steps.sh; ' + script, 'same_code.py', *arguments], check=True)
+
+if not os.path.exists('build/library/darwin/std/src/lib.rt') or not os.path.exists('build/compiler/cli/source-hash/src/lib.rt'):
+    shell('generate_sources')
+shutil.rmtree(work, ignore_errors=True)
+os.makedirs(work + '/built')
+shell('lay_overlay "$1"', work + '/laid')
+overlaid = {os.path.relpath(at, work + '/laid') for at, folders, _ in os.walk(work + '/laid') if 'src' in folders}
+
+def name(crate):
+    return re.split('[/:]', crate)[-1]
+
+# As `dependencies` in ../steps.sh does it.
+def dependencies(tree, crate):
+    found = [] if crate == 'library/core' else ['library/core']
+    with open(os.path.join(tree, crate.partition(':')[0], 'BUILD.bazel')) as file:
+        for line in file:
+            match = re.match(r' *(deps = \[)?"//([^"]*)', line)
+            if match and match[2] not in found:
+                found.append(match[2])
+    return found
+
+def order(tree):
+    done, below = [], {}
+    def visit(crate):
+        below[crate] = dependencies(tree, crate)
+        for it in below[crate]:
+            if it not in below:
+                visit(it)
+        done.append(crate)
+    visit(TOP)
+    return done, below
+
+LISTINGS = 'compiler/backend/abi/tables/listings'
+def folder_of(tree, crate):
+    folder = crate.partition(':')[0]
+    if folder == 'library/std':
+        return own + '/build/library/darwin/std/src'
+    if folder.startswith('library/'):
+        return '%s/%s/src' % (own, folder)
+    if tree == own and folder in overlaid:
+        return '%s/laid/%s/src' % (work, folder)
+    if tree == proved and folder == LISTINGS:
+        return work + '/listings'
+    top = '%s/%s/src' % (tree, folder)
+    return top if os.path.isdir(top) else '%s/build/%s/src' % (own, folder)
+
+# The generated crate of the A64 tree, as `generate_sources` in ../steps.sh makes it.
+def write_listings():
+    os.makedirs(work + '/listings')
+    line = open('%s/%s/line.rt' % (proved, LISTINGS)).read()
+    printed = subprocess.run([os.environ.get('ANTT') or own + '/build/cargo/release/antt', 'nf', '--whole', '--no-cache', proved + '/compiler/backend/abi/tables/assembly/src/Print.antt', 'text'],
+                             stdout=subprocess.PIPE, check=True).stdout.decode()
+    open(work + '/listings/lib.rt', 'w').write(line + printed.replace('"', ''))
+
+# TREE's copies of the checked modules, with the same line as this tree's.
+def lay_checked():
+    modules = subprocess.run(['bash', '-c', 'set -euo pipefail; source bootstrap/steps.sh; printf "%s\\n" "${checked_modules[@]}"'], stdout=subprocess.PIPE, check=True).stdout.decode().split()
+    changed = {}
+    for module in modules:
+        crate, inside = module.split('/src/')
+        if not os.path.exists(os.path.join(proved, module)): continue
+        copy = '%s/checked/%s' % (work, crate)
+        if crate not in changed:
+            shutil.copytree('%s/%s/src' % (proved, crate), copy + '/src')
+            changed[crate] = copy + '/src'
+        if '#![dialect(Rust)]' not in open(copy + '/src/' + inside).read():
+            shell('check_module "$1"', copy + '/src/' + inside)
+    return changed
+
+write_listings()
+checked = lay_checked()
+slots, failed, lock = threading.Semaphore(int(options['jobs'])), [], threading.Lock()
+
+def compile_all(tree, at):
+    os.makedirs(at)
+    crates, below = order(tree)
+    ready = {crate: threading.Event() for crate in crates}
+    def build(crate):
+        for it in below[crate]:
+            ready[it].wait()
+        try:
+            if failed: return
+            # Messages of panics have the path, so it is the same in both.
+            folder, path = crate.partition(':')[0], '%s/src' % crate.partition(':')[0]
+            os.makedirs('%s/%s' % (at, folder), exist_ok=True)
+            os.symlink(checked[folder] if tree == proved and folder in checked else folder_of(tree, crate), '%s/%s' % (at, path))
+            interfaces = [word for it in below[crate] for kind in ('interface', 'codegen-interface') for word in ('--' + kind, '%s/%s.%s' % (at, name(it), kind))]
+            for kind in ('interface', 'codegen-interface', 'mir'):
+                if kind == 'mir' and crate.startswith('library/'): continue
+                with slots:
+                    done = subprocess.run([compiler, kind, '--target', 'aarch64-darwin', '--library-crates', LIBRARY, '--crate-name', name(crate),
+                                           '--output', '%s/%s.%s' % (at, name(crate), kind), *interfaces, path + '/lib.rt'], cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if done.returncode:
+                    failed.append('%s of %s in %s:\n%s' % (kind, crate, tree, done.stdout.decode(errors='replace')[:3000]))
+                    return
+        finally:
+            ready[crate].set()
+    threads = [threading.Thread(target=build, args=(crate,)) for crate in crates]
+    for it in threads: it.start()
+    for it in threads: it.join()
+    if failed: sys.exit(failed[0])
+    return ['%s/%s.mir' % (at, name(crate)) for crate in crates if not crate.startswith('library/')]
+
+ours, theirs = compile_all(own, work + '/built/mac'), compile_all(proved, work + '/built/proved')
+tool = os.environ.get('SAME_CODE')
+if not tool:
+    tool = work + '/same_code'
+    subprocess.run([sys.executable, 'bootstrap/darwin/build-target.py', '--level', 'baseline', '//bootstrap/proof-a64/same_code:same_code', tool], check=True, env=dict(os.environ, RATTLE=compiler))
+found = subprocess.run([tool, name(TOP), FUNCTION, *ours, '--', *theirs], stdout=subprocess.PIPE)
+if found.returncode: sys.exit('same_code.py: the comparison failed')
+lines = found.stdout.decode().splitlines()
+same = int(lines.pop().split()[1])
+beyond = len([it for it in lines if it.startswith('first ')])
+lines = [it for it in lines if not it.startswith('first ')]
+
+known = {}
+for line in open(here + '/same_code.txt'):
+    if line.strip() and line[0] != '#':
+        sums, item, reason = re.split(r'  +', line.strip(), maxsplit=2)
+        known[item] = (sums, reason)
+wrong, seen = [], set()
+for line in lines:
+    kind, rest = line.split(' ', 1)
+    item, first, second = rest.rsplit(' ', 2)
+    sums = '%s/%s' % (first, second)
+    seen.add(item)
+    if show:
+        print('%s  %s  ' % (sums, item))
+    elif item not in known:
+        wrong.append('%s differs, or only one has it: %s' % (item, sums))
+    elif known[item][0] != sums:
+        wrong.append('%s has changed since its difference was read: %s, not %s' % (item, sums, known[item][0]))
+wrong += ['%s no longer differs' % item for item in known if item not in seen and not show]
+print('%d items are the same. %d differ, of which %d are listed as they are. %d are only beyond those' % (same, len(lines), len(lines) - len([it for it in wrong if 'no longer' not in it]), beyond), file=sys.stderr if show else sys.stdout)
+for it in wrong: print('WRONG: ' + it)
+sys.exit(1 if wrong else 0)
