@@ -1,0 +1,748 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Piece E whole: each step of the Mac in `mmap`, `munmap` and `mprotect` has steps beside after which the relation
+-- holds again. Which step is next is known from what the relation says of the call.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract
+from MacOS.Contracts.Table use Row
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, mmap, mprotect, munmap, wait_on,
+    wait_on_with_timeout
+from MacOS.Machine.Environment use Sleeper
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use
+    Pin, Process, Thread, absent, arguments, call, calling, ended, next_at, ready, running
+from MacOS.Machine.Service use Errno, Gives, Service as MacService, ask, choose, give
+from MacOS.Machine.Step use
+    IsReturn, Label, RawStep, Serves, SetsErrno, Step, add_event, pins_after, progress, set_all,
+    set_thread, takes
+from MacOS.Numbers use is_error, room
+from MacOSOrder.Buffers use Buffer, Fills, buffers, calls
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Outcome, Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage, bytes_for, mapped_bytes
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range
+from RattleThreads.Kernel use Service
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, Task, answered, entered, in_kernel, working
+from RattleWhole.Alike use comes_to
+from RattleWhole.Asking use asked_so
+from RattleWhole.Calling.Where use is_at_function
+from RattleWhole.Calls use
+    HasPages, IsGoing, IsQuiet, IsRightAfter, IsServed, claims, enough, is_claimed
+from RattleWhole.Ends.Region use HasRegion
+from RattleWhole.Goals.Pages use Pages
+from RattleWhole.Goals.Setting use Setting, relation_of
+from RattleWhole.Host use Loading, PlaceOf, call_service, mac_host, resumed
+from RattleWhole.Libsystem use Fixed, Ghost, Quiet, mac_chip, quiet_call
+from RattleWhole.Pages.Entering use enters_map, enters_protect, enters_unmap
+use RattleWhole.Pages.Forbidding as Forbidding
+from RattleWhole.Pages.Leaving use chooses_so, leaves_map, leaves_unmap
+from RattleWhole.Pages.Mapping use maps_it
+use RattleWhole.Pages.Opening as Opening
+use RattleWhole.Pages.Refusing as Refusing
+use RattleWhole.Pages.Telling as Telling
+use RattleWhole.Pages.Unmapping as Unmapping
+from RattleWhole.Pieces use area, area_of, pages
+from RattleWhole.Positions use InCall, InQuietCall, Position
+from RattleWhole.Services use
+    answers_by, tells_mapped, tells_protected, tells_refused, tells_unmapped, tells_unprotected,
+    to_forbid, to_map, to_open, to_protect, to_unmap, to_unmap_or_not
+from RattleWhole.Sides use Fits, Keeps, Next
+from RattleWhole.Stage use Stage, chosen_by, mac_relation, served_place
+from RattleWhole.Tables use unchanged
+from RattleWhole.World use World, world_of
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The two that the kernel beside knows as services.
+abbrev is_mapping : Function → Bool
+is_mapping mmap = true
+is_mapping munmap = true
+is_mapping _ = false
+
+which_maps :
+    (function : Function) → is_mapping function ≡ true → (function ≡ mmap) ⊎ (function ≡ munmap)
+which_maps mmap _ = inl refl
+which_maps munmap _ = inr refl
+which_maps _ never = absurd (false≢true never)
+
+no_row : (function : Function) → is_mapping function ≡ true → answers_by function ≡ none
+no_row mmap _ = refl
+no_row munmap _ = refl
+no_row _ never = absurd (false≢true never)
+
+isnt_in_table : {function : Function} {row : Row}
+    → is_mapping function ≡ true
+    → answers_by function ≡ some row
+    → ⊥
+isnt_in_table {function} is answers = none-ne-some _ (sym (no_row function is) ∙ answers)
+
+isnt_waiting : {function : Function}
+    → is_mapping function ≡ true
+    → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+    → ⊥
+isnt_waiting is waits = elim waits [
+  | inl waits ↦ false≢true (sym (ap is_mapping waits) ∙ is)
+  | inr waits ↦ false≢true (sym (ap is_mapping waits) ∙ is)
+]
+
+no_attribute :
+    (is_detached : Bool) → ¬ (mprotect ≡ cond is_detached attribute_set_detached attribute_init)
+no_attribute true never = absurd cc
+no_attribute false never = absurd cc
+
+none_quiet : (fixed : Fixed) (s : State) (ghost : Ghost) (function : Function)
+    → is_mapping function ≡ true
+    → quiet_call fixed s ghost function ≡ none
+none_quiet _ _ _ mmap _ = refl
+none_quiet _ _ _ munmap _ = refl
+none_quiet _ _ _ _ never = absurd (false≢true never)
+
+isnt_quiet : (fixed : Fixed) (s : State) (ghost : Ghost) {function : Function} {what : Quiet}
+    → is_mapping function ≡ true
+    → quiet_call fixed s ghost function ≡ some what
+    → ⊥
+isnt_quiet fixed s ghost {function} is quiet =
+    none-ne-some _ (sym (none_quiet fixed s ghost function is) ∙ quiet)
+
+-- The kernel beside has no service for `mprotect`, whatever region the thread has.
+no_service :
+    (fixed : Fixed) (region_start : ℕ) (s : State) (ghost : Ghost) {function : Function}
+    {asked : Service}
+    → function ≡ mprotect
+    → call_service fixed region_start s ghost function ≡ some asked
+    → ⊥
+no_service fixed region_start s ghost {asked = asked} is asks =
+    elim (asked_so fixed region_start s ghost mprotect
+      (subst (λ function. call_service fixed region_start s ghost function ≡ some asked) is asks)) [
+        | inl (_, never, _) ↦ false≢true never
+        | inr (_, never) ↦ none-ne-some _ never
+      ]
+
+-- ## Where a thread in such a function is
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading)
+    (is_chosen : Bool) (now : Process buffers) where
+  AtPages :
+      ThreadId → (left : ℕ) → Thread → Task (processor_of (mac_chip loading.fixed) abi) → Type 0
+  AtPages id left (calling function s pins next) task =
+      (is_mapping function ≡ true
+        → (registers : Registers) × (ghost : Ghost) × (service : Service) × (phase : Phase) × (task
+            ≡ in_kernel (registers, ghost) service phase)
+          × InCall loading.fixed place.start id
+              (world_of loading.fixed.attribute_at is_chosen now id) left function s pins next
+              registers ghost service phase)
+      × (function ≡ mprotect
+          → (registers : Registers) × (ghost : Ghost) × (task ≡ Middle.ready (registers, ghost))
+            × InQuietCall loading.fixed place.start id
+                (world_of loading.fixed.attribute_at is_chosen now id) left function s pins next
+                registers ghost)
+  AtPages _ _ _ _ = Unit
+
+  is_no_call :
+      {id : ThreadId} {part : Range} {count left : ℕ} {last : Outcome} {sees : ℕ → ℕ}
+      (thread : Thread) {task : Task (processor_of (mac_chip loading.fixed) abi)}
+      → comes_to part loading.fixed.image count thread sees ≡ some last
+      → AtPages id left thread task
+  unfolding AtPages
+  is_no_call (ready _) _ = tt
+  is_no_call absent _ = tt
+  is_no_call ended _ = tt
+  is_no_call (running _ _) _ = tt
+  is_no_call (calling _ _ _ _) never = absurd (none-ne-some _ never)
+
+  at_pages :
+      {id : ThreadId} {left : ℕ} {thread : Thread}
+      {task : Task (processor_of (mac_chip loading.fixed) abi)}
+      → Position loading.fixed abi place.start id
+          (world_of loading.fixed.attribute_at is_chosen now id)
+          left thread task
+      → AtPages id left thread task
+  unfolding AtPages
+  at_pages (Position.isnt_there _) = tt
+  at_pages (Position.has_ended _) = tt
+  at_pages (Position.in_code _) = tt
+  at_pages (Position.in_instruction _) = tt
+  at_pages (Position.after_instruction _) = tt
+  at_pages (Position.at_trap _) = tt
+  at_pages (Position.in_call {registers} {ghost} at) = (λ _. (_, _, _, _, refl, at),
+      λ is. absurd (no_service loading.fixed place.start registers.state ghost is at.asks))
+  at_pages (Position.in_quiet_call {registers} {ghost} at) =
+      (λ is. absurd (isnt_quiet loading.fixed registers.state ghost is at.is_quiet),
+        λ _. (_, _, refl, at))
+  at_pages (Position.coming_back _) = (λ never. absurd (false≢true never), λ never. absurd cc)
+  at_pages (Position.exiting _) = (λ never. absurd (false≢true never), λ never. absurd cc)
+  at_pages (Position.loading_errno {thread} at) = is_no_call thread at.ends_in
+  at_pages (Position.beginning {thread} at) = is_no_call thread at.ends_in
+  at_pages (Position.ending {thread} at) = is_no_call thread at.ends_in
+
+  -- The same for one that is in `mmap` or `munmap`, for other files.
+  pub in_mapping :
+      {id : ThreadId} {left : ℕ} {function : Function} {s : State} {pins : List Pin}
+      {next : MacService} {task : Task (processor_of (mac_chip loading.fixed) abi)}
+      → is_mapping function ≡ true
+      → Position loading.fixed abi place.start id
+          (world_of loading.fixed.attribute_at is_chosen now id)
+          left
+          (calling function s pins next)
+          task
+      → (registers : Registers) × (ghost : Ghost) × (service : Service) × (phase : Phase) × (task
+          ≡ in_kernel (registers, ghost) service phase)
+        × InCall loading.fixed place.start id
+            (world_of loading.fixed.attribute_at is_chosen now id)
+            left function s pins next registers ghost service phase
+  unfolding AtPages
+  in_mapping is at = (at_pages at).0 is
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside)
+    (keeps : Keeps (mac_host loading abi place) beside) (known : HasRegion loading abi place beside)
+    (region_fits : bytes_for loading.fixed.region_size ≤ start_takes mapped_bytes)
+    (some_place : PlaceOf loading)
+    (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+    (may_hang : HangingCalls) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev Followed : Label → Process buffers → Option (PlaceOf loading) → Type 0
+  Followed label after found =
+      Next (mac_relation loading abi start_takes some_place first) may_hang old label after found
+
+  mod _ (id : ThreadId) where
+    abbrev w : World
+    w = world_of loading.fixed.attribute_at is_chosen now id
+
+    -- What the call does next, whatever macOS answers.
+    abbrev Serving : (function : Function) (s : State) (pins : List Pin) → MacService → Type 0
+    Serving function s pins (ask asked rest) =
+        (given : Gives asked) (event : Option Event) (after : Process buffers)
+        (serves : Serves now id asked given event after)
+        → Fits is_chosen place (served_place loading abi serves)
+        → Followed (record { activity = progress id; event = event })
+            (add_event event
+              (set_thread after id (calling function s (pins_after asked given pins) (rest given))))
+            (served_place loading abi serves)
+    Serving _ _ _ _ = Unit
+
+    -- A step that leaves all views as they are.
+    keeps_views :
+        {thread : Thread} {label : Label} {trace : List Event} {found : Option (PlaceOf loading)}
+        → Followed label
+            (record (set_all now id thread now.memory (now.views id)) { trace = trace })
+            found
+        → Followed label (record (set_thread now id thread) { trace = trace }) found
+    keeps_views {thread} {label} {trace} {found} =
+        subst
+          (λ (views : ThreadId → Buffer).
+            Followed label (record (set_thread now id thread) { views = views; trace = trace })
+              found)
+          (fun_ext (unchanged now.views id))
+
+    mod _ {s : State} {pins : List Pin} {registers : Registers} {ghost : Ghost}
+        {service : Service} where
+      maps :
+          now.threads id ≡ calling mmap s pins (to_map s)
+          → beside.tasks id ≡ in_kernel (registers, ghost) service entered
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              mmap s pins
+              (to_map s)
+              registers ghost service entered)
+          → at.has_place ≡ false
+          → at.asleep ≡ []
+          → enough + 8 ≤ old.left id
+          → Serving mmap s pins (to_map s)
+      maps is_there is_beside at has awake more _ _ _ (Serves.map free (calls _) Fills.fills) fits =
+          maps_it loading abi old id is_there is_beside at awake has more free fits some_place first
+            may_hang
+      maps is_there is_beside at has awake more _ _ _ Serves.refuse_map _ = keeps_views (
+          Refusing.refuses_it loading abi old id is_there is_beside at awake has some_place first
+            may_hang refl more)
+
+      tells_map : {start : ℕ}
+          → now.threads id ≡ calling mmap s pins (tells_mapped s start)
+          → beside.tasks id ≡ in_kernel (registers, ghost) service entered
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              mmap s pins
+              (tells_mapped s start)
+              registers ghost service entered)
+          → at.has_place ≡ true
+          → at.asleep ≡ []
+          → HasPages place.start w service start (s.x 1)
+          → enough + 6 ≤ old.left id
+          → Serving mmap s pins (tells_mapped s start)
+      tells_map {start} is_there is_beside at has awake has_pages more _ _ _
+            (Serves.notify (calls _)) _ =
+          Telling.tells_it loading abi old id is_there is_beside at awake has some_place first
+            may_hang start refl has_pages region_fits more
+
+      opens : {start : ℕ}
+          → now.threads id ≡ calling mmap s pins (to_open s start)
+          → beside.tasks id
+            ≡ in_kernel (registers, ghost) service (cond (claims service) entered working)
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              mmap s pins
+              (to_open s start)
+              registers ghost service
+              (cond (claims service) entered working))
+          → at.has_place ≡ true
+          → at.asleep ≡ []
+          → HasPages place.start w service start (s.x 1)
+          → enough + 4 ≤ old.left id
+          → Serving mmap s pins (to_open s start)
+      opens {start} is_there is_beside at has awake has_pages more _ _ _
+            (Serves.open_up (calls empty)) _ =
+          Opening.opens_up loading abi old id is_there is_beside at awake has some_place first
+            may_hang start refl has_pages (empty refl) refl more
+
+      tells_none :
+          now.threads id ≡ calling mmap s pins (tells_refused s)
+          → beside.tasks id ≡ in_kernel (registers, ghost) service entered
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              mmap s pins
+              (tells_refused s)
+              registers ghost service entered)
+          → at.has_place ≡ false
+          → at.asleep ≡ []
+          → enough + 6 ≤ old.left id
+          → Serving mmap s pins (tells_refused s)
+      tells_none is_there is_beside at has awake more _ _ _ (Serves.notify (calls _)) _ =
+          Refusing.tells_it loading abi old id is_there is_beside at awake has some_place first
+            may_hang refl region_fits more
+
+      decides :
+          now.threads id ≡ calling munmap s pins (to_unmap_or_not s)
+          → beside.tasks id ≡ in_kernel (registers, ghost) service entered
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              munmap s pins
+              (to_unmap_or_not s)
+              registers ghost service entered)
+          → at.has_place ≡ false
+          → at.asleep ≡ []
+          → now.views id ≡ []
+          → enough + 8 ≤ old.left id
+          → Serving munmap s pins (to_unmap_or_not s)
+      decides is_there is_beside at has awake empty more _ _ _ (Serves.choose {number} _) _ =
+          keeps_views (
+            Unmapping.decides_it loading abi old id is_there is_beside at awake some_place first
+              may_hang refl refl empty more number)
+
+      unmaps_ :
+          now.threads id ≡ calling munmap s pins (to_unmap s)
+          → beside.tasks id ≡ in_kernel (registers, ghost) service entered
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              munmap s pins
+              (to_unmap s)
+              registers ghost service entered)
+          → at.has_place ≡ false
+          → at.asleep ≡ []
+          → enough + 6 ≤ old.left id
+          → Serving munmap s pins (to_unmap s)
+      unmaps_ is_there is_beside at has awake more _ _ _ (Serves.unmap (calls empty)) _ =
+          Unmapping.unmaps_it loading abi old id is_there is_beside at awake some_place first
+            may_hang refl refl (empty refl) more keeps
+
+      tells_unmap : {result : ℤ}
+          → now.threads id ≡ calling munmap s pins (tells_unmapped s)
+          → beside.tasks id ≡ in_kernel (registers, ghost) service (answered result)
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              munmap s pins
+              (tells_unmapped s)
+              registers ghost service
+              (answered result))
+          → at.has_place ≡ false
+          → at.asleep ≡ []
+          → enough + 4 ≤ old.left id
+          → Serving munmap s pins (tells_unmapped s)
+      tells_unmap is_there is_beside at has awake more _ _ _ (Serves.notify (calls _)) _ =
+          Unmapping.tells_it loading abi old id is_there is_beside at awake some_place first
+            may_hang refl refl more
+
+      -- Any number that the function may choose for an error.
+      chooses :
+          {function : Function} {steps : ℕ} {test : ℕ → Bool} {rest : ℕ → MacService} {result : ℤ}
+          → answers_by function ≡ none
+          → ((number : ℕ)
+              → test number ≡ true
+              → IsGoing ghost.errno
+                  (IsRightAfter function registers.state
+                    (resumed loading.fixed place.start registers.state ghost result).doing)
+                  steps
+                  (rest number))
+          → now.threads id ≡ calling function s pins (ask (choose test) rest)
+          → beside.tasks id ≡ in_kernel (registers, ghost) service (answered result)
+          → (at : InCall loading.fixed place.start id w
+              (old.left id)
+              function s pins
+              (ask (choose test) rest)
+              registers ghost service
+              (answered result))
+          → at.has_place ≡ is_claimed service result
+          → at.asleep ≡ []
+          → enough + suc (suc steps) ≤ old.left id
+          → Serving function s pins (ask (choose test) rest)
+      chooses no_answer goes is_there is_beside at has awake more _ _ _
+            (Serves.choose {number} fine) _ =
+          keeps_views (
+            chooses_so loading abi old id is_there is_beside at awake has some_place first may_hang
+              {number = number} no_answer (IsGoing.chooses goes) (goes number fine) more)
+
+    serves_on :
+        {function : Function} {s : State} {pins : List Pin} {rest : MacService}
+        {registers : Registers} {ghost : Ghost} {service : Service} {phase : Phase}
+        {has_place : Bool} {asleep : List Sleeper}
+        → IsServed loading.fixed place.start id w ghost s registers.state function
+            (old.left id)
+            has_place asleep rest service phase
+        → is_mapping function ≡ true
+        → now.threads id ≡ calling function s pins rest
+        → beside.tasks id ≡ in_kernel (registers, ghost) service phase
+        → (at : InCall loading.fixed place.start id w
+            (old.left id)
+            function s pins rest registers ghost service phase)
+        → at.has_place ≡ has_place
+        → at.asleep ≡ asleep
+        → Serving function s pins rest
+    serves_on (IsServed.takes _ answers _ _ _ _) is = absurd (isnt_in_table is answers)
+    serves_on (IsServed.has_sent _ _ answers _ _ _) is = absurd (isnt_in_table is answers)
+    serves_on (IsServed.has_answer _ _ _ answers _ _ _ _) is = absurd (isnt_in_table is answers)
+    serves_on (IsServed.fills _ _ _ _ _ answers _ _ _ _) is = absurd (isnt_in_table is answers)
+    serves_on (IsServed.maps_next more) _ =
+        λ is_there is_beside at has awake. maps is_there is_beside at has awake more
+    serves_on (IsServed.has_mapped _ has_pages more) _ =
+        λ is_there is_beside at has awake. tells_map is_there is_beside at has awake has_pages more
+    serves_on (IsServed.has_told _ has_pages more) _ =
+        λ is_there is_beside at has awake. opens is_there is_beside at has awake has_pages more
+    serves_on (IsServed.maps_nothing more) _ =
+        λ is_there is_beside at has awake. tells_none is_there is_beside at has awake more
+    serves_on (IsServed.decides_unmapping empty more) _ =
+        λ is_there is_beside at has awake. decides is_there is_beside at has awake empty more
+    serves_on (IsServed.unmaps_next _ more) _ =
+        λ is_there is_beside at has awake. unmaps_ is_there is_beside at has awake more
+    serves_on (IsServed.has_unmapped _ more) _ =
+        λ is_there is_beside at has awake. tells_unmap is_there is_beside at has awake more
+    serves_on (IsServed.lends_name _) never = absurd (false≢true never)
+    serves_on (IsServed.reads_attribute _) never = absurd (false≢true never)
+    serves_on (IsServed.has_read_attribute _ _ _) never = absurd (false≢true never)
+    serves_on (IsServed.spawns_next _) never = absurd (false≢true never)
+    serves_on (IsServed.has_spawned _) never = absurd (false≢true never)
+    serves_on (IsServed.has_named _ _) never = absurd (false≢true never)
+    serves_on (IsServed.spawns_nothing _) never = absurd (false≢true never)
+    serves_on (IsServed.has_refused _) never = absurd (false≢true never)
+    serves_on (IsServed.has_named_none _ _) never = absurd (false≢true never)
+    serves_on (IsServed.decides_sleeping waits _) is = absurd (isnt_waiting is waits)
+    serves_on (IsServed.sleeps_next waits _) is = absurd (isnt_waiting is waits)
+    serves_on (IsServed.is_asleep waits _) is = absurd (isnt_waiting is waits)
+    serves_on (IsServed.is_awake waits _) is = absurd (isnt_waiting is waits)
+    serves_on (IsServed.wakes_one _) never = absurd (false≢true never)
+    serves_on (IsServed.wakes_all _) never = absurd (false≢true never)
+    serves_on (IsServed.reads_action _ _) never = absurd (false≢true never)
+    serves_on (IsServed.ignores_next _ _) never = absurd (false≢true never)
+    serves_on (IsServed.ignores _ _) never = absurd (false≢true never)
+    serves_on (IsServed.is_going _ (IsGoing.gives _) _) _ = λ _ _ _ _ _. tt
+    serves_on {function} (IsServed.is_going _ (IsGoing.chooses goes) more) is =
+        λ is_there is_beside at has awake.
+          chooses (no_row function is) goes is_there is_beside at has awake more
+
+    -- How the call comes back, if that is next. The kernel beside has answered then.
+    abbrev Returning : (function : Function) (s : State) (pins : List Pin) → MacService → Type 0
+    Returning function s pins (give is_int result errno) =
+        (after : State) (left : List ℕ) (memory with_errno : ℕ → ℕ) (view seen : Buffer)
+        → IsReturn s is_int result after
+        → length left ≡ room
+        → Fills now.memory (now.views id) (s.sp - room) left memory view
+        → SetsErrno {M = buffers} id w.errno_at memory view errno with_errno seen
+        → Followed (record { activity = progress id; event = none })
+            (set_all now id (ready after) with_errno seen) none
+    Returning _ _ _ _ = Unit
+
+    comes_back :
+        {function : Function} {s : State} {pins : List Pin} {rest : MacService}
+        {registers : Registers} {ghost : Ghost} {service : Service} {phase : Phase}
+        {has_place : Bool} {asleep : List Sleeper}
+        → IsServed loading.fixed place.start id w ghost s registers.state function
+            (old.left id)
+            has_place asleep rest service phase
+        → is_mapping function ≡ true
+        → now.threads id ≡ calling function s pins rest
+        → beside.tasks id ≡ in_kernel (registers, ghost) service phase
+        → (at : InCall loading.fixed place.start id w
+            (old.left id)
+            function s pins rest registers ghost service phase)
+        → at.has_place ≡ has_place
+        → at.asleep ≡ asleep
+        → Returning function s pins rest
+    comes_back (IsServed.takes _ answers _ _ _ _) is = absurd (isnt_in_table is answers)
+    comes_back (IsServed.has_sent _ _ answers _ _ _) is = absurd (isnt_in_table is answers)
+    comes_back (IsServed.has_answer _ _ _ answers _ _ _ _) is = absurd (isnt_in_table is answers)
+    comes_back (IsServed.fills _ _ _ _ _ answers _ _ _ _) is = absurd (isnt_in_table is answers)
+    comes_back (IsServed.maps_next _) _ = λ _ _ _ _ _. tt
+    comes_back (IsServed.has_mapped _ _ _) _ = λ _ _ _ _ _. tt
+    comes_back (IsServed.has_told _ _ _) _ = λ _ _ _ _ _. tt
+    comes_back (IsServed.maps_nothing _) _ = λ _ _ _ _ _. tt
+    comes_back (IsServed.decides_unmapping _ _) _ = λ _ _ _ _ _. tt
+    comes_back (IsServed.unmaps_next _ _) _ = λ _ _ _ _ _. tt
+    comes_back (IsServed.has_unmapped _ _) _ = λ _ _ _ _ _. tt
+    comes_back (IsServed.lends_name _) never = absurd (false≢true never)
+    comes_back (IsServed.reads_attribute _) never = absurd (false≢true never)
+    comes_back (IsServed.has_read_attribute _ _ _) never = absurd (false≢true never)
+    comes_back (IsServed.spawns_next _) never = absurd (false≢true never)
+    comes_back (IsServed.has_spawned _) never = absurd (false≢true never)
+    comes_back (IsServed.has_named _ _) never = absurd (false≢true never)
+    comes_back (IsServed.spawns_nothing _) never = absurd (false≢true never)
+    comes_back (IsServed.has_refused _) never = absurd (false≢true never)
+    comes_back (IsServed.has_named_none _ _) never = absurd (false≢true never)
+    comes_back (IsServed.decides_sleeping waits _) is = absurd (isnt_waiting is waits)
+    comes_back (IsServed.sleeps_next waits _) is = absurd (isnt_waiting is waits)
+    comes_back (IsServed.is_asleep waits _) is = absurd (isnt_waiting is waits)
+    comes_back (IsServed.is_awake waits _) is = absurd (isnt_waiting is waits)
+    comes_back (IsServed.wakes_one _) never = absurd (false≢true never)
+    comes_back (IsServed.wakes_all _) never = absurd (false≢true never)
+    comes_back (IsServed.reads_action _ _) never = absurd (false≢true never)
+    comes_back (IsServed.ignores_next _ _) never = absurd (false≢true never)
+    comes_back (IsServed.ignores _ _) never = absurd (false≢true never)
+    comes_back (IsServed.is_going _ (IsGoing.gives right) more) is =
+        λ is_there is_beside at has awake _ _ _ _ _ _ back is_room fills_ sets.
+          elim (which_maps _ is) [
+            | inl is_mmap ↦
+                leaves_map loading abi old id is_there is_beside at awake has some_place first
+                  may_hang is_mmap refl (IsGoing.gives {steps = 0} right) keeps back is_room fills_
+                  sets
+            | inr is_munmap ↦
+                leaves_unmap loading abi old id is_there is_beside at awake has some_place first
+                  may_hang is_munmap refl (IsGoing.gives {steps = 0} right) (omega only more) keeps
+                  back is_room fills_ sets
+          ]
+    comes_back (IsServed.is_going _ (IsGoing.chooses _) _) _ = λ _ _ _ _ _. tt
+
+    -- `mprotect` isn't known to the kernel beside.
+    mod _ {s : State} {pins : List Pin} {rest : MacService} {registers : Registers} {ghost : Ghost}
+        (is_there : now.threads id ≡ calling mprotect s pins rest)
+        (is_beside : beside.tasks id ≡ Middle.ready (registers, ghost))
+        (at : InQuietCall loading.fixed place.start id w
+          (old.left id)
+          mprotect s pins rest registers ghost) where
+      decides_quiet : rest ≡ to_protect s → 8 ≤ old.left id → Serving mprotect s pins (to_protect s)
+      decides_quiet was more _ _ _ (Serves.choose {number} fine) _ = keeps_views (
+          Forbidding.decides_it loading abi old id is_there is_beside at some_place first may_hang
+            number fine was more)
+
+      forbids : rest ≡ to_forbid s → 6 ≤ old.left id → Serving mprotect s pins (to_forbid s)
+      forbids was more _ _ _ (Serves.forbid (calls _)) _ =
+          Forbidding.forbids_it loading abi old id is_there is_beside at some_place first may_hang
+            was more known
+
+      tells :
+          rest ≡ tells_protected s → 4 ≤ old.left id → Serving mprotect s pins (tells_protected s)
+      tells was more _ _ _ (Serves.notify (calls _)) _ =
+          Forbidding.tells_it loading abi old id is_there is_beside at some_place first may_hang was
+            more
+
+      tells_error : (number : ℕ)
+          → is_error number ≡ true
+          → rest ≡ tells_unprotected s number
+          → 4 ≤ old.left id
+          → Serving mprotect s pins (tells_unprotected s number)
+      tells_error number fine was more _ _ _ (Serves.notify (calls _)) _ =
+          Forbidding.tells_refused loading abi old id is_there is_beside at some_place first
+            may_hang number fine was more
+
+      chooses_quiet : {steps : ℕ} {test : ℕ → Bool} {next : ℕ → MacService}
+          → ((number : ℕ)
+              → test number ≡ true
+              → IsGoing ghost.errno (λ _ _. Unit) steps (next number))
+          → rest ≡ ask (choose test) next
+          → suc (suc steps) ≤ old.left id
+          → Serving mprotect s pins (ask (choose test) next)
+      chooses_quiet {steps} goes was more _ _ _ (Serves.choose {number} fine) _ = keeps_views (
+          Forbidding.chooses_so loading abi old id is_there is_beside at some_place first may_hang
+            {number = number}
+            (subst⁻¹ (IsGoing ghost.errno (λ _ _. Unit) (suc steps)) was (IsGoing.chooses goes))
+            (goes number fine) more)
+
+      serves_quiet : {function : Function} {left : ℕ} {keeps_attribute : Bool} {next : MacService}
+          → IsQuiet loading.fixed place.start id w ghost s registers.state function left
+              keeps_attribute next
+          → function ≡ mprotect
+          → left ≡ old.left id
+          → rest ≡ next
+          → Serving mprotect s pins next
+      serves_quiet (IsQuiet.takes_name _ _ _ _ _ _) never = absurd cc
+      serves_quiet (IsQuiet.asks_size _ _ _ _ _) never = absurd cc
+      serves_quiet (IsQuiet.has_size _ _ _ _ _ _) never = absurd cc
+      serves_quiet (IsQuiet.decides_protecting more) _ =
+          λ same was. decides_quiet was (subst (λ left. 8 ≤ left) same more)
+      serves_quiet (IsQuiet.protects_next more) _ =
+          λ same was. forbids was (subst (λ left. 6 ≤ left) same more)
+      serves_quiet (IsQuiet.has_protected more) _ =
+          λ same was. tells was (subst (λ left. 4 ≤ left) same more)
+      serves_quiet (IsQuiet.protects_nothing error fine more) _ =
+          λ same was. tells_error error fine was (subst (λ left. 4 ≤ left) same more)
+      serves_quiet (IsQuiet.lends_attribute _) never = absurd cc
+      serves_quiet (IsQuiet.decides_making _) never = absurd cc
+      serves_quiet (IsQuiet.makes_nothing _ _ _) never = absurd cc
+      serves_quiet (IsQuiet.lends_made _) never = absurd cc
+      serves_quiet (IsQuiet.reads_made _) never = absurd cc
+      serves_quiet (IsQuiet.has_read_made _ _ _) never = absurd cc
+      serves_quiet (IsQuiet.chooses_bytes is_detached named _) is =
+          absurd (no_attribute is_detached (sym is ∙ named))
+      serves_quiet (IsQuiet.stores_bytes is_detached _ named _) is =
+          absurd (no_attribute is_detached (sym is ∙ named))
+      serves_quiet (IsQuiet.notes_bytes is_detached _ named _ _) is =
+          absurd (no_attribute is_detached (sym is ∙ named))
+      serves_quiet (IsQuiet.has_noted is_detached named _ _) is =
+          absurd (no_attribute is_detached (sym is ∙ named))
+      serves_quiet (IsQuiet.asks_errno _) never = absurd cc
+      serves_quiet (IsQuiet.has_errno _) never = absurd cc
+      serves_quiet (IsQuiet.leaves _ (IsGoing.gives _) _) _ = λ _ _. tt
+      serves_quiet (IsQuiet.leaves _ (IsGoing.chooses goes) more) _ =
+          λ same was. chooses_quiet goes was (subst (λ left. _ ≤ left) same more)
+
+  -- ## The dispatch
+
+  abbrev Where : ThreadId → (left : ℕ) → Thread → Task P → Type 0
+  Where = AtPages loading abi place is_chosen now
+
+  where_is : {id : ThreadId} {function : Function} {s : State} {pins : List Pin} {next : MacService}
+      → now.threads id ≡ calling function s pins next
+      → Where id (old.left id) (calling function s pins next) (beside.tasks id)
+  where_is {id} is_there =
+      subst (λ thread. Where id (old.left id) thread (beside.tasks id)) is_there
+        (at_pages loading abi place is_chosen now (old.positions id))
+
+  -- ## As the pieces have it
+
+  serves_whichever :
+      (id : ThreadId) (function : Function) {s : State} {pins : List Pin} {rest : MacService}
+      → area_of function ≡ pages
+      → now.threads id ≡ calling function s pins rest
+      → Serving id function s pins rest
+  unfolding AtPages
+  serves_whichever id mmap _ is_there =
+      let (_, _, _, _, is_beside, at) = (where_is is_there).0 refl in
+      serves_on id at.is_served refl is_there is_beside at refl refl
+  serves_whichever id munmap _ is_there =
+      let (_, _, _, _, is_beside, at) = (where_is is_there).0 refl in
+      serves_on id at.is_served refl is_there is_beside at refl refl
+  serves_whichever id mprotect _ is_there =
+      let (_, _, is_beside, at) = (where_is is_there).1 refl in
+      serves_quiet id is_there is_beside at at.goes_on refl refl refl
+  serves_whichever _ _ never _ = absurd cc
+
+  follows_enter : {id : ThreadId} {s : State} (function : Function)
+      → area_of function ≡ pages
+      → now.threads id ≡ ready s
+      → next_at now.environment id s.pc ≡ call function
+      → Followed
+          (record { activity = progress id; event = none })
+          (set_all now id
+            (calling function s
+              [ record { address = s.sp - room; size = room; is_lent = true } ]
+              (contract function id (arguments s)))
+            now.memory
+            (now.views id))
+          none
+  follows_enter {id} mmap _ is_ready fetched =
+      let (_, _, is_beside, there) = is_at_function loading abi old id is_ready fetched in
+      enters_map loading abi old id is_ready is_beside there keeps some_place first may_hang fetched
+  follows_enter {id} munmap _ is_ready fetched =
+      let (_, _, is_beside, there) = is_at_function loading abi old id is_ready fetched in
+      enters_unmap loading abi old id is_ready is_beside there keeps some_place first may_hang
+        fetched
+  follows_enter {id} mprotect _ is_ready fetched =
+      let (_, _, is_beside, there) = is_at_function loading abi old id is_ready fetched in
+      enters_protect loading abi old id is_ready is_beside there keeps some_place first may_hang
+        fetched
+  follows_enter _ never _ _ = absurd cc
+
+  follows_leave :
+      {id : ThreadId} (function : Function) {s after : State} {pins : List Pin} {is_int : Bool}
+      {result : ℕ} {errno : Errno} {left : List ℕ} {memory with_errno : ℕ → ℕ} {view seen : Buffer}
+      → area_of function ≡ pages
+      → now.threads id ≡ calling function s pins (give is_int result errno)
+      → IsReturn s is_int result after
+      → length left ≡ room
+      → Fills now.memory (now.views id) (s.sp - room) left memory view
+      → SetsErrno {M = buffers} id (now.environment.errno_at id) memory view errno with_errno seen
+      → Followed
+          (record { activity = progress id; event = none })
+          (set_all now id (ready after) with_errno seen)
+          none
+  unfolding AtPages
+  follows_leave {id} mmap _ is_there back is_room fills_ sets =
+      let (_, _, _, _, is_beside, at) = (where_is is_there).0 refl in
+      comes_back id at.is_served refl is_there is_beside at refl refl _ _ _ _ _ _ back is_room
+        fills_ sets
+  follows_leave {id} munmap _ is_there back is_room fills_ sets =
+      let (_, _, _, _, is_beside, at) = (where_is is_there).0 refl in
+      comes_back id at.is_served refl is_there is_beside at refl refl _ _ _ _ _ _ back is_room
+        fills_ sets
+  follows_leave {id} mprotect _ is_there back is_room fills_ sets =
+      let (_, _, is_beside, at) = (where_is is_there).1 refl in
+      Forbidding.leaves_it loading abi old id is_there is_beside at some_place first may_hang refl
+        keeps back is_room fills_ sets
+  follows_leave _ never _ _ _ _ _ = absurd cc
+
+mod _ (setting : Setting) (may_hang : HangingCalls) where
+  -- A step in such a function is one of the three, and `area` says of no other step that it is of this piece.
+  follows_step :
+      {is_chosen : Bool} {place : PlaceOf setting.loading} {now : Process buffers} {label : Label}
+      {after : Process buffers}
+      {beside : Middle.Process (processor_of (mac_chip setting.loading.fixed) setting.abi)}
+      (old : Stage setting.loading setting.abi setting.start_takes is_chosen place now beside)
+      → Keeps (mac_host setting.loading setting.abi place) beside
+      → HasRegion setting.loading setting.abi place beside
+      → (step : Step now label after) → area step ≡ pages
+      → Fits is_chosen place (chosen_by setting.loading setting.abi step)
+      → Next
+          (relation_of setting)
+          may_hang old label after
+          (chosen_by setting.loading setting.abi step)
+  follows_step old keeps known (takes _ (RawStep.enter {function} is_ready fetched) _) ours _ =
+      follows_enter setting.loading setting.abi old keeps known setting.region_fits
+        setting.some_place setting.first may_hang function ours is_ready fetched
+  follows_step old keeps known (takes _ (RawStep.serve {id} {function} is_there serves) _) ours
+        fits =
+      serves_whichever setting.loading setting.abi old keeps known setting.region_fits
+        setting.some_place setting.first may_hang id function ours is_there _ _ _ serves fits
+  follows_step old keeps known
+        (takes _ (RawStep.leave {function} is_there back is_room fills_ sets) _) ours _ =
+      follows_leave setting.loading setting.abi old keeps known setting.region_fits
+        setting.some_place setting.first may_hang function ours is_there back is_room fills_ sets
+  follows_step _ _ _ (takes _ (RawStep.start _ _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.access _ _ _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.commit _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.fault _ _ _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.fault_at_code _ _ _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.trap _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.illegal _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.finish _ _ _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.exit _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.lose_x18 _ _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.memory _) _) never _ = absurd cc
+  follows_step _ _ _ (takes _ (RawStep.kill _) _) never _ = absurd cc
+
+pub pages_follow : Pages
+pages_follow setting may_hang = record {
+  next = λ old keeps known step ours _ fits.
+      follows_step setting may_hang old keeps known step ours fits;
+}

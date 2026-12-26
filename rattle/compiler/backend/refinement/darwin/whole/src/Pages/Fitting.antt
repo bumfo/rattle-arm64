@@ -1,0 +1,423 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Other pages than before. The program's file, the threads' own pages and what other threads are opening stay as they
+-- are, and with them all that the relation says of them.
+
+from MacOS.Machine.Environment use
+    Environment, Owner, Page, Rights, allows_byte, file, has_byte, is_ours, is_some, is_thread,
+    of_thread, ours, page_of, read_write
+from MacOS.Machine.Interface use ThreadId
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Process, Thread
+from MacOS.Numbers use address_end, attribute_bytes, page_bytes
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Store
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task
+from RattleWhole.Alike use HasLeft
+from RattleWhole.Frames use or_left, or_right
+from RattleWhole.Host use Loading, PlaceOf
+from RattleWhole.Lands use Mirrors, both, nothing, only_here, only_there
+from RattleWhole.Libsystem use Fixed, mac_chip
+from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page
+from RattleWhole.Own use errno_page
+from RattleWhole.Positions use Position
+from RattleWhole.Stage use PagesFit, Stage, hidden_first, is_later
+from RattleWhole.Stays use position_stays
+from RattleWhole.World use World, is_opening, world_of
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) where
+  -- More bytes may count as the thread's own. As many of its stores wait before one that both machines have.
+  pub own_more : {own larger : ℕ → Bool} {is_behind : Bool} {there : Buffer} {here : List Store}
+      → ((address : ℕ) → own address ≡ true → larger address ≡ true)
+      → (it : Mirrors own is_behind there here)
+      → (more : Mirrors larger is_behind there here) × (hidden_first loading abi more
+          ≡ hidden_first loading abi it)
+  own_more _ nothing = (nothing, refl)
+  own_more within (both it rest) = (both it (own_more within rest).0, refl)
+  own_more within (only_there is rest) =
+      let (more, same) = own_more within rest in
+      (only_there (λ address its. within address (is address its)) more, ap (λ n. suc n) same)
+  own_more within (only_here rest) = (only_here (own_more within rest).0, refl)
+
+-- ## A thread that isn't there
+
+abbrev is_absent : Thread → Bool
+is_absent Mac.absent = true
+is_absent _ = false
+
+isnt_left :
+    {count left : ℕ} {thread : Thread} → HasLeft count left thread → is_absent thread ≡ false
+isnt_left (HasLeft.between _) = refl
+isnt_left (HasLeft.inside _ _) = refl
+
+-- Nothing is said of it but that it doesn't sleep and has no stores.
+pub absent_still :
+    {fixed : Fixed} {abi : Abi (mac_chip fixed)} {region_start : ℕ} {id : ThreadId}
+    {w later : World} {left : ℕ} {thread : Thread} {task : Task (processor_of (mac_chip fixed) abi)}
+    → Position fixed abi region_start id w left thread task
+    → thread ≡ Mac.absent
+    → later.sleepers ≡ w.sleepers
+    → later.stores ≡ w.stores
+    → Position fixed abi region_start id later left thread task
+absent_still {fixed} {abi} {region_start} {id} {w} {later} position gone sleepers stores =
+    by_position position (ap is_absent gone)
+  where
+    by_position : {left : ℕ} {thread : Thread} {task : Task (processor_of (mac_chip fixed) abi)}
+        → Position fixed abi region_start id w left thread task
+        → is_absent thread ≡ true
+        → Position fixed abi region_start id later left thread task
+    by_position (Position.isnt_there (awake, none_waits)) _ =
+        Position.isnt_there (sleepers ∙ awake, stores ∙ none_waits)
+    by_position (Position.has_ended _) never = absurd (false≢true never)
+    by_position (Position.in_code _) never = absurd (false≢true never)
+    by_position (Position.in_instruction _) never = absurd (false≢true never)
+    by_position (Position.after_instruction _) never = absurd (false≢true never)
+    by_position (Position.at_trap _) never = absurd (false≢true never)
+    by_position (Position.in_call _) never = absurd (false≢true never)
+    by_position (Position.in_quiet_call _) never = absurd (false≢true never)
+    by_position (Position.coming_back _) never = absurd (false≢true never)
+    by_position (Position.exiting _) never = absurd (false≢true never)
+    by_position (Position.loading_errno at) is =
+        absurd (false≢true (sym (isnt_left at.has_left) ∙ is))
+    by_position (Position.beginning at) is = absurd (false≢true (sym (isnt_left at.has_left) ∙ is))
+    by_position (Position.ending at) is = absurd (false≢true (sym (isnt_left at.has_left) ∙ is))
+
+own_too : (live errno its : Bool) {later rest : Bool}
+    → (its ≡ true → later ≡ true)
+    → live && (errno || its || rest) ≡ true
+    → live && (errno || later || rest) ≡ true
+own_too false _ _ _ never = never
+own_too true true _ _ _ = refl
+own_too true false true {later} later_too _ = or_left later (later_too refl)
+own_too true false false {later} _ is = or_right later is
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    (pages : (page : ℕ) → Option Page) where
+  abbrev attribute_at : ℕ
+  attribute_at = loading.fixed.attribute_at
+
+  abbrev pub environment : Environment
+  environment = record now.environment { pages = pages }
+
+  abbrev pub with_pages : Process buffers
+  with_pages = record now { environment = environment }
+
+  abbrev pub owned : ThreadId → (address : ℕ) → Bool
+  owned = is_own attribute_at with_pages
+
+  -- What no step in these functions changes.
+  pub record Keeps : Type 0 where
+    pub not_ours : (page : ℕ) (it : Page)
+        → now.environment.pages page ≡ some it
+        → is_ours it.owner ≡ false
+        → pages page ≡ some it
+    pub still_opening : (other : ThreadId) (page : ℕ) (it : Page)
+        → ¬ (other ≡ id)
+        → now.environment.pages page ≡ some it
+        → it.opened_by ≡ some other
+        → (later : Page) × (pages page ≡ some later) × (later.opened_by ≡ some other)
+
+  -- What depends on the step.
+  pub record Changed (mapped leaving : ℕ → Bool) (has_stack : Bool) : Type 0 where
+    pub opening : (page : ℕ) (it : Page)
+        → pages page ≡ some it
+        → is_some it.opened_by ≡ true
+        → (it.owner ≡ ours) × (it.rights ≡ read_write)
+    pub mapped_too : (address : ℕ)
+        → mapped address ≡ true
+        → pages (page_of address)
+          ≡ some (record { owner = ours; rights = read_write; opened_by = none })
+    pub none_leaves : (address : ℕ) → leaving address ≡ false
+    pub are_low : (page : ℕ) (it : Page) → pages page ≡ some it → page * page_bytes < address_end
+    pub guard :
+        has_stack ≡ true
+        → (page : Page) × (pages (page_of place.start) ≡ some page)
+          × (is_ours page.owner ≡ true)
+          × (page.opened_by ≡ none)
+          × ((address : ℕ) → page_of address ≡ page_of place.start → mapped address ≡ false)
+
+  mod _ (keeps : Keeps) where
+    opens_still : (other page : ℕ)
+        → ¬ (other ≡ id)
+        → is_opening now.environment other page ≡ true
+        → is_opening environment other page ≡ true
+    opens_still other page differs = by_page (now.environment.pages page) refl
+      where
+        by_page : (found : Option Page)
+            → now.environment.pages page ≡ found
+            → elim found [ some it ↦ is_thread it.opened_by other | none ↦ false ] ≡ true
+            → is_opening environment other page ≡ true
+        by_page none _ never = absurd (false≢true never)
+        by_page (some it) is opened = by_thread it.opened_by refl opened
+          where
+            by_thread : (by : Option ThreadId)
+                → it.opened_by ≡ by
+                → is_thread by other ≡ true
+                → is_opening environment other page ≡ true
+            by_thread none _ never = absurd (false≢true never)
+            by_thread (some who) same its =
+                let same_who : who ≡ other = grind only its in
+                let (later, there, opened) =
+                  keeps.still_opening other page it differs is (same ∙ ap some same_who) in
+                rw (there, opened) grind
+
+    -- ## The other threads
+
+    -- Nothing that another thread relies on has changed.
+    pub others_stay : (other : ThreadId)
+        → ¬ (other ≡ id)
+        → Position loading.fixed abi place.start other
+            (world_of attribute_at is_chosen with_pages other)
+            (old.left other)
+            (now.threads other)
+            (beside.tasks other)
+    others_stay other differs =
+        position_stays loading.fixed abi place.start other (old.positions other) (record {
+          errno_at = refl;
+          first_registers = refl;
+          attribute = refl;
+          is_alone = refl;
+          is_chosen = refl;
+          sleepers = refl;
+          opens = λ page. opens_still other page differs;
+          no_stores = λ none_waits. none_waits;
+          bytes = λ _ _. refl;
+        })
+
+    page_still_own : (other page : ℕ)
+        → ¬ (other ≡ id)
+        → is_own_page other (now.environment.pages page) ≡ true
+        → is_own_page other (pages page) ≡ true
+    page_still_own other page differs = by_page (now.environment.pages page) refl
+      where
+        by_page : (found : Option Page)
+            → now.environment.pages page ≡ found
+            → is_own_page other found ≡ true
+            → is_own_page other (pages page) ≡ true
+        by_page none _ never = absurd (false≢true never)
+        by_page (some it) is own = by_owner (is_ours it.owner) refl
+          where
+            by_owner :
+                (test : Bool) → is_ours it.owner ≡ test → is_own_page other (pages page) ≡ true
+            by_owner false isnt = ap (is_own_page other) (keeps.not_ours page it is isnt) ∙ own
+            by_owner true its = or_opened (pages page) refl (
+                opens_still other page differs (
+                  ap
+                    (λ (found : Option Page). elim found [
+                      | some it ↦ is_thread it.opened_by other
+                      | none ↦ false
+                    ])
+                    is
+                  ∙ opened it.owner its own))
+              where
+                opened : (owner : Owner)
+                    → is_ours owner ≡ true
+                    → elim owner [ of_thread it ↦ leb 1 it && eqb it other | _ ↦ false ]
+                        || is_thread it.opened_by other
+                      ≡ true
+                    → is_thread it.opened_by other ≡ true
+                opened ours _ is = is
+                opened file never _ = absurd (false≢true never)
+                opened (of_thread _) never _ = absurd (false≢true never)
+
+                or_opened : (found : Option Page)
+                    → pages page ≡ found
+                    → elim found [ some it ↦ is_thread it.opened_by other | none ↦ false ] ≡ true
+                    → is_own_page other (pages page) ≡ true
+                or_opened none _ never = absurd (false≢true never)
+                or_opened (some later) there is =
+                    ap (is_own_page other) there
+                    ∙ or_right
+                        (elim later.owner [ of_thread it ↦ leb 1 it && eqb it other | _ ↦ false ])
+                        is
+
+    -- The bytes of a page that may be the thread's own now are its own later.
+    pub own_if : (other address : ℕ)
+        → (is_own_page other (now.environment.pages (page_of address)) ≡ true
+            → is_own_page other (pages (page_of address)) ≡ true)
+        → is_own attribute_at now other address ≡ true
+        → owned other address ≡ true
+    own_if other address page =
+        own_too (is_live (now.threads other)) (is_errno now.environment other address)
+          (is_own_page other (now.environment.pages (page_of address))) page
+
+    pub others_own : (other : ThreadId)
+        → ¬ (other ≡ id)
+        → (mirrors : Mirrors (owned other) false (now.views other) (beside.memory.buffers other))
+          × (hidden_first loading abi mirrors ≤ hidden_first loading abi (old.memory.stores other))
+    others_own other differs =
+        let (mirrors, same) =
+          own_more loading abi
+            (λ address. own_if other address (page_still_own other (page_of address) differs))
+            (old.memory.stores other) in
+        (mirrors, omega only same)
+
+    -- ## Bytes that both machines have
+
+    isnt_true : (test : Bool) → (test ≡ true → ⊥) → test ≡ false
+    isnt_true true never = absurd (never refl)
+    isnt_true false _ = refl
+
+    -- They are nobody's own if they weren't before and the page is no more someone's than before.
+    pub nobodys_own : (other address : ℕ)
+        → is_own attribute_at now other address ≡ false
+        → (is_own_page other (pages (page_of address)) ≡ true
+            → is_own_page other (now.environment.pages (page_of address)) ≡ true)
+        → owned other address ≡ false
+    nobodys_own other address isnt fewer = isnt_true (owned other address) λ is. false≢true (
+        sym isnt
+        ∙ own_too (is_live (now.threads other)) (is_errno now.environment other address)
+            (is_own_page other (pages (page_of address))) fewer is)
+
+    -- All may use a page that `mmap` has made and that nobody is opening.
+    pub open_to_all : (other address : ℕ) (it : Page)
+        → now.environment.pages (page_of address) ≡ some it
+        → it.owner ≡ ours
+        → pages (page_of address)
+          ≡ some (record { owner = ours; rights = read_write; opened_by = none })
+        → owned other address ≡ false
+    open_to_all other address it is its open_now = isnt_true (owned other address) λ own.
+        by_parts (is_live (now.threads other)) (is_errno now.environment other address)
+          (is_own_page other (pages (page_of address))) (eqb other 0 && eqb now.thread_count 1) refl
+          refl (ap (is_own_page other) open_now) own
+      where
+        -- `errno` and the attribute are on other pages.
+        isnt_ours : {page : Page}
+            → is_ours page.owner ≡ false
+            → now.environment.pages (page_of address) ≡ some page
+            → ⊥
+        isnt_ours isnt there = false≢true (
+            sym isnt
+            ∙ ap (λ (page : Page). is_ours page.owner) (some-injective _ _ (sym there ∙ is))
+            ∙ ap is_ours its)
+
+        by_parts : (live errno own first : Bool)
+            → is_live (now.threads other) ≡ live
+            → is_errno now.environment other address ≡ errno
+            → own ≡ false
+            → live
+                && (errno || own || first && in_range (range attribute_at attribute_bytes) address)
+              ≡ true
+            → ⊥
+        by_parts false _ _ _ _ _ _ never = false≢true never
+        by_parts true true _ _ live errno _ _ =
+            isnt_ours refl (errno_page loading abi old other live address (grind only errno))
+        by_parts true false true _ _ _ never _ = false≢true (sym never)
+        by_parts true false false true _ _ _ inside =
+            isnt_ours refl (old.pages.attribute address inside).1
+        by_parts true false false false _ _ _ never = false≢true never
+
+    -- ## What the relation says of the pages
+
+    -- The page of a byte that is loaded.
+    pub loaded_page : (address : ℕ)
+        → loading.is_loaded address ≡ true
+        → (it : Page) × (now.environment.pages (page_of address) ≡ some it)
+          × (pages (page_of address) ≡ some it)
+    loaded_page address is =
+        by_kind (allows_byte now.environment (λ it. it.readable) address) refl
+          (old.pages.loaded address is)
+      where
+        by_page : (found : Option Page)
+            → now.environment.pages (page_of address) ≡ found
+            → elim found [
+              | some it ↦
+                  it.rights.readable
+                  && has_byte now.environment it.owner address
+                  && not (is_some it.opened_by)
+              | none ↦ false
+            ]
+              ≡ true
+            → (it : Page) × (now.environment.pages (page_of address) ≡ some it)
+              × (pages (page_of address) ≡ some it)
+        by_page none _ never = absurd (false≢true never)
+        by_page (some it) there _ =
+            (it, there, keeps.not_ours _ it there (old.pages.loaded_elsewhere address it is there))
+
+        by_kind : (test : Bool)
+            → allows_byte now.environment (λ it. it.readable) address ≡ test
+            → test || now.environment.is_input address ≡ true
+            → (it : Page) × (now.environment.pages (page_of address) ≡ some it)
+              × (pages (page_of address) ≡ some it)
+        by_kind true readable _ = by_page (now.environment.pages (page_of address)) refl readable
+        by_kind false _ is_input =
+            let there = old.pages.inputs address is_input in
+            (_, there, keeps.not_ours _ _ there refl)
+
+    -- Every byte that both machines have is on a page of the program.
+    pub shown_page : (address : ℕ)
+        → loading.is_loaded address || beside.mapped address ≡ true
+        → (it : Page) × (now.environment.pages (page_of address) ≡ some it)
+    shown_page address = by_kind (loading.is_loaded address) refl
+      where
+        by_kind : (test : Bool)
+            → loading.is_loaded address ≡ test
+            → test || beside.mapped address ≡ true
+            → (it : Page) × (now.environment.pages (page_of address) ≡ some it)
+        by_kind true is _ = let (it, there, _) = loaded_page address is in (it, there)
+        by_kind false _ is = (_, old.pages.mapped_too address is)
+
+    same_rights : (wanted : Rights → Bool) (address : ℕ)
+        → loading.is_loaded address ≡ true
+        → allows_byte environment wanted address ≡ allows_byte now.environment wanted address
+    same_rights wanted address is =
+        let (it, there, later) = loaded_page address is in rw (there, later) refl
+
+    pub pages_fit : {mapped leaving : ℕ → Bool} {has_stack : Bool}
+        → Changed mapped leaving has_stack
+        → PagesFit loading place.start environment now.threads mapped leaving has_stack
+    pages_fit changed = record {
+      entries = old.pages.entries;
+      code = λ address byte is.
+          let (same, page, there, owner, rights, opened) = old.pages.code address byte is in
+          (same, page, keeps.not_ours _ page there (ap is_ours owner), owner, rights, opened);
+      functions = old.pages.functions;
+      loaded = λ address is.
+          ap (◌|| now.environment.is_input address) (same_rights (λ it. it.readable) address is)
+          ∙ old.pages.loaded address is;
+      writable = λ address is.
+          same_rights (λ it. it.writable) address (old.pages.writable_too address is)
+          ∙ old.pages.writable address is;
+      writable_too = old.pages.writable_too;
+      loaded_elsewhere = λ address it is later.
+          let (page, there, still) = loaded_page address is in
+          ap (λ (page : Page). is_ours page.owner) (some-injective _ _ (sym later ∙ still))
+          ∙ old.pages.loaded_elsewhere address page is there;
+      loaded_apart = λ address it is later.
+          let (page, there, still) = loaded_page address is in
+          ap (λ (page : Page). is_later page.owner) (some-injective _ _ (sym later ∙ still))
+          ∙ old.pages.loaded_apart address page is there;
+      opening = changed.opening;
+      inputs = λ address is. keeps.not_ours _ _ (old.pages.inputs address is) refl;
+      mapped_too = changed.mapped_too;
+      none_leaves = changed.none_leaves;
+      are_low = changed.are_low;
+      attribute = λ address is.
+          let (isnt_loaded, there) = old.pages.attribute address is in
+          (isnt_loaded, keeps.not_ours _ _ there refl);
+      guard = changed.guard;
+      first_errno = λ address same. keeps.not_ours _ _ (old.pages.first_errno address same) refl;
+      first_errno_is_aligned = old.pages.first_errno_is_aligned;
+      stacks = λ other live isnt_first.
+          let stack = old.pages.stacks other live isnt_first in
+          record {
+            pages = λ address low high. keeps.not_ours _ _ (stack.pages address low high) refl;
+            is_enough = stack.is_enough;
+            errno_is_above = stack.errno_is_above;
+          };
+      returns_outside = old.pages.returns_outside;
+    }
