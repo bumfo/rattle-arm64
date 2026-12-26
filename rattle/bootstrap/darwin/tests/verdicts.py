@@ -12,7 +12,9 @@
 #
 #   --by FILE  the program of bootstrap/proof-a64/mac_program/run, built in the tree of tree.sh. It makes a file from the
 #              verdict's MIR (`rattle verdict --mir`) with the code that is proved, and that file has to be the same byte for
-#              byte as the one of the verdict
+#              byte as the one of the verdict. At last it puts wrong files in the place of a verdict's: another program's,
+#              and the one that build-target.py makes of the same program without proofs. Both have to be found. LIBRARY is
+#              then a folder with the library's files for build-target.py, by default build/stage2
 
 import builtins, os, re, subprocess, sys, tempfile, time
 
@@ -108,7 +110,7 @@ def run(program, package, it):
         return 'printed other output than %s/%s' % (package, it['output'])
 
 # The words of the verdict's step, for a file of MIR.
-def by_the_proved(at):
+def by_the_proved(at, file=None):
     words = open(at + '.words', 'rb').read().decode().strip('\0\n').split('\0' if b'\0' in open(at + '.words', 'rb').read() else '\n')
     with tempfile.TemporaryDirectory() as folder:
         mir, made = folder + '/mir', folder + '/made'
@@ -119,15 +121,24 @@ def by_the_proved(at):
         if done.returncode: return 'gave no MIR: ' + done.stdout.decode(errors='replace')[:300]
         done = subprocess.run([by, mir, made], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if done.returncode: return 'is refused by the proved code: ' + done.stdout.decode(errors='replace')[:300]
-        if open(made, 'rb').read() != open(at, 'rb').read(): return 'is another file than the proved code makes of its MIR'
+        if open(made, 'rb').read() != open(file or at, 'rb').read(): return 'is another file than the proved code makes of its MIR'
 
-wrong, right = [], 0
+wrong, right, compared = [], 0, []
 for package, name, it in cases:
     at, start = os.path.join(work, package, name + '.verdict'), time.time()
     if not os.path.exists(at): problem = 'has no file'
     else: problem = run(at, package, it) or (by and by_the_proved(at))
     if problem: wrong.append('%s:%s %s' % (package, name, problem))
-    else: right += 1
+    else:
+        right += 1
+        compared.append((package, name, at))
+if by and len(compared) > 1:
+    (package, name, at), (_, _, other) = compared[:2]
+    with tempfile.TemporaryDirectory() as folder:
+        library = ['--library', os.environ['LIBRARY']] if os.environ.get('LIBRARY') else []
+        subprocess.run([sys.executable, 'bootstrap/darwin/build-target.py', '--level', 'baseline', *library, '//%s:%s' % (package, name), folder + '/made'], stderr=subprocess.DEVNULL)
+        for what, file in ('of another program', other), ('built without proofs', folder + '/made'):
+            if 'is another file' not in (os.path.exists(file) and by_the_proved(at, file) or ''): wrong.append('a file %s is taken for the one of %s' % (what, name))
 for package, name, reason in left_out: print('left out: %s:%s %s' % (package, name, reason))
 for it in wrong: print('WRONG: ' + it)
 print('%d of %d programs are right%s, %d are left out' % (right, len(cases), ', and each file is the one that the proved code makes' if by else '', len(left_out)))
