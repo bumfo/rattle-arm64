@@ -16,7 +16,7 @@ from Rattle.assembler.specs.Machine use Core
 from Rattle.assembler.specs.Processor use
     OtherRegister, V10, V11, V12, V13, V14, V15, V8, V9, X24, X25, X26, X27, X28
 from Rattle.assembler.specs.Running use Abi, processor_of
-from Rattle.runtime.specs.Mac use CallsFunction
+from Rattle.runtime.specs.Mac use CallsFunction, Orders
 use Rattle.runtime.types.{macos-library-Function as Listed}
 from Rattle.x64_refinement.specs.Convention use callee_saved
 from Rattle.x64_refinement.specs.Interface use Interface, abi_for
@@ -70,6 +70,11 @@ begins_after begins at from _ code =
     subst (λ address. at.image.text address ≡ some _) code.first.0
       (begins at code.middle _ code.rest)
 
+pub begins_first : {First Rest : Fragment} {byte : ℕ}
+    → Begins byte First
+    → Begins byte (First ▹ Rest)
+begins_first begins at from _ code = begins at from _ code.first
+
 fails_second : (a b c : Bool) {d e : Bool} → d ≡ false → a && b && (c && d && e) ≡ false
 fails_second true true true fails = rw fails refl
 fails_second true true false _ = refl
@@ -87,7 +92,18 @@ second_differs image at one two rest fails =
     fails_second (has_word image at) (eqb (word_at (code_only image) at) one)
       (has_word image (at + 4)) {e = has_words image (at + 4 + 4) rest} fails
 
--- `restore_c` begins with `mov x0, #0`, whose first byte is 0.
+third_differs : (image : Image) (at first second third : ℕ) (rest : List ℕ)
+    → eqb (word_at (code_only image) (at + 4 + 4)) third ≡ false
+    → has_words image at (first ∷ second ∷ third ∷ rest) ≡ false
+third_differs image at one two three rest fails =
+    fails_later (has_word image at && eqb (word_at (code_only image) at) one)
+      (second_differs image (at + 4) two three rest fails)
+  where
+    fails_later : (before : Bool) {after : Bool} → after ≡ false → before && after ≡ false
+    fails_later true fails = fails
+    fails_later false _ = refl
+
+-- A new thread ends with `mov x0, #0`, whose first byte is 0, and `cbz x24, +4`, whose first byte is 56.
 isnt_restoring : (image : Image) (at byte : ℕ)
     → (code_only image).bytes (at + 4) ≡ some byte
     → ¬ (byte % 256 ≡ 0)
@@ -96,6 +112,15 @@ unfolding word_at
 isnt_restoring image at byte is_there isnt_zero =
     second_differs image at 0xd5033bbf 0xd2800000 (drop 2 child_ends)
       (isnt_true _ λ same. isnt_zero (grind_qf only (same, ap byte_or_zero is_there)))
+
+isnt_ending : (image : Image) (at byte : ℕ)
+    → (code_only image).bytes (at + 4 + 4) ≡ some byte
+    → ¬ (byte % 256 ≡ 56)
+    → has_words image at child_ends ≡ false
+unfolding word_at
+isnt_ending image at byte is_there differs =
+    third_differs image at 0xd5033bbf 0xd2800000 0xb4000038 (drop 3 child_ends)
+      (isnt_true _ λ same. differs (grind_qf only (same, ap byte_or_zero is_there)))
 
 -- `munmap` may end the thread, and `pthread_create` stores a word for its caller.
 abbrev pub is_simple : MacFunction → Bool
@@ -224,25 +249,57 @@ mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Lin
                     is_word = back.is_word;
                   }))
 
-  -- What the thread runs after `munmap` isn't its end, so it keeps its region.
-  keeps_region :
-      {kept : Ghost} {Rest : Fragment} {s : Core} {registers : Registers} {ghost : Ghost} (byte : ℕ)
+  abbrev its : Placement
+  its = record { image = linked; base = entry; offset = labels; has_label = has_label }
+
+  -- This code behind a call of `munmap` isn't the end of a new thread.
+  abbrev pub IsntEnd : Fragment → Type 0
+  IsntEnd Rest =
+      (from to : ℕ) → (Orders ▹ Rest) its from to → has_words fixed.image from child_ends ≡ false
+
+  in_image : {address byte : ℕ}
+      → linked.text address ≡ some byte
+      → (code_only fixed.image).bytes address ≡ some byte
+  in_image {address} here =
+      let (is_byte, is_code) = built.has_constants.has_code _ _ here in
+      ap (λ (bytes : ℕ → Option ℕ). bytes address) (sym built.same_code) ∙ rw is_code is_byte
+
+  pub isnt_end : {Rest : Fragment} (byte : ℕ)
       → Begins byte Rest
       → ¬ (byte % 256 ≡ 0)
+      → IsntEnd Rest
+  isnt_end byte begins differs from _ code =
+      isnt_restoring fixed.image from byte
+        (in_image (
+          subst (λ address. linked.text address ≡ some byte) code.first.ends
+            (begins _ _ _ code.rest)))
+        differs
+
+  pub isnt_end_later : {label : Label} {i : Instruction} {Next : Fragment} (byte : ℕ)
+      → length (encode i) ≡ 4
+      → Begins byte Next
+      → ¬ (byte % 256 ≡ 56)
+      → IsntEnd (Binds label ▹ Is i ▹ Next)
+  isnt_end_later byte is_word begins differs from _ code =
+      isnt_ending fixed.image from byte
+        (in_image (
+          subst (λ address. linked.text address ≡ some byte)
+            (omega only
+              (code.first.ends, code.rest.first, code.rest.rest.first.ends, is_word))
+            (begins _ _ _ code.rest.rest.rest)))
+        differs
+
+  -- What the thread runs after `munmap` isn't its end, so it keeps its region.
+  keeps_region :
+      {kept : Ghost} {Rest : Fragment} {s : Core} {registers : Registers} {ghost : Ghost}
+      → IsntEnd Rest
       → IsCalling built has_label scratch munmap kept Rest s (registers, ghost)
       → gives_up_region fixed region_start registers.state ghost ≡ false
-  keeps_region {registers} {ghost} byte begins isnt_zero calling =
+  keeps_region {registers} {ghost} isnt calling =
       let link : registers.state.x 30 ≡ calling.back =
         omega only (calling.shows.link, calling.fits.are_words.general 30 omega omega) in
-      let here : linked.text (registers.state.x 30 + 4) ≡ some byte =
-        subst⁻¹ (λ address. linked.text address ≡ some byte)
-          (omega only (link, calling.rest.first.ends)) (begins _ _ _ calling.rest.rest) in
-      let (is_byte, is_code) = built.has_constants.has_code _ _ here in
-      let there : (code_only fixed.image).bytes (registers.state.x 30 + 4) ≡ some byte =
-        ap (λ (bytes : ℕ → Option ℕ). bytes (registers.state.x 30 + 4)) (sym built.same_code)
-        ∙ rw is_code is_byte in
-      let isnt = isnt_restoring fixed.image (registers.state.x 30) byte there isnt_zero in
-      rw isnt (
+      let isnt = isnt _ _ calling.rest in
+      rw (link, isnt) (
         fails_next (
           elim ghost.home [ of_other_thread ↦ true | _ ↦ false ]
           && eqb registers.state.sp ghost.c_stack
@@ -250,9 +307,8 @@ mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Lin
 
   mod _ {readable writable : ℕ → Bool} {base : ℕ → ℕ}
       (covers : Covers build scratch readable writable) {kept : Ghost} {Rest : Fragment} where
-    pub asks_unmap : {After : ℤ → Condition build} {s : Core} {depth : ℕ} {clean : Bool} (byte : ℕ)
-        → Begins byte Rest
-        → ¬ (byte % 256 ≡ 0)
+    pub asks_unmap : {After : ℤ → Condition build} {s : Core} {depth : ℕ} {clean : Bool}
+        → IsntEnd Rest
         → HasFrame scratch first
         → IsWithin scratch first base depth s
         → depth % 16 ≡ 8
@@ -279,13 +335,13 @@ mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {linked : Lin
             kept clean
             (CallsFunction Listed.Unmap ▹ Rest)
             s
-    asks_unmap {s} {depth} byte begins isnt_zero frame within is_aligned is_low in_order start size
+    asks_unmap {s} {depth} isnt frame within is_aligned is_low in_order start size
           is_start is_size on_page isnt_empty is_apart next =
         calls_function built has_label scratch covers Listed.Unmap
           (omega only (within.stack, frame.has_room, is_low))
           λ registers ghost address calling.
             let shown = as_shown calling.fits.are_words calling.shows in
-            let keeps = keeps_region byte begins isnt_zero calling in
+            let keeps = keeps_region isnt calling in
             let x0 : registers.state.x 0 ≡ start = shown.register Rax refl ∙ is_start in
             let x1 : registers.state.x 1 ≡ size = shown.register Rcx refl ∙ is_size in
             let is_fine : (eqb (start % page_bytes) 0 ≡ true) × (ltb 0 size ≡ true) =
