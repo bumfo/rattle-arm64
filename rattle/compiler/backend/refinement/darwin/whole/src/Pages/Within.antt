@@ -1,0 +1,172 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The thread is in the same call after a step that has changed pages, or what the program has asked for. What the
+-- relation says of a thread in a call stays true.
+
+from A64.Machine.State use State
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Page, Sleeper, page_of
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, calling
+from MacOS.Machine.Service use Service as MacService
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+from RattleThreads.Kernel use Service
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, in_kernel
+from RattleWhole.Calling.Leaving use attribute_stays
+from RattleWhole.Calls use IsQuiet, IsServed
+from RattleWhole.Frames use keeps_saved, same_load
+from RattleWhole.Host use Loading, PlaceOf
+from RattleWhole.Libsystem use
+    Ghost, Home, mac_chip, none_yet, of_first_thread, of_other_thread, refused, unmade
+from RattleWhole.Memory use is_live
+from RattleWhole.Own use errno_page, saved_page
+from RattleWhole.Positions use InCall, InQuietCall, Position
+from RattleWhole.Stage use Stage
+from RattleWhole.World use AttributeFits, HomeFits, Owns, PlaceFits, World, world_of
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    (lives : is_live (now.threads id) ≡ true) where
+  abbrev attribute_at : ℕ
+  attribute_at = loading.fixed.attribute_at
+
+  abbrev w : World
+  w = world_of attribute_at is_chosen now id
+
+  -- The world after a step in which the thread at most stores to pages that weren't there.
+  pub record SameButPages (ghost : Ghost) (later : World) : Type 0 where
+    pub errno_at : later.errno_at ≡ w.errno_at
+    pub first_registers : later.first_registers ≡ w.first_registers
+    pub attribute : later.attribute ≡ w.attribute
+    pub is_alone : later.is_alone ≡ w.is_alone
+    pub sleepers : later.sleepers ≡ w.sleepers
+    pub chosen : (later.is_chosen ≡ w.is_chosen) ⊎ (ghost.home ≡ none_yet)
+    pub bytes : (address : ℕ) (it : Page)
+        → now.environment.pages (page_of address) ≡ some it
+        → later.sees address ≡ w.sees address
+
+  mod _ {ghost : Ghost} {later : World} (alike : SameButPages ghost later) where
+    home_later : (home : Home)
+        → ghost.home ≡ home
+        → HomeFits attribute_at place.start id w ghost.c_stack home
+        → HomeFits attribute_at place.start id later ghost.c_stack home
+    home_later none_yet _ has = (has.0, alike.is_alone ∙ has.1)
+    home_later refused is has = with_place alike.chosen
+      where
+        with_place :
+            (later.is_chosen ≡ w.is_chosen) ⊎ (ghost.home ≡ none_yet)
+            → HomeFits attribute_at place.start id later ghost.c_stack refused
+        with_place (inl same) = (has.0, alike.is_alone ∙ has.1, same ∙ has.2)
+        with_place (inr none) = absurd cc
+    home_later (of_first_thread start) is has = with_place alike.chosen
+      where
+        with_place :
+            (later.is_chosen ≡ w.is_chosen) ⊎ (ghost.home ≡ none_yet)
+            → HomeFits attribute_at place.start id later ghost.c_stack (of_first_thread start)
+        with_place (inl same) = (has.0, has.1, same ∙ has.2)
+        with_place (inr none) = absurd cc
+    home_later of_other_thread is has = with_place alike.chosen
+      where
+        with_place :
+            (later.is_chosen ≡ w.is_chosen) ⊎ (ghost.home ≡ none_yet)
+            → HomeFits attribute_at place.start id later ghost.c_stack of_other_thread
+        with_place (inl same) = (has.0, same ∙ has.1,
+            keeps_saved {w = w} {later = later} alike.first_registers
+              (λ address inside.
+                alike.bytes address _ (saved_page loading abi old id lives has address inside).1)
+              has.2)
+        with_place (inr none) = absurd cc
+
+    pub owns_later : {before has_place : Bool} {asleep : List Sleeper}
+        → Owns attribute_at place.start id w ghost before asleep
+        → PlaceFits attribute_at place.start id later has_place ghost.home
+        → Owns attribute_at place.start id later ghost has_place asleep
+    owns_later owns fits = record {
+      errno =
+          owns.errno
+          ∙ sym (
+              same_load 4 w.errno_at λ address inside.
+                alike.bytes address _ (errno_page loading abi old id lives address inside))
+          ∙ ap (λ at. load 4 at later.sees) (sym alike.errno_at);
+      home = home_later ghost.home refl owns.home;
+      place = fits;
+      sleeps = alike.sleepers ∙ owns.sleeps;
+    }
+
+    pub attribute_later :
+        AttributeFits attribute_at place.start id w ghost.attribute
+        → AttributeFits attribute_at place.start id later ghost.attribute
+    attribute_later =
+        attribute_stays ghost.attribute alike.attribute alike.is_alone
+          λ address inside. alike.bytes address _ (old.pages.attribute address inside).1
+
+    pub in_call_later :
+        {left before : ℕ} {function : Function} {s : State} {pins : List Pin}
+        {rest next : MacService} {registers : Registers} {service : Service} {phase then : Phase}
+        {has_place : Bool}
+        (at : InCall loading.fixed place.start id w before function s pins rest registers ghost
+          service phase)
+        → at.asleep ≡ []
+        → IsServed loading.fixed place.start id later ghost s registers.state function left
+            has_place [] next service then
+        → PlaceFits attribute_at place.start id later has_place ghost.home
+        → Position loading.fixed abi place.start id later left
+            (calling function s pins next)
+            (in_kernel (registers, ghost) service then)
+    in_call_later {has_place} at awake served fits = Position.in_call (record {
+      in_function = at.in_function;
+      runs = at.runs;
+      asked = at.asked;
+      asks = at.asks;
+      is_asked = at.is_asked;
+      pins_fit = at.pins_fit;
+      has_place = has_place;
+      asleep = [];
+      is_served = served;
+      owns =
+          owns_later (subst (Owns attribute_at place.start id w ghost at.has_place) awake at.owns)
+            fits;
+      attribute = attribute_later at.attribute;
+    })
+
+    -- And so does a call that the machine beside takes as a step of the chip.
+    pub in_quiet_later :
+        {left before : ℕ} {function : Function} {s : State} {pins : List Pin}
+        {rest next : MacService} {registers : Registers}
+        (at : InQuietCall loading.fixed place.start id w before function s pins rest registers
+          ghost)
+        → at.keeps_attribute ≡ true
+        → IsQuiet loading.fixed place.start id later ghost s registers.state function left true next
+        → PlaceFits attribute_at place.start id later false ghost.home
+        → Position loading.fixed abi place.start id later left
+            (calling function s pins next)
+            (Middle.ready (registers, ghost))
+    in_quiet_later at keeps goes_on fits = Position.in_quiet_call (record {
+      in_function = at.in_function;
+      runs = at.runs;
+      what = at.what;
+      is_quiet = at.is_quiet;
+      pins_fit = at.pins_fit;
+      keeps_attribute = true;
+      goes_on = goes_on;
+      owns = owns_later at.owns fits;
+      attribute = attribute_later (
+          subst
+            (λ keeps.
+              AttributeFits attribute_at place.start id w (cond keeps ghost.attribute unmade))
+            keeps at.attribute);
+    })

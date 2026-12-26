@@ -1,0 +1,635 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two threads never hold the same byte in a call, unless both only read it. This is what the machine beside promises:
+-- run it on to where both would store there, or to where one stores what the other's kernel uses, and it isn't sound.
+
+from MacOS.Machine.Environment use Page, file, is_thread, page_of, read_write
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use
+    IsUndisturbed, Pin, Process, Thread, absent, calling, disturbs, disturbs_any, ended, overlaps,
+    pins_of, ready, running
+from MacOS.Numbers use attribute_bytes
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use code_only
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Buffers use Store, through
+use RattleThreads.Machine as Middle
+from RattleThreads.Races use holds_unordered
+from RattleThreads.Runs use IsSound, ProcessSteps, is_buffered, is_pinned, stays
+from RattleWhole.Ends.Back use
+    Early, Kept, Late, Leaves, Returns, ReturnsFrom, comes_from, comes_so, goes_first, is_asleep
+from RattleWhole.Ends.Pinned use
+    Held, PinsHeld, all_held, by_itself, by_kernel, by_return, in_own, makes_attribute, opens,
+    reads_attribute, reads_code
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Libsystem use mac_chip
+from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page, is_visible
+from RattleWhole.Own use attribute_isnt_shown, errno_page, one_owner
+from RattleWhole.Sides use Keeps, steps_append
+from RattleWhole.Stage use Stage
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+or_right : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
+or_right true _ = refl
+or_right false is = is
+
+or_left : {one other : Bool} → one ≡ true → one || other ≡ true
+or_left {one} is = rw is refl
+
+-- An unordered store is one.
+pub any_then : (address : ℕ) (buffer : List Store)
+    → any (λ (it : Store). it.is_unordered && is_some (it.patch address)) buffer ≡ true
+    → any (λ (it : Store). is_some (it.patch address)) buffer ≡ true
+any_then _ [] never = never
+any_then address (first ∷ rest) is =
+    by_test first.is_unordered (is_some (first.patch address)) (any_then address rest) is
+  where
+    by_test : (one two : Bool) {three four : Bool}
+        → (three ≡ true → four ≡ true)
+        → one && two || three ≡ true
+        → two || four ≡ true
+    by_test _ true _ _ = refl
+    by_test true false more is = more is
+    by_test false false more is = more is
+
+through_same : (buffer : List Store) (address : ℕ) {ram other : ℕ → ℕ}
+    → ram address ≡ other address
+    → through buffer ram address ≡ through buffer other address
+through_same [] _ same = same
+through_same (first ∷ rest) address {ram} {other} same =
+    through_same rest address (by_patch (first.patch address))
+  where
+    by_patch : (found : Option ℕ)
+        → elim found [ some n ↦ n | none ↦ ram address ]
+          ≡ elim found [ some n ↦ n | none ↦ other address ]
+    by_patch none = same
+    by_patch (some _) = refl
+
+both_so : {one other : Bool} → one && other ≡ true → (one ≡ true) × (other ≡ true)
+both_so {one = true} is = (refl, is)
+both_so {one = false} never = absurd (false≢true never)
+
+-- Two buffers that overlap have a byte in common.
+common : (address size other other_size : ℕ)
+    → overlaps address size other other_size ≡ true
+    → (at : ℕ) × (in_range (range address size) at ≡ true)
+      × (in_range (range other other_size) at ≡ true)
+common address size other other_size meet =
+    let one : ltb address (other + other_size) ≡ true = (both_so (both_so (both_so meet).0).0).0 in
+    let two : ltb other (address + size) ≡ true = (both_so (both_so (both_so meet).0).0).1 in
+    let three : ltb 0 size ≡ true = (both_so (both_so meet).0).1 in
+    let four : ltb 0 other_size ≡ true = (both_so meet).1 in
+    let below : address < other + other_size = grind only one in
+    let above : other < address + size = grind only two in
+    let some_ : 0 < size = positive size three in
+    let some_too : 0 < other_size = positive other_size four in
+    elim (leb_or address other) [
+      | inl low ↦ (other, grind only (low, above), grind only some_too)
+      | inr low ↦ (address, grind only some_, grind only (low, below))
+    ]
+  where
+    positive : (size : ℕ) → ltb 0 size ≡ true → 0 < size
+    positive zero never = absurd (false≢true never)
+    positive (suc _) _ = omega
+
+    leb_or : (one two : ℕ) → (one ≤ two) ⊎ (two ≤ one)
+    leb_or one two = by_test (leb one two) refl
+      where
+        by_test : (test : Bool) → leb one two ≡ test → (one ≤ two) ⊎ (two ≤ one)
+        by_test true is = inl (grind only is)
+        by_test false isnt = inr (grind only isnt)
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside)
+    (keeps : Keeps (mac_host loading abi place) beside) where
+  abbrev Beside : Type 0
+  Beside = Middle.Process (processor_of (mac_chip loading.fixed) abi)
+
+  abbrev shown : (address : ℕ) → Bool
+  shown = is_visible loading.fixed.attribute_at (mac_host loading abi place) beside
+
+  abbrev opens_of : ThreadId → (address : ℕ) → Bool
+  opens_of = opens loading abi old
+
+  abbrev owns : ThreadId → (address : ℕ) → Type 0
+  owns id address = is_own loading.fixed.attribute_at now id address ≡ true
+
+  abbrev in_attribute : (address : ℕ) → Bool
+  in_attribute = in_range (range loading.fixed.attribute_at attribute_bytes)
+
+  abbrev Held_ : ThreadId → Bool → (address : ℕ) → Type 0
+  Held_ = Held loading abi old
+
+  abbrev lives : ThreadId → Type 0
+  lives id = is_live (now.threads id) ≡ true
+
+  pub holds_then : {id : ThreadId} {last : Beside} (address : ℕ)
+      → holds_unordered last.memory id address ≡ true
+      → is_buffered last.memory id address ≡ true
+  holds_then {id} {last} address is = any_then address (last.memory.buffers id) is
+
+  sound_at : {labels : List Middle.Label} {last : Beside}
+      → ProcessSteps (mac_host loading abi place) beside labels last
+      → last.ended ≡ none
+      → (id : ThreadId) → IsSound (mac_host loading abi place) last id
+  sound_at steps runs = keeps.stays_sound _ _ steps runs
+
+  opened_is_own :
+      (id : ThreadId) → lives id → (address : ℕ) → opens_of id address ≡ true → owns id address
+  opened_is_own id alive address opened = in_own loading abi old id alive address (
+      or_right (is_errno now.environment id address)
+        (by_page (now.environment.pages (page_of address)) opened))
+    where
+      by_page : (found : Option Page)
+          → elim found [ some it ↦ is_thread it.opened_by id | none ↦ false ] ≡ true
+          → is_own_page id found ≡ true
+      by_page (some it) is = or_right _ is
+      by_page none never = never
+
+  own_isnt_shown : {id : ThreadId} {address : ℕ} → owns id address → shown address ≡ true → ⊥
+  own_isnt_shown {id} {address} own is = false≢true (sym (old.memory.apart id address is) ∙ own)
+
+  pub attribute_isnt : {id : ThreadId} {address : ℕ}
+      → lives id
+      → in_attribute address ≡ true
+      → shown address ≡ true
+      → ⊥
+  attribute_isnt {id} {address} alive inside is =
+      false≢true (sym (attribute_isnt_shown loading abi old id alive address inside) ∙ is)
+
+  abbrev is_file : Option Page → Bool
+  is_file (some it) = elim it.owner [ file ↦ true | _ ↦ false ]
+  is_file none = false
+
+  -- Only the first thread has the attribute as its own, while it is alone.
+  pub alone_with_it : {id : ThreadId} {address : ℕ}
+      → lives id
+      → owns id address
+      → in_attribute address ≡ true
+      → (id ≡ 0) × (now.thread_count ≡ 1)
+  alone_with_it {id} {address} alive own inside =
+      by_kind (is_errno now.environment id address)
+        (is_own_page id (now.environment.pages (page_of address))) refl refl own
+    where
+      its_page :
+          now.environment.pages (page_of address)
+          ≡ some (record { owner = file; rights = read_write; opened_by = none })
+      its_page = (old.pages.attribute address inside).1
+
+      by_kind : (one two : Bool)
+          → is_errno now.environment id address ≡ one
+          → is_own_page id (now.environment.pages (page_of address)) ≡ two
+          → is_live (now.threads id)
+              && (one
+                  || two
+                  || (eqb id 0 && eqb now.thread_count 1)
+                    && in_range (range loading.fixed.attribute_at attribute_bytes) address)
+            ≡ true
+          → (id ≡ 0) × (now.thread_count ≡ 1)
+      by_kind true _ is _ _ = absurd (false≢true (
+            ap is_file
+              (sym (errno_page loading abi old id alive address (grind only is)) ∙ its_page)))
+      by_kind false true _ is _ = absurd (false≢true (ap (is_own_page id) (sym its_page) ∙ is))
+      by_kind false false _ _ is = (grind only is, grind only is)
+
+  -- What a thread stores there, it may store, so it is loaded or mapped. Only its own call may have mapped it since.
+  data Wrote (id : ThreadId) (address : ℕ) : Type 0 where
+    was_there :
+        loading.is_loaded_writable address || beside.mapped address ≡ true → Wrote id address
+    has_opened : opens_of id address ≡ true → Wrote id address
+
+  wrote : {id : ThreadId} {address : ℕ} {last : Beside}
+      → (last.mapped address ≡ true → beside.mapped address || opens_of id address ≡ true)
+      → loading.is_loaded_writable address || last.mapped address ≡ true
+      → Wrote id address
+  wrote {id} {address} {last} grows is =
+      by_test (loading.is_loaded_writable address) (last.mapped address) (beside.mapped address)
+        (opens_of id address) refl refl refl grows is
+    where
+      by_test : (loaded then_ before opened : Bool)
+          → loading.is_loaded_writable address ≡ loaded
+          → beside.mapped address ≡ before
+          → opens_of id address ≡ opened
+          → (then_ ≡ true → before || opened ≡ true)
+          → loaded || then_ ≡ true
+          → Wrote id address
+      by_test true _ _ _ is _ _ _ _ = was_there (rw is refl)
+      by_test false true true _ _ is _ _ _ =
+          was_there (or_right (loading.is_loaded_writable address) is)
+      by_test false true false true _ _ is _ _ = has_opened is
+      by_test false true false false _ _ _ never _ = absurd (false≢true (never refl))
+      by_test false false _ _ _ _ _ _ never = absurd (false≢true never)
+
+  pub writable_shows : {address : ℕ}
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+      → shown address ≡ true
+  writable_shows {address} is =
+      by_test (loading.is_loaded_writable address) (beside.mapped address)
+        (old.pages.writable_too address) is
+    where
+      by_test : (writable mapped : Bool) {loaded : Bool}
+          → (writable ≡ true → loaded ≡ true)
+          → writable || mapped ≡ true
+          → loaded || mapped ≡ true
+      by_test true _ too _ = rw (too refl) refl
+      by_test false true {loaded} _ _ = or_right loaded refl
+      by_test false false _ never = absurd (false≢true never)
+
+  -- Where such a byte lies.
+  data Lies (id : ThreadId) (is_lent : Bool) (address : ℕ) : Type 0 where
+    is_shown :
+        shown address ≡ true
+        → (is_lent ≡ true → loading.is_loaded_writable address || beside.mapped address ≡ true)
+        → Lies id is_lent address
+    is_its_own : owns id address → Lies id is_lent address
+    is_attribute :
+        in_attribute address ≡ true
+        → (is_lent ≡ true → now.thread_count ≡ 1)
+        → Lies id is_lent address
+
+  lies : {id : ThreadId} {is_lent : Bool} {address : ℕ}
+      → lives id
+      → Held_ id is_lent address
+      → Lies id is_lent address
+  lies {id} {is_lent} {address} alive held = by_reason held
+    where
+      by_place : Wrote id address → Lies id is_lent address
+      by_place (was_there is) = is_shown (writable_shows is) λ _. is
+      by_place (has_opened is) = is_its_own (opened_is_own id alive address is)
+
+      by_reason : Held_ id is_lent address → Lies id is_lent address
+      by_reason (by_kernel pinned filled _) =
+          let sound = sound_at stays old.runs id in
+          is_shown (sound.pins address pinned).is_mapped
+            λ lent. (sound.fills address (filled lent)).is_mapped
+      by_reason (by_return returns_) =
+          let comes = comes_so loading abi place (opens_of id) old.runs returns_ in
+          let sound = sound_at comes.steps comes.kept.runs id in
+          by_place (
+            wrote {last = comes.last} (comes.kept.mapped address)
+              (sound.buffer address (holds_then {last = comes.last} address comes.there)).is_mapped)
+      by_reason (by_itself own) = is_its_own own
+      by_reason (reads_attribute isnt inside) =
+          is_attribute inside λ is. absurd (false≢true (sym isnt ∙ is))
+      by_reason (makes_attribute alone inside) = is_attribute inside λ _. alone
+      by_reason (reads_code isnt is) =
+          is_shown (or_left (old.constants address _ is).0)
+            λ lent. absurd (false≢true (sym isnt ∙ lent))
+
+  -- ## Both ways back
+
+  -- One thread's first part leaves another's as it was.
+  still_early : {id other : ThreadId} {opens_one : (address : ℕ) → Bool}
+      → ¬ (other ≡ id)
+      → ((address : ℕ) → opens_one address ≡ true → owns id address)
+      → lives other
+      → {between : Beside} → Kept loading abi place opens_one id beside between
+      → Leaves loading abi place opens_one id beside between
+      → Early loading abi place (opens_of other) other beside between
+  still_early {id} {other} {opens_one} differs owns_one other_alive {between} kept leaves = record {
+    task = leaves.tasks other differs;
+    runs = kept.runs;
+    stable = kept.stable other differs;
+    free = λ address opened free.
+        by_test (loading.is_loaded address) (beside.mapped address) (between.mapped address) free
+          (λ mapped. by_opened address opened (kept.mapped address mapped))
+          (ap (λ (table : ℕ → Bool). table address) leaves.leaving);
+    sees = λ address filled.
+        ap (λ buffer. through buffer between.memory.ram address) (kept.buffers other differs)
+        ∙ through_same (beside.memory.buffers other) address (
+            leaves.ram address
+              (writable_shows ((sound_at stays old.runs other).fills address filled).is_mapped));
+  }
+    where
+      by_opened : (address : ℕ)
+          → opens_of other address ≡ true
+          → beside.mapped address || opens_one address ≡ true
+          → beside.mapped address ≡ true
+      by_opened address opened is = or_first (opens_one address) refl is
+        where
+          or_first : (test : Bool) {mapped : Bool}
+              → opens_one address ≡ test
+              → mapped || test ≡ true
+              → mapped ≡ true
+          or_first false {mapped = true} _ _ = refl
+          or_first false {mapped = false} _ never = never
+          or_first true too _ = absurd (false≢true (
+                sym (one_owner loading abi old id other address differs (owns_one address too))
+                ∙ opened_is_own other other_alive address opened))
+
+      by_test : (loaded before after : Bool) {leaving still : Bool}
+          → loaded || before || leaving ≡ false
+          → (after ≡ true → before ≡ true)
+          → still ≡ leaving
+          → loaded || after || still ≡ false
+      by_test true _ _ never _ _ = never
+      by_test false true _ never _ _ = absurd (false≢true (sym never))
+      by_test false false true _ never _ = absurd (false≢true (never refl))
+      by_test false false false free _ same = same ∙ free
+
+  -- The first may be on its way already, or not yet in its function.
+  pub both_return : {id other : ThreadId} {opens_one : (address : ℕ) → Bool} {address : ℕ}
+      → ¬ (other ≡ id)
+      → ((address : ℕ) → opens_one address ≡ true → owns id address)
+      → lives other
+      → ReturnsFrom loading abi place opens_one beside id address
+      → Returns loading abi place (opens_of other) beside other address
+      → ⊥
+  unfolding Returns
+  both_return {id} {other} {opens_one} {address} differs owns_one other_alive first two =
+      let (leaves, awake, then_) = first.there in
+      let second = two first.last (still_early differs owns_one other_alive first.kept leaves) in
+      let (_, other_awake, other_then) = second.there in
+      let third = then_ second.last (still_late (λ same. differs (sym same)) second.kept awake) in
+      let fourth = other_then third.last (still_late differs third.kept other_awake) in
+      let steps = steps_append (mac_host loading abi place) first.steps (
+        steps_append (mac_host loading abi place) second.steps
+          (steps_append (mac_host loading abi place) third.steps fourth.steps)) in
+      differs (sym (
+        (keeps.stays_calm _ _ steps fourth.kept.runs).keeps_apart.stores_alone other id address
+          fourth.there
+          (holds_then {last = fourth.last} address (
+            ap
+              (λ buffer. any (λ (it : Store). it.is_unordered && is_some (it.patch address)) buffer)
+              (fourth.kept.buffers id λ same. differs (sym same))
+            ∙ third.there))))
+    where
+      still_late :
+          {one two : ThreadId} {opens_ opens_too : (address : ℕ) → Bool} {before after : Beside}
+          → ¬ (two ≡ one)
+          → Kept loading abi place opens_ one before after
+          → is_asleep loading abi place (before.tasks two) ≡ false
+          → Late loading abi place opens_too two before after
+      still_late {two = two} differs kept awake = record {
+        task = elim (kept.tasks two differs) [
+          | inl same ↦ same
+          | inr sleeps ↦ absurd (false≢true (sym awake ∙ sleeps))
+        ];
+        runs = kept.runs;
+        stable = kept.stable two differs;
+      }
+
+  pub kernel_returns : {id other : ThreadId} {opens_other : (address : ℕ) → Bool} {address : ℕ}
+      → ¬ (other ≡ id)
+      → is_pinned (beside.tasks id) address ≡ true
+      → is_asleep loading abi place (beside.tasks id) ≡ false
+      → ReturnsFrom loading abi place opens_other beside other address
+      → ⊥
+  kernel_returns {id} {other} {opens_other} {address} differs pinned awake returns_ =
+      let comes = comes_from loading abi place opens_other returns_ in
+      let sound = sound_at comes.steps comes.kept.runs other in
+      let alone = sound.buffer address (holds_then {last = comes.last} address comes.there) in
+      elim (comes.kept.tasks id λ same. differs (sym same)) [
+        | inl same ↦ differs (sym
+              (alone.no_race id (subst⁻¹ (λ task. is_pinned task address ≡ true) same pinned)))
+        | inr sleeps ↦ false≢true (sym awake ∙ sleeps)
+      ]
+
+  -- Nothing stores to the image's code.
+  pub never_written : {address byte : ℕ}
+      → (code_only loading.fixed.image).bytes address ≡ some byte
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+      → ⊥
+  never_written {address} code write =
+      let (loaded, isnt_writable, _) = old.constants address _ code in
+      by_mapped loaded (subst (λ test. test || beside.mapped address ≡ true) isnt_writable write)
+    where
+      by_mapped : loading.is_loaded address ≡ true → beside.mapped address ≡ true → ⊥
+      by_mapped loaded mapped = false≢true (sym
+            (old.pages.loaded_elsewhere address _ loaded (old.pages.mapped_too address mapped)))
+
+  -- A function that maps nothing and can come back to its caller may store there already.
+  pub home_mapped : {id : ThreadId} {address : ℕ}
+      → ReturnsFrom loading abi place (λ _. false) beside id address
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+  home_mapped {id} {address} returns_ =
+      let comes = comes_from loading abi place (λ _. false) returns_ in
+      let sound = sound_at comes.steps comes.kept.runs id in
+      let may =
+        (sound.buffer address (holds_then {last = comes.last} address comes.there)).is_mapped in
+      by_test (loading.is_loaded_writable address) may (comes.kept.mapped address)
+    where
+      by_test : (loaded : Bool) {last before : Bool}
+          → loaded || last ≡ true
+          → (last ≡ true → before || false ≡ true)
+          → loaded || before ≡ true
+      by_test true _ _ = refl
+      by_test false {before = true} _ _ = refl
+      by_test false {before = false} is grows = grows is
+
+  -- A byte that a thread stores to on its way back is mapped by now, or its own call is about to have it mapped.
+  pub is_or_will_be_mapped : {other : ThreadId} {address : ℕ}
+      → Returns loading abi place (opens_of other) beside other address
+      → (loading.is_loaded_writable address || beside.mapped address ≡ true)
+        ⊎ (opens_of other address ≡ true)
+  is_or_will_be_mapped {other} {address} returns_ =
+      let comes = comes_so loading abi place (opens_of other) old.runs returns_ in
+      by_test (loading.is_loaded_writable address) (beside.mapped address)
+        ((sound_at comes.steps comes.kept.runs other).buffer address
+          (holds_then {last = comes.last} address comes.there)).is_mapped
+        (comes.kept.mapped address)
+    where
+      by_test : (loaded before : Bool) {last opened : Bool}
+          → loaded || last ≡ true
+          → (last ≡ true → before || opened ≡ true)
+          → (loaded || before ≡ true) ⊎ (opened ≡ true)
+      by_test true _ _ _ = inl refl
+      by_test false true _ _ = inl refl
+      by_test false false is grows = inr (grows is)
+
+  -- What a thread holds of the bytes that the program may store to: its kernel uses them, or it stores there itself on
+  -- its way back.
+  pub data Busy (other : ThreadId) (address : ℕ) : Type 0 where
+    in_its_kernel :
+        is_pinned (beside.tasks other) address ≡ true
+        → is_asleep loading abi place (beside.tasks other) ≡ false
+        → Busy other address
+    on_its_way :
+        Returns loading abi place (opens_of other) beside other address → Busy other address
+
+  pub is_busy : {other : ThreadId} {is_lent : Bool} {address : ℕ}
+      → lives other
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+      → Held_ other is_lent address
+      → Busy other address
+  is_busy _ write (by_itself own) = absurd (own_isnt_shown own (writable_shows write))
+  is_busy alive write (reads_attribute _ inside) =
+      absurd (attribute_isnt alive inside (writable_shows write))
+  is_busy alive write (makes_attribute _ inside) =
+      absurd (attribute_isnt alive inside (writable_shows write))
+  is_busy _ write (reads_code _ code) = absurd (never_written code write)
+  is_busy _ _ (by_kernel pinned _ awake) = in_its_kernel pinned awake
+  is_busy _ _ (by_return returns_) = on_its_way returns_
+
+  -- Nobody else holds such a byte. The function needn't have begun.
+  pub first_apart : {id other : ThreadId} {is_lent : Bool} {address : ℕ}
+      → ¬ (other ≡ id)
+      → lives other
+      → ReturnsFrom loading abi place (λ _. false) beside id address
+      → Held_ other is_lent address
+      → ⊥
+  first_apart {id} {other} {is_lent} {address} differs other_alive returns_ held =
+      elim (is_busy other_alive (home_mapped returns_) held) [
+        | in_its_kernel pinned awake ↦
+            kernel_returns (λ same. differs (sym same)) pinned awake returns_
+        | on_its_way other_returns ↦
+            both_return differs (λ _ never. absurd (false≢true never)) other_alive returns_
+              other_returns
+      ]
+
+  -- Whoever holds a byte that another thread lends to its call holds it alone.
+  pub apart : {id other : ThreadId} {one two : Bool} {address : ℕ}
+      → ¬ (other ≡ id)
+      → lives id
+      → lives other
+      → Held_ id one address
+      → Held_ other two address
+      → one || two ≡ true
+      → ⊥
+  apart {id} {other} {one} {two} {address} differs alive other_alive held other_held lent =
+      by_place (lies alive held) (lies other_alive other_held)
+    where
+      or_second : {one two : Bool} → one ≡ false → one || two ≡ true → two ≡ true
+      or_second {two = two} isnt is = subst (λ test. test || two ≡ true) isnt is
+
+      or_first_ : {one two : Bool} → two ≡ false → one || two ≡ true → one ≡ true
+      or_first_ {one = true} _ _ = refl
+      or_first_ {one = false} isnt is = absurd (false≢true (sym isnt ∙ is))
+
+      is_first : {some_id : ThreadId} → lives some_id → now.thread_count ≡ 1 → some_id ≡ 0
+      is_first {some_id} alive_ alone = elim (ℕ_discrete some_id 0) [
+        | yes is ↦ is
+        | no isnt ↦ absurd (false≢true
+              (ap is_live (sym (old.none_beyond some_id (omega only (alone, isnt)))) ∙ alive_))
+      ]
+
+      -- At bytes that the machine beside has.
+      by_reasons :
+          shown address ≡ true
+          → (one ≡ true → loading.is_loaded_writable address || beside.mapped address ≡ true)
+          → (two ≡ true → loading.is_loaded_writable address || beside.mapped address ≡ true)
+          → Held_ id one address
+          → Held_ other two address
+          → ⊥
+      by_reasons is _ _ (by_itself own) _ = own_isnt_shown own is
+      by_reasons is _ _ _ (by_itself own) = own_isnt_shown own is
+      by_reasons is _ _ (reads_attribute _ inside) _ = attribute_isnt alive inside is
+      by_reasons is _ _ (makes_attribute _ inside) _ = attribute_isnt alive inside is
+      by_reasons is _ _ _ (reads_attribute _ inside) = attribute_isnt alive inside is
+      by_reasons is _ _ _ (makes_attribute _ inside) = attribute_isnt alive inside is
+      by_reasons _ _ write (reads_code isnt code) _ =
+          never_written code (write (or_second isnt lent))
+      by_reasons _ write _ _ (reads_code isnt code) =
+          never_written code (write (or_first_ isnt lent))
+      by_reasons _ _ _ (by_kernel pinned filled awake) (by_kernel other_pinned other_filled _) =
+          by_lent one refl
+        where
+          by_lent : (test : Bool) → one ≡ test → ⊥
+          by_lent true is =
+              let sound = sound_at stays old.runs id in
+              differs ((sound.fills address (filled is)).no_race other other_pinned)
+          by_lent false isnt =
+              let sound = sound_at stays old.runs other in
+              differs (sym
+                ((sound.fills address (other_filled (or_second isnt lent))).no_race id pinned))
+      by_reasons _ _ _ (by_kernel pinned _ awake) (by_return returns_) =
+          kernel_returns differs pinned awake
+            (goes_first loading abi place (opens_of other) old.runs returns_)
+      by_reasons _ _ _ (by_return returns_) (by_kernel pinned _ awake) =
+          kernel_returns (λ same. differs (sym same)) pinned awake
+            (goes_first loading abi place (opens_of id) old.runs returns_)
+      by_reasons _ _ _ (by_return returns_) (by_return other_returns) =
+          both_return differs (opened_is_own id alive) other_alive
+            (goes_first loading abi place (opens_of id) old.runs returns_) other_returns
+
+      by_place : Lies id one address → Lies other two address → ⊥
+      by_place (is_shown is write) (is_shown _ other_write) =
+          by_reasons is write other_write held other_held
+      by_place (is_shown is _) (is_its_own own) = own_isnt_shown own is
+      by_place (is_shown is _) (is_attribute inside _) = attribute_isnt alive inside is
+      by_place (is_its_own own) (is_shown is _) = own_isnt_shown own is
+      by_place (is_its_own own) (is_its_own own_too) =
+          false≢true (sym (one_owner loading abi old id other address differs own) ∙ own_too)
+      by_place (is_its_own own) (is_attribute inside _) =
+          let (first, alone) = alone_with_it alive own inside in
+          differs (is_first other_alive alone ∙ sym first)
+      by_place (is_attribute inside _) (is_shown is _) = attribute_isnt alive inside is
+      by_place (is_attribute inside _) (is_its_own own) =
+          let (first, alone) = alone_with_it other_alive own inside in
+          differs (first ∙ sym (is_first alive alone))
+      by_place (is_attribute _ alone) (is_attribute _ other_alone) =
+          let count = by_either one refl in
+          differs (is_first other_alive count ∙ sym (is_first alive count))
+        where
+          by_either : (test : Bool) → one ≡ test → now.thread_count ≡ 1
+          by_either true is = alone is
+          by_either false isnt = other_alone (or_second isnt lent)
+
+  -- ## As the model says it
+
+  -- An access disturbs no other thread's call if it meets none of its bytes.
+  pub undisturbed : (id : ThreadId) (writes : Bool) (address size : ℕ)
+      → ((other : ThreadId)
+          → ¬ (other ≡ id)
+          → lives other
+          → (is_lent : Bool) → writes || is_lent ≡ true
+          → (at : ℕ) → in_range (range address size) at ≡ true
+          → Held_ other is_lent at
+          → ⊥)
+      → IsUndisturbed now id writes address size
+  undisturbed id writes address size never other differs =
+      by_life (is_live (now.threads other)) refl
+    where
+      no_pins : (thread : Thread) → is_live thread ≡ false → pins_of thread ≡ []
+      no_pins absent _ = refl
+      no_pins ended _ = refl
+      no_pins (ready _) _ = refl
+      no_pins (running _ _) _ = refl
+      no_pins (calling _ _ _ _) isnt = absurd (false≢true (sym isnt))
+
+      each_apart :
+          lives other
+          → (pins : List Pin) → PinsHeld loading abi old other pins
+          → disturbs_any writes address size pins ≡ false
+      each_apart _ [] _ = refl
+      each_apart alive (pin ∷ rest) (held, more) =
+          by_test (disturbs writes address size pin) refl (each_apart alive rest more)
+        where
+          by_test : (test : Bool) {later : Bool}
+              → disturbs writes address size pin ≡ test
+              → later ≡ false
+              → test || later ≡ false
+          by_test false _ is = is
+          by_test true is _ =
+              let (meet, uses) = both_so is in
+              let (at, inside, inside_too) = common address size pin.address pin.size meet in
+              absurd (never other differs alive pin.is_lent uses at inside (held at inside_too))
+
+      by_life : (test : Bool)
+          → is_live (now.threads other) ≡ test
+          → disturbs_any writes address size (pins_of (now.threads other)) ≡ false
+      by_life false isnt = ap (disturbs_any writes address size) (no_pins (now.threads other) isnt)
+      by_life true alive = each_apart alive _ (all_held loading abi old other keeps)
+
+  -- A call may use what it holds.
+  pub undisturbed_there : {id : ThreadId}
+      → lives id
+      → (writes : Bool) (address size : ℕ)
+      → ((at : ℕ) → in_range (range address size) at ≡ true → Held_ id writes at)
+      → IsUndisturbed now id writes address size
+  undisturbed_there {id} alive writes address size held =
+      undisturbed id writes address size λ _ differs other_alive _ uses at inside other_held.
+        apart differs alive other_alive (held at inside) other_held uses

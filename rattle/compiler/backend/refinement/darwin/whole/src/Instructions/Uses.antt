@@ -1,0 +1,258 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The next request of an instruction that the thread library's theorem allows. Its bytes are visible, and the thread
+-- reads the same in them on both machines.
+
+from A64.Machine.Program use
+    Answer, Program, Request, acquires, acquires_pc, ask, barrier as barrier_request, load, plain,
+    releases, store, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from ByteOrder.Language use number
+from MacOS.Machine.Environment use ours, read_write
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.assembler.specs.Aarch64.Chip use Permits, Registers
+use Rattle.assembler.specs.Machine as M
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+use RattleFunction.Processor as P
+from RattleFunction.Processor use Rights, atomic
+from RattleLanguage.Bytes use in_range, range
+from RattleRacesA64.Loads use
+    Leaves, begun, has_loaded, has_passed, has_stored, loads_from, replayed_pieces
+from RattleThreads.Buffers use Log, lets_read, lets_write, replayed, seen_by
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use MayBeAlone, executing
+from RattleThreads.Runs use MayRead, MayWrite, is_update, stays
+from RattleWhole.Alike use Twins, both_ask
+from RattleWhole.Frames use or_left, or_right
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Instructions.Beside use permitted
+from RattleWhole.Instructions.Bytes use number_is_load
+from RattleWhole.Libsystem use Ghost, mac_chip
+from RattleWhole.Memory use is_visible, sees, sees_same
+from RattleWhole.Positions use InInstruction
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.World use world_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use []
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes stay bytes
+
+stored_small : (count at value : ℕ) (memory : ℕ → ℕ)
+    → ((address : ℕ) → memory address < 256)
+    → (address : ℕ) → M.stored count at value memory address < 256
+unfolding M.stored
+stored_small zero _ _ _ small address = small address
+stored_small (suc count) at value memory small address =
+    by_test (eqb address at) (stored_small count (at + 1) (value / 256) memory small address)
+  where
+    by_test : (test : Bool)
+        → M.stored count (at + 1) (value / 256) memory address < 256
+        → cond test (value % 256) (M.stored count (at + 1) (value / 256) memory address) < 256
+    by_test true _ = omega
+    by_test false later = later
+
+pub replayed_small : {whole rest : Program State} {log : Log} (memory : ℕ → ℕ)
+    → Leaves whole log rest
+    → ((address : ℕ) → memory address < 256)
+    → (address : ℕ) → replayed log memory address < 256
+replayed_small _ begun small address = small address
+replayed_small memory (has_loaded _ _ leaves _) small address =
+    replayed_small memory leaves small address
+replayed_small memory (has_stored {log} {at} {bytes} {value} pieces leaves same) small address =
+    subst (◌< 256)
+      (sym (
+        ap (λ (memory : ℕ → ℕ). memory address)
+          (replayed_pieces pieces log memory ∙ same (replayed log memory))))
+      (stored_small bytes at value (replayed log memory) (replayed_small memory leaves small)
+        address)
+replayed_small memory (has_passed leaves) small address = replayed_small memory leaves small address
+
+-- ## The bytes of a request
+
+abbrev pub stores_to : Request → (address : ℕ) → Bool
+stores_to (store _ at bytes _) = in_range (range at bytes)
+stores_to (update at bytes _) = in_range (range at bytes)
+stores_to _ = λ _. false
+
+pub any_load :
+    (q : Request) (rest : Answer q → Program State) (rights : Rights) (memory : ℕ → ℕ) (address : ℕ)
+    → Permits rights memory (ask q rest)
+    → loads_from q address ≡ true
+    → lets_read rights address ≡ true
+unfolding Permits
+any_load (load _ _ _) _ (P.plain _ _) _ address permits inside =
+    permits.0.each address (grind_qf only inside) (grind_qf only inside)
+any_load (load plain _ _) _ (atomic _) _ _ never _ = absurd never.0
+any_load (load acquires _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_read (atomic it) address) permits.0 ∙ inside
+any_load (load acquires_pc _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_read (atomic it) address) permits.0 ∙ inside
+any_load (update _ _ _) _ (P.plain _ _) _ _ never _ = absurd never.0
+any_load (update _ _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_read (atomic it) address) permits.0 ∙ inside
+any_load (store _ _ _ _) _ _ _ _ _ never = absurd (false≢true never)
+any_load (barrier_request _) _ _ _ _ _ never = absurd (false≢true never)
+
+pub any_store :
+    (q : Request) (rest : Answer q → Program State) (rights : Rights) (memory : ℕ → ℕ) (address : ℕ)
+    → Permits rights memory (ask q rest)
+    → stores_to q address ≡ true
+    → lets_write rights address ≡ true
+unfolding Permits
+any_store (store _ _ _ _) _ (P.plain _ _) _ address permits inside =
+    permits.0.each address (grind_qf only inside) (grind_qf only inside)
+any_store (store plain _ _ _) _ (atomic _) _ _ never _ = absurd never.0
+any_store (store releases _ _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_write (atomic it) address) permits.0 ∙ inside
+any_store (update _ _ _) _ (P.plain _ _) _ _ never _ = absurd never.0
+any_store (update _ _ _) _ (atomic _) _ address permits inside =
+    ap (λ (it : P.Access). lets_write (atomic it) address) permits.0 ∙ inside
+any_store (load _ _ _) _ _ _ _ _ never = absurd (false≢true never)
+any_store (barrier_request _) _ _ _ _ _ never = absurd (false≢true never)
+
+either : (one : Bool) {other : Bool} {A : Type 0}
+    → one || other ≡ true
+    → (one ≡ true → A)
+    → (other ≡ true → A)
+    → A
+either true _ first _ = first refl
+either false is _ second = second is
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) where
+  -- A page that the program may store to is visible.
+  pub shown : {address : ℕ}
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+      → is_visible loading.fixed.attribute_at (mac_host loading abi place) beside address ≡ true
+  shown {address} is =
+      either (loading.is_loaded_writable address) is
+        (λ is. or_left (loading.is_loaded address) (old.pages.writable_too address is))
+        λ is. or_right (loading.is_loaded address) is
+
+  -- The program never stores to a constant.
+  pub no_constant : {address : ℕ}
+      → loading.is_loaded address ≡ true
+      → loading.is_loaded_writable address ≡ false
+      → loading.is_loaded_writable address || beside.mapped address ≡ true
+      → ⊥
+  no_constant {address} is_loaded isnt_writable may =
+      either (loading.is_loaded_writable address) may (λ is. false≢true (sym isnt_writable ∙ is))
+        λ is_mapped. false≢true (sym (
+            old.pages.loaded_elsewhere address
+              (record { owner = ours; rights = read_write; opened_by = none }) is_loaded
+              (old.pages.mapped_too address is_mapped)))
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside)
+    (keeps : Keeps (mac_host loading abi place) beside) (id : ThreadId) where
+  mod _ {registers : Registers} {ghost : Ghost} {log : Log} {left : ℕ} {s : State} {q : Request}
+      {rest : Answer q → Program State}
+      (is_beside : beside.tasks id ≡ executing (registers, ghost) log)
+      (there : InInstruction loading.fixed place.start id
+        (world_of loading.fixed.attribute_at is_chosen now id)
+        left s
+        (ask q rest)
+        registers ghost log) where
+    -- The chip's side asks the same.
+    pub record AsksToo : Type 0 where
+      pub rest_too : Answer q → Program State
+      pub leaves : Leaves (step there.instruction registers.state) log (ask q rest_too)
+      pub twins : (given : Answer q) → Twins (rest given) (rest_too given)
+
+    pub asks_too : AsksToo
+    asks_too = by_twins there.twins there.has_made
+      where
+        by_twins : {tree : Program State}
+            → Twins (ask q rest) tree
+            → Leaves (step there.instruction registers.state) log tree
+            → AsksToo
+        by_twins (both_ask {beside} each) leaves = record {
+          rest_too = beside;
+          leaves = leaves;
+          twins = each;
+        }
+
+    pub record Used : Type 0 where
+      pub shows_loads : (address : ℕ)
+          → loads_from q address ≡ true
+          → is_visible loading.fixed.attribute_at (mac_host loading abi place) beside address ≡ true
+      pub may_store : (address : ℕ)
+          → stores_to q address ≡ true
+          → loading.is_loaded_writable address || beside.mapped address ≡ true
+      pub shows_stores : (address : ℕ)
+          → stores_to q address ≡ true
+          → is_visible loading.fixed.attribute_at (mac_host loading abi place) beside address ≡ true
+      pub is_small :
+          (address : ℕ) → loads_from q address ≡ true → seen_by beside.memory id address < 256
+
+    pub used : Used
+    used =
+        let (rights, bytes, alone, read, write, seen, _) =
+          (keeps.stays_sound [] beside stays old.runs id).instruction (registers, ghost) log
+            is_beside in
+        let it = asks_too in
+        let permits =
+          permitted loading abi place {now = beside} {id = id} there.is_there it.leaves
+            (beside.stable id) rights bytes alone in
+        record {
+          shows_loads = λ address inside.
+              (λ (may : MayRead (mac_host loading abi place) beside id address). may.is_mapped)
+                (read address
+                  (any_load q it.rest_too rights (replayed log bytes) address permits inside));
+          may_store = λ address inside.
+              by_kind rights (is_update rights) refl address alone write
+                (any_store q it.rest_too rights (replayed log bytes) address permits inside);
+          shows_stores = λ address inside. shown loading abi old (
+              by_kind rights (is_update rights) refl address alone write
+                (any_store q it.rest_too rights (replayed log bytes) address permits inside));
+          is_small = λ address inside.
+              subst (◌< 256)
+                (seen address
+                  (any_load q it.rest_too rights (replayed log bytes) address permits inside))
+                (replayed_small bytes it.leaves alone.has_bytes address);
+        }
+      where
+        by_kind : (rights : Rights) {bytes : ℕ → ℕ} (test : Bool)
+            → is_update rights ≡ test
+            → (address : ℕ)
+            → MayBeAlone
+                (mac_host loading abi place)
+                (beside.stable id)
+                (registers, ghost)
+                log rights bytes
+            → ((address : ℕ)
+                → lets_write rights address ≡ true
+                → is_update rights ≡ false
+                → MayWrite (mac_host loading abi place) beside id address)
+            → lets_write rights address ≡ true
+            → loading.is_loaded_writable address || beside.mapped address ≡ true
+        by_kind _ false isnt address _ write may = (write address may isnt).is_mapped
+        by_kind _ true _ address alone _ may =
+            either (loading.is_loaded_writable address) (alone.can_write address may)
+              (λ is. or_left (loading.is_loaded_writable address) is)
+              λ is. or_right (loading.is_loaded_writable address) (old.stable id address is)
+
+    -- A load of these bytes gives the same number.
+    pub reads_same : (at bytes : ℕ)
+        → ((address : ℕ) → in_range (range at bytes) address ≡ true → loads_from q address ≡ true)
+        → number bytes at (sees now id) ≡ M.load bytes at (seen_by beside.memory id)
+    reads_same at bytes covers =
+        number_is_load bytes at (sees now id) (seen_by beside.memory id)
+          (λ address inside.
+            sees_same loading.fixed.attribute_at (mac_host loading abi place) old.memory id address
+              (used.shows_loads address (covers address inside)))
+          λ address inside. used.is_small address (covers address inside)

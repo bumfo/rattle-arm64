@@ -780,9 +780,9 @@ try id those registers code =
 
 # What is changed, where, from what to what, and whether it must be noticed.
 CHANGES = [
-    ("a dependency through SP", "Code.antt", "carries = not (is_sp it.to)", "carries = true", True),
-    ("one through a flag that is left alone", "Code.antt", "[ flag ]; carries = false", "[ flag ]; carries = true",
-     True),
+    ("a dependency through SP", "Doing.antt", "carries = not (is_sp it.to)", "carries = true", True),
+    ("one through a flag that is left alone", "Instructions.antt",
+     "record { written = computed flag [ flag ]; carries = false }", "put (computed flag [ flag ])", True),
     ("none through what only chooses", "Arm.antt",
      "by = known_from (cond it.carries (numbers (chosen_by it.written)) []) 0",
      "by = known_from [] 0", True),
@@ -814,8 +814,8 @@ CHANGES = [
     ("the first load's place for the second's answer", "Code.antt",
      "inside start (suc loaded) stored (rest answer)", "inside start loaded stored (rest answer)", True),
     # The first access of the instruction has the same effect.
-    ("a start that orders nothing", "Arm.antt", "beginning (runs i) s = jump (known_from (numbers (needs (runs i)).address) 0)",
-     "beginning (runs i) s = jump (known_from [] 0)", False),
+    ("a start that orders nothing", "Arm.antt", "beginning (acts it) s = jump (known_from (numbers it.needs.address) 0)",
+     "beginning (acts it) s = jump (known_from [] 0)", False),
 ]
 
 
@@ -1042,7 +1042,11 @@ def compare_with_herd(herd, folder, jobs):
     counts = collections.Counter()
 
     def states(path):
-        return by_herd(herd, path, ["-variant", "mixed,unaligned,neon"])
+        with open(path.replace(".litmus", ".ends")) as ends:
+            is_misaligned = json.load(ends)[0]
+        # By default herd7 loses bytes that a thread stores twice, if one of the accesses is misaligned.
+        options = ["-machsize", "byte"] if is_misaligned else []
+        return by_herd(herd, path, options + ["-variant", "mixed,unaligned,neon"])
 
     paths = sorted(os.path.join(folder, it) for it in os.listdir(folder) if it.endswith(".litmus"))
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:

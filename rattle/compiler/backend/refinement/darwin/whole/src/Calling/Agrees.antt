@@ -1,0 +1,220 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call of each function that MIR can name, seen from both sides: what the function's meaning in MIR asks for, and
+-- what `Finding` makes of the registers and the memory of that call. Both are the same transfer. No proof here goes on
+-- from these: they show that `Finding` leaves no function out and mixes no arguments up.
+
+from A64.Machine.State use State
+from MacOS.Bytes use bytes_of
+from MacOS.Contracts.Table use row_of
+use MacOS.Function as Mac
+from MacOS.Function use Function
+from MacOS.Numbers use F_DUPFD_CLOEXEC, F_FULLFSYNC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_CREAT
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from RattleDarwin.Calls use Entry, allowed, darwin_calls
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, Range, range
+from RattleLanguage.Options use all, any, bind, is_some, only_if, ◌>>=◌
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Value, byte, int, no_provenance, ptr
+from RattleLinux.SystemCalls use same_name
+from RattleThreads.Kernel use Transfer, sent_from
+from RattleThreads.Stubs use loads_of, transfer_of, with_built
+from RattleWhole.Finding use transfer_at
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use refl, ◌≡◌
+
+-- ## Memory
+
+-- `sp` of every call, and the lowest byte that isn't zero.
+abbrev base : ℕ
+base = 2 ^ 20
+
+abbrev mode : ℕ
+mode = base
+
+abbrev path : ℕ
+path = base + 8
+
+abbrev other_path : ℕ
+other_path = base + 16
+
+abbrev size : ℕ
+size = base + 24
+
+abbrev list : ℕ
+list = base + 32
+
+abbrev header : ℕ
+header = base + 64
+
+abbrev buffer : ℕ
+buffer = base + 4096
+
+abbrev content : List ℕ
+content =
+    -- A variable argument: 0644.
+    bytes_of 8 420
+    -- "ab" and "cde".
+    ++ [ 97, 98, 0, 1, 1, 1, 1, 1 ]
+    ++ [ 99, 100, 101, 0, 1, 1, 1, 1 ]
+    -- The room for the executable's path.
+    ++ bytes_of 8 (1024 + 5 * 2 ^ 32)
+    -- Two buffers.
+    ++ bytes_of 8 (buffer + 32)
+    ++ bytes_of 8 5
+    ++ bytes_of 8 (buffer + 48)
+    ++ bytes_of 8 3
+    -- A message's header, with something in its gaps.
+    ++ bytes_of 8 (buffer + 64)
+    ++ bytes_of 8 (16 + 3 * 2 ^ 32)
+    ++ bytes_of 8 list
+    ++ bytes_of 8 (2 + 9 * 2 ^ 32)
+    ++ bytes_of 8 0
+    ++ bytes_of 8 (0 + 6 * 2 ^ 32)
+
+abbrev memory : (address : ℕ) → ℕ
+memory address = cond (ltb address base) 0 (get_or content (address - base) 0)
+
+-- ## Calls
+
+pub record Test : Type 0 where
+  pub name : String
+  pub function : Function
+  -- As in MIR: the function's arguments, and then the size of each path with its zero.
+  pub operands : List Value
+  -- What the runtime puts on its stack for the function.
+  pub built : List Range
+
+abbrev narrow : ℕ → Value
+narrow n = int u32 (pos n)
+
+abbrev wide : ℕ → Value
+wide n = int u64 (pos n)
+
+abbrev at : (address : ℕ) → Value
+at address = ptr (record { address = address; provenance = no_provenance })
+
+abbrev null : Value
+null = at 0
+
+-- The upper half of an `int`'s register may hold anything.
+abbrev in_register : Value → ℕ
+in_register (int u32 (pos n)) = n + 7 * 2 ^ 32
+in_register (int _ (pos n)) = n
+in_register (ptr pointer) = pointer.address
+in_register _ = 0
+
+abbrev registers : List Value → State
+registers operands = record {
+  x = λ n. get_or (map in_register operands) n 0xdead;
+  sp = base;
+  pc = 0;
+  flags = record { n = false; z = false; c = false; v = false };
+  v = λ _. 0;
+  fpcr = 0;
+  fpsr = 0;
+}
+
+mod _ (it : Test) where
+  -- What MIR's meaning of the name gives. `Stubs.DoesTransfer` asks for this.
+  abbrev in_mir : Option Transfer
+  in_mir = do
+    row ← darwin_calls it.name
+    let header_bytes : Bytes =
+        λ i. byte (memory ((row.header it.operands).start.address + i)) no_provenance
+    let list_bytes : Bytes =
+        λ i. byte (memory ((row.list header_bytes it.operands).start.address + i)) no_provenance
+    footprint ← row.footprint header_bytes list_bytes it.operands
+    let transfer = transfer_of it.name footprint
+    only_if (row.accepts (sent_from memory transfer))
+        (with_built it.built (loads_of row it.operands header_bytes) transfer)
+
+  abbrev by_finding : Option Transfer
+  by_finding =
+      bind (row_of it.function) λ row. transfer_at it.function (registers it.operands) row memory
+
+abbrev call : String → Function → List Value → Test
+call name function operands = record {
+  name = name;
+  function = function;
+  operands = operands;
+  built = [];
+}
+
+abbrev with_stack : String → Function → List Value → Test
+with_stack name function operands = record (call name function operands) {
+  built = [ range mode 4 ];
+}
+
+abbrev calls : List Test
+calls = [ call "read" Mac.read [ narrow 3, at buffer, wide 10 ],
+    call "write" Mac.write [ narrow 1, at buffer, wide 10 ],
+    call "pread" Mac.pread [ narrow 3, at buffer, wide 10, wide 77 ],
+    call "pwrite" Mac.pwrite [ narrow 3, at buffer, wide 10, wide 77 ],
+    call "readv" Mac.readv [ narrow 3, at list, wide 2 ],
+    call "writev" Mac.writev [ narrow 3, at list, wide 2 ],
+    call "preadv" Mac.preadv [ narrow 3, at list, wide 2, wide 77 ],
+    call "pwritev" Mac.pwritev [ narrow 3, at list, wide 2, wide 77 ],
+    with_stack "openat" Mac.openat [ narrow 5, at path, narrow (O_CREAT + 1), narrow 420, wide 3 ],
+    call "openat" Mac.openat [ narrow 5, at path, narrow 0, narrow 0, wide 3 ],
+    call "close" Mac.close [ narrow 3 ], call "fstat" Mac.fstat [ narrow 3, at buffer ],
+    call "fstatat" Mac.fstatat [ narrow 5, at path, at buffer, narrow 32, wide 3 ],
+    call "fsync" Mac.fsync [ narrow 3 ],
+    call "fcntl_getfd" Mac.fcntl [ narrow 3, narrow F_GETFD, narrow 0 ],
+    with_stack "fcntl_setfd" Mac.fcntl [ narrow 3, narrow F_SETFD, narrow 420 ],
+    call "fcntl_getfl" Mac.fcntl [ narrow 3, narrow F_GETFL, narrow 0 ],
+    with_stack "fcntl_setfl" Mac.fcntl [ narrow 3, narrow F_SETFL, narrow 420 ],
+    call "fcntl_fullfsync" Mac.fcntl [ narrow 3, narrow F_FULLFSYNC, narrow 0 ],
+    with_stack "fcntl_dupfd_cloexec" Mac.fcntl [ narrow 3, narrow F_DUPFD_CLOEXEC, narrow 420 ],
+    call "ftruncate" Mac.ftruncate [ narrow 3, wide 99 ],
+    call "lseek" Mac.lseek [ narrow 3, wide 99, narrow 1 ],
+    call "renameat" Mac.renameat [ narrow 5, at path, narrow 6, at other_path, wide 3, wide 4 ],
+    call "unlinkat" Mac.unlinkat [ narrow 5, at path, narrow 128, wide 3 ],
+    call "mkdirat" Mac.mkdirat [ narrow 5, at path, narrow 493, wide 3 ],
+    call "__getdirentries64" Mac.getdirentries
+      [ narrow 3, at buffer, wide 2048, at (buffer + 3000) ],
+    call "recvmsg" Mac.recvmsg [ narrow 3, at header, narrow 0 ],
+    call "sendmsg" Mac.sendmsg [ narrow 3, at header, narrow 0 ],
+    call "rmdir" Mac.rmdir [ at path, wide 3 ],
+    call "linkat" Mac.linkat
+      [ narrow 5, at path, narrow 6, at other_path, narrow 64, wide 3, wide 4 ],
+    call "symlink" Mac.symlink [ at path, at other_path, wide 3, wide 4 ],
+    call "readlink" Mac.readlink [ at path, at buffer, wide 200, wide 3 ],
+    call "chmod" Mac.chmod [ at path, narrow 420, wide 3 ],
+    call "fchmod" Mac.fchmod [ narrow 3, narrow 420 ],
+    call "chown" Mac.chown [ at path, narrow 501, narrow 20, wide 3 ],
+    call "fchown" Mac.fchown [ narrow 3, narrow 501, narrow 20 ],
+    call "lchown" Mac.lchown [ at path, narrow 501, narrow 20, wide 3 ],
+    call "flock" Mac.flock [ narrow 3, narrow 2 ],
+    call "futimens" Mac.futimens [ narrow 3, at buffer ],
+    call "futimens" Mac.futimens [ narrow 3, null ],
+    call "getcwd" Mac.getcwd [ at buffer, wide 1024 ], call "chdir" Mac.chdir [ at path, wide 3 ],
+    call "_NSGetExecutablePath" Mac.executable_path [ at buffer, at size ],
+    call "isatty" Mac.isatty [ narrow 1 ], call "pipe" Mac.pipe [ at buffer ],
+    call "clock_gettime" Mac.clock_gettime [ narrow 0, at buffer ],
+    call "nanosleep" Mac.nanosleep [ at buffer, at (buffer + 16) ],
+    call "nanosleep" Mac.nanosleep [ at buffer, null ],
+    call "getentropy" Mac.getentropy [ at buffer, wide 256 ],
+    call "sysconf" Mac.sysconf [ narrow 58 ], call "getpid" Mac.getpid [],
+    call "getuid" Mac.getuid [] ]
+
+agree : map in_mir calls ≡ map by_finding calls
+agree = refl
+
+are_found : all (λ it. is_some (by_finding it)) calls ≡ true
+are_found = refl
+
+-- Each name but `_exit`, which is no transfer, has a call here.
+has_name : (name : String) → Bool
+has_name name = any (λ (it : Test). same_name it.name name) calls || same_name name "_exit"
+
+are_all_there : all (λ (it : Entry). has_name it.0) allowed ≡ true
+unfolding has_name
+are_all_there = refl

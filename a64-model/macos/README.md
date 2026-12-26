@@ -41,9 +41,20 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 
 ## What a model of memory must give
 
-`MemoryModel` is a parameter of the machine, for `../order` to fill. It has a type for memory and one for what a thread has seen, and says which answers a request of an instruction can get (`Serves`), how memory changes by itself (`Moves`), what a function of libSystem reads and writes (`Reads`, `Fills`), and how one thread hands on what it knows (`Releases`, `learns`): that happens at `pthread_create` and from a wake to a wait. `begins` tells it which instruction a thread starts and with which registers, since an instruction's tree doesn't say which registers an address came from. `IsReal` is for models with stores that are promised.
+`MemoryModel` is a parameter of the machine, for `../order` to fill. It has a type for memory and one for what a thread has seen, and says:
 
-`IsUsable` in `Laws` has what a model must meet for a statement about all runs to say something: every request has an answer in each state that a run can reach, and a load gives what was there at the start if nobody has stored. `Proofs/Simple` has a model that meets it, in which all threads see each store at once. It isn't Arm's. The same file has one that never answers, and shows that the laws refuse it. Two things aren't among the laws: that a real state always has a next one that is real, and that the model allows all that Arm does.
+| | |
+|---|---|
+| `begins`, `Serves`, `ends` | what an instruction does. `begins` gets the instruction and the registers, since its tree doesn't say which registers an address came from. `Serves` says which answers a request can get |
+| `Moves` | how memory changes by itself |
+| `changes` | that the system changed x18 |
+| `enters`, `Reads`, `Fills`, `returns` | what a function of libSystem does to its thread, and to the bytes of a call |
+| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores have to be made before it. With `arm` of `../order/macos` they always are, which holds on a Mac only with a `dmb ish` before and after the call: see `barriers.c` below |
+| `Compares` | the load with which a thread that falls asleep compares the word |
+| `IsReal`, `IsSettled` | for models with stores that are promised: that each promise can still be kept, and that each is |
+| `IsFair` | what a run without an end must do, such as that stores arrive |
+
+`IsUsable` in `Laws` has what a model must meet for a statement about all runs to say something: every request, read, fill, call and comparison has an answer in each state that a run can reach, and a load gives what was there at the start if nobody has stored. `Proofs/Simple` has a model that meets it, in which all threads see each store at once. It isn't Arm's. The same file has one that never answers, and shows that the laws refuse it. Two things aren't among the laws: that a real state always has a next one that is real, which `../order` proves of its model, and that the model allows all that Arm does.
 
 ## The plain file
 
@@ -55,13 +66,14 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 |---|---|
 | `Loading` | Every valid file has a `Loaded` state, for every launch and model of memory |
 | `Reading` | A file has only one layout, whichever description it came from |
-| `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them |
+| `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them. It calls `_exit` between two `dmb ish` |
 | `Hello`, `Maps`, `Threaded` | Three more descriptions with their bytes: a file that writes a line, one that maps a page and uses it, and one that starts a thread and waits for it. macOS runs all three |
 | `Placed` | Where the parts of such a small file lie, whatever launch it has: which pages are mapped, what they hold, that the 64 KiB below the first `sp` are apart from them, and the same of a page that `mmap` gave |
 | `Running` | In the model the file of `Tiny` can end with status 42 |
-| `Always` | It always does: on every run, from every `Loaded` state, unless it is killed |
+| `Always` | It always does: on every run, from every `Loaded` state, unless it is killed. That is with each model of memory that meets `LoadsFirst` |
+| `Unchanged` | `LoadsFirst`: as long as no thread stores, each load gives the first bytes. `Simple` meets it |
 | `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
-| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it. While a call only reads a buffer, an atomic operation of another thread that finds something else there than it wants is defined, and one that changes the bytes isn't |
+| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it. An empty buffer may lie anywhere, even among bytes that another thread is storing to. While a call only reads a buffer, an atomic operation of another thread that finds something else there than it wants is defined, and one that changes the bytes isn't |
 | `Refused` | 26 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
 | `Steps` | Of single steps: new pages are none that the program has, `mmap` gives zeros, a new thread sees what its maker did, an answer follows its row, what is kept over a call and what is lost, and which accesses fault |
 | `Answers` | Examples of answers that `allows` accepts and refuses |
@@ -76,6 +88,7 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 |---|---|---|
 | `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
 | `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello`, `Maps` or `Threaded` without AnTT, for `NAME` in small letters | The bytes are those of the proofs. When run they end with 42, with 4 after `hi!`, with 42, and with 42, on both chips. `Threaded` did so in 556 runs on the M1 Max and 300 on the M5 Max. `hello` ends with 255 if descriptor 1 is closed |
+| `barriers.c` | lets two threads store and load around a call, for 56 of the 58 functions (all but `_exit` and `pthread_create`), and counts how often a load passed an earlier store or load, or a store an earlier store: once with the call alone, once with a `dmb ish` before and after it | Alone, seven functions let it pass, the same on both chips: `clock_gettime` for the real time, `getpid`, `sysconf`, `_NSGetExecutablePath`, `__error`, `pthread_attr_init`, `pthread_attr_setdetachstate`. The others were never seen to: those that enter the kernel, and `clock_gettime` for the monotonic time. For these seven stores also passed stores, far less often, on both chips, and loads passed loads, on the M5 Max only once. The functions that enter the kernel are too slow to show either. Between two `dmb ish` nothing was seen for any function |
 | `late.c` | closes a terminal whose output nobody reads, so that `close` hangs, and calls `dup` in another thread meanwhile | It gets the number that is being closed, on both chips |
 | `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42, and 45 with 40 random ones on 26C91. 3 with one changed byte are killed. All on both chips |
 | `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 101 mistakes are found, 55 of them by a proof that fails |

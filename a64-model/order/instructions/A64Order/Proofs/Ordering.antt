@@ -1,0 +1,267 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Waiting.antt` for code with barriers: after a `dmb ish`, a `dmb ishld` or a call stores wait for what each
+-- register rests on. So a register that was just loaded may say where a jump goes, if a barrier stands between.
+
+from A64.Machine.Program use Answer, Program, Request, ask, barrier, load, ret, store, update
+from A64.Machine.State use State
+from A64.Syntax.Integer use Barrier, all, loads
+from A64Order.Arm use
+    Arm, ArmReaches, Runner, asking, beginning, ending, executes, first_runner, goes_on, moved,
+    nothing, promises, starts, then_step
+from A64Order.Code use
+    Code, Item, acts, began, calls, inside, item_at, needs, ready, returned, went_on
+from A64Order.Doing use Doing, Needs
+from A64Order.Proofs.Knowing use AllKnown, Fact
+from A64Order.Proofs.Waiting use
+    Holds, Leads, LeadsWell, Next, Table, WaitsWell, asks_next, asks_well, begins_well, ends_well,
+    first_step, last_step, waits_there, which_next
+from A64Order.Registers use number
+from A64Order.Statement use RunWaits, waited_for
+use ByteOrder.Language as Small
+from ByteOrder.Language use ThreadId
+from ByteOrder.Promising use Memory, Views
+from ByteOrder.Proofs.Ordering use
+    RestsBelow, call_orders, full_orders, loads_order, looked_so_far, results_below, still_below
+from ByteOrder.Proofs.Reading use Executes, does, finishes
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data IsOrdering : Barrier → Type 0 where
+  orders_all : IsOrdering all
+  orders_loads : IsOrdering loads
+
+-- The instruction is a barrier.
+pub record OrdersAll (it : Doing) (s : State) : Type 0 where
+  pub kind : Barrier
+  pub is_ordering : IsOrdering kind
+  pub last : State
+  pub is_barrier : it.step s ≡ ask (barrier kind) λ _. ret last
+
+-- Each instruction leaves behind what is known where the thread goes on, or it is a barrier.
+abbrev pub CodeKnows : Table → Code → Type 0
+CodeKnows table code =
+    (id : ThreadId) (s : State) (i : Doing)
+    → item_at code id s.pc ≡ some (acts i)
+    → LeadsWell table id s (acts i) (i.step s) ⊎ OrdersAll i s
+
+-- Later stores wait for what each register rests on.
+abbrev AllWait : Views → Type 0
+AllWait s = (register : ℕ) → s.rests register ≤ waited_for s
+
+all_known : (s : Views) (facts : List Fact) → AllWait s → AllKnown s facts
+all_known _ [] _ = tt
+all_known s (fact ∷ rest) waits = (omega (waits (number fact.of)), all_known s rest waits)
+
+finish_waits :
+    {memory : Memory} {id : ThreadId} {s : Views} {results : List Small.Result} {to : Small.Operand}
+    {control : List ℕ} {after : Views}
+    → Executes memory id s (Small.finish results to control) after
+    → AllWait s
+    → AllWait after
+finish_waits {s = s} {results} finishes waits register =
+    omega (results_below (waited_for s) s waits results s.known s.rests waits register)
+
+-- How far the thread is in a barrier or a call.
+data InOrder (views : Views) (rest : Program State) : Type 0 where
+  waits_yet : (kind : Barrier) (last : State)
+      → IsOrdering kind
+      → rest ≡ ask (barrier kind) (λ _. ret last)
+      → InOrder views rest
+  has_waited : (last : State) → rest ≡ ret last → AllWait views → InOrder views rest
+
+mod _ (table : Table) (code : Code) (knows : CodeKnows table code) where
+  abbrev OnWay : ThreadId → Runner → Type 0
+  OnWay _ (record { phase = ready _; views = _ }) = Unit
+  OnWay id (record { phase = inside start _ _ rest; views = views }) =
+      (it : Item)
+      → item_at code id start.pc ≡ some it
+      → LeadsWell table id start it rest ⊎ InOrder views rest
+
+  record Good (id : ThreadId) (now : Runner) : Type 0 where
+    known : Holds table id now
+    on_way : OnWay id now
+    below : RestsBelow (looked_so_far now.views) now.views
+
+  -- ## A step
+
+  begins_on :
+      {memory : Memory} {views after : Views} (id : ThreadId) (s : State) (it : Item) (answer : ℕ)
+      → item_at code id s.pc ≡ some it
+      → Executes memory id views (beginning it s) after
+      → RestsBelow (looked_so_far views) views
+      → OnWay id (record { phase = moved code id (ready s) answer; views = after })
+  unfolding Leads
+  begins_on {memory} {views} {after} id s it answer here does_it below =
+      subst (λ phase. OnWay id (record { phase = phase; views = after }))
+        (sym (ap (λ it. elim it [ some it ↦ began it s answer | none ↦ ready s ]) here))
+        (go it here does_it)
+    where
+      go : (it : Item)
+          → item_at code id s.pc ≡ some it
+          → Executes memory id views (beginning it s) after
+          → OnWay id (record { phase = began it s answer; views = after })
+      go (acts i) here _ = λ other same.
+          subst (λ it. LeadsWell table id s it (i.step s) ⊎ InOrder after (i.step s))
+            (some-injective _ _ (sym here ∙ same))
+            (elim (knows id s i here) [
+              | inl leads ↦ inl leads
+              | inr it ↦ inr (waits_yet it.kind it.last it.is_ordering it.is_barrier)
+            ])
+      go (calls call) _ does_it =
+          λ _ _. inr (has_waited (returned call s answer) refl (call_orders does_it below))
+
+  -- What the next step is, by the tree that is left.
+  abbrev small_of : Needs → (loaded stored : ℕ) → Program State → Small.Instruction
+  small_of it loaded stored (ask asked _) = asking it loaded stored asked
+  small_of _ _ _ _ = nothing
+
+  orders_now :
+      {memory : Memory} {id : ThreadId} {s after : Views} {it : Needs} {loaded stored : ℕ}
+      {kind : Barrier}
+      → IsOrdering kind
+      → Executes memory id s (asking it loaded stored (barrier kind)) after
+      → RestsBelow (looked_so_far s) s
+      → AllWait after
+  orders_now orders_all does_it below = full_orders does_it below
+  orders_now orders_loads does_it below = loads_order does_it below
+
+  asks_on :
+      {memory : Memory} {id : ThreadId} {views after : Views} (start : State) (it : Item)
+      (loaded stored : ℕ) (asked : Request) (rest : Answer asked → Program State) (answer : ℕ)
+      → item_at code id start.pc ≡ some it
+      → Executes memory id views (asking (needs it) loaded stored asked) after
+      → RestsBelow (looked_so_far views) views
+      → LeadsWell table id start it (ask asked rest) ⊎ InOrder views (ask asked rest)
+      → OnWay id
+          (record { phase = went_on start loaded stored (ask asked rest) answer; views = after })
+  unfolding Leads
+  asks_on {memory} {id} {views} {after} start it loaded stored asked rest answer here does_it below
+        (inl leads) =
+      go asked rest leads
+    where
+      as_it : {rest : Program State}
+          → LeadsWell table id start it rest
+          → (other : Item) → item_at code id start.pc ≡ some other
+          → LeadsWell table id start other rest ⊎ InOrder after rest
+      as_it {rest} leads other same = inl (
+          subst (λ it. LeadsWell table id start it rest) (some-injective _ _ (sym here ∙ same))
+            leads)
+
+      go : (asked : Request) (rest : Answer asked → Program State)
+          → LeadsWell table id start it (ask asked rest)
+          → OnWay id (record {
+            phase = went_on start loaded stored (ask asked rest) answer;
+            views = after;
+          })
+      go (load _ _ _) _ leads = as_it (leads answer)
+      go (store _ _ _ _) _ leads = as_it (leads tt)
+      go (update _ _ _) _ leads = as_it (leads answer)
+      go (barrier _) _ leads = as_it (leads tt)
+  asks_on {memory} {id} {views} {after} start it loaded stored asked rest answer here does_it below
+        (inr (waits_yet kind last is_ordering is_barrier)) =
+      subst
+        (λ tree.
+          OnWay id (record { phase = went_on start loaded stored tree answer; views = after }))
+        (sym is_barrier)
+        λ _ _. inr (
+          has_waited last refl (
+            orders_now {it = needs it} {loaded = loaded} {stored = stored} is_ordering
+              (subst
+                (λ tree. Executes memory id views (small_of (needs it) loaded stored tree) after)
+                is_barrier does_it)
+              below))
+  asks_on _ _ _ _ _ _ _ _ _ _ (inr (has_waited _ never _)) = absurd (true≢false (ap asks never))
+    where
+      asks : Program State → Bool
+      asks (ask _ _) = true
+      asks _ = false
+
+  ends_on : {memory : Memory} {id : ThreadId} {views after : Views} (start last : State) (it : Item)
+      → Executes memory id views (ending (needs it) start last) after
+      → AllKnown views (table id start.pc)
+      → LeadsWell table id start it (ret last) ⊎ InOrder views (ret last)
+      → AllKnown after (table id last.pc)
+  unfolding Leads
+  ends_on start last it does_it known (inl leads) =
+      ends_well table code start last it leads does_it known
+  ends_on {id = id} {after = after} _ last _ does_it _ (inr (has_waited _ _ waits)) =
+      all_known after (table id last.pc) (finish_waits does_it waits)
+  ends_on _ _ _ _ _ (inr (waits_yet _ _ _ never)) = absurd (true≢false (ap ends never))
+    where
+      ends : Program State → Bool
+      ends (ret _) = true
+      ends _ = false
+
+  goes_good :
+      {memory : Memory} {id : ThreadId} {now : Runner} {after : Views} {small : Small.Instruction}
+      → Next table code id now.phase small
+      → Executes memory id now.views small after
+      → Good id now
+      → (answer : ℕ) → Good id (record { phase = moved code id now.phase answer; views = after })
+  goes_good {id = id} {now = record { phase = _; views = views }} (first_step {s} {it} here) does_it
+        good answer =
+      record {
+        known = begins_well table code s it here does_it good.known answer;
+        on_way = begins_on id s it answer here does_it good.below;
+        below = still_below does_it good.below;
+      }
+  goes_good {id = id} {now = record { phase = _; views = views }}
+        (asks_next {start} {it} {loaded} {stored} {asked} {rest} here) does_it good answer =
+      record {
+        known =
+            asks_well table code start (needs it) loaded stored asked rest does_it good.known
+              answer;
+        on_way =
+            asks_on start it loaded stored asked rest answer here does_it good.below
+              (good.on_way it here);
+        below = still_below does_it good.below;
+      }
+  goes_good {id = id} {now = record { phase = _; views = views }}
+        (last_step {start} {last} {it} here) does_it good _ =
+      record {
+        known = ends_on start last it does_it good.known (good.on_way it here);
+        on_way = tt;
+        below = still_below does_it good.below;
+      }
+
+  -- ## Runs
+
+  good_along : {arm : Arm} → ArmReaches code arm → (id : ThreadId) → Good id (arm.threads id)
+  good_along starts id = record {
+    known = all_known (first_runner code id).views (table id (code.states id).pc) λ _. omega;
+    on_way = tt;
+    below = record { rests = λ _. omega; forward_rests = λ _. omega };
+  }
+  good_along (then_step before (promises _)) id = good_along before id
+  good_along
+        (then_step {before = now} before (executes who {instruction} choice {after} here does_it))
+        id =
+      go (eqb id who) refl (good_along before)
+    where
+      go : (same : Bool)
+          → eqb id who ≡ same
+          → ((id : ThreadId) → Good id (now.threads id))
+          → Good id (cond same (goes_on code who (now.threads who) after) (now.threads id))
+      go false _ good = good id
+      go true same good =
+          subst (λ id. Good id (goes_on code who (now.threads who) after)) grind_qf
+            (goes_good (which_next table code who (now.threads who).phase here)
+              (does now.memory who (now.threads who).views instruction choice after does_it)
+              (good who) _)
+
+  -- All runs of the code wait.
+  pub waits_by_order :
+      WaitsWell code table → {arm : Arm} (reached : ArmReaches code arm) → RunWaits reached
+  unfolding RunWaits
+  waits_by_order _ starts = tt
+  waits_by_order well (then_step before (promises _)) = (waits_by_order well before, tt)
+  waits_by_order well (then_step {before = now} before (executes who _ _ _)) =
+      (waits_by_order well before,
+        waits_there table code who (now.threads who) well (good_along before who).known)

@@ -1,0 +1,279 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the program has asked for, after a step in `mmap`, `munmap` or `mprotect`.
+
+use A64.Machine.Program
+from MacOS.Function use create_thread, exit
+from MacOS.Machine.Environment use Sleeper, change
+from MacOS.Machine.Interface use Event, Notice, ThreadId, noticed, replied, requested
+from MacOS.Machine.Process use Process, Thread, calling, ready, running
+use MacOS.Machine.Service as MacService
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use Ledger
+from RattleBehavior.Budget use Resource, Usage, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Observe use
+    asked_bytes, asks_for_thread, count, events_of, is_unmapping, ledger_of, trace_of
+from RattleFunction.Processor use Processor
+from RattleThreads.Buffers use assigned
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, count_below
+from RattleWhole.Going use has_asked_as
+from RattleWhole.Host use Loading, PlaceOf
+from RattleWhole.Libsystem use Ghost, mac_chip, none_yet, of_other_thread
+from RattleWhole.Memory use is_live
+from RattleWhole.Positions use Position
+from RattleWhole.Stage use Stage, has_asked, owes, still_owed
+from RattleWhole.Tables use at_own, elsewhere
+from RattleWhole.World use HomeFits, Owns, World, world_of
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A notice
+
+pub counts_noted : (amount : Notice → ℕ) (before : List Event) (id : ThreadId) (it : Notice)
+    → count amount (before ++ [ noticed id it ]) ≡ count amount before + amount it
+counts_noted amount [] _ it = omega
+counts_noted amount (requested _ _ ∷ rest) id it = counts_noted amount rest id it
+counts_noted amount (replied _ _ _ ∷ rest) id it = counts_noted amount rest id it
+counts_noted amount (noticed _ first ∷ rest) id it = omega (counts_noted amount rest id it)
+
+abbrev pub notes : Notice → Resource → ℕ
+notes it mapped_bytes = asked_bytes it
+notes it unmappings = is_unmapping it
+notes it new_threads = asks_for_thread it
+
+pub asked_noted : (before : List Event) (id : ThreadId) (it : Notice) (resource : Resource)
+    → (ledger_of (before ++ [ noticed id it ])).asked resource
+      ≡ (ledger_of before).asked resource + notes it resource
+asked_noted before id it mapped_bytes = counts_noted asked_bytes before id it
+asked_noted before id it unmappings = counts_noted is_unmapping before id it
+asked_noted before id it new_threads = counts_noted asks_for_thread before id it
+
+-- It shows nowhere.
+pub trace_noted : (before : List Event) (id : ThreadId) (it : Notice)
+    → trace_of (before ++ [ noticed id it ]) ≡ trace_of before
+trace_noted [] _ _ = refl
+trace_noted (first ∷ rest) id it = ap (λ more. events_of first ++ more) (trace_noted rest id it)
+
+-- ## What is owed
+
+abbrev one_if : Bool → ℕ
+one_if test = cond test 1 0
+
+abbrev pub owed_by : Thread → Resource → ℕ
+owed_by thread unmappings = one_if (owes thread)
+owed_by _ _ = 0
+
+count_same : (limit : ℕ) (one other : ℕ → Bool)
+    → ((at : ℕ) → at < limit → other at ≡ one at)
+    → count_below limit other ≡ count_below limit one
+count_same zero _ _ _ = refl
+count_same (suc limit) one other same =
+    λ i. one_if (same limit omega i) + count_same limit one other (λ at below. same at omega) i
+
+count_changes : (limit : ℕ) (one other : ℕ → Bool) (id : ℕ)
+    → id < limit
+    → ((at : ℕ) → ¬ (at ≡ id) → other at ≡ one at)
+    → count_below limit other + one_if (one id) ≡ count_below limit one + one_if (other id)
+count_changes zero _ _ _ never _ = absurd (omega only never)
+count_changes (suc limit) one other id below same = elim (ℕ_discrete id limit) [
+  | yes is ↦
+      let rest =
+        count_same limit one other
+          λ at less. same at λ equal. absurd (omega only (less, equal, is)) in
+      let here : one_if (one limit) ≡ one_if (one id) = ap (λ at. one_if (one at)) (sym is) in
+      let there : one_if (other limit) ≡ one_if (other id) =
+        ap (λ at. one_if (other at)) (sym is) in
+      omega only (rest, here, there)
+  | no differs ↦
+      let rest = count_changes limit one other id (omega only (below, differs)) same in
+      let here : one_if (other limit) ≡ one_if (one limit) =
+        ap one_if (same limit λ is. differs (sym is)) in
+      omega only (rest, here)
+]
+
+-- ## The start
+
+pub has_asked_later :
+    (thread : Thread) (ghost : Ghost) → ¬ (ghost.home ≡ none_yet) → has_asked thread ghost ≡ true
+has_asked_later thread ghost isnt = grind_qf only isnt
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId)
+    (lives : is_live (now.threads id) ≡ true) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  pub is_counted : id < now.thread_count
+  is_counted = elim (dec_lt id now.thread_count) [
+    | yes below ↦ below
+    | no above ↦
+        absurd (false≢true (sym (ap is_live (old.none_beyond id (omega only above))) ∙ lives))
+  ]
+
+  pub owed_after : (thread : Thread) (resource : Resource)
+      → still_owed (record now { threads = change now.threads id thread }) resource
+          + owed_by (now.threads id) resource
+        ≡ still_owed now resource + owed_by thread resource
+  owed_after thread mapped_bytes = refl
+  owed_after thread new_threads = refl
+  owed_after thread unmappings =
+      count_changes now.thread_count (λ other. owes (now.threads other))
+        (λ other. owes (change now.threads id thread other)) id is_counted
+        (λ other differs. ap owes (elsewhere now.threads id thread differs))
+      ∙ ap (λ (thread : Thread). still_owed now unmappings + one_if (owes thread))
+          (at_own now.threads id thread)
+
+  -- Another thread than the first is there only if the first one's region is.
+  is_with_others : ¬ (id ≡ 0) → eqb now.thread_count 1 ≡ false
+  is_with_others isnt_first = let below = is_counted in grind only (below, isnt_first)
+
+  abbrev first_world : World
+  first_world = world_of loading.fixed.attribute_at is_chosen now 0
+
+  has_asked_first : {left : ℕ} {thread : Thread} {task : Task P}
+      → Position loading.fixed abi place.start 0 first_world left thread task
+      → ¬ (id ≡ 0)
+      → has_asked_as loading abi old id thread task ≡ true
+  has_asked_first position isnt_first = by_position position
+    where
+      has_home :
+          {ghost : Ghost} {has_place : Bool} {asleep : List Sleeper} (thread : Thread)
+          {sees : ℕ → ℕ}
+          → Owns loading.fixed.attribute_at place.start 0
+              (record first_world { sees = sees })
+              ghost has_place asleep
+          → has_asked thread ghost ≡ true
+      has_home {ghost} thread {sees} owns = has_asked_later thread ghost λ none. false≢true (
+          sym (is_with_others isnt_first)
+          ∙ (subst
+              (HomeFits loading.fixed.attribute_at place.start 0
+                (record first_world { sees = sees }) ghost.c_stack)
+              none owns.home).1)
+
+      asked_of_other : {ghost : Ghost} (thread : Thread)
+          → ghost.home ≡ of_other_thread
+          → has_asked thread ghost ≡ true
+      asked_of_other {ghost} thread other = has_asked_later thread ghost λ none. absurd cc
+
+      by_position : {left : ℕ} {thread : Thread} {task : Task P}
+          → Position loading.fixed abi place.start 0 first_world left thread task
+          → has_asked_as loading abi old id thread task ≡ true
+      by_position (Position.isnt_there _) = refl
+      by_position (Position.has_ended _) = refl
+      by_position (Position.in_code {s} at) = has_home (ready s) at.usual.owns
+      by_position (Position.in_instruction {s} {rest} at) = has_home (running s rest) at.owns
+      by_position (Position.after_instruction {s} {after} at) =
+          has_home (running s (A64.Machine.Program.ret after)) at.usual.owns
+      by_position (Position.at_trap {s} {why} at) =
+          has_home (running s (A64.Machine.Program.exit why)) at.owns
+      by_position (Position.in_call {function} {s} {pins} {rest} at) =
+          has_home (calling function s pins rest) at.owns
+      by_position (Position.in_quiet_call {function} {s} {pins} {rest} at) =
+          has_home (calling function s pins rest) at.owns
+      by_position (Position.coming_back {s} {pins} {rest} at) =
+          has_home (calling create_thread s pins rest) at.owns
+      by_position (Position.exiting {code} {s} {pins} at) =
+          has_home (calling exit s pins (MacService.Service.exit code)) at.owns
+      by_position (Position.loading_errno {thread} at) = has_home thread at.owns
+      by_position (Position.beginning {thread} at) = asked_of_other thread at.is_other
+      by_position (Position.ending {thread} at) = asked_of_other thread at.is_other
+
+  pub starts_as : {trace : List Event} (thread : Thread) (task : Task P)
+      → (id ≡ 0
+          → has_asked_as loading abi old id thread task ≡ false
+          → (ledger_of trace).asked mapped_bytes ≡ 0)
+      → has_asked_as loading abi old id
+          (change now.threads id thread 0)
+          (assigned beside.tasks id task 0)
+        ≡ false
+      → (ledger_of trace).asked mapped_bytes ≡ 0
+  starts_as thread task its early = elim (ℕ_discrete 0 id) [
+    | yes is ↦ its (sym is) (
+        subst (λ thread. has_asked_as loading abi old id thread task ≡ false)
+          (ap (change now.threads id thread) is ∙ at_own now.threads id thread)
+          (subst
+            (λ task. has_asked_as loading abi old id (change now.threads id thread 0) task ≡ false)
+            (ap (assigned beside.tasks id task) is ∙ at_own beside.tasks id task) early))
+    | no differs ↦ absurd (false≢true (
+          sym early
+          ∙ ap (λ thread. has_asked_as loading abi old id thread (assigned beside.tasks id task 0))
+              (elsewhere now.threads id thread differs)
+          ∙ ap (has_asked_as loading abi old id (now.threads 0))
+              (elsewhere beside.tasks id task differs)
+          ∙ has_asked_first (old.positions 0) λ is. differs (sym is)))
+  ]
+
+  -- ## If the thread owes as much as before
+
+  pub owed_still : (thread : Thread)
+      → owes thread ≡ owes (now.threads id)
+      → (resource : Resource)
+      → still_owed (record now { threads = change now.threads id thread }) resource
+        ≡ still_owed now resource
+  owed_still thread same mapped_bytes = refl
+  owed_still thread same new_threads = refl
+  owed_still thread same unmappings =
+      let counted : still_owed (record now { threads = change now.threads id thread }) unmappings
+            + one_if (owes (now.threads id))
+          ≡ still_owed now unmappings + one_if (owes thread) =
+        owed_after thread unmappings in
+      let equal : one_if (owes thread) ≡ one_if (owes (now.threads id)) = ap one_if same in
+      omega only (counted, equal)
+
+  -- Neither side has asked for more.
+  pub asks_no_more : (thread : Thread)
+      → owes thread ≡ owes (now.threads id)
+      → (resource : Resource)
+      → (ledger_of now.trace).asked resource
+          + still_owed (record now { threads = change now.threads id thread }) resource
+        ≤ beside.ledger.asked resource + start_takes resource
+  asks_no_more thread same resource =
+      let before = old.ledger.asked resource in
+      let equal = owed_still thread same resource in omega only (before, equal)
+
+  pub starts_still : (thread : Thread) (task : Task P)
+      → (has_asked_as loading abi old id thread task ≡ false
+          → has_asked_as loading abi old id (now.threads id) (beside.tasks id) ≡ false)
+      → has_asked_as loading abi old id
+          (change now.threads id thread 0)
+          (assigned beside.tasks id task 0)
+        ≡ false
+      → (ledger_of now.trace).asked mapped_bytes ≡ 0
+  starts_still thread task as_early = starts_as {trace = now.trace} thread task λ is early.
+      old.ledger.starts (
+        subst (λ who. has_asked_as loading abi old id (now.threads who) (beside.tasks who) ≡ false)
+          is (as_early early))
+
+  -- The thread owes something else now.
+  pub asks_as_owed : (thread : Thread) (ledger : Ledger) (resource : Resource)
+      → owed_by thread resource + beside.ledger.asked resource
+        ≤ owed_by (now.threads id) resource + ledger.asked resource
+      → (ledger_of now.trace).asked resource
+          + still_owed (record now { threads = change now.threads id thread }) resource
+        ≤ ledger.asked resource + start_takes resource
+  asks_as_owed thread ledger resource more =
+      let before = old.ledger.asked resource in
+      let owed = owed_after thread resource in omega only (before, owed, more)
+
+  -- ## After a notice
+
+  -- Beside, the ledger has grown by at least as much, but for what was owed before and is owed now.
+  pub asks_as_noted : (thread : Thread) (notice : Notice) (ledger : Ledger) (resource : Resource)
+      → notes notice resource + owed_by thread resource + beside.ledger.asked resource
+        ≤ owed_by (now.threads id) resource + ledger.asked resource
+      → (ledger_of (now.trace ++ [ noticed id notice ])).asked resource
+          + still_owed (record now { threads = change now.threads id thread }) resource
+        ≤ ledger.asked resource + start_takes resource
+  asks_as_noted thread notice ledger resource more =
+      let before = old.ledger.asked resource in
+      let noted = asked_noted now.trace id notice resource in
+      let owed = owed_after thread resource in omega only (before, noted, owed, more)

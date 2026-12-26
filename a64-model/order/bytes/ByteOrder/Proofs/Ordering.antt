@@ -1,0 +1,151 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread knows rests on loads that it has made, on what stores wait for, or on what all later accesses
+-- wait for. So after `dmb ish`, `dmb ishld` or a call all later accesses wait for what each register rests on.
+
+from ByteOrder.Language use
+    Event, Instruction, LoadKind, Operand, Result, ThreadId, Write, acquires, call, fence, full,
+    loads, operand_of, set
+from ByteOrder.Promising use Memory, Views, byte_rests, byte_view, with_views
+from ByteOrder.Proofs.Bytes use most_in_each, most_in_less
+from ByteOrder.Proofs.Later use makes_only, view_past
+from ByteOrder.Proofs.Reading use
+    Executes, Makes, chooses, computes, does_call, does_full, does_load, does_loads, does_store,
+    does_stores, fails, finishes, jumps, load_rests, load_view, needs, no_more, one_more, place,
+    rests_of, updates
+from Prim.Native.Nat use max, ℕ, ◌≤◌
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+
+abbrev pub looked_so_far : Views → ℕ
+looked_so_far s = max s.read (max s.control s.acquired)
+
+pub record RestsBelow (bound : ℕ) (s : Views) : Type 0 where
+  pub rests : (register : ℕ) → s.rests register ≤ bound
+  pub forward_rests : (address : ℕ) → s.forward_rests address ≤ bound
+
+rests_of_below :
+    {bound : ℕ} {s : Views} → RestsBelow bound s → (it : Operand) → rests_of s it ≤ bound
+rests_of_below {bound} {s} below it = view_past it.uses s.rests bound below.rests
+
+mod _ {memory : Memory} {s : Views} (below : RestsBelow (looked_so_far s) s) (kind : LoadKind)
+    (bytes : ℕ) (at : Operand) (time : ℕ → ℕ) where
+  abbrev after_it : ℕ
+  after_it = max (load_view memory s bytes at kind time) (looked_so_far s)
+
+  load_rests_below : load_rests memory s bytes at kind time ≤ after_it
+  load_rests_below = omega (rests_of_below below at,
+      most_in_less bytes (place s at) (byte_rests memory s time) after_it λ address inside.
+        grind_qf (most_in_each bytes (place s at) (byte_view memory s time) address inside,
+          below.forward_rests address))
+
+makes_below :
+    {memory : Memory} {id : ThreadId} {is_release : Bool} {before needs rests bound : ℕ}
+    {writes : List Write} {s last : Views}
+    → rests ≤ bound
+    → Makes memory id is_release before needs rests writes s last
+    → RestsBelow bound s
+    → RestsBelow bound last
+makes_below _ no_more below = below
+makes_below all (one_more time _ rest) below = makes_below all rest (record {
+  rests = below.rests;
+  forward_rests = λ address. grind_qf (all, below.forward_rests address);
+})
+
+pub results_below :
+    (bound : ℕ) (s : Views) (all : (register : ℕ) → s.rests register ≤ bound)
+    (results : List Result) (known rests : ℕ → ℕ)
+    → ((register : ℕ) → rests register ≤ bound)
+    → (register : ℕ) → (with_views s results known rests).1 register ≤ bound
+unfolding with_views
+results_below _ _ _ [] _ _ rests_there = rests_there
+results_below bound s all (it ∷ rest) known rests rests_there =
+    let from : Operand = operand_of it s.own.registers in
+    results_below bound s all rest (set known it.into (needs s from))
+      (set rests it.into (max (rests_of s it.by) (rests_of s from)))
+      λ register. grind_qf (view_past it.by.uses s.rests bound all,
+        view_past from.uses s.rests bound all, rests_there register)
+
+raised : {less more : ℕ} {s : Views} → less ≤ more → RestsBelow less s → RestsBelow more s
+raised early below = record {
+  rests = λ register. omega (early, below.rests register);
+  forward_rests = λ address. omega (early, below.forward_rests address);
+}
+
+pub still_below : {memory : Memory} {id : ThreadId} {s after : Views} {instruction : Instruction}
+    → Executes memory id s instruction after
+    → RestsBelow (looked_so_far s) s
+    → RestsBelow (looked_so_far after) after
+still_below {s = s} (does_load {kind} {into} {bytes} {at} time _ _) below = record {
+  rests = λ register. grind (load_rests_below below kind bytes at time, below.rests register);
+  forward_rests = λ address. grind (below.forward_rests address);
+}
+still_below {s = s} (does_store {at} {value} makes) below =
+    let same = makes_only makes in
+    let it =
+      makes_below (omega (rests_of_below below at, rests_of_below below value)) makes below in
+    record {
+      rests = λ register. omega (it.rests register, same.read, same.control, same.acquired);
+      forward_rests =
+          λ address. omega (it.forward_rests address, same.read, same.control, same.acquired);
+    }
+still_below (fails {bytes} {at} time _ _ _) below = record {
+  rests = λ register. grind (load_rests_below below acquires bytes at time, below.rests register);
+  forward_rests = λ address. grind (below.forward_rests address);
+}
+still_below {memory} {s = s} (updates {bytes} {at} {uses} time _ stored_at _ _ update) below =
+    record {
+      rests =
+          λ register. grind (load_rests_below below acquires bytes at time, below.rests register);
+      forward_rests = λ address. grind (update.writes.after_needs, below.forward_rests address);
+    }
+still_below does_full below =
+    raised omega (record { rests = below.rests; forward_rests = below.forward_rests })
+still_below does_loads below =
+    raised omega (record { rests = below.rests; forward_rests = below.forward_rests })
+still_below does_stores below = record { rests = below.rests; forward_rests = below.forward_rests }
+still_below (computes {it}) below = record {
+  rests = λ register. grind_qf (rests_of_below below it, below.rests register);
+  forward_rests = below.forward_rests;
+}
+still_below {s} (chooses {by} {from}) below = record {
+  rests = λ register.
+      grind_qf
+        (rests_of_below below by, rests_of_below below (from (place s by)), below.rests register);
+  forward_rests = below.forward_rests;
+}
+still_below jumps below =
+    raised omega (record { rests = below.rests; forward_rests = below.forward_rests })
+still_below {s} (finishes {results}) below = record {
+  rests = λ register.
+      omega (results_below _ s below.rests results s.known s.rests below.rests register);
+  forward_rests = λ address. omega (below.forward_rests address);
+}
+still_below (does_call _ time _ _) below = record {
+  rests = λ register. grind_qf (below.rests register);
+  forward_rests = λ address. omega (below.forward_rests address);
+}
+
+-- ## After a barrier
+
+pub full_orders : {memory : Memory} {id : ThreadId} {s after : Views}
+    → Executes memory id s (fence full) after
+    → RestsBelow (looked_so_far s) s
+    → (register : ℕ) → after.rests register ≤ max after.control after.acquired
+full_orders does_full below register = omega (below.rests register)
+
+pub loads_order : {memory : Memory} {id : ThreadId} {s after : Views}
+    → Executes memory id s (fence loads) after
+    → RestsBelow (looked_so_far s) s
+    → (register : ℕ) → after.rests register ≤ max after.control after.acquired
+loads_order does_loads below register = omega (below.rests register)
+
+pub call_orders :
+    {memory : Memory} {id : ThreadId} {s : Views} {into : ℕ} {asked : Operand} {is_drained : Bool}
+    {allows : List Event → ℕ → ℕ → Bool} {after : Views}
+    → Executes memory id s (call into asked is_drained allows) after
+    → RestsBelow (looked_so_far s) s
+    → (register : ℕ) → after.rests register ≤ max after.control after.acquired
+call_orders (does_call _ time can _) below register =
+    grind_qf (can.after_needs, below.rests register)
