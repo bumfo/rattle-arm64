@@ -59,6 +59,9 @@ only('codegen/common/interface', *('specs/' + it for it in ('Lib', 'Direct', 'Co
 edit('compiler/backend/codegen/common/interface/specs/Compiled.antt', ('use IsVersion3, X86, host_of', 'use X86, host_of'))
 only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills', 'Lemmas/Foreign')),
     *('lemmas/' + it for it in ('Optimized', 'Optimized/Compiling', 'Optimized/Signatures', 'Optimized/Ways', 'Runtime', 'Recipes', 'Serving', 'Words', 'Tables', 'Locals', 'Statics', 'Loads', 'Functions', 'Holes', 'Values', 'CompiledStatics')))
+# The image's entries are where the linker's file has them, and the inputs are elsewhere.
+edit('compiler/backend/codegen/common/linking/lemmas/Functions.antt', ('    entry = λ _. refl;\n', '    entry = entries_are_linked source choices mapped space growth;\n'),
+    ('from Rattle.x64_linking.specs.Lemmas.Loads use', 'from Rattle.x64_linking.specs.Lemmas.Entries use entries_are_linked\nfrom Rattle.x64_linking.specs.Lemmas.Loads use'))
 # What Linux's executable does is left out of these, and the names of the lemmas' files stay.
 pruned = 'passes/prune/executable'
 only(pruned, 'specs/Hollowed', 'specs/Pruned', 'specs/Vacated', 'lemmas/Closed', 'lemmas/Crates')
