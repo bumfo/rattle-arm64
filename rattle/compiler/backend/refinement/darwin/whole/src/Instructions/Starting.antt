@@ -1,0 +1,234 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The Mac's step `start` in the program's own code. What macOS fetches is what the image has there. Beside, the same
+-- instruction begins, or, at one of the runtime's two traps, the kernel's step is still to come.
+
+from A64.Encoding.Instruction use decode
+from A64.Machine.Program use Exit, Program, exit
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use integer_step
+from A64.Syntax.Instruction use Instruction, integer, memory
+from A64.Syntax.Integer use all as every, barrier, breakpoint, undefined
+from A64.Syntax.Memory use ldr_x, scaled
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.Function use Function
+from MacOS.Machine.Environment use allows_first
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use
+    Next as Fetched, Process, call, finish, instruction, next_at, no_code, ready, running, unknown
+from MacOS.Machine.Step use progress, set_all
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, byte_or_zero, code_only, instruction_at, word_at
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls, Status, overflowed, panicked
+from RattleBehavior.Budget use Usage
+from RattleLanguage.Options use is_some
+from RattleRacesA64.Steps use code_at, has_word
+use RattleThreads.Machine as Middle
+from RattleThreads.Kernel use ends_process
+from RattleWhole.Alike use IsToWait, most
+from RattleWhole.Going use has_asked_as, its_own, nothing_beside, turns
+from RattleWhole.Host use Loading, PlaceOf, mac_host, service_at, trap_at
+from RattleWhole.Instructions.Fetching use as_digits, digits, fetched_is, fetches, spares_x18
+from RattleWhole.Instructions.Trees use each_takes
+from RattleWhole.Instructions.Twinned use each_is_twin
+from RattleWhole.Libsystem use Ghost, keeps_clean, mac_chip
+from RattleWhole.Memory use is_live
+from RattleWhole.Positions use EndsAs, InCode, Position
+from RattleWhole.Sides use Keeps, Next
+from RattleWhole.Stage use Stage, mac_relation, owes
+from RattleWhole.World use world_of
+from native.Bool use eqb, of_all_below
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- An instruction is fetched only at a multiple of 4.
+is_an_instruction : Fetched → Bool
+is_an_instruction (instruction _) = true
+is_an_instruction _ = false
+
+pub is_aligned :
+    {i : Instruction} (is_end : Bool) (found : Option Function) (may aligned : Bool) (word : Option Instruction)
+    (refused : Bool)
+    → cond is_end finish (elim found [
+      | some function ↦ call function
+      | none ↦
+          cond (may && aligned)
+            (elim word [ some it ↦ instruction it | none ↦ unknown ])
+            (cond refused no_code unknown)
+    ])
+      ≡ instruction i
+    → aligned ≡ true
+unfolding is_an_instruction
+is_aligned _ _ _ true _ _ _ = refl
+is_aligned true _ _ false _ _ never = absurd (false≢true (ap is_an_instruction never))
+is_aligned false (some _) _ false _ _ never = absurd (false≢true (ap is_an_instruction never))
+is_aligned false none true false _ true never = absurd (false≢true (ap is_an_instruction never))
+is_aligned false none true false _ false never = absurd (false≢true (ap is_an_instruction never))
+is_aligned false none false false _ true never = absurd (false≢true (ap is_an_instruction never))
+is_aligned false none false false _ false never = absurd (false≢true (ap is_an_instruction never))
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) where
+  by_byte : {at : ℕ} (found : Option ℕ)
+      → is_some found ≡ true
+      → (code_only loading.fixed.image).bytes at ≡ found
+      → now.environment.code at ≡ byte_or_zero ((code_only loading.fixed.image).bytes at)
+  by_byte (some byte) _ is = (old.pages.code _ byte is).0 ∙ sym (ap byte_or_zero is)
+  by_byte none never _ = absurd (false≢true never)
+
+  same_at : {pc : ℕ} (at offset : ℕ)
+      → has_word loading.fixed.image pc ≡ true
+      → offset < 4
+      → pc + offset ≡ at
+      → now.environment.code at ≡ byte_or_zero ((code_only loading.fixed.image).bytes at)
+  same_at {pc} at offset all early is =
+      subst (λ at. now.environment.code at ≡ byte_or_zero ((code_only loading.fixed.image).bytes at)) is
+        (by_byte ((code_only loading.fixed.image).bytes (pc + offset))
+          (of_all_below 4 (λ offset. is_some ((code_only loading.fixed.image).bytes (pc + offset))) all offset
+            early)
+          refl)
+
+  -- Where the image has an instruction, macOS fetches this one.
+  pub same_code : {pc : ℕ} {i : Instruction}
+      → code_at loading.fixed.image pc ≡ some i
+      → decode (number_of (bytes_at now.environment.code pc 4)) ≡ some i
+  same_code {pc} {i} is = by_word (has_word loading.fixed.image pc) refl
+    where
+      found_by : (has : Bool)
+          → has_word loading.fixed.image pc ≡ has
+          → cond has (instruction_at loading.fixed.image pc) none ≡ some i
+      found_by has is_ =
+          sym (ap (λ has. cond has (instruction_at loading.fixed.image pc) none) is_) ∙ is
+
+      by_word : (has : Bool)
+          → has_word loading.fixed.image pc ≡ has
+          → decode (number_of (bytes_at now.environment.code pc 4)) ≡ some i
+      by_word false isnt = absurd (none-ne-some _ (found_by false isnt))
+      by_word true all =
+          ap decode (
+            digits now.environment.code (λ at. byte_or_zero ((code_only loading.fixed.image).bytes at)) pc
+                (same_at pc 0 all omega omega) (same_at (pc + 1) 1 all omega refl)
+                (same_at (pc + 2) 2 all omega refl) (same_at (pc + 3) 3 all omega refl)
+              ∙ sym (as_digits (code_only loading.fixed.image) pc))
+          ∙ found_by true all
+
+  pub same_instruction : {pc : ℕ} {i other : Instruction}
+      → next_at now.environment id pc ≡ instruction i
+      → code_at loading.fixed.image pc ≡ some other
+      → i ≡ other
+  same_instruction {pc} fetched is =
+      some-injective _ _ (sym (fetched_is _ (now.environment.entries pc) _ _ _ fetched).1 ∙ same_code is)
+
+  mod _ (keeps : Keeps (mac_host loading abi place) beside) {s : State} {registers : Registers}
+      {ghost : Ghost} {i : Instruction} (is_ready : now.threads id ≡ ready s)
+      (is_beside : beside.tasks id ≡ Middle.ready (registers, ghost))
+      (there : InCode loading.fixed place.start id
+        (world_of loading.fixed.attribute_at is_chosen now id)
+        (old.left id)
+        s registers ghost)
+      (fetched : next_at now.environment id s.pc ≡ instruction i) (some_place : PlaceOf loading)
+      (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+      (may_hang : HangingCalls) where
+    abbrev Goes : Instruction → Type 0
+    Goes i =
+        Next
+          (mac_relation loading abi start_takes some_place first)
+          may_hang old
+          (record { activity = progress id; event = none })
+          (set_all now id (running s (step i s)) now.memory (now.views id))
+          none
+
+    same_pc : s.pc ≡ registers.state.pc
+    same_pc = ap (λ (it : State). it.pc) there.alike.1
+
+    fetched_there : next_at now.environment id registers.state.pc ≡ instruction i
+    fetched_there = subst (λ pc. next_at now.environment id pc ≡ instruction i) same_pc fetched
+
+    no_entry : loading.fixed.entries registers.state.pc ≡ none
+    no_entry =
+        subst (λ (entries : ℕ → Option Function). entries registers.state.pc ≡ none) old.pages.entries
+          (fetched_is _ (now.environment.entries registers.state.pc) _ _ _ fetched_there).0
+
+    at_4 : eqb (registers.state.pc % 4) 0 ≡ true
+    at_4 =
+        is_aligned (eqb registers.state.pc ((now.environment.first_registers id).x 30))
+          (now.environment.entries registers.state.pc)
+          (allows_first now.environment (λ it. it.executable) registers.state.pc 4) _
+          (decode (number_of (bytes_at now.environment.code registers.state.pc 4))) _ fetched_there
+
+    -- The kernel beside ends the process by its next step.
+    traps : {why : Exit} (other : Instruction) {status : Status}
+        → code_at loading.fixed.image registers.state.pc ≡ some other
+        → step other s ≡ exit why
+        → trap_at loading.fixed place.start registers.state.pc ≡ some (ends_process status)
+        → EndsAs why status
+        → Goes i
+    traps {why} other is exits_so service ends =
+        subst⁻¹ Goes (same_instruction fetched_there is)
+          (subst⁻¹
+            (λ tree.
+              Next
+                (mac_relation loading abi start_takes some_place first)
+                may_hang old
+                (record { activity = progress id; event = none })
+                (set_all now id (running s tree) now.memory (now.views id))
+                none)
+            exits_so
+            (turns loading abi old id beside.stable old.stable {left = 0} some_place first may_hang
+              (subst⁻¹ (λ thread. is_live thread ≡ true) is_ready refl) refl (sym (ap owes is_ready))
+              (λ first_ early. old.ledger.starts (
+                subst
+                  (λ who. has_asked_as loading abi old id (now.threads who) (beside.tasks who) ≡ false) first_
+                  (subst⁻¹ (λ thread. has_asked_as loading abi old id thread (beside.tasks id) ≡ false)
+                    is_ready
+                    (subst⁻¹ (λ task. has_asked_as loading abi old id (ready s) task ≡ false) is_beside
+                      early))))
+              (Position.at_trap (record {
+                status = _;
+                service = rw no_entry service;
+                ends_as = ends;
+                owns = there.usual.owns;
+              }))
+              (nothing_beside loading abi old id is_beside) (its_own loading abi old id)
+              (inr (omega only there.has_left))))
+
+    -- Only `dmb ish` itself makes the note, and then it has yet to be done.
+    is_clean : (i : Instruction)
+        → keeps_clean i ghost.is_clean ≡ true
+        → (now.views id ≡ []) ⊎ IsToWait (step i s)
+    unfolding step integer_step
+    is_clean (integer (barrier every)) _ = inr refl
+    is_clean (integer _) clean = inl (there.usual.is_clean clean)
+    is_clean (memory (scaled ldr_x _ _ _)) clean = inl (there.usual.is_clean clean)
+    is_clean _ never = absurd (false≢true never)
+
+    pub starts_in_code : Goes i
+    unfolding step integer_step
+    starts_in_code = by_code (code_at loading.fixed.image registers.state.pc) refl
+      where
+        goes_on : service_at loading.fixed place.start registers.state ghost ≡ none → Goes i
+        goes_on no_service =
+            fetches loading abi old id is_ready is_beside there fetched no_service keeps some_place first
+              may_hang
+              (each_is_twin i
+                (spares_x18 loading abi old id is_ready is_beside there fetched no_service keeps)
+                there.alike)
+              (each_takes i s) omega (is_clean i)
+
+        by_code : (found : Option Instruction)
+            → code_at loading.fixed.image registers.state.pc ≡ found
+            → Goes i
+        by_code (some (integer (breakpoint code))) is =
+            traps (integer (breakpoint code)) is refl (rw (at_4, is) refl) refl
+        by_code (some (integer (undefined code))) is =
+            traps (integer (undefined code)) is refl (rw (at_4, is) refl) refl
+        by_code _ is = goes_on (rw (no_entry, at_4, is) refl)

@@ -1,0 +1,997 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread that is in a function comes back from it on the machine beside, by its own steps alone, and the function may
+-- have changed every byte of the room below `sp`. So no other thread uses these bytes before. This is about the machine
+-- beside alone. Its kernel may refuse whatever it is asked, so nothing of the outside is needed for it.
+
+from MacOS.Function use Function
+from MacOS.Machine.Interface use ThreadId
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.TheTarget use page_bytes
+from RattleDarwin.Calls use darwin_calls
+from RattleDenotation.Platform use SystemCall
+from RattleFunction.Processor use Processor, Rights, atomic, plain
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use i32, i64
+from RattleLanguage.Value use fits
+from RattleThreads.Buffers use
+    IsPlain, Log, Permits, Store, lets_write, patched, seen_by, stores, through
+use RattleThreads.Kernel.{Service}
+from RattleThreads.Kernel use
+    Service, Transfer, claims_stack, filled_with, fits_buffers, in_lent, in_ranges, maps,
+    request_for, sent_from, sets_up, starts_thread, transfers, unmaps, waits, wakes, whole_pages,
+    yields
+use RattleThreads.Machine as Middle
+use RattleThreads.Machine.{Phase}
+from RattleThreads.Machine use
+    KernelStep, Label, Phase, ProcessStep, Task, UserStep, absent, answered, asking, asleep,
+    by_kernel, by_user, copying, entered, executing, in_kernel, ready, sleeps_at, woken_up, working
+from RattleThreads.Races use holds_unordered
+from RattleThreads.Runs use ProcessSteps, is_being_filled, stays, then_steps
+from RattleWhole.Host use Loading, PlaceOf, mac_host, resumed, service_at
+from RattleWhole.Libsystem use
+    Ghost, Quiet, comes_back, is_at_code, mac_chip, may_change, quiet_at, returns
+from RattleWhole.Sides use steps_append
+from RattleWhole.Tables use at_own, elsewhere
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub any_last : {A : Type 0} (test : A → Bool) (first : List A) (last : A)
+    → test last ≡ true
+    → any test (first ++ [ last ]) ≡ true
+any_last test [] last is = rw is refl
+any_last test (one ∷ rest) last is = by_test (test one) (any_last test rest last is)
+  where
+    by_test : (first : Bool) {rest : Bool} → rest ≡ true → first || rest ≡ true
+    by_test true _ = refl
+    by_test false is = is
+
+through_last : (buffer : List Store) (last : Store) (ram : ℕ → ℕ)
+    → through (buffer ++ [ last ]) ram ≡ patched last.patch (through buffer ram)
+through_last [] _ _ = refl
+through_last (first ∷ rest) last ram = through_last rest last (patched first.patch ram)
+
+small_fits : (result : ℤ) → fits i32 result ≡ true → fits i64 result ≡ true
+small_fits (pos _) small = grind_qf only small
+small_fits (negsuc _) small = grind_qf only small
+
+nothing_fits : (parts : List Range) → fits_buffers parts [] ≡ true
+nothing_fits [] = refl
+nothing_fits (_ ∷ _) = refl
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev host : Middle.Host P
+  host = mac_host loading abi place
+
+  abbrev Beside : Type 0
+  Beside = Middle.Process P
+
+  abbrev pub is_asleep : Task P → Bool
+  is_asleep (in_kernel _ _ (asleep _)) = true
+  is_asleep _ = false
+
+  -- The pages that the thread's own call may get on the way.
+  mod _ (opens : (address : ℕ) → Bool) where
+    -- What the steps of one thread leave of the others. It may wake some that sleep.
+    pub record Kept (id : ThreadId) (now last : Beside) : Type 0 where
+      pub tasks : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → (last.tasks other ≡ now.tasks other) ⊎ (is_asleep (now.tasks other) ≡ true)
+      pub buffers :
+          (other : ThreadId) → ¬ (other ≡ id) → last.memory.buffers other ≡ now.memory.buffers other
+      pub stable : (other : ThreadId) → ¬ (other ≡ id) → last.stable other ≡ now.stable other
+      pub mapped :
+          (address : ℕ) → last.mapped address ≡ true → now.mapped address || opens address ≡ true
+      pub runs : last.ended ≡ none
+
+    pub kept_itself : {id : ThreadId} {now : Beside} → now.ended ≡ none → Kept id now now
+    kept_itself runs = record {
+      tasks = λ _ _. inl refl;
+      buffers = λ _ _. refl;
+      stable = λ _ _. refl;
+      mapped = λ _ is. rw is refl;
+      runs = runs;
+    }
+
+    pub kept_on : {id : ThreadId} {now between last : Beside}
+        → Kept id now between
+        → Kept id between last
+        → Kept id now last
+    kept_on {now} {between} {last} one more = record {
+      tasks = λ other differs. elim (one.tasks other differs) [
+        | inr is ↦ inr is
+        | inl same ↦ elim (more.tasks other differs) [
+          | inl same_too ↦ inl (same_too ∙ same)
+          | inr is ↦ inr (ap is_asleep (sym same) ∙ is)
+        ]
+      ];
+      buffers = λ other differs. more.buffers other differs ∙ one.buffers other differs;
+      stable = λ other differs. more.stable other differs ∙ one.stable other differs;
+      mapped = λ address is.
+          by_test (between.mapped address) (opens address) (now.mapped address) (one.mapped address)
+            (more.mapped address is);
+      runs = more.runs;
+    }
+      where
+        by_test : (between opened now : Bool)
+            → (between ≡ true → now || opened ≡ true)
+            → between || opened ≡ true
+            → now || opened ≡ true
+        by_test true _ _ before _ = before refl
+        by_test false true true _ _ = refl
+        by_test false true false _ _ = refl
+        by_test false false _ _ never = absurd (false≢true never)
+
+    -- The thread's steps come to a state with this.
+    pub record Comes (now : Beside) (id : ThreadId) (Goal : Beside → Type 0) : Type 0 where
+      pub labels : List Label
+      pub last : Beside
+      pub steps : ProcessSteps host now labels last
+      pub kept : Kept id now last
+      pub there : Goal last
+
+    pub is_there : {now : Beside} {id : ThreadId} {Goal : Beside → Type 0}
+        → now.ended ≡ none
+        → Goal now
+        → Comes now id Goal
+    is_there runs it = record {
+      labels = [];
+      last = _;
+      steps = stays;
+      kept = kept_itself runs;
+      there = it;
+    }
+
+    pub then_comes :
+        {now : Beside} {id : ThreadId} {Goal More : Beside → Type 0} (first : Comes now id Goal)
+        → Comes first.last id More
+        → Comes now id More
+    then_comes first more = record {
+      labels = first.labels ++ more.labels;
+      last = more.last;
+      steps = steps_append host first.steps more.steps;
+      kept = kept_on first.kept more.kept;
+      there = more.there;
+    }
+
+    pub goes_to : {now : Beside} {id : ThreadId} {Goal More : Beside → Type 0}
+        → Comes now id Goal
+        → ((last : Beside) → Goal last → More last)
+        → Comes now id More
+    goes_to comes more = record {
+      labels = comes.labels;
+      last = comes.last;
+      steps = comes.steps;
+      kept = comes.kept;
+      there = more comes.last comes.there;
+    }
+
+    pub after_step : {now next : Beside} {id : ThreadId} {label : Label} {More : Beside → Type 0}
+        → now.ended ≡ none
+        → ProcessStep host now id label next
+        → Kept id now next
+        → Comes next id More
+        → Comes now id More
+    after_step {label = label} runs step kept more = record {
+      labels = label ∷ more.labels;
+      last = more.last;
+      steps = then_steps _ runs step more.steps;
+      kept = kept_on kept more.kept;
+      there = more.there;
+    }
+
+    -- The steps of a thread that change its own task and buffer and nothing else.
+    own_step : {now : Beside} {id : ThreadId} (task : Task P)
+        → now.ended ≡ none
+        → Kept id now (Middle.with_task now id task)
+    own_step {now} {id} task runs = record {
+      tasks = λ other differs. inl (elsewhere now.tasks id task differs);
+      buffers = λ _ _. refl;
+      stable = λ _ _. refl;
+      mapped = λ _ is. rw is refl;
+      runs = runs;
+    }
+
+    -- ## In the step back
+
+    abbrev MayAlone : (stable : ℕ → Bool) (start : P.Registers) → Log → Rights → (ℕ → ℕ) → Type 0
+    MayAlone = Middle.MayBeAlone host
+
+    -- Whatever rights the step runs with, it may store there.
+    abbrev pub StoresAt : (stable : ℕ → Bool) (start : P.Registers) → Log → (address : ℕ) → Type 0
+    StoresAt stable start log address =
+        (rights : Rights) (bytes : ℕ → ℕ)
+        → MayAlone stable start log rights bytes
+        → IsPlain rights × (lets_write rights address ≡ true)
+
+    abbrev one_byte : (address : ℕ) → Store
+    one_byte address = record {
+      patch = λ it. cond (eqb it address) (some 0) none;
+      is_unordered = true;
+    }
+
+    abbrev pub Holds : ThreadId → (address : ℕ) → Beside → Type 0
+    Holds id address last = holds_unordered last.memory id address ≡ true
+
+    pub stores_there :
+        {now : Beside} {id : ThreadId} {start : P.Registers} {log : Log} {address : ℕ}
+        → now.ended ≡ none
+        → now.tasks id ≡ executing start log
+        → StoresAt (now.stable id) start log address
+        → Comes now id (Holds id address)
+    stores_there {now} {id} {start} {log} {address} runs is_it may =
+        let action = stores (one_byte address) in
+        after_step runs
+          (by_user is_it (
+            UserStep.acts action
+              (record {
+                finds = λ _ _ never. absurd (none-ne-some _ never);
+                writes_bytes = λ it n is. is_small it n (eqb it address) is;
+                is_drained = λ never. absurd never;
+              })
+              λ rights bytes alone. may_store rights (may rights bytes alone)))
+          (record {
+            tasks = λ other differs.
+                inl (elsewhere now.tasks id (executing start (action ∷ log)) differs);
+            buffers = λ other differs.
+                elsewhere now.memory.buffers id (now.memory.buffers id ++ [ one_byte address ])
+                  differs;
+            stable = λ _ _. refl;
+            mapped = λ _ is. rw is refl;
+            runs = runs;
+          })
+          (is_there runs (
+            subst⁻¹
+              (λ buffer.
+                any (λ (it : Store). it.is_unordered && is_some (it.patch address)) buffer ≡ true)
+              (at_own now.memory.buffers id (now.memory.buffers id ++ [ one_byte address ]))
+              (any_last _ (now.memory.buffers id) (one_byte address) is_one)))
+      where
+        is_one : is_some {A = ℕ} ((one_byte address).patch address) ≡ true
+        is_one = rw (let same : eqb address address ≡ true = grind in same) refl
+
+        is_small : (it n : ℕ) (test : Bool) → cond test (some 0) none ≡ some n → n < 256
+        is_small _ n true is = let same = some-injective _ _ is in omega only same
+        is_small _ _ false never = absurd (none-ne-some _ never)
+
+        within : (it : ℕ) (test : Bool)
+            → eqb it address ≡ test
+            → is_some {A = ℕ} (cond test (some 0) none) ≡ true
+            → it ≡ address
+        within it true same _ = grind only same
+        within _ false _ never = absurd (false≢true never)
+
+        may_store : (rights : Rights)
+            → IsPlain rights × (lets_write rights address ≡ true)
+            → IsPlain rights × Permits rights (stores (one_byte address))
+        may_store (plain _ writable) (is, may) = (is, (λ _ never. absurd (false≢true never),
+            λ it inside.
+              subst⁻¹ (λ it. writable it ≡ true) (within it (eqb it address) refl inside) may))
+        may_store (atomic _) (never, _) = absurd never
+
+    -- At its first address a function is about to run, by a step of the chip that may store into the room.
+    pub function_stores :
+        {stable : ℕ → Bool} {registers : Registers} {ghost : Ghost} {log : Log} {what : Quiet}
+        {address : ℕ}
+        → is_at_code loading.fixed.image registers ≡ false
+        → quiet_at loading.fixed registers.state ghost ≡ some what
+        → may_change what registers.state address ≡ true
+        → StoresAt stable (registers, ghost) log address
+    function_stores {registers = registers} {what = what} {address} no_code is_quiet may rights
+          bytes alone =
+        elim alone.may_run [
+          | inl (code, _) ↦ absurd (false≢true (sym no_code ∙ code))
+          | inr (_, (what_too, is_quiet_too, is, may_store)) ↦
+              let same : what ≡ what_too = some-injective _ _ (sym is_quiet ∙ is_quiet_too) in
+              (is,
+                may_store address
+                  (subst (λ what. may_change what registers.state address ≡ true) same may))
+        ]
+
+    -- So it is for a function that begins, and for one that the kernel has answered.
+    pub begins_there : {now : Beside} {id : ThreadId} {start : P.Registers} {address : ℕ}
+        → now.ended ≡ none
+        → now.tasks id ≡ ready start
+        → host.kernel.service_at start ≡ none
+        → StoresAt now.mapped start [] address
+        → Comes now id (Holds id address)
+    begins_there {now} {id} {start} {address} runs is_it asks may =
+        after_step runs (by_user is_it (UserStep.begins asks))
+          (record {
+            tasks = λ other differs. inl (elsewhere now.tasks id (executing start []) differs);
+            buffers = λ _ _. refl;
+            stable = λ other differs. elsewhere now.stable id now.mapped differs;
+            mapped = λ _ is. rw is refl;
+            runs = runs;
+          })
+          (stores_there runs (at_own now.tasks id (executing start [])) (
+            subst⁻¹ (λ stable. StoresAt stable start [] address) (at_own now.stable id now.mapped)
+              may))
+
+    asks_nothing : (registers : Registers) (ghost : Ghost) {answer : ℤ} {function : Function}
+        → loading.fixed.entries registers.state.pc ≡ some function
+        → ghost.doing ≡ returns answer
+        → service_at loading.fixed place.start registers.state ghost ≡ none
+    asks_nothing _ ghost is_there returns_it = rw (is_there, returns_it) refl
+
+    comes_back_so : (registers : Registers) (ghost : Ghost) {answer : ℤ} {function : Function}
+        → loading.fixed.entries registers.state.pc ≡ some function
+        → ghost.doing ≡ returns answer
+        → quiet_at loading.fixed registers.state ghost ≡ some (comes_back function answer)
+    comes_back_so _ ghost is_there returns_it = rw (is_there, returns_it) refl
+
+    resumes_there :
+        {now : Beside} {id : ThreadId} {registers : Registers} {ghost : Ghost} {service : Service}
+        {result answer : ℤ} {function : Function} {address : ℕ}
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel (registers, ghost) service (answered result)
+        → loading.fixed.entries registers.state.pc ≡ some function
+        → is_at_code loading.fixed.image registers ≡ false
+        → (resumed loading.fixed place.start registers.state ghost result).doing ≡ returns answer
+        → may_change (comes_back function answer) registers.state address ≡ true
+        → Comes now id (Holds id address)
+    resumes_there {now} {id} {registers} {ghost} {result = result} {answer} {function} {address}
+          runs is_it at_entry no_code returns_it may =
+        let after = resumed loading.fixed place.start registers.state ghost result in
+        after_step runs (by_user is_it (UserStep.resumes (refl, refl)))
+          (own_step (ready (registers, after)) runs)
+          (begins_there runs (at_own now.tasks id (ready (registers, after)))
+            (asks_nothing registers after at_entry returns_it)
+            (function_stores no_code (comes_back_so registers after at_entry returns_it) may))
+
+    -- ## What the kernel may answer
+
+    -- The stores that wait reach memory.
+    abbrev IsDrained : ThreadId → Task P → Beside → Type 0
+    IsDrained id task last = (last.memory.buffers id ≡ []) × (last.tasks id ≡ task)
+
+    drains : (buffer : List Store) {now : Beside} {id : ThreadId}
+        → now.ended ≡ none
+        → now.memory.buffers id ≡ buffer
+        → Comes now id (IsDrained id (now.tasks id))
+    drains [] runs is = is_there runs (is, refl)
+    drains (oldest ∷ rest) {now} {id} runs is =
+        after_step runs (ProcessStep.flushes oldest rest is)
+          (record {
+            tasks = λ _ _. inl refl;
+            buffers = λ other differs. elsewhere now.memory.buffers id rest differs;
+            stable = λ _ _. refl;
+            mapped = λ _ is. rw is refl;
+            runs = runs;
+          })
+          (drains rest runs (at_own now.memory.buffers id rest))
+
+    abbrev IsAnswered : ThreadId → P.Registers → Service → Beside → Type 0
+    IsAnswered id registers service last =
+        (result : ℤ) × (last.tasks id ≡ in_kernel registers service (answered result))
+
+    -- Where the kernel is in a call, with what it needs to answer from there.
+    pub data CanAnswer (now : Beside) (id : ThreadId) : Service → Phase → Type 0 where
+      has_answered : {service : Service} {result : ℤ} → CanAnswer now id service (answered result)
+      -- ### Transfers
+      begins_transfer : {it : Transfer} {row : SystemCall}
+          → darwin_calls it.name ≡ some row
+          → CanAnswer now id (transfers it) entered
+      awaits : {it : Transfer} {row : SystemCall} {sent : List (List ℕ)}
+          → darwin_calls it.name ≡ some row
+          → CanAnswer now id (transfers it) (asking sent)
+      fills : {it : Transfer} {wanted : ℕ → ℕ} {result : ℤ}
+          → ((address : ℕ)
+              → in_ranges it.filled address ≡ true
+              → (seen_by now.memory id address ≡ wanted address) ⊎ (wanted address < 256))
+          → CanAnswer now id (transfers it) (copying wanted result)
+      -- ### Pages
+      asks_pages : {size : ℕ} → CanAnswer now id (maps size) entered
+      -- The place that macOS has chosen is still free beside.
+      has_place : {size : ℕ} (start : ℕ)
+          → start % page_bytes ≡ 0
+          → page_bytes ≤ start
+          → end_of (whole_pages (range start size)) + page_bytes ≤ 2 ^ 47
+          → ((address : ℕ)
+              → in_range (whole_pages (range start size)) address ≡ true
+              → (loading.is_loaded address || now.mapped address || now.leaving address ≡ false)
+                × (opens address ≡ true))
+          → CanAnswer now id (maps size) working
+      asks_stack : {probe : ℕ} → CanAnswer now id (claims_stack probe) entered
+      gives_back : {part : Range} → CanAnswer now id (unmaps part) entered
+      -- ### The others
+      asks_thread : CanAnswer now id starts_thread entered
+      goes_to_sleep : {address expected : ℕ} {timeout : Option Range}
+          → CanAnswer now id (waits address expected timeout) entered
+      sleeps : {service : Service} {may_retry : Bool} → CanAnswer now id service (asleep may_retry)
+      wakes_others :
+          {address : ℕ} {count : Option ℕ} → CanAnswer now id (wakes address count) entered
+      gives_way : CanAnswer now id yields entered
+      asks_setting : {settings : Range} → CanAnswer now id (sets_up settings) entered
+      has_setting : {settings : Range} → CanAnswer now id (sets_up settings) working
+
+    -- One step of the kernel that changes nothing else that `Kept` names.
+    pub kernel_step :
+        {now after : Beside} {id : ThreadId} {registers : P.Registers} {service : Service}
+        {phase next : Phase} {More : Beside → Type 0}
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel registers service phase
+        → KernelStep host now id registers service phase next after
+        → Kept id now after
+        → Comes (Middle.with_task after id (in_kernel registers service next)) id More
+        → Comes now id More
+    kernel_step {after = after} {id} {registers} {service} {next = next} runs is_it step kept more =
+        after_step runs (by_kernel is_it step)
+          (kept_on kept (own_step (in_kernel registers service next) kept.runs)) more
+
+    gives_answer :
+        {now after : Beside} {id : ThreadId} {registers : P.Registers} {service : Service}
+        {phase : Phase} (result : ℤ)
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel registers service phase
+        → KernelStep host now id registers service phase (answered result) after
+        → Kept id now after
+        → Comes now id (IsAnswered id registers service)
+    gives_answer {after = after} {id} {registers} {service} result runs is_it step kept =
+        kernel_step runs is_it step kept (
+          is_there kept.runs
+            (result, at_own after.tasks id (in_kernel registers service (answered result))))
+
+    -- What a first step leaves for the others: the bytes that they see, and the pages.
+    pub record Leaves (id : ThreadId) (now after : Beside) : Type 0 where
+      -- It wakes none of them.
+      pub tasks : (other : ThreadId) → ¬ (other ≡ id) → after.tasks other ≡ now.tasks other
+      pub ram : (address : ℕ)
+          → loading.is_loaded address || now.mapped address ≡ true
+          → after.memory.ram address ≡ now.memory.ram address
+      pub leaving : after.leaving ≡ now.leaving
+
+    gives :
+        {now after : Beside} {id : ThreadId} {registers : P.Registers} {service : Service}
+        {phase : Phase} (result : ℤ)
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel registers service phase
+        → KernelStep host now id registers service phase (answered result) after
+        → Kept id now after
+        → {start : Beside} → Leaves id start after
+        → Comes now id λ last. IsAnswered id registers service last × Leaves id start last
+    gives {after = after} {id} {registers} {service} result runs is_it step kept leaves =
+        kernel_step runs is_it step kept (
+          is_there kept.runs ((result,
+              at_own after.tasks id (in_kernel registers service (answered result))),
+            record {
+              tasks = λ other differs.
+                  elsewhere after.tasks id (in_kernel registers service (answered result)) differs
+                  ∙ leaves.tasks other differs;
+              ram = leaves.ram;
+              leaving = leaves.leaving;
+            }))
+
+    after_drain : {now : Beside} {id : ThreadId} {task : Task P} {More : Beside → Type 0}
+        → now.ended ≡ none
+        → now.tasks id ≡ task
+        → ((last : Beside)
+            → last.ended ≡ none
+            → last.tasks id ≡ task
+            → last.memory.buffers id ≡ []
+            → Comes last id More)
+        → Comes now id More
+    after_drain {now} {id} runs is_it more =
+        let first = drains (now.memory.buffers id) runs refl in
+        then_comes first (more first.last first.kept.runs (first.there.1 ∙ is_it) first.there.0)
+
+    -- What a step changes besides the thread's task: nothing that `Kept` names.
+    same_others : {now after : Beside} {id : ThreadId}
+        → now.ended ≡ none
+        → after.ended ≡ now.ended
+        → after.tasks ≡ now.tasks
+        → after.memory.buffers ≡ now.memory.buffers
+        → after.stable ≡ now.stable
+        → after.mapped ≡ now.mapped
+        → Kept id now after
+    same_others runs same_end tasks buffers stable mapped = record {
+      tasks = λ other _. inl (ap (λ (table : ThreadId → Task P). table other) tasks);
+      buffers = λ other _. ap (λ (table : ThreadId → List Store). table other) buffers;
+      stable = λ other _. ap (λ (table : ThreadId → ℕ → Bool). table other) stable;
+      mapped = λ address is. or_left (ap (λ (table : ℕ → Bool). table address) (sym mapped) ∙ is);
+      runs = same_end ∙ runs;
+    }
+      where
+        or_left : {one other : Bool} → one ≡ true → one || other ≡ true
+        or_left is = rw is refl
+
+    -- The kernel stores all that it has yet to store in one piece.
+    mod _ {now : Beside} {id : ThreadId} {registers : P.Registers} {it : Transfer} {wanted : ℕ → ℕ}
+        {result : ℤ} where
+      abbrev pub left_over : Store
+      left_over = record {
+        patch = λ address.
+            cond
+              (in_ranges it.filled address
+                && not (eqb (seen_by now.memory id address) (wanted address)))
+              (some (wanted address)) none;
+        is_unordered = true;
+      }
+
+      abbrev pub has_all : List Store
+      has_all = now.memory.buffers id ++ [ left_over ]
+
+      pub fills_up :
+          now.ended ≡ none
+          → now.tasks id ≡ in_kernel registers (transfers it) (copying wanted result)
+          → ((address : ℕ)
+              → in_ranges it.filled address ≡ true
+              → (seen_by now.memory id address ≡ wanted address) ⊎ (wanted address < 256))
+          → Comes now id λ last. IsAnswered id registers (transfers it) last × Leaves id now last
+      fills_up runs is_it wants =
+          kernel_step runs is_it
+            (KernelStep.copies left_over
+              (record {
+                finds = λ _ _ never. absurd (none-ne-some _ never);
+                writes_bytes = λ address n is.
+                    is_small address n (in_ranges it.filled address)
+                      (eqb (seen_by now.memory id address) (wanted address)) refl refl is;
+                is_drained = λ never. absurd never;
+              })
+              λ address is.
+                is_within address (in_ranges it.filled address)
+                  (eqb (seen_by now.memory id address) (wanted address)) is)
+            (record {
+              tasks = λ _ _. inl refl;
+              buffers = λ other differs. elsewhere now.memory.buffers id has_all differs;
+              stable = λ _ _. refl;
+              mapped = λ _ is. rw is refl;
+              runs = runs;
+            })
+            (gives result runs
+              (at_own now.tasks id (in_kernel registers (transfers it) (copying wanted result)))
+              (KernelStep.has_copied λ address is.
+                ap (λ buffer. through buffer now.memory.ram address)
+                  (at_own now.memory.buffers id has_all)
+                ∙ ap (λ (sees : ℕ → ℕ). sees address)
+                    (through_last (now.memory.buffers id) left_over now.memory.ram)
+                ∙ finds_it address (in_ranges it.filled address)
+                    (eqb (seen_by now.memory id address) (wanted address)) is refl)
+              (kept_itself runs)
+              (record {
+                tasks = λ other differs.
+                    elsewhere now.tasks id
+                      (in_kernel registers (transfers it) (copying wanted result)) differs;
+                ram = λ _ _. refl;
+                leaving = refl;
+              }))
+        where
+          is_small : (address n : ℕ) (inside same : Bool)
+              → in_ranges it.filled address ≡ inside
+              → eqb (seen_by now.memory id address) (wanted address) ≡ same
+              → cond (inside && not same) (some (wanted address)) none ≡ some n
+              → n < 256
+          is_small address n true false inside differs is = elim (wants address inside) [
+            | inl same ↦ absurd (grind only (same, differs))
+            | inr small ↦ let is_n = some-injective _ _ is in omega only (small, is_n)
+          ]
+          is_small _ _ true true _ _ never = absurd (none-ne-some _ never)
+          is_small _ _ false _ _ _ never = absurd (none-ne-some _ never)
+
+          is_within : (address : ℕ) (inside same : Bool)
+              → is_some {A = ℕ} (cond (inside && not same) (some (wanted address)) none) ≡ true
+              → in_lent it.lent address || inside ≡ true
+          is_within address true _ _ = or_true (in_lent it.lent address)
+            where
+              or_true : (one : Bool) → one || true ≡ true
+              or_true true = refl
+              or_true false = refl
+          is_within _ false _ never = absurd (false≢true never)
+
+          finds_it : (address : ℕ) (inside same : Bool)
+              → inside ≡ true
+              → eqb (seen_by now.memory id address) (wanted address) ≡ same
+              → elim (cond (inside && not same) (some (wanted address)) none) [
+                | some n ↦ n
+                | none ↦ seen_by now.memory id address
+              ]
+                ≡ wanted address
+          finds_it _ true false _ _ = refl
+          finds_it _ true true _ same = grind only same
+          finds_it _ false _ never _ = absurd (false≢true never)
+
+    -- The outside may always give an answer that fills no buffer.
+    gets_reply :
+        {now : Beside} {id : ThreadId} {registers : P.Registers} {it : Transfer} {row : SystemCall}
+        {sent : List (List ℕ)}
+        → darwin_calls it.name ≡ some row
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel registers (transfers it) (asking sent)
+        → Comes now id (IsAnswered id registers (transfers it))
+    gets_reply {now} {id} {registers} {it} {row} {sent} is_row runs is_it =
+        let (result, small, allowed) = row.can_answer now.trace (request_for it sent) in
+        kernel_step runs is_it
+          (KernelStep.replies row [] result _ refl is_row allowed (small_fits result small)
+            (nothing_fits it.filled))
+          (same_others runs refl refl refl refl refl)
+          (gives_answer result runs (at_own now.tasks id _)
+            (KernelStep.has_copied λ address _. nothing_filled it.filled address)
+            (kept_itself runs))
+      where
+        nothing_filled : (parts : List Range) (address : ℕ)
+            → seen_by now.memory id address ≡ filled_with parts [] (seen_by now.memory id) address
+        nothing_filled [] _ = refl
+        nothing_filled (_ ∷ _) _ = refl
+
+    grants : {now : Beside} {id : ThreadId} {registers : P.Registers} {size : ℕ} (start : ℕ)
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel registers (maps size) working
+        → start % page_bytes ≡ 0
+        → page_bytes ≤ start
+        → end_of (whole_pages (range start size)) + page_bytes ≤ 2 ^ 47
+        → ((address : ℕ)
+            → in_range (whole_pages (range start size)) address ≡ true
+            → (loading.is_loaded address || now.mapped address || now.leaving address ≡ false)
+              × (opens address ≡ true))
+        → Comes now id λ last. IsAnswered id registers (maps size) last × Leaves id now last
+    grants {now} {id} {size = size} start runs is_it aligned high low free =
+        gives (pos start) runs is_it
+          (KernelStep.grants_pages start aligned high low λ address inside. (free address inside).0)
+          (record {
+            tasks = λ _ _. inl refl;
+            buffers = λ _ _. refl;
+            stable = λ _ _. refl;
+            mapped = λ address is.
+                by_test (in_range (whole_pages (range start size)) address) (now.mapped address)
+                  (λ inside. (free address inside).1) is;
+            runs = runs;
+          })
+          (record {
+            tasks = λ _ _. refl;
+            ram = λ address is.
+                was_there (in_range (whole_pages (range start size)) address)
+                  (loading.is_loaded address) (now.mapped address)
+                  (λ inside. (free address inside).0) is;
+            leaving = refl;
+          })
+      where
+        was_there : (inside loaded mapped : Bool) {leaving : Bool} {byte : ℕ}
+            → (inside ≡ true → loaded || mapped || leaving ≡ false)
+            → loaded || mapped ≡ true
+            → cond inside 0 byte ≡ byte
+        was_there false _ _ _ _ = refl
+        was_there true true _ never _ = absurd (false≢true (sym (never refl)))
+        was_there true false true never _ = absurd (false≢true (sym (never refl)))
+        was_there true false false _ never = absurd (false≢true never)
+
+        by_test : (inside mapped : Bool) {opened : Bool}
+            → (inside ≡ true → opened ≡ true)
+            → inside || mapped ≡ true
+            → mapped || opened ≡ true
+        by_test _ true _ _ = refl
+        by_test true false opened _ = opened refl
+        by_test false false _ never = absurd (false≢true never)
+
+    answers :
+        {now : Beside} {id : ThreadId} {registers : P.Registers} {service : Service} {phase : Phase}
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel registers service phase
+        → CanAnswer now id service phase
+        → Comes now id (IsAnswered id registers service)
+    answers runs is_it (has_answered {result = result}) = is_there runs (result, is_it)
+    answers {now} {id} {registers} runs is_it (begins_transfer {it} {row} is_row) =
+        kernel_step runs is_it KernelStep.gathers (kept_itself runs) (
+          kernel_step runs (at_own now.tasks id _) KernelStep.sends
+            (same_others runs refl refl refl refl refl)
+            (gets_reply is_row runs (
+              at_own
+                (Middle.with_task now id (
+                  in_kernel registers (transfers it)
+                    (Phase.holding (sent_from (seen_by now.memory id) it)))).tasks
+                id _)))
+    answers runs is_it (awaits is_row) = gets_reply is_row runs is_it
+    answers runs is_it (fills wants) =
+        goes_to (fills_up runs is_it wants) λ _ (answered_so, _). answered_so
+    answers runs is_it asks_pages =
+        gives_answer (negsuc 0) runs is_it (KernelStep.refuses_pages 0)
+          (same_others runs refl refl refl refl refl)
+    answers runs is_it (has_place start aligned high low free) =
+        goes_to (grants start runs is_it aligned high low free) λ _ (answered_so, _). answered_so
+    answers runs is_it asks_stack =
+        gives_answer (negsuc 13) runs is_it KernelStep.refuses_stack (kept_itself runs)
+    answers runs is_it gives_back = after_drain runs is_it λ last runs_on still drained.
+        gives_answer (negsuc 0) runs_on still (KernelStep.keeps_pages (negsuc 0) drained)
+          (same_others runs_on refl refl refl refl refl)
+    answers runs is_it asks_thread =
+        gives_answer (negsuc 0) runs is_it (KernelStep.refuses_thread 0)
+          (same_others runs refl refl refl refl refl)
+    answers runs is_it goes_to_sleep =
+        gives_answer (pos 0) runs is_it (KernelStep.skips_sleep (pos 0)) (kept_itself runs)
+    answers runs is_it sleeps =
+        gives_answer (pos 0) runs is_it (KernelStep.stops_sleeping (pos 0)) (kept_itself runs)
+    answers {id = id} runs is_it (wakes_others {address} {count}) =
+        after_drain runs is_it λ last runs_on still drained.
+          gives_answer (pos 0) runs_on still
+            (KernelStep.wakes_some (λ other. sleeps_at address (last.tasks other)) (pos 0)
+              (λ _ _. drained) (λ _ is. is) (inr λ _. refl))
+            (record {
+              tasks = λ other _. woken address (last.tasks other);
+              buffers = λ _ _. refl;
+              stable = λ _ _. refl;
+              mapped = λ _ is. rw is refl;
+              runs = runs_on;
+            })
+      where
+        woken : (address : ℕ) (task : Task P)
+            → (cond (sleeps_at address task) (woken_up task) task ≡ task) ⊎ (is_asleep task ≡ true)
+        woken _ (ready _) = inl refl
+        woken _ (executing _ _) = inl refl
+        woken _ absent = inl refl
+        woken _ (in_kernel _ (waits _ _ _) (asleep _)) = inr refl
+        woken _ (in_kernel _ (waits _ _ _) entered) = inl refl
+        woken _ (in_kernel _ (waits _ _ _) working) = inl refl
+        woken _ (in_kernel _ (waits _ _ _) (answered _)) = inl refl
+        woken _ (in_kernel _ (waits _ _ _) (Phase.holding _)) = inl refl
+        woken _ (in_kernel _ (waits _ _ _) (asking _)) = inl refl
+        woken _ (in_kernel _ (waits _ _ _) (copying _ _)) = inl refl
+        woken _ (in_kernel _ (waits _ _ _) Phase.abandoned) = inl refl
+        woken _ (in_kernel _ (waits _ _ _) Phase.withdrawn) = inl refl
+        woken _ (in_kernel _ (transfers _) _) = inl refl
+        woken _ (in_kernel _ (Service.finds_transfer _) _) = inl refl
+        woken _ (in_kernel _ (maps _) _) = inl refl
+        woken _ (in_kernel _ (unmaps _) _) = inl refl
+        woken _ (in_kernel _ (Service.remaps _ _) _) = inl refl
+        woken _ (in_kernel _ (Service.advises _) _) = inl refl
+        woken _ (in_kernel _ (Service.discards _) _) = inl refl
+        woken _ (in_kernel _ starts_thread _) = inl refl
+        woken _ (in_kernel _ (wakes _ _) _) = inl refl
+        woken _ (in_kernel _ yields _) = inl refl
+        woken _ (in_kernel _ (sets_up _) _) = inl refl
+        woken _ (in_kernel _ (Service.reads_size _ _) _) = inl refl
+        woken _ (in_kernel _ (claims_stack _) _) = inl refl
+        woken _ (in_kernel _ (Service.ends_process _) _) = inl refl
+        woken _ (in_kernel _ Service.ends_thread _) = inl refl
+    answers runs is_it gives_way =
+        gives_answer (pos 0) runs is_it (KernelStep.has_yielded (pos 0)) (kept_itself runs)
+    answers {now} {id} {registers} runs is_it (asks_setting {settings}) =
+        kernel_step runs is_it KernelStep.set_up (same_others runs refl refl refl refl refl) (
+          after_drain runs (at_own now.tasks id (in_kernel registers (sets_up settings) working))
+            λ last runs_on still drained.
+              gives_answer (pos 0) runs_on still (KernelStep.has_set_up drained)
+                (kept_itself runs_on))
+    answers runs is_it has_setting = after_drain runs is_it λ last runs_on still drained.
+        gives_answer (pos 0) runs_on still (KernelStep.has_set_up drained) (kept_itself runs_on)
+
+    -- ## The whole way
+
+    -- A function that has begun comes back to its caller, unless it is the last `munmap` of its thread.
+    pub comes_home :
+        {now : Beside} {id : ThreadId} {registers : Registers} {ghost : Ghost} {service : Service}
+        {phase : Phase} {function : Function} {address : ℕ}
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel (registers, ghost) service phase
+        → CanAnswer now id service phase
+        → loading.fixed.entries registers.state.pc ≡ some function
+        → is_at_code loading.fixed.image registers ≡ false
+        → ((result : ℤ)
+            → (answer : ℤ) × ((resumed loading.fixed place.start registers.state ghost result).doing
+                ≡ returns answer))
+        → ((answer : ℤ) → may_change (comes_back function answer) registers.state address ≡ true)
+        → Comes now id (Holds id address)
+    comes_home runs is_it can at_entry no_code returns_so may =
+        let first = answers runs is_it can in
+        let (result, answered_so) = first.there in
+        let (answer, returns_it) = returns_so result in
+        then_comes first
+          (resumes_there first.kept.runs answered_so at_entry no_code returns_it (may answer))
+
+    -- ## One thread after another
+
+    -- Another thread has made a first part of its own way from `now`. This one can still go its way as from `now`.
+    pub record Early (id : ThreadId) (now from : Beside) : Type 0 where
+      pub task : from.tasks id ≡ now.tasks id
+      pub runs : from.ended ≡ none
+      pub stable : from.stable id ≡ now.stable id
+      pub free : (address : ℕ)
+          → opens address ≡ true
+          → loading.is_loaded address || now.mapped address || now.leaving address ≡ false
+          → loading.is_loaded address || from.mapped address || from.leaving address ≡ false
+      pub sees : (address : ℕ)
+          → is_being_filled (now.tasks id) address ≡ true
+          → seen_by from.memory id address ≡ seen_by now.memory id address
+
+    -- After this thread's own first part, the others may have come to anything.
+    pub record Late (id : ThreadId) (now later : Beside) : Type 0 where
+      pub task : later.tasks id ≡ now.tasks id
+      pub runs : later.ended ≡ none
+      pub stable : later.stable id ≡ now.stable id
+
+    pub early_itself : {id : ThreadId} {now : Beside} → now.ended ≡ none → Early id now now
+    early_itself runs = record {
+      task = refl;
+      runs = runs;
+      stable = refl;
+      free = λ _ _ is. is;
+      sees = λ _ _. refl;
+    }
+
+    pub late_itself : {id : ThreadId} {now : Beside} → now.ended ≡ none → Late id now now
+    late_itself runs = record { task = refl; runs = runs; stable = refl }
+
+    -- The thread comes to a state where it holds the byte, whatever the others do meanwhile. Its first part changes
+    -- nothing that they see. So two threads can both come there.
+    abbrev pub ReturnsFrom : Beside → ThreadId → (address : ℕ) → Type 0
+    ReturnsFrom from id address = Comes from id λ between.
+        Leaves id from between
+        × (is_asleep (between.tasks id) ≡ false)
+        × ((later : Beside) → Late id between later → Comes later id (Holds id address))
+
+    unfoldable pub Returns : Beside → ThreadId → (address : ℕ) → Type 0
+    Returns now id address = (from : Beside) → Early id now from → ReturnsFrom from id address
+
+    -- One that goes its way first starts from here.
+    pub goes_first : {now : Beside} {id : ThreadId} {address : ℕ}
+        → now.ended ≡ none
+        → Returns now id address
+        → ReturnsFrom now id address
+    unfolding Returns
+    goes_first runs returns_ = returns_ _ (early_itself runs)
+
+    -- A step before that changes only the thread's own task.
+    pub after_own_step :
+        {now : Beside} {id : ThreadId} {task : Task P} {label : Label} {address : ℕ}
+        → now.ended ≡ none
+        → ProcessStep host now id label (Middle.with_task now id task)
+        → ReturnsFrom (Middle.with_task now id task) id address
+        → ReturnsFrom now id address
+    after_own_step {now} {id} {task} runs step returns_ =
+        after_step runs step (own_step task runs) (
+          goes_to returns_ λ _ (leaves, awake, more).
+            (record {
+              tasks =
+                  λ other differs. leaves.tasks other differs ∙ elsewhere now.tasks id task differs;
+              ram = leaves.ram;
+              leaving = leaves.leaving;
+            },
+              awake, more))
+
+    -- If nothing has to be done first.
+    pub at_any_time : {now : Beside} {id : ThreadId} {address : ℕ}
+        → is_asleep (now.tasks id) ≡ false
+        → ((later : Beside) → Late id now later → Comes later id (Holds id address))
+        → Returns now id address
+    unfolding Returns
+    at_any_time awake comes from early =
+        is_there early.runs (record { tasks = λ _ _. refl; ram = λ _ _. refl; leaving = refl },
+          ap is_asleep early.task ∙ awake,
+          λ later late. comes later (record {
+            task = late.task ∙ early.task;
+            runs = late.runs;
+            stable = late.stable ∙ early.stable;
+          }))
+
+    can_early :
+        {now from : Beside} {id : ThreadId} {registers : P.Registers} {service : Service}
+        {phase : Phase}
+        → Early id now from
+        → now.tasks id ≡ in_kernel registers service phase
+        → CanAnswer now id service phase
+        → CanAnswer from id service phase
+    can_early _ _ has_answered = has_answered
+    can_early _ _ (begins_transfer is) = begins_transfer is
+    can_early _ _ (awaits is) = awaits is
+    can_early early is_it (fills {it} wants) = fills λ address inside.
+        let same = early.sees address (
+          subst⁻¹ (λ task. is_being_filled task address ≡ true) is_it
+            (or_right (in_lent it.lent address) inside)) in
+        elim (wants address inside) [ inl is ↦ inl (same ∙ is) | inr small ↦ inr small ]
+      where
+        or_right : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
+        or_right true _ = refl
+        or_right false is = is
+    can_early _ _ asks_pages = asks_pages
+    can_early early _ (has_place start aligned high low free) =
+        has_place start aligned high low λ address inside.
+          let (was_free, opened) = free address inside in
+          (early.free address opened was_free, opened)
+    can_early _ _ asks_stack = asks_stack
+    can_early _ _ gives_back = gives_back
+    can_early _ _ asks_thread = asks_thread
+    can_early _ _ goes_to_sleep = goes_to_sleep
+    can_early _ _ sleeps = sleeps
+    can_early _ _ wakes_others = wakes_others
+    can_early _ _ gives_way = gives_way
+    can_early _ _ asks_setting = asks_setting
+    can_early _ _ has_setting = has_setting
+
+    -- After its first part, the call depends on nothing that another thread may change.
+    abbrev is_sleep : Phase → Bool
+    is_sleep (asleep _) = true
+    is_sleep _ = false
+
+    IsFree : ThreadId → P.Registers → Service → Beside → Beside → Type 0
+    IsFree id registers service from between =
+        Leaves id from between
+        × ((next : Phase) × (is_sleep next ≡ false)
+            × (between.tasks id ≡ in_kernel registers service next)
+            × ((later : Beside) → CanAnswer later id service next))
+
+    first_part :
+        {now : Beside} {id : ThreadId} {registers : P.Registers} {service : Service} {phase : Phase}
+        → now.ended ≡ none
+        → now.tasks id ≡ in_kernel registers service phase
+        → CanAnswer now id service phase
+        → Comes now id (IsFree id registers service now)
+    unfolding IsFree
+    first_part {now} {id} {registers} runs is_it can = by_place can is_it
+      where
+        nothing_yet : Leaves id now now
+        nothing_yet = record { tasks = λ _ _. refl; ram = λ _ _. refl; leaving = refl }
+
+        by_place : {service : Service} {phase : Phase}
+            → CanAnswer now id service phase
+            → now.tasks id ≡ in_kernel registers service phase
+            → Comes now id (IsFree id registers service now)
+        by_place (fills wants) is_it =
+            goes_to (fills_up runs is_it wants)
+              λ _ ((_, answered_so), leaves). (leaves, (_, refl, answered_so, λ _. has_answered))
+        by_place (has_place start aligned high low free) is_it =
+            goes_to (grants start runs is_it aligned high low free)
+              λ _ ((_, answered_so), leaves). (leaves, (_, refl, answered_so, λ _. has_answered))
+        by_place has_answered is_it =
+            is_there runs (nothing_yet, (_, refl, is_it, λ _. has_answered))
+        by_place (begins_transfer is) is_it =
+            is_there runs (nothing_yet, (_, refl, is_it, λ _. begins_transfer is))
+        by_place (awaits is) is_it = is_there runs (nothing_yet, (_, refl, is_it, λ _. awaits is))
+        by_place asks_pages is_it = is_there runs (nothing_yet, (_, refl, is_it, λ _. asks_pages))
+        by_place asks_stack is_it = is_there runs (nothing_yet, (_, refl, is_it, λ _. asks_stack))
+        by_place gives_back is_it = is_there runs (nothing_yet, (_, refl, is_it, λ _. gives_back))
+        by_place asks_thread is_it = is_there runs (nothing_yet, (_, refl, is_it, λ _. asks_thread))
+        by_place goes_to_sleep is_it =
+            is_there runs (nothing_yet, (_, refl, is_it, λ _. goes_to_sleep))
+        -- It may stop at any time. Then no other thread can wake it.
+        by_place {service} sleeps is_it =
+            goes_to
+              (gives (pos 0) runs is_it (KernelStep.stops_sleeping (pos 0)) (kept_itself runs)
+                nothing_yet)
+              λ _ ((_, answered_so), leaves). (leaves, (_, refl, answered_so, λ _. has_answered))
+        by_place wakes_others is_it =
+            is_there runs (nothing_yet, (_, refl, is_it, λ _. wakes_others))
+        by_place gives_way is_it = is_there runs (nothing_yet, (_, refl, is_it, λ _. gives_way))
+        by_place asks_setting is_it =
+            is_there runs (nothing_yet, (_, refl, is_it, λ _. asks_setting))
+        by_place has_setting is_it = is_there runs (nothing_yet, (_, refl, is_it, λ _. has_setting))
+
+    pub comes_home_later :
+        {now : Beside} {id : ThreadId} {registers : Registers} {ghost : Ghost} {service : Service}
+        {phase : Phase} {function : Function} {address : ℕ}
+        → now.tasks id ≡ in_kernel (registers, ghost) service phase
+        → CanAnswer now id service phase
+        → loading.fixed.entries registers.state.pc ≡ some function
+        → is_at_code loading.fixed.image registers ≡ false
+        → ((result : ℤ)
+            → (answer : ℤ) × ((resumed loading.fixed place.start registers.state ghost result).doing
+                ≡ returns answer))
+        → ((answer : ℤ) → may_change (comes_back function answer) registers.state address ≡ true)
+        → Returns now id address
+    unfolding Returns IsFree
+    comes_home_later is_it can at_entry no_code returns_so may from early =
+        goes_to (first_part early.runs (early.task ∙ is_it) (can_early early is_it can))
+          λ _ (leaves, (_, awake, still, can_then)). (leaves, ap is_asleep still ∙ awake,
+            λ later late.
+              comes_home late.runs (late.task ∙ still) (can_then later) at_entry no_code returns_so
+                may)
+
+    -- The whole way, if no other thread does anything meanwhile.
+    pub comes_from : {now : Beside} {id : ThreadId} {address : ℕ}
+        → ReturnsFrom now id address
+        → Comes now id (Holds id address)
+    comes_from first = then_comes first (first.there.2 first.last (late_itself first.kept.runs))
+
+    pub comes_so : {now : Beside} {id : ThreadId} {address : ℕ}
+        → now.ended ≡ none
+        → Returns now id address
+        → Comes now id (Holds id address)
+    comes_so runs returns_ = comes_from (goes_first runs returns_)

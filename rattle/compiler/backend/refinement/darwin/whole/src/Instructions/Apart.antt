@@ -1,0 +1,190 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes that a thread's position uses (`Stays.uses_at`). They are the thread's own, or the attribute's, or the
+-- kernel beside is using them for the thread's call. So a store to another byte changes nothing for the thread.
+
+from MacOS.Machine.Environment use Page, is_thread, of_thread, page_of
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Process, Thread, ended, running, calling, ready
+use MacOS.Machine.Process as Mac
+from MacOS.Numbers use attribute_bytes
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use in_range, range
+use RattleThreads.Machine as Middle
+from RattleThreads.Kernel use Service, kernel_reads, kernel_writes
+from RattleThreads.Machine use Phase, Task, answered, in_kernel
+from RattleThreads.Runs use is_answered, is_pinned
+from RattleWhole.Alike use HasLeft
+use RattleWhole.Alike.{HasLeft}
+from RattleWhole.Frames use has_saved_there, or_right, uses_always
+from RattleWhole.Host use Loading, PlaceOf, mac_host, saved_bytes
+from RattleWhole.Libsystem use Ghost, Home, mac_chip, none_yet, of_first_thread, of_other_thread, refused
+from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page
+from RattleWhole.Own use errno_is_own, errno_isnt_attribute, saved_is_own
+from RattleWhole.Positions use Position
+from RattleWhole.Stage use Stage
+from RattleWhole.Stays use has_answered, uses_at
+from RattleWhole.World use HomeFits, World, world_of
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub left_is_live : {count left : ℕ} {thread : Thread} → HasLeft count left thread → is_live thread ≡ true
+left_is_live (HasLeft.between _) = refl
+left_is_live (HasLeft.inside _ _) = refl
+
+one_of : (one : Bool) {other : Bool} → (one || other) ≡ true → (one ≡ true) ⊎ (other ≡ true)
+one_of true _ = inl refl
+one_of false is = inr is
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  pub data IsUsedBy (address : ℕ) : Type 0 where
+    its_own : is_own loading.fixed.attribute_at now id address ≡ true → IsUsedBy address
+    in_attribute :
+        is_live (now.threads id) ≡ true
+        → in_range (range loading.fixed.attribute_at attribute_bytes) address ≡ true
+        → IsUsedBy address
+    in_call : is_pinned (beside.tasks id) address ≡ true → IsUsedBy address
+
+  record SavesThere (ghost : Ghost) : Type 0 where
+    isnt_first : ¬ (id ≡ 0)
+    stack : ghost.c_stack + saved_bytes ≡ w.first_registers.sp
+
+  -- Where C's registers are, and that the thread is there.
+  record Holds (ghost : Ghost) : Type 0 where
+    lives : is_live (now.threads id) ≡ true
+    saves : has_saved_there ghost.home ≡ true → SavesThere ghost
+
+  by_home : {sees : ℕ → ℕ} {ghost : Ghost} (home : Home)
+      → ghost.home ≡ home
+      → HomeFits loading.fixed.attribute_at place.start id (record w { sees = sees }) ghost.c_stack home
+      → has_saved_there ghost.home ≡ true
+      → SavesThere ghost
+  by_home none_yet is _ saved = absurd (false≢true (sym (ap has_saved_there is) ∙ saved))
+  by_home refused is _ saved = absurd (false≢true (sym (ap has_saved_there is) ∙ saved))
+  by_home (of_first_thread _) is _ saved = absurd (false≢true (sym (ap has_saved_there is) ∙ saved))
+  by_home of_other_thread _ has _ = record { isnt_first = has.0; stack = has.2.stack }
+
+  is_opening_own : (it : Option Page)
+      → elim it [ some page ↦ is_thread page.opened_by id | none ↦ false ] ≡ true
+      → is_own_page id it ≡ true
+  is_opening_own none never = absurd (false≢true never)
+  is_opening_own (some it) is =
+      or_right (elim it.owner [
+        | of_thread it ↦ leb 1 it && eqb it id
+        | _ ↦ false
+      ]) is
+
+  own_by_page : (address : ℕ)
+      → is_live (now.threads id) ≡ true
+      → is_own_page id (now.environment.pages (page_of address)) ≡ true
+      → is_own loading.fixed.attribute_at now id address ≡ true
+  own_by_page address lives is =
+      rw lives (by_test (is_errno now.environment id address)
+          (is_own_page id (now.environment.pages (page_of address))) is)
+    where
+      by_test : (one other : Bool) {rest : Bool} → other ≡ true → one || other || rest ≡ true
+      by_test true _ _ = refl
+      by_test false true _ = refl
+      by_test false false never = absurd (false≢true never)
+
+  -- What it uses wherever it is.
+  always : {ghost : Ghost} (address : ℕ)
+      → Holds ghost
+      → uses_always loading.fixed.attribute_at place.start id w ghost address ≡ true
+      → IsUsedBy address
+  always {ghost} address holds =
+      by_part (in_range (range w.errno_at 4) address)
+        (in_range (range loading.fixed.attribute_at attribute_bytes) address)
+        (has_saved_there ghost.home) (in_range (range ghost.c_stack saved_bytes) address)
+        refl refl refl refl refl
+    where
+      by_part : (errno attribute saves saved : Bool) {opens : Bool}
+          → in_range (range w.errno_at 4) address ≡ errno
+          → in_range (range loading.fixed.attribute_at attribute_bytes) address ≡ attribute
+          → has_saved_there ghost.home ≡ saves
+          → in_range (range ghost.c_stack saved_bytes) address ≡ saved
+          → opens ≡ w.opens (page_of address)
+          → errno || (attribute || (saves && saved || opens)) ≡ true
+          → IsUsedBy address
+      by_part true _ _ _ is _ _ _ _ _ = its_own (errno_is_own loading abi old id holds.lives address is)
+      by_part false true _ _ _ is _ _ _ _ = in_attribute holds.lives is
+      by_part false false true true _ _ saves is _ _ =
+          let there = holds.saves saves in
+          its_own (saved_is_own loading abi old id holds.lives there.isnt_first there.stack address is)
+      by_part false false true false _ _ _ _ same is =
+          its_own (own_by_page address holds.lives (is_opening_own _ (sym same ∙ is)))
+      by_part false false false _ _ _ _ _ same is =
+          its_own (own_by_page address holds.lives (is_opening_own _ (sym same ∙ is)))
+
+  same_answered : {P : Processor} (registers : P.Registers) (service : Service) (phase : Phase)
+      → is_answered {processor = P} (in_kernel registers service phase) ≡ has_answered phase
+  same_answered _ _ (answered _) = refl
+  same_answered _ _ _ = refl
+
+  pub uses : (address : ℕ)
+      → uses_at loading.fixed abi place.start id w (beside.tasks id) address ≡ true
+      → IsUsedBy address
+  uses address = by_position (old.positions id) refl (λ is. is)
+    where
+      by_position : {left : ℕ} {thread : Thread} {task : Task (processor_of (mac_chip loading.fixed) abi)}
+          → Position loading.fixed abi place.start id w left thread task
+          → is_live (now.threads id) ≡ is_live thread
+          → (is_pinned task address ≡ true → is_pinned (beside.tasks id) address ≡ true)
+          → uses_at loading.fixed abi place.start id w task address ≡ true
+          → IsUsedBy address
+      by_position (Position.isnt_there _) _ _ never = absurd (false≢true never)
+      by_position (Position.has_ended _) _ _ never = absurd (false≢true never)
+      by_position (Position.in_code {ghost} at) lives _ is =
+          always {ghost = ghost} address (record { lives = lives; saves = by_home ghost.home refl at.usual.owns.home }) is
+      by_position (Position.in_instruction {ghost} at) lives _ is =
+          always {ghost = ghost} address (record { lives = lives; saves = by_home ghost.home refl at.owns.home }) is
+      by_position (Position.after_instruction {ghost} at) lives _ is =
+          always {ghost = ghost} address (record { lives = lives; saves = by_home ghost.home refl at.usual.owns.home }) is
+      by_position (Position.at_trap {ghost} at) lives _ is =
+          always {ghost = ghost} address (record { lives = lives; saves = by_home ghost.home refl at.owns.home }) is
+      by_position (Position.in_call {registers} {ghost} {service} {phase} at) lives pinned is =
+          elim (one_of (uses_always loading.fixed.attribute_at place.start id w ghost address) is) [
+            | inl always_ ↦
+                always {ghost = ghost} address
+                  (record { lives = lives; saves = by_home ghost.home refl at.owns.home }) always_
+            | inr its ↦ in_call (pinned (
+                subst⁻¹
+                  (λ test. not test && (kernel_reads service address || kernel_writes service address) ≡ true)
+                  (same_answered {P = processor_of (mac_chip loading.fixed) abi} (registers, ghost) service phase) its))
+          ]
+      by_position (Position.in_quiet_call {ghost} at) lives _ is =
+          always {ghost = ghost} address (record { lives = lives; saves = by_home ghost.home refl at.owns.home }) is
+      by_position (Position.coming_back {ghost} at) lives _ is =
+          always {ghost = ghost} address (record { lives = lives; saves = by_home ghost.home refl at.owns.home }) is
+      by_position (Position.exiting {ghost} at) lives _ is =
+          always {ghost = ghost} address (record { lives = lives; saves = by_home ghost.home refl at.owns.home }) is
+      by_position (Position.loading_errno {ghost} at) lives _ is =
+          always {ghost = ghost} address (record {
+            lives = lives ∙ left_is_live at.has_left;
+            saves = by_home ghost.home refl at.owns.home;
+          }) is
+      by_position (Position.beginning {ghost} at) lives _ is =
+          always {ghost = ghost} address (record {
+            lives = lives ∙ left_is_live at.has_left;
+            saves = by_home ghost.home refl at.usual.owns.home;
+          }) is
+      by_position (Position.ending {ghost} at) lives _ is =
+          always {ghost = ghost} address (record {
+            lives = lives ∙ left_is_live at.has_left;
+            saves = λ _. record { isnt_first = at.isnt_first; stack = at.stack };
+          }) is
