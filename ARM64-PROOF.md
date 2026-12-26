@@ -97,6 +97,21 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 - **More of the system than on Linux.** Upstream models the Linux kernel. For macOS we assume a contract for each function of libSystem that a program calls, and that macOS loads the file as described ([the full list](rattle/compiler/backend/refinement/darwin/README.md)). Tests compare the contracts with real systems, but Apple publishes no source for the newest release.
 - **That nothing else acts on the process:** no debugger, no inserted library, nobody who writes to its memory or its file.
 
+## Who has reviewed it
+
+**No person has reviewed the statement, the models or the proofs of this port yet, as far as we know.** AI agents (Claude) wrote them, and other agents of the same kind reviewed them. The reviews found real mistakes, and all that we know of are repaired. But reviewers of one kind can overlook the same things.
+
+AnTT checks the proofs, so a reviewer doesn't need to read them. What AnTT can't check is whether the definitions mean what this page says, and whether a real Mac behaves as the models say. A person would have to read these, about 9,000 lines without blank lines and comments:
+
+| What | Where | Lines |
+|---|---|---|
+| The claim | [`refinement/darwin/specs`](rattle/compiler/backend/refinement/darwin/specs), and what `compile` promises: [`mac_program/specs`](rattle/bootstrap/proof-a64/mac_program/specs) | 540 |
+| macOS: the functions, the start, the file | [`a64-model/macos/antt/MacOS`](a64-model/macos/antt/MacOS) without `Proofs`, and the table of calls in [`a64-model/macos/table`](a64-model/macos/table) and [`logic/darwin/calls`](rattle/logic/darwin/calls) | 2,800 |
+| The processor | [`a64-model/a64/antt/A64`](a64-model/a64/antt/A64) without `Proofs` | 4,300 |
+| The order of memory between threads | [`Model.antt`](a64-model/order/macos/MacOSOrder/Model.antt) with its `arm`, and what it uses of [`a64-model/order`](a64-model/order) | about 1,300 |
+
+They stand on upstream's definition of MIR and on the contracts of the standard library, which are upstream's but for the calls of macOS. The claim is the shortest part and the best one to begin with: [its page](rattle/compiler/backend/refinement/darwin/README.md) compares it with upstream's field by field.
+
 ## Checking it
 
 `antt` is AnTT's program, built from `antt/`. Put it and the GNU tools first on `PATH`.
