@@ -61,8 +61,8 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 
 **What is assumed.** Nothing checks these at run time. [The full list](rattle/compiler/backend/refinement/darwin/README.md#where-each-assumption-stands) names the line that states each of the last eleven, or says that none does.
 
-1. AnTT accepts only correct proofs, and the scripts around it pass on what it says.
-2. The front end reads the source and its contracts as you do. The theorem begins at the MIR that it makes.
+1. AnTT accepts only correct proofs, and the scripts around it pass on what it says. It has [known holes](rattle/docs/THREAT_MODEL.md#known-holes).
+2. The front end reads the source and its contracts as you do. The theorem begins at the MIR that it makes, and [some programs are translated wrongly](rattle/docs/THREAT_MODEL.md#known-bugs-in-the-front-end).
 3. The contracts of the standard library say what you take them to say.
 4. The program `rattle` does what its source says. That source is proved for this step, but no theorem covers `rattle` itself, which also has AnTT in it.
 5. The Mac has an Apple processor, M1 or later, that acts as our model says, also in the order in which threads see each other's stores.
@@ -86,7 +86,7 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 - **That a call returns.** It may wait for ever, unless the contract of `main` assumes that it doesn't.
 - **A process that is killed.** What it did before keeps what `main` promises at all times, but `ensures` says nothing of it.
 - **What Apple's libraries do by themselves.** If the variable `OBJC_HELP` is set to `YES`, for example, one of them writes to descriptor 2 before the program begins.
-- **Programs that aren't proved,** or that have foreign code or an `asm fn`. If a program can fault, nothing is said of its file. `rattle build` refuses programs that use `getpwuid_r` or one of two kinds of vector operations.
+- **Programs that aren't proved,** or that have foreign code or an `asm fn`. If a program can fault, nothing is said of its file. `rattle build` proves no program that uses `io::messages` or `getpwuid_r`, and refuses two kinds of vector operations.
 - **Dev and O3.** Their files are tested only, and dev is the default. The baseline's programs are slow: on the show cases they take 23 to 206 times as long as LLVM's.
 - **The compiler.** That its own file does what its source says isn't proved for the Mac.
 
