@@ -2,15 +2,18 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""waits.py PROGRAM.. looks at each word that the compiler has written into a program for the Mac, and says where one
-stands that Aarch64/Waiting.antt of the assembler doesn't let run there: behind another word than the one that it
-needs, or as the target of a branch. No word may read x18 either, which macOS may change. Each call of a function of
-libSystem has to have `dmb ish` directly before the branch and at the return address, since such a function may order
-nothing.
+"""waits.py [--x18] PROGRAM.. looks at each word that the compiler has written into a program for the Mac, and says
+where one stands that Aarch64/Waiting.antt of the assembler doesn't let run there: behind another word than the one
+that it needs, or as the target of a branch. No word may read x18 either, which macOS may change. Each call of a
+function of libSystem has to have `dmb ish` directly before the branch and at the return address, since such a
+function may order nothing.
 
 It is written from Arm's encodings and shares nothing with the proof; definitions.py compares the two. A place that only
 a register gives is not seen. The code has constants too. A place with a word near it that Arm gives to no instruction
-is taken for one of them, and only counted, unless it is a call of libSystem."""
+is taken for one of them, and only counted, unless it is a call of libSystem.
+
+With --x18 it looks only for words that read x18. That holds of dev's and O3's code too, which don't write by the rules
+on order."""
 
 import array
 import struct
@@ -189,10 +192,11 @@ def reads(w):
             return (n, m)
         moved = () if vector or w >> 22 & 3 else (d,)
         return (n, m, *moved) if w & 0x3B200C00 == 0x38200800 else (n, *moved)
-    # Between general and vector registers.
+    # From a general register to a vector register: scvtf, ucvtf and fmov. The others of their kind read a vector
+    # register.
     if group in (7, 15) and (w & 0x5F20FC00 == 0x1E200000 or w & 0x5F200000 == 0x1E000000):
-        return (n,)
-    if w & 0xBFE0FC00 in (0x0E000C00, 0x4E001C00):  # dup, ins
+        return (n,) if w >> 16 & 7 in (2, 3, 7) else ()
+    if w & 0xBFE0FC00 in (0x0E000C00, 0x0E001C00):  # dup, ins
         return (n,)
     return ()
 
@@ -223,6 +227,17 @@ def calls_of_system(start, words, slots):
 
 def is_data(words, i):
     return any(w >> 25 & 15 < 4 for w in words[max(i - 8, 0) : i + 9])
+
+
+def only_x18(path, show=10):
+    start, words, _ = code_of(path)
+    readers = {w for w in set(words) if 18 in reads(w)}
+    found = [i for i, w in enumerate(words) if w in readers]
+    wrong = [i for i in found if not is_data(words, i)]
+    for i in wrong[:show]:
+        print(f"  {start + 4 * i:#x}: {words[i]:08x} reads x18")
+    print(f"{path}: {len(words)} words, {len(wrong)} read x18, {len(found) - len(wrong)} places among constants")
+    return not wrong
 
 
 def check(path, show=10):
@@ -266,6 +281,7 @@ def check(path, show=10):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    look, paths = (only_x18, sys.argv[2:]) if sys.argv[1:2] == ["--x18"] else (check, sys.argv[1:])
+    if not paths:
         sys.exit(__doc__)
-    sys.exit(0 if all([check(path) for path in sys.argv[1:]]) else 1)
+    sys.exit(0 if all([look(path) for path in paths]) else 1)
