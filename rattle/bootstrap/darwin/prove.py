@@ -10,8 +10,8 @@
 #   --work DIR     where the results go, by default build/proofs
 #   --target aarch64-darwin
 #                  prove them for macOS. std is then the one that library/darwin/make-std.sh writes, less the proofs
-#                  that library/darwin/std/unproved.txt names, and a verdict's executable is for macOS. No theorem
-#                  covers that file yet: the verdict is about the program's MIR
+#                  that library/darwin/std/unproved.txt names, and a verdict's executable is for macOS. It is made by
+#                  the code that bootstrap/proof-a64 proves, or not at all
 #   --threads N    how many threads each step may take, 12 by default
 #   --cpus N       how many processors all the steps may take, by default the machine's
 #   --list         print the crates and stop
@@ -20,6 +20,8 @@
 #                  build
 #   --theorems     prove the theorem of each program too, without its verdict. That is all that this script can do for one
 #                  that takes the contracts of foreign code as axioms, such as //compiler/cli/rattle
+#   --below        prove the crates below each TARGET too. The theorem of a crate assumes their contracts, and otherwise
+#                  this names those that it didn't prove
 #   --caches       keep antt's cache beside each output, for bootstrap/recheck. A verdict's step then lists those that
 #                  recheck.sh takes for it in NAME.verdict.caches
 #
@@ -40,7 +42,7 @@ here = os.path.dirname(os.path.realpath(__file__))
 own = os.path.realpath(os.path.join(here, '..', '..'))
 
 def usage():
-    sys.exit('usage: prove.py [--tree DIR] [--work DIR] [--target aarch64-darwin] [--threads N] [--cpus N] [--list] [--contracts | --verdicts | --theorems] [--caches] [TARGET..]')
+    sys.exit('usage: prove.py [--tree DIR] [--work DIR] [--target aarch64-darwin] [--threads N] [--cpus N] [--list] [--contracts | --verdicts | --theorems] [--below] [--caches] [TARGET..]')
 
 options, targets = {'tree': own, 'work': os.path.join(own, 'build/proofs')}, []
 words = sys.argv[1:]
@@ -52,7 +54,7 @@ while words:
         options[word[2:]] = int(words.pop(0))
     elif word == '--target' and words[:1] == ['aarch64-darwin']:
         options['target'] = words.pop(0)
-    elif word in ('--list', '--contracts', '--verdicts', '--theorems', '--caches'):
+    elif word in ('--list', '--contracts', '--verdicts', '--theorems', '--below', '--caches'):
         options[word[2:]] = True
     elif word.startswith('-'):
         usage()
@@ -498,6 +500,11 @@ def run(step, keys):
     if not keeps:
         remove(at + '.cache')
     passed = status == 0 and all(os.path.exists(path) for path in step.outputs)
+    # The key is of what the step was to read. Somebody may have changed a file since, before the step read it or after.
+    if passed and key_of(step, keys) != key:
+        passed = False
+        with open(at + '.log', 'a') as log:
+            log.write('\nerror: a file that this step reads changed while it ran\n')
     if passed:
         with open(at + '.key', 'w') as f:
             f.write(key)
@@ -568,6 +575,8 @@ def run_all(wanted):
 
 def main():
     wanted = list({crate.label: crate for target in targets for crate in proved_by(target)}.values())
+    if options.get('below'):
+        wanted = list({crate.label: crate for it in wanted for crate in [*it.below, it]}.values())
     if options.get('list'):
         print('\n'.join(crate.label for crate in wanted))
         return
@@ -580,6 +589,14 @@ def main():
     proved = [crate for crate in wanted if state[crate.stated if options.get('contracts') else crate.proof] in ('passed', 'kept')]
     if left_out:
         print('\nleft out: ' + ' '.join(left_out))
+    # A theorem assumes the contracts of the crates below it. Only a verdict checks all of them together.
+    if not options.get('contracts') and not options.get('verdicts'):
+        assumed = sorted({below.label for crate in wanted for below in crate.below} - {crate.label for crate in wanted})
+        if assumed:
+            print('\nassumed, since this run proves only the contracts of what TARGET names: ' + ' '.join(assumed))
+        unproved = ['%s (%s)' % (crate.label, ', '.join(modules)) for crate in wanted for modules in [(rule_at(crate.label)[2] or {}).get('unproved')] if modules]
+        if unproved:
+            print('\nmodules with contracts that have no proof: ' + ' '.join(unproved))
     print('\n%d of %d crates %s, %d steps failed, %d more wait for them, %d s' % (
         len(proved), len(wanted), 'have contracts' if options.get('contracts') else 'are proved', len(failed), len(blocked), took))
     sys.exit(bool(failed))

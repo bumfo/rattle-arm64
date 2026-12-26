@@ -1,0 +1,136 @@
+// Copyright 2026 The rattle-arm64 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `same_code CRATE FUNCTION MIR.. -- MIR..`: compares what CRATE::FUNCTION reaches in two programs. Each MIR is a file of
+//! `rattle mir`. It prints a line for each item that differs or that only one of them has, and at last how many are the
+//! same.
+
+#![targets("x86_64-linux")]
+
+use base::ItemId;
+use cli::disk;
+use cli::header::Kind;
+use codegen::Unit;
+use limits::CompilationConfig;
+use mir_library::Foreign;
+use pruning::{add_declaration, add_function};
+use std::collections::{BTreeMap, HashMap};
+
+/// Each item's name and bytes, by its id.
+type Items = BTreeMap<u64, (String, Vec<u8>)>;
+
+fn main() -> u8 {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match run(&words) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("{message}");
+            1
+        }
+    }
+}
+
+fn run(words: &[String]) -> Result<(), String> {
+    let usage = || String::from("usage: same_code CRATE FUNCTION MIR.. -- MIR..");
+    let (Some(krate), Some(function)) = (words.get(0), words.get(1)) else {
+        return Err(usage());
+    };
+    let root = ItemId::root(krate.as_str()).child(function.as_str());
+    let middle = words.iter().position(|it| it.as_str() == "--").ok_or_else(usage)?;
+    let first = reached(&words[2..middle], root)?;
+    let second = reached(&words[middle + 1..], root)?;
+
+    let mut same = 0;
+    for (id, (name, bytes)) in &first {
+        match second.get(id) {
+            Some((_, other)) if other == bytes => same += 1,
+            Some((_, other)) => println!("differs {name} {:016x} {:016x}", sum(bytes), sum(other)),
+            None => println!("first {name} {:016x} -", sum(bytes)),
+        }
+    }
+    for (id, (name, bytes)) in &second {
+        if !first.contains_key(id) {
+            println!("second {name} - {:016x}", sum(bytes));
+        }
+    }
+    println!("same {same}");
+    Ok(())
+}
+
+fn reached(paths: &[String], root: ItemId) -> Result<Items, String> {
+    let mut units = Vec::new();
+    for path in paths {
+        let (_, (unit, _)) = disk::read_with_limits::<(Unit, Foreign)>(
+            path.as_str(),
+            Kind::Mir,
+            CompilationConfig::default(),
+        )?;
+        units.push(unit);
+    }
+
+    // `prune` would keep the statics that nothing names too, and its names leave out those of statics.
+    let (mut all, mut others) = (HashMap::new(), Vec::new());
+    for unit in &units {
+        for it in unit.functions() {
+            let bytes = encoding::to_bytes(it.item());
+            let mut named = Vec::new();
+            add_function(it.item().get(), &mut named);
+            all.insert(it.id().to_bits(), (String::from(it.name().as_str()), bytes));
+            others.push((it.id().to_bits(), named));
+        }
+        for it in unit.declarations() {
+            let bytes = encoding::to_bytes(it.item());
+            let mut named = Vec::new();
+            add_declaration(it.item().get(), &mut named);
+            all.insert(it.id().to_bits(), (String::from(it.name().as_str()), bytes));
+            others.push((it.id().to_bits(), named));
+        }
+    }
+    let pruned: HashMap<u64, Vec<ItemId>> = others.into_iter().collect();
+
+    let (mut items, mut waiting) = (BTreeMap::new(), Vec::new());
+    waiting.push(root.to_bits());
+    while let Some(id) = waiting.pop() {
+        let Some((name, bytes)) = all.get(&id) else {
+            continue;
+        };
+        if items.contains_key(&id) {
+            continue;
+        }
+        let named = ids_in(bytes, &all);
+        for it in pruned.get(&id).into_iter().flatten() {
+            if all.contains_key(&it.to_bits()) && !named.contains(&it.to_bits()) {
+                return Err(format!("error: `{name}` names an item that its bytes don't have"));
+            }
+        }
+        items.insert(id, (name.clone(), bytes.clone()));
+        waiting.extend(named);
+    }
+    if !items.contains_key(&root.to_bits()) {
+        return Err(String::from("error: the function is missing"));
+    }
+    Ok(items)
+}
+
+/// An id is always written as its eight bytes. So this finds each item that the bytes name, in whatever way.
+fn ids_in(bytes: &[u8], all: &HashMap<u64, (String, Vec<u8>)>) -> Vec<u64> {
+    let (mut found, mut last) = (Vec::new(), 0u64);
+    for (at, byte) in bytes.iter().enumerate() {
+        last = last >> 8 | (*byte as u64) << 56;
+        if at >= 7 && all.contains_key(&last) {
+            found.push(last);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// FNV-1a, to see that an item is still the one that somebody has read.
+fn sum(bytes: &[u8]) -> u64 {
+    let mut sum: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        sum = (sum ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    sum
+}

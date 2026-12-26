@@ -3,11 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """variants.py OUT WORK [WORD]: checks that wrong code and wrong statements on the way to a linked program are refused:
-in the table routines, the generator, the runtime, the theorem about linked programs, the pass that drops items, and
-the example. OUT is a folder that tree.sh made, WORK a folder of prove.py in which
+in the table routines, the generator, the runtime, the theorem about linked programs, the pass that drops items, the
+example, and the crate that writes the file of a verdict. OUT is a folder that tree.sh made, WORK a folder of prove.py in which
 //bootstrap/proof-a64/program:a64_program is proved, and RATTLE and ANTT are set as for prove.py, which PROVE may name
 if it is another. Each variant changes one place of the tree, and the proof of the crate named beside it must then
-fail, with the given words in an error. WORD picks those with this word in their names.
+fail, with the given words in an error. WORD picks those with this word in their names or their crates.
 compiler/backend/link/a64/check.py has the linker's variants."""
 
 import os
@@ -22,6 +22,8 @@ EXAMPLE = "bootstrap/proof-a64/program:a64_program"
 PROGRAM = B + "codegen/common/linking/specs/Program.antt"
 ENTERING = B + "codegen/common/linking/lemmas/Entering.antt"
 DRIVER, PRUNED = B + "codegen:codegen", B + "passes/prune/executable:pruned"
+FILE, WRITE = "compiler/cli/mac:mac_file", "compiler/cli/mac/src/lib.rt"
+WHOLE, COMPILE = "bootstrap/proof-a64/mac_program:mac_program", "bootstrap/proof-a64/mac_program/src/lib.rt"
 GENERIC, EXAMPLE_CODE = B + "codegen/baseline/src/generic.rt", "bootstrap/proof-a64/program/src/example.rt"
 
 # What is wrong, the crate that has to fail, the file, its text there, what stands in its place, and words of the error.
@@ -113,6 +115,29 @@ VARIANTS = [
     ("the example's file is another program's", EXAMPLE, "bootstrap/proof-a64/program/specs/Example.antt",
      "(example_program limits) main_number bytes", "(example_program limits) generic_number bytes",
      "`build_example` has goals"),
+    # The crate that `rattle verdict` calls on a Mac.
+    ("the file is of another function than the verdict's main", FILE, WRITE, "verdict.crates(), verdict.main(),",
+     "verdict.crates(), base::ItemId::root(\"main\"),", "`write` has goals"),
+    ("the file is of other limits than the verdict's", FILE, WRITE, "verdict.main(), verdict.limits())",
+     "verdict.main(), limits::CompilationConfig::new(64))", "`write` has goals"),
+    ("the file is of the last crate alone", FILE, WRITE, "mac_program::compile(crates,",
+     "mac_program::compile(crates.last_chunk::<1>().unwrap(),", "`write` has goals"),
+    ("the file is of no crate", FILE, WRITE, "mac_program::compile(crates,", "mac_program::compile(&[],", "`write` has goals"),
+    ("the file has other sizes than the ones asked for", WHOLE, COMPILE, "sizes.with_avx512(false)",
+     "sizes.with_avx512(false).with_stack_size(1 << 20)", "`compile` has goals"),
+    ("the stack may have any size", WHOLE, COMPILE, "MOST_STACK_BYTES: u64 = 1 << 46", "MOST_STACK_BYTES: u64 = 1 << 47",
+     "`compile` has goals"),
+    ("the verdict may be for Linux", FILE, WRITE, "!matches!(verdict.platform(), Platform::Arm64Mac)", "false",
+     "`write` has goals"),
+    ("the program may have assembly", FILE, WRITE, "!verdict.assembly().is_empty()", "false", "`write` has goals"),
+    ("the file is written twice", FILE, WRITE, "    match sparse_file::write_rope(file, &bytes) {",
+     "    let _ = sparse_file::write_rope(file, &bytes);\n    match sparse_file::write_rope(file, &bytes) {",
+     "`write` has goals"),
+    ("nothing is written", FILE, WRITE, "    match sparse_file::write_rope(file, &bytes) {",
+     "    match Ok::<(), io::Error>(()) {", "`write` has goals"),
+    ("the file is what another build gave", FILE, WRITE, "    match sparse_file::write_rope(file, &bytes) {",
+     "    let bytes = object::Rope::from_vec(bytes.to_vec().split_off(1));\n    match sparse_file::write_rope(file, &bytes) {",
+     "`write` has goals"),
 ]
 
 
@@ -120,7 +145,7 @@ def main():
     word, good = (sys.argv[3:] + [""])[0], True
     prove = [sys.executable, os.environ.get("PROVE", OUT + "/rattle/bootstrap/darwin/prove.py"), "--work", WORK]
     for what, crate, file, old, new, words in VARIANTS:
-        if word not in what:
+        if word not in what and word not in crate:
             continue
         path = os.path.join(OUT, "rattle", file)
         right = open(path).read()

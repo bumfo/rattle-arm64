@@ -162,6 +162,19 @@ These weren't in the plan, and are assumed too:
 | No listed function ends the process by itself, as libpthread does if it can't allocate a port for a new thread | `contract` in `M/Contracts/Contract`: only `_exit` has an `exit` |
 | The first thread's function doesn't return | Not assumed: `IsNextDefined` demands it |
 
+### In a file that `rattle verdict` writes
+
+`rattle verdict --target aarch64-darwin --baseline` makes the file with `mac_file::write` ([its source](../../../../bootstrap/darwin/overlay/compiler/cli/mac/src/lib.rt)). Its contract, [`IsWrittenFor`](../../../../bootstrap/proof-a64/tree/compiler/cli/mac/specs/Written.antt), says that the file is built for the Mac from the crates, `main` and limits of the verdict. That is proved in the tree of [`tree.sh`](../../../../bootstrap/proof-a64/tree.sh). It calls `mac_program::compile`, which takes all that lies between the MIR and the bytes. [`mac_verified`](../../../../bootstrap/proof-a64/mac_program/verified/BUILD.a64) is a program around that function, and its verdict checks it together with the crates below it. From there to the file that a user has, this is trusted:
+
+| Trusted | Why, and what tests it |
+|---|---|
+| What AnTT accepted for the verdict makes its MIR meet the contract of `main`, if the axioms that the verdict lists hold | As for x86-64 (`compiler/cli/rattle/src/proved.rt`, [the threat model](../../../../docs/THREAT_MODEL.md)) |
+| The compiler that runs does what its MIR says | No theorem is about its own file, which has AnTT and code of clang in it |
+| Its MIR is the proved one | [`same_code.py`](../../../../bootstrap/proof-a64/same_code.py) compares the two, function by function, for all that `mac_file::write` reaches. [`same_code.txt`](../../../../bootstrap/proof-a64/same_code.txt) lists the 17 items that differ, with the reasons. Nine are of std, which is Linux's in the proof. `mac_program::compile` reaches none of them. They belong to writing the file, and [`sparse_file.py`](../../../../bootstrap/darwin/tests/sparse_file.py) proves that part with the std of macOS |
+| The lines around `mac_file::write`, which open the file and give it its name | `write_for_the_mac` in `compiler/cli/rattle/src/proved.rt`. [`verdicts.py`](../../../../bootstrap/darwin/tests/verdicts.py) compares files with those that the proved code makes on its own |
+
+Another file has no theorem: one of `rattle build` or `rattle link`, at any level, and one with foreign code.
+
 ## Attacks
 
 [`tests/src`](tests/src) is a library of examples. Its model of memory is a simple one, in which all threads see each store at once.

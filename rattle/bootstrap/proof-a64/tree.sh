@@ -14,7 +14,13 @@
 # interface,graph}; codegen, whose theorem is about a linked program; and passes/prune, the baseline's only pass.
 # bootstrap/proof-a64/{functions,program} exist only there: the theorem about a function on its own, and the baseline's
 # build of a whole program with an example. So do the crates that whole.py makes of the proofs about whole runs, and
-# mac_program, whose contract is about whole runs of the file. These aren't: codegen/quick, codegen/optimizing and the crates of
+# mac_program, whose contract is about whole runs of the file, and compiler/cli/mac, which `rattle verdict` calls on a Mac
+# to write the file of a verdict. mac_program/verified is a program around mac_program::compile. The theorem of a crate
+# assumes the contracts below it, and this program's verdict checks it together with the crates below it:
+#
+#   .. prove.py --work OUT/proofs --verdicts //bootstrap/proof-a64/mac_program/verified:mac_verified
+#
+# These crates aren't proved there: codegen/quick, codegen/optimizing and the crates of
 # codegen/common that only they need, the other passes, and build, whose theorems are about Linux and about O3.
 
 set -euo pipefail
@@ -44,6 +50,10 @@ def edit(p, *pairs):
 put('bootstrap/proof-a64/assembler', a)
 put('bootstrap/proof-a64/object', 'compiler/backend/object')
 put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
+# The build of a file for a program with a verdict: what the compiler on a Mac calls is this same code.
+for it, to in (('/program', 'bootstrap/proof-a64/program'), ('/whole', 'bootstrap/proof-a64/mac_program'), ('', 'compiler/cli/mac')):
+    put('bootstrap/darwin/overlay/compiler/cli/mac' + it + '/src', to + '/src')
+for it in 'program', 'whole': shutil.rmtree('compiler/cli/mac/' + it)
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
 # These crates are also about Linux, x86-64's features or O3. Only these files of theirs stay, beside those in `tree`.
@@ -81,9 +91,14 @@ cut(pruned + '/specs/Pruned.antt', '-- Before or after the other passes.')
 edit(pruned + '/lemmas/Crates.antt', ('from Rattle.pruned.specs.Lemmas.Theorem use pruned_build\n', ''), ('PruningBuilds, ', ''))
 cut(pruned + '/lemmas/Crates.antt', 'pub pruning_builds')
 # The crate with the theorem about compiled functions, a program that uses it, and the build of a whole program.
-for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random', 'mac_program', 'mac_program/run'):
+for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random', 'mac_program', 'mac_program/run', 'mac_program/verified'):
     folder = 'bootstrap/proof-a64/' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
+# How the program of mac_program/verified reads and writes is upstream's.
+filters = 'bootstrap/proof-a64/mac_program/verified/'
+for it in 'src/streams.rt', 'specs/Streams.antt', 'proofs/Calls.antt', 'proofs/Streams.antt', 'proofs/Invariants.antt':
+    s = open('compiler/cli/verified/' + it).read()
+    open(filters + it, 'w').write(s.replace('Rattle.verified.', 'Rattle.mac_verified.'))
 # The words of A64 may be refused, and then the compiler doesn't end.
 for it in (a, 'compiler/backend/abi/tables', 'compiler/backend/abi/ffi/hosted'):
     edit(it + '/src/lib.rt', ('#![total]\n', '#![total(derives)]\n#![never_panics]\n'))

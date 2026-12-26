@@ -26,9 +26,10 @@ generate_sources_for_mac() {
   lay_overlay
 }
 
-# The modules in compiler/ that have code for AArch64 or macOS alone. No proof covers that code, and plain Rattle tests
-# neither indices nor overflow at run time. So a compiler that is built on a Mac has these modules in the Rust dialect,
-# where both panic. The proofs are about the files as they are. darwin/overlay and library/darwin have the line themselves.
+# The modules in compiler/ that have code for AArch64 or macOS alone. x86-64's proofs don't cover it, and those of
+# bootstrap/proof-a64 cover only what the baseline uses. Plain Rattle tests neither indices nor overflow at run time. So a
+# compiler that is built on a Mac has these modules in the Rust dialect, where both panic. The proofs are about the files
+# as they are. darwin/overlay and library/darwin have the line themselves.
 checked_modules=(
   compiler/backend/aarch64/src/lib.rt
   compiler/backend/abi/ffi/adapters/src/a64.rt
