@@ -1,0 +1,168 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A fair run on Arm, put together from its beginning, which ends in some state, and a run without an end from
+-- that state in which no thread loads anything.
+from ByteOrder.Promising use Message
+from ByteOrder.Proofs.Alone use Extends
+from MacOS.Machine.Environment use is_some
+from MacOS.Machine.Interface use Request, ThreadId
+from MacOS.Machine.Process use Process
+from MacOS.Machine.Run use HasSettled, IsFair, IsNext, IsStepOf, Reachable, Run, at_start, may_wait
+from MacOS.Machine.Step use Label, Step
+from MacOSOrder.Model use arm
+from MacOSOrder.Runs.Covered use Starts
+from MacOSOrder.Runs.Later use extends_itself, extends_on
+from MacOSOrder.Settling.Next use longer_so
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Bool use Bool, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A run with a beginning
+
+record Longer {start now : Process arm} (run : Run now) : Type 0 where
+  pub whole : Run start
+  pub begins_at : ℕ
+  pub state_so : (time : ℕ) → whole.state (begins_at + time) ≡ run.state time
+  pub label_so : (time : ℕ) → whole.label (begins_at + time) ≡ run.label time
+
+abbrev after_first : {A : Type 0} → A → (ℕ → A) → ℕ → A
+after_first first rest zero = first
+after_first first rest (suc time) = rest time
+
+one_before : {now after : Process arm} {label : Label} → Step now label after → Run after → Run now
+one_before {now} {label = label} step run = record {
+  state = after_first now run.state;
+  label = after_first (some label) run.label;
+  first = refl;
+  steps = steps;
+}
+  where
+    steps : (time : ℕ)
+        → IsNext
+            (after_first now run.state time)
+            (after_first (some label) run.label time)
+            (run.state time)
+    steps zero = subst (Step now label) (sym run.first) step
+    steps (suc time) = run.steps time
+
+with_beginning :
+    {start now : Process arm} → Reachable start now → (run : Run now) → Longer {start = start} run
+unfolding one_before
+with_beginning at_start run = record {
+  whole = run;
+  begins_at = 0;
+  state_so = λ time. ap run.state {x = 0 + time} {y = time} omega;
+  label_so = λ time. ap run.label {x = 0 + time} {y = time} omega;
+}
+with_beginning (Reachable.later before step) run =
+    let more = with_beginning before (one_before step run) in
+    record {
+      whole = more.whole;
+      begins_at = suc more.begins_at;
+      state_so = λ time.
+          ap more.whole.state {x = suc more.begins_at + time} {y = more.begins_at + suc time} omega
+          ∙ more.state_so (suc time);
+      label_so = λ time.
+          ap more.whole.label {x = suc more.begins_at + time} {y = more.begins_at + suc time} omega
+          ∙ more.label_so (suc time);
+    }
+
+-- ## Fairness
+
+pub record Loadless {now : Process arm} (may_hang : Request → Bool) (run : Run now) : Type 0 where
+  pub go_on : (id : ThreadId) (time : ℕ)
+      → IsStepOf {M = arm} id (run.label time) ⊎ (may_wait may_hang (run.state time) id ≡ true)
+  pub settled : (time : ℕ) → HasSettled (run.state time)
+  pub no_loads : (time : ℕ) (id : ThreadId)
+      → ((run.state (suc time)).views id).loads ≡ ((run.state time).views id).loads
+
+mod _ {start : Process arm} (it : Starts start) where
+  reachable_at : (run : Run start) (time : ℕ) → Reachable start (run.state time)
+  reachable_at run zero = subst (Reachable start) (sym run.first) at_start
+  reachable_at run (suc time) = go (run.label time) (run.steps time) (reachable_at run time)
+    where
+      go : (label : Option Label) {now after : Process arm}
+          → IsNext now label after
+          → Reachable start now
+          → Reachable start after
+      go (some _) step before = Reachable.later before step
+      go none same before = subst (Reachable start) (sym same) before
+
+  keeps_all : (run : Run start) (more time : ℕ)
+      → Extends (run.state time).memory (run.state (more + time)).memory
+  keeps_all run zero time =
+      subst (λ m. Extends (run.state time).memory (run.state m).memory) {x = time} {y = 0 + time}
+        omega (extends_itself _)
+  keeps_all run (suc more) time =
+      subst (λ m. Extends (run.state time).memory (run.state m).memory) {x = suc (more + time)}
+        {y = suc more + time} omega
+        (extends_on (keeps_all run more time)
+          (go (run.label (more + time)) (run.steps (more + time)) (reachable_at run (more + time))))
+    where
+      go : (label : Option Label) {now after : Process arm}
+          → IsNext now label after
+          → Reachable start now
+          → Extends now.memory after.memory
+      go (some _) step before = longer_so it before step
+      go none {now} same _ =
+          subst (λ (after : Process arm). Extends now.memory after.memory) (sym same)
+            (extends_itself _)
+
+  pub fair_from : {now : Process arm} {may_hang : Request → Bool}
+      → Reachable start now
+      → (run : Run now) → Loadless may_hang run
+      → (whole : Run start) × IsFair may_hang whole
+  fair_from {now} {may_hang} reached run loadless = (whole,
+      record {
+        threads_go_on = λ id time. (begins_at + time, omega, go id time (loadless.go_on id time));
+        stores_arrive = record {
+          arrives = λ _ store _.
+              (begins_at, λ after from id differ. absurd (differ (same_loads after id from)));
+          keeps = λ time store from_one past.
+              let longer = keeps_all whole begins_at time in
+              (begins_at + time,
+                ap
+                    (λ (it : Message).
+                      ((whole.state (begins_at + time)).views it.by).views.made store)
+                    (sym (longer.same_message store past))
+                  ∙ subst HasSettled (sym (state_so time)) (loadless.settled time) store from_one
+                      (omega (past, longer.longer)));
+        };
+      })
+    where
+      more : Longer {start = start} run
+      more = with_beginning reached run
+
+      whole : Run start
+      whole = more.whole
+
+      begins_at : ℕ
+      begins_at = more.begins_at
+
+      state_so : (time : ℕ) → whole.state (begins_at + time) ≡ run.state time
+      state_so = more.state_so
+
+      go : (id : ThreadId) (time : ℕ)
+          → IsStepOf {M = arm} id (run.label time) ⊎ (may_wait may_hang (run.state time) id ≡ true)
+          → IsStepOf {M = arm} id (whole.label (begins_at + time))
+            ⊎ (may_wait may_hang (whole.state (begins_at + time)) id ≡ true)
+            ⊎ (is_some (whole.state (begins_at + time)).status ≡ true)
+      go id time (inl (event, is_its)) = inl (event, more.label_so time ∙ is_its)
+      go id time (inr waits) =
+          inr (inl (ap (λ now. may_wait may_hang now id) (state_so time) ∙ waits))
+
+      same_loads : (after : ℕ) (id : ThreadId)
+          → begins_at ≤ after
+          → ((whole.state (suc after)).views id).loads ≡ ((whole.state after).views id).loads
+      same_loads after id from =
+          ap (λ (now : Process arm). (now.views id).loads)
+            (ap whole.state {x = suc after} {y = begins_at + suc (after - begins_at)} (omega from)
+              ∙ state_so (suc (after - begins_at)))
+          ∙ loadless.no_loads (after - begins_at) id
+          ∙ sym (
+              ap (λ (now : Process arm). (now.views id).loads)
+                (ap whole.state {x = after} {y = begins_at + (after - begins_at)} (omega from)
+                  ∙ state_so (after - begins_at)))
