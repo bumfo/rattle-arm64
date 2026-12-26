@@ -837,8 +837,8 @@ fn main() {
             println!("{}", all.iter().map(|it| it.iter().sum::<u64>()).sum::<u64>());
         }
         "one" => {
-            // Even a single list with free memory behind it is copied: `remap` never grows a mapping. Each byte of the new
-            // pages is written.
+            // At the baseline even a single list with free memory behind it is copied: `remap` never grows a mapping. dev and
+            // O3 have code of their own, which does (a64_back's pages.rt). Each byte of the new pages is written.
             let mut it: Vec<u8> = Vec::with_capacity(5 << 20);
             let (mut last, mut moved, mut sum) = (it.as_ptr() as usize, 0, 0);
             for i in 0..40usize {
@@ -887,12 +887,12 @@ fn main() {
 }
 '''
 
-def failures():
-    program = with_library(build('work', WORK))
+def failures_at(level):
+    program = with_library(build('work', WORK, level))
     def says(wanted, what, *arguments, **settings):
         found = run(program, *arguments, **settings)
         is_right = wanted(found) if callable(wanted) else found == wanted
-        check(is_right, '%s: %r' % (what, found))
+        check(is_right, '%s at %s: %r' % (what, level, found))
         return found
     trap = lambda it: it[0] == -signal.SIGTRAP
     always = '-1000000='
@@ -912,7 +912,7 @@ def failures():
     # What was mapped for a thread is given back, whether it ran or was refused.
     counts = [int(re.search(r'mapped (-?\d+)', says(lambda it: it[0] == 0 and 'lost 0' in it[2], 'the count of pages', 'spawn', COUNTS='1', **more)[2]).group(1))
               for more in ({}, {'FAIL': 'pthread_create:1' + always + '35'})]
-    check(len(set(counts)) == 1, 'threads leave pages behind: %r' % counts)
+    check(len(set(counts)) == 1, 'threads leave pages behind at %s: %r' % (level, counts))
     says(lambda it: it[:2] == (0, '2016\n') and 'kept 64, lost 0' in it[2], '64 threads, and the registers that C wants kept', 'many', COUNTS='1')
     # Waiting. An early end is allowed, for no reason or with any error.
     says((0, '400 true true\n', ''), 'waits', 'waits')
@@ -922,7 +922,7 @@ def failures():
     it = subprocess.Popen([program, 'idle'], stdout=subprocess.PIPE, text=True)
     out = it.stdout.read()
     _, it.returncode, usage = os.wait4(it.pid, 0)
-    check((it.returncode, out) == (0, 'true true true\n'), 'long waits: %r' % ((it.returncode, out),))
+    check((it.returncode, out) == (0, 'true true true\n'), 'long waits at %s: %r' % (level, (it.returncode, out)))
     check(usage.ru_utime + usage.ru_stime < 0.5, 'waiting for a second took %.2f s of a processor' % (usage.ru_utime + usage.ru_stime))
     # Memory.
     total = sum(range(3000000))
@@ -937,8 +937,8 @@ def failures():
     asked = [int(re.search(r'asked (\d+)', says(lambda it: it[:2] == (0, '%d\n' % total), 'segments', 'segments', COUNTS='1', **more)[2]).group(1))
              for more in ({}, {'ELSEWHERE': '1'})]
     check(30 <= asked[0] <= 45 < asked[1], 'mappings for about 30 segments: %r' % asked)
-    print('mappings for about 30 segments: %d, and %d where macOS chooses the places' % tuple(asked))
-    says((0, 'true false\n', ''), 'a large list that grows is copied', 'one')
+    print('mappings for about 30 segments at %s: %d, and %d where macOS chooses the places' % (level, *asked))
+    says((0, 'true %s\n' % ('false' if level == 'baseline' else 'true'), ''), 'whether a large list grows where it is', 'one')
     says((0, 'Some(2) NotFound Some(20)\n', ''), 'errno', 'errors')
     # More rounds leave no more pages behind. When lists grow, the heap may keep a few.
     for which, few, more in (('sizes', 0, {}), ('grows', 1000, {}), ('grows', 1000, {'ELSEWHERE': '1'})):
@@ -953,6 +953,11 @@ def failures():
     says((-signal.SIGILL, '', ''), 'a report that fails', 'unwrap', FAIL='write:1' + always + '32')
     found = says(lambda it: it[0] == -signal.SIGILL and it[2].startswith('[0]panic[0]'), 'a write of the program', 'panic', REPORTS='1')
     check(found[2].replace('[0]', '').endswith(':\na message of some length\n'), 'a message in parts: %r' % (found,))
+
+# Each level has code of its own that calls libSystem: the baseline and dev have the runtime's routines, and dev and O3 a64_back's.
+def failures():
+    for level in ('baseline', 'dev', 'o3'):
+        failures_at(level)
     print('failures: done')
 
 # ---- Stacks
