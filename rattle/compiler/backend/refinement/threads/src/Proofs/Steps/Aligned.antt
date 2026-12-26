@@ -1,0 +1,305 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- In MIR nobody sleeps at an address that isn't a multiple of four, since a wait there is
+-- undefined. So a wake there removes no sleeper.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleBehavior.TheTarget use the_target
+from RattleDenotation.Operations use
+    Invocation, Request, RequestAnswer, atomic, await_reply, fence, find_thread_local, on_world,
+    plain, remap_pages, wait, wake
+from RattleDenotation.Platform use Buffer, SystemCall
+from RattleFunction.Operations use at_builtin
+from RattleFunction.Proofs.Blocks use when_done
+from RattleInstances.Behavior use Source, as_loaded
+from RattleInstances.Machine use
+    Step, StepBy, Steps, calls_platform, cleans_up, first_step, moves, no_steps, pauses, performs,
+    schedules, spawn_fails, spawns, wakes_up
+from RattleInstances.Program use Program, initial_memory
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use all, any, without
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Value use Byte, Pointer, Value, byte, fits, no_provenance
+from RattleMachine.History use after_wake
+from RattleMachine.Machine use State, halted, running, start, stopped
+from RattleMachine.Thread use Thread
+from RattleMachine.World use
+    RequestChoice, Sleeper, World, fill_buffers, left_asleep, perform, perform_plain, send_buffers,
+    start_call
+from RattleMemory.Memory use Memory, ThreadId, load_bytes
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from RattleThreads.Proofs.Steps.Futexes use none_left
+from RattleThreads.Proofs.Steps.Mir use StaysSafe, keeps_the_rest
+from RattleThreads.Proofs.Steps.Sleepers use any_joined
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev is_off : Sleeper → Bool
+is_off it = not (eqb (it.address % 4) 0)
+
+abbrev AreAligned : List Sleeper → Type 0
+AreAligned sleepers = any is_off sleepers ≡ false
+
+abbrev HasAligned : State → Type 0
+HasAligned (running _ world) = AreAligned world.sleepers
+HasAligned (halted _ _) = Unit
+
+none_removed : (p : Sleeper → Bool) (sleepers : List Sleeper)
+    → any p sleepers ≡ false
+    → without p sleepers ≡ sleepers
+none_removed _ [] _ = refl
+none_removed p (first ∷ rest) none_pass =
+    grind_qf only (none_pass, none_removed p rest (grind_qf only none_pass))
+
+all_removed : (p : Sleeper → Bool) (sleepers : List Sleeper)
+    → any p sleepers ≡ false
+    → without (λ it. not (p it)) sleepers ≡ []
+all_removed _ [] _ = refl
+all_removed p (first ∷ rest) none_pass =
+    grind_qf only (none_pass, all_removed p rest (grind_qf only none_pass))
+
+none_without : (p q : Sleeper → Bool) (sleepers : List Sleeper)
+    → any p sleepers ≡ false
+    → any p (without q sleepers) ≡ false
+none_without _ _ [] _ = refl
+none_without p q (first ∷ rest) none_pass =
+    grind_qf only (none_pass, none_without p q rest (grind_qf only none_pass))
+
+mod _ (address : ℕ) where
+  none_here : (sleepers : List Sleeper)
+      → ¬ (address % 4 ≡ 0)
+      → AreAligned sleepers
+      → any (λ (it : Sleeper). eqb it.address address) sleepers ≡ false
+  none_here [] _ _ = refl
+  none_here (first ∷ rest) misaligned aligned =
+      grind_qf only (aligned, misaligned, none_here rest misaligned (grind_qf only aligned))
+
+  removes_none : (id : ThreadId) (count : Option ℕ) (world : World)
+      → ¬ (address % 4 ≡ 0)
+      → AreAligned world.sleepers
+      → perform the_target id (wake address count) (λ _. 0) world
+        ≡ done (tt, record world { history = after_wake id address world.history })
+  removes_none id count world misaligned aligned =
+      let absent = none_here world.sleepers misaligned aligned in
+      let is_here = λ (it : Sleeper). eqb it.address address in
+      let left = none_removed is_here world.sleepers absent in
+      let gone = all_removed is_here world.sleepers absent in with_count count left gone
+    where
+      with_count : (count : Option ℕ)
+          → without (λ (it : Sleeper). eqb it.address address) world.sleepers ≡ world.sleepers
+          → without (λ (it : Sleeper). not (eqb it.address address)) world.sleepers ≡ []
+          → perform the_target id (wake address count) (λ _. 0) world
+            ≡ done (tt, record world { history = after_wake id address world.history })
+      with_count none left _ = rw left refl
+      with_count (some zero) left gone = rw (left, gone) refl
+      with_count (some (suc _)) left gone = rw (left, gone) refl
+
+wait_is_aligned :
+    (id : ThreadId) (pointer : Pointer) (expected : ℕ) (has_timeout : Bool) (age : ℕ)
+    (world : World)
+    → IfDone
+        (perform the_target id (wait pointer expected has_timeout) age world)
+        λ _. pointer.address % 4 ≡ 0
+wait_is_aligned id pointer expected has_timeout age world = grind_qf
+
+fill_keeps : (id : ThreadId) (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+    → IfDone
+        (fill_buffers the_target id buffers received world)
+        λ after. after.sleepers ≡ world.sleepers
+fill_keeps _ [] received world = grind_qf
+fill_keeps id (buffer ∷ rest) received world =
+    let new : List Byte = map (λ n. byte n no_provenance) (get_or received 0 []) in
+    let bytes : Bytes → Bytes = λ old. overwrite (range 0 (length new)) (from_list new) old in
+    let stores : Bytes → Result (Unit {0} × World) =
+      λ old. perform_plain the_target id (store buffer.start buffer.size 1 (bytes old)) tt world in
+    let last : Unit {0} × World → Result World =
+      λ stored. fill_buffers the_target id rest (drop 1 received) stored.1 in
+    if_done-bind _ (assume (leb (length new) buffer.size && all is_byte new)) _ λ _ _.
+      if_done-bind _ (load_bytes world.memory buffer.start buffer.size 1)
+        (λ old. stores old >>= last)
+        λ old _. if_done-bind _ (stores old) last λ stored went.
+          let kept =
+            keeps_the_rest id (plain (store buffer.start buffer.size 1 (bytes old))) tt tt world
+              stored.1 stored.0 went in
+          subst (λ it. IfDone (last stored) λ after. after.sleepers ≡ it) kept.1
+            (fill_keeps id rest (drop 1 received) stored.1)
+
+mod _ (id : ThreadId) (junk : ℕ → ℕ) where
+  loads : (buffer : Buffer) (world : World)
+      → IfDone
+          (perform_plain the_target id (load buffer.start buffer.size 1) tt world)
+          λ result. result.1.sleepers ≡ world.sleepers
+  loads _ _ = grind_qf
+
+  sends : (buffers : List Buffer) (world : World)
+      → IfDone
+          (send_buffers the_target id junk buffers world)
+          λ result. result.1.sleepers ≡ world.sleepers
+  sends [] _ = refl
+  sends (buffer ∷ rest) world =
+      if_done-bind _ (perform_plain the_target id (load buffer.start buffer.size 1) tt world) _
+        λ loaded went.
+          if_done-bind _ (send_buffers the_target id junk rest loaded.1) _ λ sent later.
+            when_done (λ result. result.1.sleepers ≡ loaded.1.sleepers) _ later
+              (sends rest loaded.1)
+            ∙ when_done (λ result. result.1.sleepers ≡ world.sleepers) _ went (loads buffer world)
+
+  calls : (found : Option SystemCall) (name : String) (operands : List Value) (world : World)
+      → IfDone
+          (start_call the_target id found name operands junk world)
+          λ result. result.1.sleepers ≡ world.sleepers
+  calls found name operands world = if_done-bind _ (required found) _ λ row _.
+      let first = row.header operands in
+      if_done-bind _ (perform_plain the_target id (load first.start first.size 1) tt world) _
+        λ header one.
+          let list = row.list header.0 operands in
+          if_done-bind _ (perform_plain the_target id (load list.start list.size 1) tt header.1) _
+            λ loaded two.
+              if_done-bind _ (required (row.footprint header.0 loaded.0 operands)) _ λ footprint _.
+                if_done-bind _ (send_buffers the_target id junk footprint.sent loaded.1) _
+                  λ sent three. if_done-bind _ (require (row.accepts sent.0)) _ λ _ _.
+                    when_done (λ result. result.1.sleepers ≡ loaded.1.sleepers) _ three
+                      (sends footprint.sent loaded.1)
+                    ∙ when_done (λ result. result.1.sleepers ≡ header.1.sleepers) _ two
+                        (loads list header.1)
+                    ∙ when_done (λ result. result.1.sleepers ≡ world.sleepers) _ one
+                        (loads first world)
+
+-- A thread's step keeps every sleeper's address a multiple of four.
+mod _ (id : ThreadId) where
+  performed :
+      (request : Request) (choice : RequestChoice request) (world after : World)
+      (answer : RequestAnswer request)
+      → perform the_target id request choice world ≡ done (answer, after)
+      → AreAligned world.sleepers
+      → AreAligned after.sleepers
+  performed (await_reply it) (received, result) world after answer went aligned =
+      when_done (λ last. AreAligned last.1.sleepers) _ went
+        (if_done-bind _ (fill_buffers the_target id it.filled received world) _ λ filled filling.
+          let kept : filled.sleepers ≡ world.sleepers =
+            when_done (λ (after : World). after.sleepers ≡ world.sleepers) _ filling
+              (fill_keeps id it.filled received world) in
+          if_done-bind _
+            (assume (
+              fits (signed_word the_target) result
+              && it.row.allows world.trace
+                  (record { request = it.request; received = received; result = result })))
+            _ λ _ _. ap (any is_off) kept ∙ aligned)
+  performed (wait pointer expected has_timeout) age world after answer went aligned =
+      let request : Request = wait pointer expected has_timeout in
+      let here : pointer.address % 4 ≡ 0 =
+        when_done (λ _. pointer.address % 4 ≡ 0) _ went
+          (wait_is_aligned id pointer expected has_timeout age world) in
+      elim (keeps_the_rest id request tt age world after answer went).1 [
+        | inl one_more ↦ ap (any is_off) one_more ∙ grind_qf only (here, aligned)
+        | inr same ↦ ap (any is_off) same ∙ aligned
+      ]
+  performed (wake address none) pick world after answer went aligned =
+      when_done (λ last. AreAligned last.1.sleepers) _ went
+        (none_without is_off (λ it. eqb it.address address) world.sleepers aligned)
+  performed (wake address (some count)) pick world after answer went aligned =
+      let is_here = λ (it : Sleeper). eqb it.address address in
+      let here = without (λ it. not (is_here it)) world.sleepers in
+      when_done (λ last. AreAligned last.1.sleepers) _ went
+        (any_joined is_off (left_asleep count pick here) (without is_here world.sleepers)
+          ∙ ap₂ (λ a b. a || b)
+              (none_left is_off count pick here
+                (none_without is_off (λ it. not (is_here it)) world.sleepers aligned))
+              (none_without is_off is_here world.sleepers aligned))
+  performed (plain o) choice world after answer went aligned =
+      ap (any is_off) (keeps_the_rest id (plain o) tt choice world after answer went).1 ∙ aligned
+  performed (atomic order o pointer size) choice world after answer went aligned =
+      ap (any is_off)
+        (keeps_the_rest id (atomic order o pointer size) tt choice world after answer went).1
+      ∙ aligned
+  performed fence choice world after answer went aligned =
+      ap (any is_off) (keeps_the_rest id fence tt choice world after answer went).1 ∙ aligned
+  performed (remap_pages pointer size new_size) choice world after answer went aligned =
+      ap (any is_off)
+        (keeps_the_rest id (remap_pages pointer size new_size) tt choice world after answer went).1
+      ∙ aligned
+  performed (find_thread_local item size align) choice world after answer went aligned =
+      ap (any is_off)
+        (keeps_the_rest id (find_thread_local item size align) tt choice world after answer went).1
+      ∙ aligned
+
+  mod _ {program : Program} (is_x86 : program.declarations.target ≡ the_target) where
+    moved : {threads : List Thread} {world : World} {thread : Thread} {after : State}
+        → StepBy program threads world id thread after
+        → AreAligned world.sleepers
+        → HasAligned after
+    moved (moves _) aligned = aligned
+    moved {world} (performs request _ _ choice answer after went) aligned =
+        performed request choice world after answer
+          (subst (λ target. perform target id request choice world ≡ done (answer, after)) is_x86
+            went)
+          aligned
+    moved {threads} {world} (calls_platform name operands next callers junk it later went) aligned =
+        let kept =
+          when_done (λ result. result.1.sleepers ≡ world.sleepers) _
+            (subst
+              (λ target.
+                start_call target id (program.system_calls name) name operands junk world
+                ≡ done (it, later))
+              is_x86 went)
+            (calls id junk (program.system_calls name) name operands world) in
+        elim it.row.exits
+          as (λ stops. HasAligned (
+            cond stops (halted stopped later.trace) (
+              running (set threads id (at_builtin (on_world (await_reply it)) next callers))
+                later))) [ true ↦ tt | false ↦ ap (any is_off) kept ∙ aligned ]
+    moved (cleans_up _ _ _ _) aligned = aligned
+    moved (spawns _ _ _) aligned = aligned
+    moved (spawn_fails _ _ _) aligned = aligned
+    moved _ _ = tt
+
+mod _ {program : Program} (is_x86 : program.declarations.target ≡ the_target) where
+  stepped :
+      {before after : State} → Step program before after → HasAligned before → HasAligned after
+  stepped (schedules _ _ id _ _ _ step) aligned = moved id is_x86 step aligned
+  stepped (wakes_up _ world id _) aligned =
+      none_without is_off (λ it. eqb it.thread id) world.sleepers aligned
+  stepped (pauses _) aligned = aligned
+
+  run : {first last : State} → Steps program first last → HasAligned first → HasAligned last
+  run (no_steps _) aligned = aligned
+  run (first_step step rest) aligned = run rest (stepped step aligned)
+
+abbrev elim_state : (State → Type 0) → Option State → Type 0
+elim_state P (some state) = P state
+elim_state _ none = Unit
+
+starts_aligned : (main : Invocation) (memory : Result Memory) (state : State)
+    → start main memory ≡ some state
+    → HasAligned state
+starts_aligned _ (done _) _ same = subst (elim_state HasAligned) same refl
+starts_aligned _ undefined _ same = subst (elim_state HasAligned) same tt
+starts_aligned _ impossible state never = absurd (none-ne-some state never)
+
+mod _ (source : Source) (is_x86 : source.program.declarations.target ≡ the_target)
+    {threads : List Thread} {world : World}
+    (is_safe : StaysSafe source (running threads world)) where
+  all_aligned : AreAligned world.sleepers
+  all_aligned =
+      let (first, starts, steps) = is_safe.leads_on _ (no_steps (running threads world)) in
+      run is_x86 steps (
+        starts_aligned source.main
+          (initial_memory (as_loaded source.config source.program) starts.0) first starts.1)
+
+  -- A wake that finds nobody, whatever it asks for.
+  pub finds_nobody : (id : ThreadId) (address : ℕ) (count : Option ℕ)
+      → ¬ (address % 4 ≡ 0)
+      → perform the_target id (wake address count) (λ _. 0) world
+        ≡ done (tt, record world { history = after_wake id address world.history })
+  finds_nobody id address count misaligned =
+      removes_none address id count world misaligned all_aligned
