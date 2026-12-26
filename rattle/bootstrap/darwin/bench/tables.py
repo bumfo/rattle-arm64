@@ -5,13 +5,15 @@
 # tables.py [RAW.CSV]: prints the tables of ARM64-BENCHMARKS.md for what run.py measured, from raw.csv.
 #
 # Each version has one row of times and one of times over LLVM's. LLVM was timed with every version, in turns with it, so
-# a ratio takes the LLVM row that comes last before the version's own. The rows for LLVM are those of the last date.
+# a ratio takes the LLVM row that comes last before the version's own. The rows for LLVM are those of the last date. A version
+# whose name ends with `again` was only measured to see whether the machine had changed, and has no row.
 
 import csv, os, sys
 
 path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.realpath(__file__)), 'raw.csv')
 with open(path, newline='') as file:
-    rows = [it for it in csv.DictReader(line for line in file if not line.startswith('#')) if it['note'].startswith('run.py') and it['input'].endswith('full')]
+    rows = [it for it in csv.DictReader(line for line in file if not line.startswith('#')) if it['note'].startswith('run.py') and it['input'].endswith('full')
+            and not it['version'].endswith(' again')]
 
 TABLES = [
     ('zlib', [('zlib-%s' % variant, '%s full' % row, '`%s`, %s' % (variant, short)) for variant in ('faster', 'lean-zip')

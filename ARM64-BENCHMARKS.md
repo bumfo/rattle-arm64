@@ -15,18 +15,18 @@ How fast programs run on a Mac when this fork's compiler builds them, compared w
 
 ## Where we are
 
-Latest version: **O3 1** (2026-12-25). It isn't at the goal yet: zlib is, and `exprc` and the ray tracer aren't.
+Latest version: **O3 3** (2026-12-27). It isn't at the goal yet: zlib is, and `exprc` and the ray tracer aren't.
 
 | Show case | O3's time / LLVM's | Goal reached? |
 |---|---|---|
 | zlib, 8 tests | 0.64 to 0.97 | Yes |
-| Ray tracer `plain` | 1.01 | Within the spread of the runs |
-| `exprc` | 1.05 | No |
+| Ray tracer `plain` | 1.00 | Within the spread of the runs |
+| `exprc` | 1.04 | No |
 | Ray tracer `fast`, town | 1.08 | No |
 | Ray tracer `fast`, stairs | 1.11 | No |
-| Ray tracer `fast`, desk | 1.28 | No |
+| Ray tracer `fast`, desk | 1.27 | No |
 
-The two programs that we never tune on are at 0.80 to 0.94. Dev, the default, is meant to compile fast: its programs take 1.0 to 3.8 times LLVM's time on the show cases. The baseline's take 23 to 206 times. That matters for [proved programs](ARM64-PROOF.md), which the baseline builds.
+The two programs that we never tune on are at 0.64 to 0.94. Dev, the default, is meant to compile fast: its programs take 1.0 to 3.8 times LLVM's time on the show cases. The baseline's take 24 to 215 times. That matters for [proved programs](ARM64-PROOF.md), which the baseline builds.
 
 ## The machine
 
@@ -37,7 +37,7 @@ The two programs that we never tune on are at 0.80 to 0.94. Dev, the default, is
 | Name here | M5 Max 1 |
 | Model | `Mac17,14`, Apple M5 Max, 128 GiB |
 | Cores | 18: 6 that macOS calls "Super" (16 MiB of L2 cache) and 12 that it calls "Performance" (8 MiB) |
-| System | macOS 27.2.1 (26B131), on mains power, low power mode off |
+| System | macOS 27.3.1 (26C91) since 2026-12-26, and 27.2.1 (26B131) before. On mains power, low power mode off |
 
 If its system changes, the version table says so, and the latest version and LLVM are measured again before and after the change where that is possible.
 
@@ -54,6 +54,12 @@ A version gets a row here, and a row in each table below, when it is pushed to `
 | baseline 2 | 2026-12-25 | `88aa5fb6e` | baseline | Measured with `run.py`. Its code is no different by design |
 | dev 1 | 2026-12-25 | `88aa5fb6e` | dev | The first version for the Mac |
 | O3 1 | 2026-12-25 | `88aa5fb6e` | O3 | The first version for the Mac |
+| | 2026-12-26 | | | macOS was updated from 27.2.1 to 27.3.1. LLVM, dev 1, O3 1 and baseline 2 were measured again after it: on average each takes 0.997 to 1.005 times as long as before. These numbers are in `raw.csv` with `again` in the name |
+| baseline 3 | 2026-12-26 | `44940a5c4` | baseline | Code and runtime that the [proof for macOS](ARM64-PROOF.md) covers. See [what the proof cost](#what-the-proof-cost) |
+| dev 2 | 2026-12-26 | `44940a5c4` | dev | The same runtime |
+| O3 2 | 2026-12-26 | `44940a5c4` | O3 | The same runtime |
+| dev 3 | 2026-12-27 | `8b594ff03` | dev | Large lists grow where they are again. The baseline's code is that of baseline 3, byte for byte |
+| O3 3 | 2026-12-27 | `8b594ff03` | O3 | The same |
 
 ## Results
 
@@ -70,55 +76,109 @@ Milliseconds of processor time, so **lower is better**. Medians, of 10 runs or o
 
 | Version | `faster`, level 1 | `faster`, level 6 | `faster`, level 9 | `faster`, decompress | `lean-zip`, level 1 | `lean-zip`, level 6 | `lean-zip`, level 9 | `lean-zip`, decompress |
 |---|---|---|---|---|---|---|---|---|
-| LLVM | 25.4 | 44.0 | 40.2 | 40.7 | 31.0 | 43.6 | 346.5 | 95.9 |
+| LLVM | 25.5 | 44.1 | 40.5 | 40.9 | 30.9 | 43.6 | 346.5 | 96.2 |
 | dev 1 | 30.3 | 62.8 | 55.1 | 62.0 | 37.5 | 45.3 | 343.7 | 96.3 |
 | *over LLVM* | *1.18* | *1.42* | *1.36* | *1.51* | *1.21* | *1.04* | *0.99* | *1.00* |
 | O3 1 | 21.7 | 41.6 | 38.9 | 37.8 | 30.1 | 37.0 | 321.7 | 61.1 |
 | *over LLVM* | *0.84* | *0.94* | *0.96* | *0.92* | *0.97* | *0.85* | *0.93* | *0.64* |
 | baseline 2 | 2618 | 7114 | 6890 | 3360 | 1982 | 2823 | 23010 | 3454 |
 | *over LLVM* | *103* | *162* | *171* | *83* | *64* | *65* | *66* | *36* |
+| dev 2 | 29.7 | 63.0 | 54.8 | 62.1 | 37.1 | 45.9 | 350.7 | 95.9 |
+| *over LLVM* | *1.17* | *1.42* | *1.35* | *1.52* | *1.18* | *1.04* | *1.01* | *1.00* |
+| O3 2 | 21.4 | 41.7 | 39.0 | 37.6 | 30.1 | 37.3 | 324.2 | 61.1 |
+| *over LLVM* | *0.84* | *0.94* | *0.96* | *0.92* | *0.96* | *0.85* | *0.94* | *0.64* |
+| baseline 3 | 2675 | 7336 | 7103 | 3454 | 2042 | 2859 | 23931 | 3532 |
+| *over LLVM* | *105* | *166* | *176* | *85* | *66* | *65* | *69* | *37* |
+| dev 3 | 30.2 | 63.1 | 54.7 | 62.3 | 37.2 | 45.3 | 351.5 | 96.0 |
+| *over LLVM* | *1.18* | *1.43* | *1.35* | *1.52* | *1.20* | *1.04* | *1.01* | *1.00* |
+| O3 3 | 21.4 | 41.6 | 39.0 | 37.9 | 30.1 | 36.6 | 324.3 | 61.2 |
+| *over LLVM* | *0.84* | *0.94* | *0.96* | *0.93* | *0.97* | *0.84* | *0.94* | *0.64* |
 
 #### The ray tracer and `exprc`
 
 | Version | `fast`, small stairs | `fast`, small town | `fast`, stairs | `fast`, town | `fast`, desk | `plain`, stairs | `exprc` |
 |---|---|---|---|---|---|---|---|
-| LLVM | 31.8 | 98.3 | 535.7 | 1478 | 8942 | 67.2 | 183.3 |
-| LLVM with checks | 32.1 | 98.4 | 537.1 | 1479 | 9387 | 67.2 | – |
-| *over LLVM* | *1.01* | *1.00* | *1.00* | *1.00* | *1.05* | *1.00* | – |
+| LLVM | 31.4 | 97.9 | 535.0 | 1478 | 8925 | 67.0 | 185.0 |
+| LLVM with checks | 31.5 | 97.8 | 535.7 | 1478 | 9333 | 67.2 | – |
+| *over LLVM* | *1.00* | *1.00* | *1.00* | *1.00* | *1.05* | *1.00* | – |
 | dev 1 | – | – | 1161 | 2845 | 33818 | 133.3 | 269.5 |
 | *over LLVM* | – | – | *2.17* | *1.92* | *3.78* | *1.98* | *1.46* |
 | O3 1 | – | – | 592.8 | 1600 | 11410 | 67.9 | 193.5 |
 | *over LLVM* | – | – | *1.11* | *1.08* | *1.28* | *1.01* | *1.05* |
 | baseline 2 | 6560 | 16677 | – | – | – | 2859 | 4256 |
 | *over LLVM* | *206* | *170* | – | – | – | *43* | *23* |
+| dev 2 | – | – | 1160 | 2822 | 33886 | 132.6 | 277.2 |
+| *over LLVM* | – | – | *2.17* | *1.91* | *3.78* | *1.98* | *1.50* |
+| O3 2 | – | – | 591.9 | 1596 | 11406 | 67.2 | 200.1 |
+| *over LLVM* | – | – | *1.11* | *1.08* | *1.27* | *1.00* | *1.08* |
+| baseline 3 | 6744 | 16935 | – | – | – | 2954 | 4506 |
+| *over LLVM* | *215* | *173* | – | – | – | *44* | *24* |
+| dev 3 | – | – | 1161 | 2824 | 33875 | 132.9 | 268.8 |
+| *over LLVM* | – | – | *2.17* | *1.91* | *3.80* | *1.98* | *1.45* |
+| O3 3 | – | – | 592.0 | 1597 | 11351 | 67.3 | 192.8 |
+| *over LLVM* | – | – | *1.11* | *1.08* | *1.27* | *1.00* | *1.04* |
 
 #### Other programs
 
 | Version | `format` | `constants` | `tree` | `matrix` | `life` | `primes` | `shapes` | `sorts` | `words` |
 |---|---|---|---|---|---|---|---|---|---|
-| LLVM | 44.2 | 234.8 | 141.2 | 127.1 | 30.2 | 56.6 | 106.0 | 62.0 | 54.8 |
-| LLVM with checks | – | 240.0 | 141.1 | 127.6 | 64.6 | 55.2 | 106.1 | 62.0 | 53.8 |
-| *over LLVM* | – | *1.02* | *1.00* | *1.00* | *2.14* | *0.98* | *1.00* | *1.00* | *0.98* |
+| LLVM | 44.7 | 234.3 | 141.1 | 126.9 | 30.1 | 56.6 | 106.0 | 62.0 | 54.9 |
+| LLVM with checks | – | 238.7 | 140.9 | 127.5 | 64.6 | 55.2 | 106.0 | 61.9 | 54.0 |
+| *over LLVM* | – | *1.02* | *1.00* | *1.00* | *2.15* | *0.98* | *1.00* | *1.00* | *0.98* |
 | dev 1 | 62.0 | 910.0 | 146.7 | 123.0 | 341.2 | 78.6 | 185.4 | 110.1 | 52.7 |
 | *over LLVM* | *1.39* | *3.87* | *1.04* | *0.97* | *11* | *1.39* | *1.75* | *1.78* | *0.96* |
 | O3 1 | 44.2 | 430.4 | 119.2 | 131.0 | 32.5 | 65.0 | 179.7 | 76.0 | 41.4 |
 | *over LLVM* | *0.99* | *1.83* | *0.84* | *1.03* | *1.08* | *1.15* | *1.70* | *1.23* | *0.76* |
 | baseline 2 | 1305 | 16654 | 901.6 | 6044 | 11898 | 2854 | 2213 | 3326 | 1816 |
 | *over LLVM* | *30* | *71* | *6.38* | *48* | *394* | *50* | *21* | *54* | *33* |
+| dev 2 | 61.8 | 914.2 | 146.7 | 123.3 | 340.3 | 78.5 | 183.3 | 110.1 | 54.5 |
+| *over LLVM* | *1.39* | *3.90* | *1.04* | *0.97* | *11* | *1.39* | *1.73* | *1.78* | *0.99* |
+| O3 2 | 44.1 | 430.4 | 119.3 | 130.3 | 32.4 | 64.8 | 176.0 | 76.3 | 42.4 |
+| *over LLVM* | *0.99* | *1.84* | *0.85* | *1.03* | *1.08* | *1.14* | *1.66* | *1.23* | *0.77* |
+| baseline 3 | 1326 | 17122 | 930.7 | 6955 | 11317 | 2748 | 2329 | 3550 | 1912 |
+| *over LLVM* | *30* | *73* | *6.59* | *55* | *377* | *49* | *22* | *57* | *35* |
+| dev 3 | 62.1 | 924.6 | 146.8 | 123.0 | 339.5 | 78.4 | 184.7 | 110.1 | 53.0 |
+| *over LLVM* | *1.39* | *3.95* | *1.04* | *0.97* | *11* | *1.39* | *1.74* | *1.78* | *0.97* |
+| O3 3 | 44.2 | 431.5 | 119.3 | 130.4 | 32.3 | 64.8 | 175.9 | 75.7 | 41.1 |
+| *over LLVM* | *0.99* | *1.84* | *0.85* | *1.03* | *1.08* | *1.15* | *1.66* | *1.22* | *0.75* |
 
 #### Held-out programs
 
 | Version | `bench_kernel`, medium | large | Policy gate |
 |---|---|---|---|
-| LLVM | 27.2 | 210.2 | 76.9 |
-| LLVM with checks | 28.2 | 208.8 | 64.0 |
-| *over LLVM* | *1.04* | *0.99* | *0.83* |
+| LLVM | 26.7 | 211.6 | 70.5 |
+| LLVM with checks | 27.9 | 208.8 | 69.1 |
+| *over LLVM* | *1.04* | *0.99* | *0.98* |
 | dev 1 | 36.6 | 290.2 | 64.2 |
 | *over LLVM* | *1.37* | *1.38* | *0.93* |
 | O3 1 | 25.1 | 194.4 | 54.9 |
 | *over LLVM* | *0.94* | *0.92* | *0.80* |
 | baseline 2 | 871.1 | 6891 | 901.0 |
 | *over LLVM* | *32* | *33* | *12* |
+| dev 2 | 36.8 | 289.6 | 58.6 |
+| *over LLVM* | *1.36* | *1.37* | *0.86* |
+| O3 2 | 24.7 | 194.5 | 45.7 |
+| *over LLVM* | *0.91* | *0.92* | *0.67* |
+| baseline 3 | 945.3 | 7340 | 974.8 |
+| *over LLVM* | *35* | *35* | *13* |
+| dev 3 | 36.7 | 290.4 | 61.5 |
+| *over LLVM* | *1.37* | *1.37* | *0.87* |
+| O3 3 | 25.1 | 194.3 | 45.0 |
+| *over LLVM* | *0.94* | *0.92* | *0.64* |
+
+### What the proof cost
+
+On 2026-12-26 the [proof for macOS](ARM64-PROOF.md) was finished. For it, the baseline writes some instructions more, such as tests that a read has arrived before the next step, and programs without foreign code have a runtime of their own in place of `start.c`. dev and O3 use that runtime too. The versions of `88aa5fb6e` and `44940a5c4` were timed in turns on 2026-12-27, all on macOS 27.3.1. The averages are geometric means without the policy gate, whose runs differ too much.
+
+| Level | Average time | Most, for one program |
+|---|---|---|
+| baseline 3 over baseline 2 | +3.4 % | `matrix` +15 %, `bench_kernel` medium +9 %, `sorts` +7 % |
+| dev 2 over dev 1 | +0.2 % | `words` and `exprc` +3 % |
+| O3 2 over O3 1 | +0.2 % | `exprc` +3.5 %, `words` +2.3 % |
+
+- **Lists that grow:** the proved runtime never extends a mapping, so the heap copied a list of many pages each time it grew. Pushing 20 million numbers took 102 ms at O3 in place of 37. Since dev 3 and O3 3, O3 writes its own code for this, also in the library that dev programs use, and the 37 ms are back, as are the times of `exprc` and `words`. No proof is about that code. The baseline still copies.
+- **Barriers:** the runtime has one before and after each call of libSystem, since Arm's order of memory needs them in the proof. A call that reads the clock takes 15 ns in place of 12.
+- **What we can't explain:** `lean-zip` at level 9 takes 2 % longer at dev and 1 % at O3, with as many instructions as before.
 
 ### First samples, 2026-12-24
 
@@ -177,7 +237,7 @@ python3 -I fetch-data.py DATA      # the public files that zlib is measured on
 RUSTC="rustc +nightly-2026-08-15" python3 -I run.py --side dev=dev --side o3=o3 --data DATA --csv new.csv --machine 'M5 Max 1'
 ```
 
-It counts the processor time of the whole process, so that the renderer's threads don't matter, and also cycles and instructions. It waits for idle cores, and notes how much of a run was on the fast ones. It has upstream's three show cases, two of upstream's tools, and seven small programs with functions of upstream's tests and a `main` of ours that gives them more work. The two held-out programs are in it too, once `fetch-held-out.py` has downloaded them.
+It counts the processor time of the whole process, so that the renderer's threads don't matter, and also cycles and instructions. It holds the ray tracer to one thread with a library that dyld loads into it. The files that `rattle` writes since 2026-12-26 are signed so that dyld refuses that, so `run.py` runs a copy of both sides' programs with another signature, and stops if more than one thread ran. It waits for idle cores, and notes how much of a run was on the fast ones. It has upstream's three show cases, two of upstream's tools, and seven small programs with functions of upstream's tests and a `main` of ours that gives them more work. The two held-out programs are in it too, once `fetch-held-out.py` has downloaded them.
 
 ### What makes the two sides equal
 
