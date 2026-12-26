@@ -39,6 +39,10 @@ LIBRARIES = {
     '//' + R + 'darwin/traces': 'RattleTraces',
     '//' + R + 'darwin/lemmas': 'RattleDarwinLemmas',
     '//' + R + 'darwin/order': 'RattleDarwinOrder',
+    # For the example of mac_program.
+    '//logic/semantics/language/tests': 'RattleLanguageTests',
+    '//logic/semantics/machine/tests': 'RattleMachineTests',
+    '//' + R + 'darwin/starting': 'RattleStarting',
 }
 HEAD = '# Copyright 2026 The rattle-arm64 authors\n# SPDX-License-Identifier: Apache-2.0\n\n'
 
@@ -98,6 +102,13 @@ rattle_library(
 # Upstream's proof of how a trace grows, which names nothing of Linux but lies in its folder, as refinement/darwin/check.py has it.
 write(R + 'darwin/traces/src/Traces.antt', open(R + 'linux/specs/Lemmas/Traces.antt').read())
 write(R + 'darwin/traces/src/Lib.antt', 'pub mod Traces\n')
+# One file of the tests of refinement/behavior, for the target of this tree. Others there are about pages of Linux's size.
+text = open(R + 'behavior/tests/src/Starting.antt').read()
+used = 'from RattleLanguage.Target use max_type_size, x86_64\n'
+assert text.count(used) == 1
+text = text.replace(used, 'from RattleBehavior.TheTarget use the_target\nfrom RattleLanguage.Target use max_type_size\n')
+write(R + 'darwin/starting/src/Starting.antt', re.sub(r'\bx86_64\b', 'the_target', text))
+write(R + 'darwin/starting/src/Lib.antt', 'pub mod Starting\n')
 
 listed = ''.join('        "%s": "%s",\n' % it for it in LIBRARIES.items())
 with open('compiler/BUILD.bazel', 'a') as out:
