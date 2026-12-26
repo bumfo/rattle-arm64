@@ -1,0 +1,1219 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With store buffers, each reachable state of `File.antt`'s program is as `Threads.antt` says, for both threads.
+
+from A64.Machine.Program use
+    Answer, LoadKind, Program, Request, StoreKind, ask, barrier, load, ret, store, update
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Syntax.Instruction use Instruction
+from A64Order.Buffers use changes, found, issues
+from ByteOrder.Buffers use MayLand, Store, changed, holds, holds_unordered, through
+from ByteOrder.Language use covers, in_part, number, written
+from ByteOrder.Proofs.Bytes use number_same, written_elsewhere
+from ByteOrder.Proofs.Stores use holds_it, landing_unseen, through_same, unordered_append
+from MacOS.Bytes use are_bytes, bytes_at, bytes_of
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, Page, change, is_in, page_of, with_settings
+from MacOS.Machine.Interface use Event, ThreadId
+from MacOS.Machine.Process use
+    Next, Pin, Process, Thread, absent, arguments, call, calling, disturbs_any, finish, instruction,
+    next_at, ready, running, stays_fenced
+from MacOS.Machine.Run use Reachable
+from MacOS.Machine.Service use Ask, Errno, Gives, Service, give
+from MacOS.Machine.Step use
+    Birth, IsReturn, Label, RawStep, Serves, SetsErrno, Step, add_event, has_result, pins_after,
+    set_all, set_fenced, set_thread, takes, with_thread
+from MacOS.Numbers use page_bytes, room
+use MacOSOrder.Buffers as Buffers
+from MacOSOrder.Buffers use Buffer, Calls, Fills, Moves, Ram, Reads, buffers, filling
+from MacOSOrder.Examples.Apart use Who, is_first, is_other, is_second, lives, who
+from MacOSOrder.Model use answer_of
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDarwinOrderTests.Handing.Seen use
+    Inside, filled_elsewhere, filled_here, inside_both, inside_filling, inside_none, inside_rest,
+    part_so
+from RattleDarwinOrderTests.Handing.Start use
+    Spot, attribute_at, base, name_at, place, slots_at, start, there, top, word, word_at
+from RattleDarwinOrderTests.Handing.Threads use
+    Back, Call, Does, Facts, First, Grown, Here, Ready, ReadyToo, Runs, RunsToo, Second, back_of,
+    begins, begins_too, calls, code_page, does, entry, function_of, init, make, next_call, next_in,
+    rests, rests_too, set, slot, works, works_too
+from native.Bool use eqb, eqb-eq-true_iff, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some, some-ne-none
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Whose bytes
+
+abbrev pub Stack : (address : ℕ) → Type 0
+Stack address = (top - room ≤ address) × (address < top + 4)
+
+abbrev pub FirstOwn : (address : ℕ) → Type 0
+FirstOwn address =
+    ((attribute_at ≤ address) × (address < attribute_at + 64))
+    ⊎ ((name_at ≤ address) × (address < name_at + 8))
+    ⊎ Stack address
+
+-- What the second thread was given is on pages that were nobody's at the start.
+abbrev pub SecondOwn : (address : ℕ) → Type 0
+SecondOwn address = there.pages (page_of address) ≡ none
+
+abbrev pub SecondStores : (address : ℕ) → Type 0
+SecondStores address = ((word_at ≤ address) × (address < word_at + 4)) ⊎ SecondOwn address
+
+-- What the first thread loads.
+abbrev pub Slots : (address : ℕ) → Type 0
+Slots address = (slots_at ≤ address) × (address < slots_at + 24)
+
+pub record Saw (seen : Ram) (content : List ℕ) : Type 0 where
+  pub slots : (address : ℕ) → Slots address → seen address ≡ start.memory address
+  pub attribute : bytes_at seen attribute_at 64 ≡ content
+
+pub record Born (now : Environment) (thread : Thread) (view : Buffer) : Type 0 where
+  pub elsewhere : (spot : Spot) → eqb (place spot) ((now.first_registers 1).x 30) ≡ false
+  pub second : Second thread
+  pub stores : Inside SecondStores view
+  pub unordered : (address : ℕ) → holds_unordered address view ≡ true → SecondOwn address
+
+abbrev pub SecondIs :
+    (may_start : Bool) (count : ℕ) (now : Environment) (thread : Thread) (view : Buffer) → Type 0
+SecondIs may_start count now thread view =
+    ((may_start ≡ true) × (count ≡ 1) × (thread ≡ absent) × (view ≡ []))
+    ⊎ ((may_start ≡ false) × Born now thread view)
+
+pub record Fit (threads : ThreadId → Thread) (count : ℕ) (now : Environment) (memory : Ram)
+    (views : ThreadId → Buffer) (fenced : ThreadId → Bool) : Type 0 where
+  pub facts : Facts
+  pub grown : Grown now
+  pub made : now.attributes attribute_at ≡ facts.made
+  pub saw : Saw (through (views 0) memory) facts.content
+  pub own : Inside FirstOwn (views 0)
+  pub first : First facts (fenced 0) (threads 0)
+  pub second : SecondIs facts.may_start count now (threads 1) (views 1)
+  pub no_others : (id : ThreadId) → 2 ≤ id → (threads id ≡ absent) × (views id ≡ [])
+
+abbrev pub Fits : Process buffers → Type 0
+Fits now = Fit now.threads now.thread_count now.environment now.memory now.views now.fenced
+
+-- ## One thread's turn
+
+apart_from : (id n : ℕ) → n < 2 → 2 ≤ id → eqb id n ≡ false
+apart_from id n small late = grind
+
+no_others_then : {now : Process buffers} (fits : Fits now) (n : ℕ) {thread : Thread} {view : Buffer}
+    → n < 2
+    → (id : ThreadId) → 2 ≤ id
+    → (change now.threads n thread id ≡ absent) × (change now.views n view id ≡ [])
+no_others_then fits n small id late = rw (apart_from id n small late) (fits.no_others id late)
+
+-- The first thread's, which leaves the environment.
+first_turn :
+    {now : Process buffers} (fits : Fits now) (fenced : ThreadId → Bool) (thread : Thread)
+    (memory : Ram) (view : Buffer)
+    → Saw (through view memory) fits.facts.content
+    → Inside FirstOwn view
+    → First fits.facts (fenced 0) thread
+    → Fits (record (set_all now 0 thread memory view) { fenced = fenced })
+first_turn {now} fits fenced thread memory view saw own first = record {
+  facts = fits.facts;
+  grown = fits.grown;
+  made = fits.made;
+  saw = saw;
+  own = own;
+  first = first;
+  second = fits.second;
+  no_others = no_others_then {now = now} fits 0 omega;
+}
+
+-- One that leaves the buffers and memory too.
+first_stays : {now : Process buffers} (fits : Fits now) {thread : Thread}
+    → First fits.facts (now.fenced 0) thread
+    → Fits (set_thread now 0 thread)
+first_stays {now} fits first = record {
+  facts = fits.facts;
+  grown = fits.grown;
+  made = fits.made;
+  saw = fits.saw;
+  own = fits.own;
+  first = first;
+  second = fits.second;
+  no_others = λ id late.
+      ((no_others_then {now = now} fits 0 {view = []} omega id late).0, (fits.no_others id late).1);
+}
+
+-- The second one is there, so it has been started.
+pub second_there : {now : Process buffers} (fits : Fits now) {thread : Thread}
+    → now.threads 1 ≡ thread
+    → thread ≢ absent
+    → (fits.facts.may_start ≡ false) × Born now.environment (now.threads 1) (now.views 1)
+second_there {now} fits {thread} here not_absent = go fits.second
+  where
+    go :
+        SecondIs fits.facts.may_start now.thread_count now.environment (now.threads 1) (now.views 1)
+        → (fits.facts.may_start ≡ false) × Born now.environment (now.threads 1) (now.views 1)
+    go (inl (_, _, is_absent, _)) = absurd (not_absent (sym here ∙ is_absent))
+    go (inr it) = it
+
+second_turn :
+    {now : Process buffers} (fits : Fits now) (fenced : ThreadId → Bool) (thread : Thread)
+    (memory : Ram) (view : Buffer)
+    → (fits.facts.may_start ≡ false) × Born now.environment (now.threads 1) (now.views 1)
+    → now.fenced 0 ≡ fenced 0
+    → Saw (through (now.views 0) memory) fits.facts.content
+    → Inside SecondStores view
+    → ((address : ℕ) → holds_unordered address view ≡ true → SecondOwn address)
+    → Second thread
+    → Fits (record (set_all now 1 thread memory view) { fenced = fenced })
+second_turn {now} fits fenced thread memory view (may, born) same_fence saw stores unordered
+      second =
+    record {
+      facts = fits.facts;
+      grown = fits.grown;
+      made = fits.made;
+      saw = saw;
+      own = fits.own;
+      first = subst (λ is_fenced. First fits.facts is_fenced (now.threads 0)) same_fence fits.first;
+      second = inr (may,
+          record {
+            elsewhere = born.elsewhere;
+            second = second;
+            stores = stores;
+            unordered = unordered;
+          });
+      no_others = no_others_then {now = now} fits 1 omega;
+    }
+
+pub no_other : {now : Process buffers} (fits : Fits now) {id : ThreadId} {thread : Thread}
+    → 2 ≤ id
+    → now.threads id ≡ thread
+    → thread ≢ absent
+    → ⊥
+no_other fits late here not_absent = not_absent (sym here ∙ (fits.no_others _ late).0)
+
+-- ## What each thread sees
+
+code_page_of : (spot : Spot) → page_of (place spot) ≡ base / page_bytes
+code_page_of spot =
+    ap page_of (let e : place spot ≡ place spot + 0 = omega in e) ∙ code_page spot 0 omega
+
+pub holds_if_unordered :
+    (address : ℕ) (view : Buffer) → holds_unordered address view ≡ true → holds address view ≡ true
+unfolding holds holds_unordered
+holds_if_unordered _ [] nope = nope
+holds_if_unordered address (it ∷ rest) held =
+    go it.is_unordered (covers it.write address) held (holds_if_unordered address rest)
+  where
+    go : (plain covered : Bool) {one two : Bool}
+        → plain && covered || one ≡ true
+        → (one ≡ true → two ≡ true)
+        → covered || two ≡ true
+    go _ true _ _ = refl
+    go true false held then = then held
+    go false false held then = then held
+
+bytes_same : (start size : ℕ) (one two : Ram)
+    → ((address : ℕ) → start ≤ address → address < start + size → one address ≡ two address)
+    → bytes_at one start size ≡ bytes_at two start size
+bytes_same _ zero _ _ _ = refl
+bytes_same start (suc size) one two same = λ i.
+    same start omega omega i
+    ∷ bytes_same (suc start) size one two (λ address from to. same address omega omega) i
+
+abbrev pub Watched : (address : ℕ) → Type 0
+Watched address = Slots address ⊎ ((attribute_at ≤ address) × (address < attribute_at + 64))
+
+saw_still : {one two : Ram} {content : List ℕ}
+    → ((address : ℕ) → Watched address → two address ≡ one address)
+    → Saw one content
+    → Saw two content
+saw_still {one} {two} same saw = record {
+  slots = λ address there. same address (inl there) ∙ saw.slots address there;
+  attribute =
+      bytes_same attribute_at 64 two one (λ address from to. same address (inr (from, to)))
+      ∙ saw.attribute;
+}
+
+pub in_data : (address : ℕ)
+    → Watched address ⊎ ((word_at ≤ address) × (address < word_at + 4))
+    → page_of address ≡ slots_at / page_bytes
+in_data address (inl (inl there)) = omega there
+in_data address (inl (inr there)) = omega there
+in_data address (inr there) = omega there
+
+pub not_seconds : (address : ℕ) → Watched address → SecondStores address → ⊥
+not_seconds address (inl there) (inl here) = omega (there, here)
+not_seconds address (inr there) (inl here) = omega (there, here)
+not_seconds address watched (inr nobodys) =
+    some-ne-none _ (sym (ap there.pages (in_data address (inl watched))) ∙ nobodys)
+
+-- The values that dyld wrote into the slots.
+slot_value : (which : Call) → number 8 (slot which) start.memory ≡ entry which
+unfolding number
+slot_value init = refl
+slot_value set = refl
+slot_value make = refl
+
+pub in_slots : (which : Call) (address : ℕ) → in_part (slot which) 8 address ≡ true → Slots address
+in_slots init address inside = let it = part_so _ 8 address inside in (omega it, omega it)
+in_slots set address inside = let it = part_so _ 8 address inside in (omega it, omega it)
+in_slots make address inside = let it = part_so _ 8 address inside in (omega it, omega it)
+
+-- ## The steps of an instruction
+
+abbrev pub taken : Next → Instruction
+taken it = elim it [ instruction i ↦ i | _ ↦ word Spot.fails ]
+
+abbrev pub is_instruction : Next → Bool
+is_instruction (instruction _) = true
+is_instruction _ = false
+
+abbrev pub is_a_call : Next → Bool
+is_a_call (call _) = true
+is_a_call _ = false
+
+apart_first : {now : Environment} (at : ℕ)
+    → Grown now
+    → at < 2 ^ 41
+    → eqb at ((now.first_registers 0).x 30) ≡ false
+apart_first at grown early = rw grown.registers let far : eqb at (2 ^ 41) ≡ false = grind in far
+
+early_spot : (spot : Spot) → place spot < 2 ^ 41
+early_spot spot = grind_qf
+
+early_entry : (which : Call) → entry which < 2 ^ 41
+early_entry init = omega
+early_entry set = omega
+early_entry make = omega
+
+pub first_next : {now : Environment} (spot : Spot) {at : ℕ}
+    → Grown now
+    → at ≡ place spot
+    → next_at now 0 at ≡ instruction (word spot)
+first_next {now} spot grown at =
+    ap (next_at now 0) at ∙ next_in 0 spot grown (apart_first _ grown (early_spot spot))
+
+pub first_calls : {now : Environment} (which : Call) {at : ℕ}
+    → Grown now
+    → at ≡ entry which
+    → next_at now 0 at ≡ call (function_of which)
+first_calls {now} which grown at =
+    ap (next_at now 0) at ∙ next_call 0 which grown (apart_first _ grown (early_entry which))
+
+pub second_next : {now : Environment} (spot : Spot) {at : ℕ}
+    → Grown now
+    → ((spot : Spot) → eqb (place spot) ((now.first_registers 1).x 30) ≡ false)
+    → at ≡ place spot
+    → next_at now 1 at ≡ instruction (word spot)
+second_next {now} spot grown elsewhere at =
+    ap (next_at now 1) at ∙ next_in 1 spot grown (elsewhere spot)
+
+first_begins : {it : Facts} {is_fenced : Bool} {now : Environment} {s : State} {i : Instruction}
+    → Grown now
+    → First it is_fenced (ready s)
+    → next_at now 0 s.pc ≡ instruction i
+    → First it (stays_fenced i is_fenced) (running s (step i s))
+first_begins {it} {is_fenced} {s} grown (rests (stack, inl (spot, at, may))) is_next =
+    let same : word spot ≡ _ = ap taken (sym (first_next spot grown at) ∙ is_next) in
+    subst (λ i. First it (stays_fenced i is_fenced) (running s (step i s))) same
+      (works (begins it is_fenced s spot stack at may))
+first_begins grown (rests (_, inr (which, at, _, _, _))) is_next =
+    absurd (true≢false (sym (ap is_instruction (sym (first_calls which grown at) ∙ is_next))))
+
+second_begins : {now : Environment} {s : State} {i : Instruction}
+    → Grown now
+    → ((spot : Spot) → eqb (place spot) ((now.first_registers 1).x 30) ≡ false)
+    → Second (ready s)
+    → next_at now 1 s.pc ≡ instruction i
+    → Second (running s (step i s))
+second_begins {s} grown elsewhere (rests_too (spot, at, may)) is_next =
+    let same : word spot ≡ _ = ap taken (sym (second_next spot grown elsewhere at) ∙ is_next) in
+    subst (λ i. Second (running s (step i s))) same (works_too (begins_too s spot at may))
+
+record Asked (view : Buffer) (ram after : Ram) (asked : Request) : Type 0 where
+  same_view : view ++ issues asked ≡ view
+  same_ram : after ≡ ram
+
+first_asks :
+    {it : Facts} {is_fenced : Bool} {seen : Ram} (view : Buffer) (ram : Ram) (asked : Request)
+    (rest : Answer asked → Program State)
+    → Saw seen it.content
+    → Runs it is_fenced (ask asked rest)
+    → Asked view ram (changed (changes asked seen) ram) asked
+      × Runs it is_fenced (rest (answer_of asked (found asked seen)))
+unfolding Runs
+first_asks {it} {is_fenced} {seen} view ram (load LoadKind.plain address size) rest saw
+      (which, at, eight, next) =
+    (record { same_view = append-nil view; same_ram = refl },
+      subst (λ n. Runs it is_fenced (rest n))
+        (sym (
+          ap (λ size. number size address seen) eight
+          ∙ ap (λ address. number 8 address seen) at
+          ∙ number_same 8 (slot which) seen start.memory
+              (λ address inside. saw.slots address (in_slots which address inside))
+          ∙ slot_value which))
+        next)
+first_asks view ram (load LoadKind.acquires address size) rest _ (_, _, next) =
+    (record { same_view = append-nil view; same_ram = refl }, next _)
+first_asks _ _ (load LoadKind.acquires_pc _ _) _ _ nope = absurd nope
+first_asks view ram (barrier _) rest _ next =
+    (record { same_view = append-nil view; same_ram = refl }, next)
+first_asks _ _ (store _ _ _ _) _ _ nope = absurd nope
+first_asks _ _ (update _ _ _) _ _ nope = absurd nope
+
+second_asks :
+    {seen : Ram} (view : Buffer) (ram : Ram) (asked : Request) (rest : Answer asked → Program State)
+    → Inside SecondStores view
+    → ((address : ℕ) → holds_unordered address view ≡ true → SecondOwn address)
+    → RunsToo (ask asked rest)
+    → (changed (changes asked seen) ram ≡ ram)
+      × Inside SecondStores (view ++ issues asked)
+      × ((address : ℕ) → holds_unordered address (view ++ issues asked) ≡ true → SecondOwn address)
+      × RunsToo (rest (answer_of asked (found asked seen)))
+unfolding RunsToo holds holds_unordered covers
+second_asks view ram (barrier _) rest stores unordered next = (refl,
+    subst (Inside SecondStores) (sym (append-nil view)) stores,
+    subst (λ view. (address : ℕ) → holds_unordered address view ≡ true → SecondOwn address)
+      (sym (append-nil view)) unordered,
+    next)
+second_asks view ram (store StoreKind.releases address size value) rest stores unordered
+      (at, four, next) =
+    (refl, inside_both stores word_only, not_plain, next)
+  where
+    it : Store
+    it = record {
+      write = record { at = address; bytes = size; value = value; is_call = false };
+      is_unordered = false;
+    }
+
+    word_only : Inside SecondStores [ it ]
+    word_only byte there =
+        let inside = part_so address size byte grind_qf in
+        inl (omega (at, four, inside), omega (at, four, inside))
+
+    not_plain : (byte : ℕ) → holds_unordered byte (view ++ [ it ]) ≡ true → SecondOwn byte
+    not_plain byte there = unordered byte (grind_qf (unordered_append byte view [ it ], there))
+second_asks _ _ (store StoreKind.plain _ _ _) _ _ _ nope = absurd nope
+second_asks _ _ (load _ _ _) _ _ _ nope = absurd nope
+second_asks _ _ (update _ _ _) _ _ _ nope = absurd nope
+
+-- ## The steps of a function
+
+saw_filled : {ram : Ram} {content : List ℕ} (view : Buffer) (from : ℕ) (bytes : List ℕ)
+    → ((address : ℕ) → Watched address → from ≤ address → address < from + length bytes → ⊥)
+    → Saw (through view ram) content
+    → Saw (through (view ++ filling from bytes) ram) content
+saw_filled {ram} view from bytes apart =
+    saw_still
+      λ address watched. filled_elsewhere view ram from bytes address (apart address watched)
+
+-- What a function leaves on the stack and in `errno`.
+left_there : {ram : Ram} {content : List ℕ} (view : Buffer) (from : ℕ) (bytes : List ℕ)
+    → top - room ≤ from
+    → from + length bytes ≤ top + 4
+    → Saw (through view ram) content
+    → Inside FirstOwn view
+    → Saw (through (view ++ filling from bytes) ram) content
+      × Inside FirstOwn (view ++ filling from bytes)
+left_there view from bytes low high saw own =
+    (saw_filled view from bytes (λ address watched early late. apart address watched omega omega)
+        saw,
+      inside_both own (inside_filling from bytes λ address early late. inr (inr (omega, omega))))
+  where
+    apart : (address : ℕ) → Watched address → top - room ≤ address → address < top + 4 → ⊥
+    apart address (inl there) low high = omega (there, low)
+    apart address (inr there) low high = omega (there, low)
+
+-- The first thread's process after a step of its function but for the thread itself.
+record Served (now after : Process buffers) (which : Call) (pins : List Pin) (rest : Service)
+    : Type 0 where
+  apart : disturbs_any true word_at 4 pins ≡ false
+  facts : Facts
+  still : Does facts which rest
+  fit : {thread : Thread} → First facts (after.fenced 0) thread → Fits (set_thread after 0 thread)
+
+grown_with : {now from : Environment} → Grown now → Grown (with_settings from now)
+grown_with grown = record {
+  code = grown.code;
+  entries = grown.entries;
+  pages = grown.pages;
+  registers = grown.registers;
+  stack_from = grown.stack_from;
+  errno = grown.errno;
+}
+
+born_with :
+    {now from : Environment} {may_start : Bool} {count : ℕ} {thread : Thread} {view : Buffer}
+    → SecondIs may_start count now thread view
+    → SecondIs may_start count (with_settings from now) thread view
+born_with (inl none_yet) = inl none_yet
+born_with (inr (may, born)) = inr (may,
+    record {
+      elsewhere = born.elsewhere;
+      second = born.second;
+      stores = born.stores;
+      unordered = born.unordered;
+    })
+
+lent_apart : (address size : ℕ) (is_lent : Bool) (pins : List Pin)
+    → ((address ≡ attribute_at) × (size ≡ 64)) ⊎ ((address ≡ name_at) × (size ≡ 8))
+    → disturbs_any true word_at 4 pins ≡ false
+    → disturbs_any true word_at 4
+        (record { address = address; size = size; is_lent = is_lent } ∷ pins)
+      ≡ false
+lent_apart address size _ pins (inl (at, is_size)) apart = rw (at, is_size) apart
+lent_apart address size _ pins (inr (at, is_size)) apart = rw (at, is_size) apart
+
+length_seen : (seen : Ram) (from size : ℕ) → length (bytes_at seen from size) ≡ size
+length_seen _ _ zero = refl
+length_seen seen from (suc size) = ap suc (length_seen seen (suc from) size)
+
+fills_so :
+    {now : Process buffers} (fits : Fits now) {which : Call} {rest : Service} {pins : List Pin}
+    (address : ℕ) (bytes : List ℕ) {memory : Ram} {view : Buffer}
+    → ((address ≡ attribute_at)
+        × (length bytes ≡ 64)
+        × (are_bytes bytes ≡ true)
+        × Does (record fits.facts { content = bytes }) which rest)
+      ⊎ ((address ≡ name_at) × (length bytes ≡ 8) × Does fits.facts which rest)
+    → disturbs_any true word_at 4 pins ≡ false
+    → Fills now.memory (now.views 0) address bytes memory view
+    → Served now (record now { memory = memory; views = change now.views 0 view }) which pins rest
+fills_so {now} fits address bytes (inl (at, is_64, are, next)) apart Fills.fills = record {
+  apart = apart;
+  facts = record fits.facts { content = bytes };
+  still = next;
+  fit = λ first. record {
+    facts = record fits.facts { content = bytes };
+    grown = fits.grown;
+    made = fits.made;
+    saw = record {
+      slots = λ byte in_slots.
+          filled_elsewhere (now.views 0) now.memory address bytes byte
+            (λ early late. omega (at, in_slots, early))
+          ∙ fits.saw.slots byte in_slots;
+      attribute =
+          ap₂ (bytes_at (through (now.views 0 ++ filling address bytes) now.memory)) (sym at)
+            (sym is_64)
+          ∙ filled_here (now.views 0) now.memory address bytes are;
+    };
+    own = inside_both fits.own (inside_filling address bytes λ byte early late. inl (omega, omega));
+    first = first;
+    second = fits.second;
+    no_others = no_others_then {now = now} fits 0 omega;
+  };
+}
+fills_so {now} fits address bytes (inr (at, is_8, next)) apart Fills.fills = record {
+  apart = apart;
+  facts = fits.facts;
+  still = next;
+  fit = λ {thread}.
+      first_turn {now = now} fits now.fenced thread now.memory
+        (now.views 0 ++ filling address bytes)
+        (saw_filled (now.views 0) address bytes elsewhere fits.saw)
+        (inside_both fits.own
+          (inside_filling address bytes λ byte early late. inr (inl (omega, omega))));
+}
+  where
+    elsewhere : (byte : ℕ) → Watched byte → address ≤ byte → byte < address + length bytes → ⊥
+    elsewhere byte (inl watched) early late = omega (at, watched, early)
+    elsewhere byte (inr watched) early late = omega (at, watched, early)
+
+-- ## The second thread's start
+
+mod _ {now : Process buffers} (fits : Fits now) {begin_at argument : ℕ}
+    (birth : Birth now.environment begin_at argument) where
+  -- What was mapped stays as it was, so what is new wasn't mapped at the start.
+  stays : (page : ℕ) (it : Page)
+      → there.pages page ≡ some it
+      → (with_thread 1 birth).pages page ≡ some it
+  stays page it is_it = go (is_in birth.first_page birth.page_count page) refl
+    where
+      go : (test : Bool)
+          → is_in birth.first_page birth.page_count page ≡ test
+          → (with_thread 1 birth).pages page ≡ some it
+      go false apart = rw apart (fits.grown.pages page it is_it)
+      go true inside =
+          absurd
+            (some-ne-none _ (sym (fits.grown.pages page it is_it) ∙ birth.is_free.2 page inside))
+
+  was_none :
+      (page : ℕ) → is_in birth.first_page birth.page_count page ≡ true → there.pages page ≡ none
+  was_none page inside = go (there.pages page) refl
+    where
+      go : (it : Option Page) → there.pages page ≡ it → it ≡ none
+      go none _ = refl
+      go (some it) is_it =
+          absurd
+            (some-ne-none _ (sym (fits.grown.pages page it is_it) ∙ birth.is_free.2 page inside))
+
+  own_pages : (address : ℕ)
+      → birth.first_page * page_bytes ≤ address
+      → address < birth.first_page * page_bytes + birth.page_count * page_bytes
+      → SecondOwn address
+  own_pages address early late = was_none (page_of address) (
+      rw ((leb-eq-true_iff _ _).1 let e : birth.first_page ≤ page_of address = omega in e,
+          (ltb-eq-true_iff _ _).1
+            let e : page_of address < birth.first_page + birth.page_count = omega in e)
+        refl)
+
+  starts_at_one :
+      {between begun memory : Ram} {bytes : List ℕ} {view called view_there : Buffer}
+      {thread : Thread}
+      → begin_at ≡ place Spot.second_fence
+      → Calls true now.memory (now.views 0) between view
+      → Calls false between [] begun called
+      → length bytes ≡ birth.page_count * page_bytes
+      → Fills begun called (birth.first_page * page_bytes) bytes memory view_there
+      → First (record fits.facts { may_start = false }) (now.fenced 0) thread
+      → Fit
+          (change (change now.threads 1 (ready birth.registers)) 0 thread)
+          2
+          (with_thread 1 birth)
+          memory
+          (change (change now.views 0 view) 1 view_there)
+          now.fenced
+  starts_at_one {bytes} to (Calls.calls _) (Calls.calls _) is_size Fills.fills first = record {
+    facts = record fits.facts { may_start = false };
+    grown = record {
+      code = fits.grown.code;
+      entries = fits.grown.entries;
+      pages = stays;
+      registers = fits.grown.registers;
+      stack_from = fits.grown.stack_from;
+      errno = fits.grown.errno;
+    };
+    made = fits.made;
+    saw = fits.saw;
+    own = fits.own;
+    first = first;
+    second = inr (refl,
+        record {
+          elsewhere = elsewhere;
+          second = rests_too (Spot.second_fence, birth.at_start ∙ to, tt);
+          stores = λ address held. inr (own address held);
+          unordered = λ address held. own address (holds_if_unordered address _ held);
+        });
+    no_others = λ id late.
+        rw (apart_from id 0 omega late, apart_from id 1 omega late) (fits.no_others id late);
+  }
+    where
+      own : Inside SecondOwn (filling (birth.first_page * page_bytes) bytes)
+      own =
+          inside_filling (birth.first_page * page_bytes) bytes
+            λ address early late. own_pages address early omega
+
+      elsewhere : (spot : Spot) → eqb (place spot) (birth.registers.x 30) ≡ false
+      elsewhere spot = go (eqb (place spot) (birth.registers.x 30)) refl
+        where
+          go : (test : Bool) → eqb (place spot) (birth.registers.x 30) ≡ test → test ≡ false
+          go false _ = refl
+          go true same = absurd (
+              some-ne-none _ (
+                sym (fits.grown.pages (page_of (place spot)) _ (ap there.pages (code_page_of spot)))
+                ∙ ap (λ at. now.environment.pages (page_of at)) ((eqb-eq-true_iff _ _).0 same)
+                ∙ birth.returns_outside.0))
+
+is_one :
+    {now : Process buffers} (fits : Fits now) → fits.facts.may_start ≡ true → now.thread_count ≡ 1
+is_one {now} fits may = go fits.second
+  where
+    go :
+        SecondIs fits.facts.may_start now.thread_count now.environment (now.threads 1) (now.views 1)
+        → now.thread_count ≡ 1
+    go (inl (_, one, _, _)) = one
+    go (inr (never, _)) = absurd (true≢false (sym may ∙ never))
+
+first_serves :
+    {now : Process buffers} (fits : Fits now) {which : Call} {asked : Ask}
+    {rest : Gives asked → Service} {pins : List Pin} {given : Gives asked} {event : Option Event}
+    {after : Process buffers}
+    → disturbs_any true word_at 4 pins ≡ false
+    → Serves now 0 asked given event after
+    → Does fits.facts which (Service.ask asked rest)
+    → Served now after which (pins_after asked given pins) (rest given)
+unfolding Does
+first_serves {now} fits {which} {rest} {pins} apart
+      (Serves.read {address} {size} is_size (Reads.reads count)) (at, is_64, next) =
+    record {
+      apart = lent_apart address size false pins (inl (at, is_64)) apart;
+      facts = fits.facts;
+      still = subst (λ bytes. Does fits.facts which (rest bytes)) (sym same) next;
+      fit = λ {thread}.
+          first_turn {now = now} fits now.fenced thread now.memory (now.views 0) fits.saw fits.own;
+    }
+  where
+    seen : Ram
+    seen = through (now.views 0) now.memory
+
+    same : bytes_at seen address count ≡ fits.facts.content
+    same =
+        ap (λ address. bytes_at seen address count) at
+        ∙ ap (bytes_at seen attribute_at) (sym (length_seen seen address count) ∙ is_size ∙ is_64)
+        ∙ fits.saw.attribute
+first_serves {now} fits {pins} apart (Serves.lend {address} {size}) (is_lent, next) = record {
+  apart = lent_apart address size true pins is_lent apart;
+  facts = fits.facts;
+  still = next;
+  fit = first_stays {now = now} fits;
+}
+first_serves fits apart (Serves.fill {address} {bytes} filled) at =
+    fills_so fits address bytes at apart filled
+first_serves {now} fits apart (Serves.choose {number} _) next = record {
+  apart = apart;
+  facts = fits.facts;
+  still = next number;
+  fit = first_stays {now = now} fits;
+}
+first_serves {now} fits apart (Serves.look (Calls.calls _)) next = record {
+  apart = apart;
+  facts = fits.facts;
+  still = next now.environment fits.made;
+  fit = λ {thread}.
+      first_turn {now = now} fits now.fenced thread now.memory (now.views 0) fits.saw fits.own;
+}
+first_serves {now} fits apart (Serves.change {f} (Calls.calls _)) (made, makes, next) = record {
+  apart = apart;
+  facts = record fits.facts { made = made };
+  still = next;
+  fit = λ {thread} first. record {
+    facts = record fits.facts { made = made };
+    grown = grown_with {from = f now.environment} fits.grown;
+    made = makes now.environment;
+    saw = fits.saw;
+    own = fits.own;
+    first = first;
+    second = born_with {from = f now.environment} fits.second;
+    no_others = no_others_then {now = now} fits 0 omega;
+  };
+}
+first_serves {now} fits apart (Serves.notify (Calls.calls _)) next = record {
+  apart = apart;
+  facts = fits.facts;
+  still = next;
+  fit = λ {thread}.
+      first_turn {now = now} fits now.fenced thread now.memory (now.views 0) fits.saw fits.own;
+}
+first_serves {now} fits apart (Serves.spawn birth called begun is_size filled) (may, to, next, _) =
+    record {
+      apart = apart;
+      facts = record fits.facts { may_start = false };
+      still = next;
+      fit = λ {thread} first.
+          subst
+            (λ count.
+              Fit (change (change now.threads count (ready birth.registers)) 0 thread) (suc count)
+                (with_thread count birth) _ (change (change now.views 0 _) count _) now.fenced)
+            (sym (is_one {now = now} fits may))
+            (starts_at_one {now = now} fits birth to called begun is_size filled first);
+    }
+first_serves {now} fits apart Serves.refuse_spawn (_, _, _, next) = record {
+  apart = apart;
+  facts = fits.facts;
+  still = next;
+  fit = first_stays {now = now} fits;
+}
+first_serves _ _ (Serves.read_string _ _) nope = absurd nope
+first_serves _ _ (Serves.request _) nope = absurd nope
+first_serves _ _ (Serves.answer _ _) nope = absurd nope
+first_serves _ _ (Serves.show _) nope = absurd nope
+first_serves _ _ (Serves.unmap _) nope = absurd nope
+first_serves _ _ (Serves.forbid _) nope = absurd nope
+first_serves _ _ (Serves.map _ _ _) nope = absurd nope
+first_serves _ _ (Serves.open_up _) nope = absurd nope
+first_serves _ _ Serves.refuse_map nope = absurd nope
+first_serves _ _ (Serves.sleep _ _ _) nope = absurd nope
+first_serves _ _ (Serves.wait _ _) nope = absurd nope
+first_serves _ _ (Serves.wake_all _) nope = absurd nope
+first_serves _ _ (Serves.wake_one _ _ _) nope = absurd nope
+first_serves _ _ (Serves.wake_nobody _ _) nope = absurd nope
+
+after_fill :
+    {memory after : Ram} {content : List ℕ} {view : Buffer} (from : ℕ) (bytes : List ℕ)
+    {seen : Buffer}
+    → top - room ≤ from
+    → from + length bytes ≤ top + 4
+    → Fills memory view from bytes after seen
+    → Saw (through view memory) content × Inside FirstOwn view
+    → Saw (through seen after) content × Inside FirstOwn seen
+after_fill {view} from bytes low high Fills.fills (saw, own) =
+    left_there view from bytes low high saw own
+
+after_errno : {memory after : Ram} {content : List ℕ} {view seen : Buffer} {errno : Errno} (at : ℕ)
+    → at ≡ top
+    → SetsErrno {M = buffers} 0 at memory view errno after seen
+    → Saw (through view memory) content × Inside FirstOwn view
+    → Saw (through seen after) content × Inside FirstOwn seen
+after_errno at is_top (SetsErrno.holds {error} filled) =
+    after_fill at (bytes_of 4 error) omega omega filled
+after_errno at is_top (SetsErrno.anything {bytes} is_size filled) =
+    after_fill at bytes omega (omega (is_size, is_top)) filled
+after_errno _ _ SetsErrno.as_before = λ both. both
+
+back_here : {it : Facts} (which : Call) {is_fenced : Bool} {x0 x1 x2 x16 : ℕ}
+    → Back it which x0
+    → Here it (back_of which) is_fenced x0 x1 x2 x16
+back_here init back = back
+back_here set back = back
+back_here make back = back
+
+first_leaves :
+    {now : Process buffers} (fits : Fits now) {function : Function} {s after : State}
+    {pins : List Pin} {is_int : Bool} {result : ℕ} {errno : Errno} {left : List ℕ}
+    {memory with_errno : Ram} {view seen : Buffer}
+    → First fits.facts (now.fenced 0) (calling function s pins (give is_int result errno))
+    → IsReturn s is_int result after
+    → length left ≡ room
+    → Fills now.memory (now.views 0) (s.sp - room) left memory view
+    → SetsErrno {M = buffers} 0 (now.environment.errno_at 0) memory view errno with_errno seen
+    → Fits (set_all now 0 (ready after) with_errno seen)
+unfolding Does
+first_leaves {now} fits {s} {after} {result} {left} {with_errno} {seen}
+      (calls which stack back _ (is_int, next)) returned is_size filled errno_set =
+    let (saw, own) = after_errno (now.environment.errno_at 0) fits.grown.errno errno_set (
+      after_fill (s.sp - room) left (omega stack) (omega (stack, is_size)) filled
+        (fits.saw, fits.own)) in
+    let gives : after.x 0 % 2 ^ 32 ≡ result =
+      (eqb-eq-true_iff _ _).0
+        (subst (λ is_int. has_result is_int result (after.x 0) ≡ true) is_int returned.gives) in
+    first_turn {now = now} fits now.fenced (ready after) with_errno seen saw own (
+      rests (returned.keeps.stack ∙ stack,
+        inl (back_of which, returned.at_caller ∙ back, back_here which (next (after.x 0) gives))))
+
+-- ## All steps
+
+first_enters : {it : Facts} {is_fenced : Bool} {now : Environment} {s : State} {function : Function}
+    → Grown now
+    → First it is_fenced (ready s)
+    → next_at now 0 s.pc ≡ call function
+    → First it false (
+        calling function s
+          [ record { address = s.sp - room; size = room; is_lent = true } ]
+          (contract function 0 (arguments s)))
+first_enters {it} {s} grown (rests (stack, inr (which, at, back, _, args))) is_next =
+    let same : function_of which ≡ _ =
+      ap (λ next. elim next [ call function ↦ function | _ ↦ function_of which ])
+        (sym (first_calls which grown at) ∙ is_next) in
+    subst
+      (λ function. First it false (
+        calling function s [ record { address = s.sp - room; size = room; is_lent = true } ]
+          (contract function 0 (arguments s))))
+      same (calls which stack back (rw stack refl) (does it which s args))
+first_enters grown (rests (_, inl (spot, at, _))) is_next =
+    absurd (true≢false (sym (ap is_a_call (sym (first_next spot grown at) ∙ is_next))))
+
+second_is : {now : Process buffers} (fits : Fits now) {thread : Thread}
+    → now.threads 1 ≡ thread
+    → thread ≢ absent
+    → Second thread
+second_is {now} fits here not_absent =
+    subst Second here (second_there {now = now} fits here not_absent).1.second
+
+next_of_first : {it : Facts} {is_fenced : Bool} {now : Environment} {s : State}
+    → Grown now
+    → First it is_fenced (ready s)
+    → next_at now 0 s.pc ≢ finish
+next_of_first grown (rests (_, inl (spot, at, _))) is_next =
+    true≢false (ap is_instruction (sym (first_next spot grown at) ∙ is_next))
+next_of_first grown (rests (_, inr (which, at, _, _, _))) is_next =
+    true≢false (ap is_a_call (sym (first_calls which grown at) ∙ is_next))
+
+next_of_second : {now : Process buffers} (fits : Fits now) {s : State}
+    → now.threads 1 ≡ ready s
+    → (i : Instruction) × (next_at now.environment 1 s.pc ≡ instruction i)
+next_of_second {now} fits {s} here = go (second_is {now = now} fits here (lives refl))
+  where
+    go : Second (ready s) → (i : Instruction) × (next_at now.environment 1 s.pc ≡ instruction i)
+    go (rests_too (spot, at, _)) = (word spot,
+        second_next spot fits.grown (second_there {now = now} fits here (lives refl)).1.elsewhere
+          at)
+
+starts_on : {now : Process buffers} (fits : Fits now) {id : ThreadId} {s : State} {i : Instruction}
+    → Who id
+    → now.threads id ≡ ready s
+    → next_at now.environment id s.pc ≡ instruction i
+    → Fits (
+        set_fenced
+          (set_all now id (running s (step i s)) now.memory (now.views id))
+          id
+          (stays_fenced i (now.fenced id)))
+starts_on {now} fits {s} {i} is_first here is_next =
+    first_turn {now = now} fits (change now.fenced 0 (stays_fenced i (now.fenced 0)))
+      (running s (step i s)) now.memory (now.views 0) fits.saw fits.own
+      (first_begins fits.grown (subst (First fits.facts (now.fenced 0)) here fits.first) is_next)
+starts_on {now} fits {s} {i} is_second here is_next =
+    let (may, born) = second_there {now = now} fits here (lives refl) in
+    second_turn {now = now} fits (change now.fenced 1 (stays_fenced i (now.fenced 1)))
+      (running s (step i s)) now.memory (now.views 1) (may, born) refl fits.saw born.stores
+      born.unordered
+      (second_begins fits.grown born.elsewhere (subst Second here born.second) is_next)
+starts_on {now} fits (is_other late) here _ =
+    absurd (no_other {now = now} fits late here (lives refl))
+
+accesses_on :
+    {now : Process buffers} (fits : Fits now) {id : ThreadId} {s : State} {asked : Request}
+    {rest : Answer asked → Program State}
+    → Who id
+    → now.threads id ≡ running s (ask asked rest)
+    → Fits (
+        set_all now id
+          (running s (rest (answer_of asked (found asked (through (now.views id) now.memory)))))
+          (changed (changes asked (through (now.views id) now.memory)) now.memory)
+          (now.views id ++ issues asked))
+accesses_on {now} fits {s} {asked} {rest} is_first here =
+    go (subst (First fits.facts (now.fenced 0)) here fits.first)
+  where
+    seen : Ram
+    seen = through (now.views 0) now.memory
+
+    go :
+        First fits.facts (now.fenced 0) (running s (ask asked rest))
+        → Fits (
+            set_all now 0
+              (running s (rest (answer_of asked (found asked seen))))
+              (changed (changes asked seen) now.memory)
+              (now.views 0 ++ issues asked))
+    go (works runs) =
+        let (still, next) = first_asks (now.views 0) now.memory asked rest fits.saw runs in
+        first_turn {now = now} fits now.fenced
+          (running s (rest (answer_of asked (found asked seen))))
+          (changed (changes asked seen) now.memory) (now.views 0 ++ issues asked)
+          (subst
+            (λ view.
+              Saw (through view (changed (changes asked seen) now.memory)) fits.facts.content)
+            (sym still.same_view)
+            (subst (λ ram. Saw (through (now.views 0) ram) fits.facts.content) (sym still.same_ram)
+              fits.saw))
+          (subst (Inside FirstOwn) (sym still.same_view) fits.own) (works next)
+accesses_on {now} fits {s} {asked} {rest} is_second here = go (subst Second here started.1.second)
+  where
+    started : (fits.facts.may_start ≡ false) × Born now.environment (now.threads 1) (now.views 1)
+    started = second_there {now = now} fits here (lives refl)
+
+    seen : Ram
+    seen = through (now.views 1) now.memory
+
+    go :
+        Second (running s (ask asked rest))
+        → Fits (
+            set_all now 1
+              (running s (rest (answer_of asked (found asked seen))))
+              (changed (changes asked seen) now.memory)
+              (now.views 1 ++ issues asked))
+    go (works_too runs) =
+        let (same_ram, stores, unordered, next) =
+          second_asks {seen = seen} (now.views 1) now.memory asked rest started.1.stores
+            started.1.unordered runs in
+        second_turn {now = now} fits now.fenced
+          (running s (rest (answer_of asked (found asked seen))))
+          (changed (changes asked seen) now.memory) (now.views 1 ++ issues asked) started refl
+          (subst (λ ram. Saw (through (now.views 0) ram) fits.facts.content) (sym same_ram)
+            fits.saw)
+          stores unordered (works_too next)
+accesses_on {now} fits (is_other late) here =
+    absurd (no_other {now = now} fits late here (lives refl))
+
+commits_on : {now : Process buffers} (fits : Fits now) {id : ThreadId} {s after : State}
+    → Who id
+    → now.threads id ≡ running s (ret after)
+    → Fits (set_all now id (ready after) now.memory (now.views id))
+unfolding Runs RunsToo
+commits_on {now} fits {s} {after} is_first here =
+    go (subst (First fits.facts (now.fenced 0)) here fits.first)
+  where
+    go :
+        First fits.facts (now.fenced 0) (running s (ret after))
+        → Fits (set_all now 0 (ready after) now.memory (now.views 0))
+    go (works runs) =
+        first_turn {now = now} fits now.fenced (ready after) now.memory (now.views 0) fits.saw
+          fits.own (rests runs)
+commits_on {now} fits {s} {after} is_second here =
+    go (second_there {now = now} fits here (lives refl))
+  where
+    turned : Second (running s (ret after)) → Second (ready after)
+    turned (works_too runs) = rests_too runs
+
+    go :
+        (fits.facts.may_start ≡ false) × Born now.environment (now.threads 1) (now.views 1)
+        → Fits (set_all now 1 (ready after) now.memory (now.views 1))
+    go (may, born) =
+        second_turn {now = now} fits now.fenced (ready after) now.memory (now.views 1) (may, born)
+          refl fits.saw born.stores born.unordered (turned (subst Second here born.second))
+commits_on {now} fits (is_other late) here =
+    absurd (no_other {now = now} fits late here (lives refl))
+
+enters_on :
+    {now : Process buffers} (fits : Fits now) {id : ThreadId} {s : State} {function : Function}
+    → Who id
+    → now.threads id ≡ ready s
+    → next_at now.environment id s.pc ≡ call function
+    → Fits (
+        set_fenced
+          (set_all now id
+            (calling function s
+              [ record { address = s.sp - room; size = room; is_lent = true } ]
+              (contract function id (arguments s)))
+            now.memory
+            (now.views id))
+          id false)
+enters_on {now} fits is_first here is_next =
+    first_turn {now = now} fits (change now.fenced 0 false) _ now.memory (now.views 0) fits.saw
+      fits.own
+      (first_enters fits.grown (subst (First fits.facts (now.fenced 0)) here fits.first) is_next)
+enters_on {now} fits is_second here is_next =
+    let (_, other) = next_of_second {now = now} fits here in
+    absurd (true≢false (ap is_instruction (sym other ∙ is_next)))
+enters_on {now} fits (is_other late) here _ =
+    absurd (no_other {now = now} fits late here (lives refl))
+
+serves_on :
+    {now : Process buffers} (fits : Fits now) {id : ThreadId} {function : Function} {s : State}
+    {pins : List Pin} {asked : Ask} {rest : Gives asked → Service} {given : Gives asked}
+    {event : Option Event} {after : Process buffers}
+    → Who id
+    → now.threads id ≡ calling function s pins (Service.ask asked rest)
+    → Serves now id asked given event after
+    → Fits (set_thread after id (calling function s (pins_after asked given pins) (rest given)))
+serves_on {now} fits {function} {s} {pins} {asked} {rest} {given} {after} is_first here serves =
+    go (subst (First fits.facts (now.fenced 0)) here fits.first)
+  where
+    go :
+        First fits.facts (now.fenced 0) (calling function s pins (Service.ask asked rest))
+        → Fits (set_thread after 0 (calling function s (pins_after asked given pins) (rest given)))
+    go (calls which stack back apart does) =
+        let served = first_serves {now = now} fits apart serves does in
+        served.fit (calls which stack back served.apart served.still)
+serves_on {now} fits is_second here _ = absurd (go (second_is {now = now} fits here (lives refl)))
+  where
+    go : {function : Function} {s : State} {pins : List Pin} {rest : Service}
+        → Second (calling function s pins rest)
+        → ⊥
+    go second = elim second [ ]
+serves_on {now} fits (is_other late) here _ =
+    absurd (no_other {now = now} fits late here (lives refl))
+
+leaves_on :
+    {now : Process buffers} (fits : Fits now) {id : ThreadId} {function : Function}
+    {s after : State} {pins : List Pin} {is_int : Bool} {result : ℕ} {errno : Errno} {left : List ℕ}
+    {memory with_errno : Ram} {view seen : Buffer}
+    → Who id
+    → now.threads id ≡ calling function s pins (give is_int result errno)
+    → IsReturn s is_int result after
+    → length left ≡ room
+    → Fills now.memory (now.views id) (s.sp - room) left memory view
+    → SetsErrno {M = buffers} id (now.environment.errno_at id) memory view errno with_errno seen
+    → Fits (set_all now id (ready after) with_errno seen)
+leaves_on {now} fits is_first here returned is_size filled errno_set =
+    first_leaves {now = now} fits (subst (First fits.facts (now.fenced 0)) here fits.first) returned
+      is_size filled errno_set
+leaves_on {now} fits is_second here _ _ _ _ =
+    absurd (go (second_is {now = now} fits here (lives refl)))
+  where
+    go : {function : Function} {s : State} {pins : List Pin} {rest : Service}
+        → Second (calling function s pins rest)
+        → ⊥
+    go second = elim second [ ]
+leaves_on {now} fits (is_other late) here _ _ _ _ =
+    absurd (no_other {now = now} fits late here (lives refl))
+
+loses_on : {now : Process buffers} (fits : Fits now) {id : ThreadId} {s : State} (value : ℕ)
+    → Who id
+    → now.threads id ≡ ready s
+    → Fits (set_all now id (ready (record s { x = change s.x 18 value })) now.memory (now.views id))
+loses_on {now} fits {s} value is_first here =
+    go (subst (First fits.facts (now.fenced 0)) here fits.first)
+  where
+    go :
+        First fits.facts (now.fenced 0) (ready s)
+        → Fits
+            (set_all now 0 (ready (record s { x = change s.x 18 value })) now.memory (now.views 0))
+    go (rests there) =
+        first_turn {now = now} fits now.fenced (ready (record s { x = change s.x 18 value }))
+          now.memory (now.views 0) fits.saw fits.own (rests there)
+loses_on {now} fits {s} value is_second here = go (second_there {now = now} fits here (lives refl))
+  where
+    turned : Second (ready s) → Second (ready (record s { x = change s.x 18 value }))
+    turned (rests_too there) = rests_too there
+
+    go :
+        (fits.facts.may_start ≡ false) × Born now.environment (now.threads 1) (now.views 1)
+        → Fits
+            (set_all now 1 (ready (record s { x = change s.x 18 value })) now.memory (now.views 1))
+    go (may, born) =
+        second_turn {now = now} fits now.fenced (ready (record s { x = change s.x 18 value }))
+          now.memory (now.views 1) (may, born) refl fits.saw born.stores born.unordered
+          (turned (subst Second here born.second))
+loses_on {now} fits _ (is_other late) here =
+    absurd (no_other {now = now} fits late here (lives refl))
+
+pub never_empty : (older : Buffer) {it : Store} {newer : Buffer} → older ++ it ∷ newer ≢ []
+unfolding holds covers
+never_empty [] nope =
+    true≢false (ap (λ (view : Buffer). elim view [ [] ↦ false | _ ∷ _ ↦ true ]) nope)
+never_empty (_ ∷ _) nope =
+    true≢false (ap (λ (view : Buffer). elim view [ [] ↦ false | _ ∷ _ ↦ true ]) nope)
+
+unordered_more : (address : ℕ) (older newer : Buffer) (it : Store)
+    → holds_unordered address (older ++ newer) ≡ true
+    → holds_unordered address (older ++ it ∷ newer) ≡ true
+unfolding holds_unordered
+unordered_more address older newer it held =
+    grind_qf
+      (unordered_append address older (it ∷ newer), unordered_append address older newer, held)
+
+pub second_stores : {now : Process buffers} → Fits now → Inside SecondStores (now.views 1)
+second_stores {now} fits = go fits.second
+  where
+    go :
+        SecondIs fits.facts.may_start now.thread_count now.environment (now.threads 1) (now.views 1)
+        → Inside SecondStores (now.views 1)
+    go (inl (_, _, _, empty)) = subst (Inside SecondStores) (sym empty) inside_none
+    go (inr (_, born)) = born.stores
+
+lands_on :
+    {now : Process buffers} (fits : Fits now) {id : ThreadId} (older : Buffer) (it : Store)
+    (newer : Buffer)
+    → Who id
+    → now.views id ≡ older ++ it ∷ newer
+    → MayLand older it
+    → Fits (record now {
+      memory = written it.write now.memory;
+      views = change now.views id (older ++ newer);
+    })
+lands_on {now} fits older it newer is_first here may = record {
+  facts = fits.facts;
+  grown = fits.grown;
+  made = fits.made;
+  saw =
+      saw_still
+        (λ address _.
+          landing_unseen older newer it now.memory address may
+          ∙ ap (λ view. through view now.memory address) (sym here))
+        fits.saw;
+  own = inside_rest older newer it (subst (Inside FirstOwn) here fits.own);
+  first = fits.first;
+  second = fits.second;
+  no_others = λ id late. ((fits.no_others id late).0,
+      (no_others_then {now = now} fits 0 {thread = absent} omega id late).1);
+}
+lands_on {now} fits older it newer is_second here _ = record {
+  facts = fits.facts;
+  grown = fits.grown;
+  made = fits.made;
+  saw =
+      saw_still
+        (λ address watched.
+          through_same (now.views 0) (written it.write now.memory) now.memory address
+            (written_elsewhere it.write now.memory address (not_covered address watched)))
+        fits.saw;
+  own = fits.own;
+  first = fits.first;
+  second = go fits.second;
+  no_others = λ id late. ((fits.no_others id late).0,
+      (no_others_then {now = now} fits 1 {thread = absent} omega id late).1);
+}
+  where
+    go :
+        SecondIs fits.facts.may_start now.thread_count now.environment (now.threads 1) (now.views 1)
+        → SecondIs fits.facts.may_start now.thread_count now.environment
+            (now.threads 1)
+            (older ++ newer)
+    go (inl (_, _, _, empty)) = absurd (never_empty older (sym here ∙ empty))
+    go (inr (may, born)) = inr (may,
+        record {
+          elsewhere = born.elsewhere;
+          second = born.second;
+          stores = inside_rest older newer it (subst (Inside SecondStores) here born.stores);
+          unordered = λ address held.
+              born.unordered address
+                (ap (holds_unordered address) here ∙ unordered_more address older newer it held);
+        })
+
+    not_covered : (address : ℕ) → Watched address → covers it.write address ≡ false
+    not_covered address watched = go (covers it.write address) refl
+      where
+        go : (test : Bool) → covers it.write address ≡ test → test ≡ false
+        go false _ = refl
+        go true covered = absurd (
+            not_seconds address watched (
+              second_stores {now = now} fits address
+                (ap (holds address) here ∙ holds_it address older newer it covered)))
+lands_on {now} fits older it newer (is_other late) here _ =
+    absurd (never_empty older (sym here ∙ (fits.no_others _ late).1))
+
+pub fits_on :
+    {now after : Process buffers} {label : Label} → Fits now → RawStep now label after → Fits after
+fits_on {now} fits (RawStep.start {id} here is_next) =
+    starts_on {now = now} fits (who id) here is_next
+fits_on {now} fits (RawStep.access {id} here _ (Buffers.serves _)) =
+    accesses_on {now = now} fits (who id) here
+fits_on {now} fits (RawStep.commit {id} here) = commits_on {now = now} fits (who id) here
+fits_on fits (RawStep.fault _ _ _) = fits
+fits_on fits (RawStep.fault_at_code _ _ _) = fits
+fits_on fits (RawStep.trap _) = fits
+fits_on fits (RawStep.illegal _) = fits
+fits_on {now} fits (RawStep.enter {id} here is_next) =
+    enters_on {now = now} fits (who id) here is_next
+fits_on {now} fits (RawStep.serve {id} here serves) =
+    serves_on {now = now} fits (who id) here serves
+fits_on {now} fits (RawStep.leave {id} here returned is_size left errno) =
+    leaves_on {now = now} fits (who id) here returned is_size left errno
+fits_on {now} fits (RawStep.finish {id} here is_next _) = absurd (go (who id) here is_next)
+  where
+    go : {id : ThreadId} {s : State}
+        → Who id
+        → now.threads id ≡ ready s
+        → next_at now.environment id s.pc ≡ finish
+        → ⊥
+    go is_first here is_next =
+        next_of_first fits.grown (subst (First fits.facts (now.fenced 0)) here fits.first) is_next
+    go is_second here is_next =
+        let (_, other) = next_of_second {now = now} fits here in
+        true≢false (ap is_instruction (sym other ∙ is_next))
+    go (is_other late) here _ = no_other {now = now} fits late here (lives refl)
+fits_on fits (RawStep.exit _) = fits
+fits_on {now} fits (RawStep.lose_x18 {id} {value} here _) =
+    loses_on {now = now} fits value (who id) here
+fits_on {now} fits (RawStep.memory (Moves.lands id older it newer is_there may)) =
+    lands_on {now = now} fits older it newer (who id) is_there may
+fits_on fits (RawStep.kill _) = fits
+
+fits_event : {now : Process buffers} (event : Option Event) → Fits now → Fits (add_event event now)
+fits_event none fits = fits
+fits_event (some _) fits = fits
+
+fits_step : {now : Process buffers} {label : Label} {after : Process buffers}
+    → Fits now
+    → Step now label after
+    → Fits after
+fits_step fits (takes {label} {after} _ step _) =
+    fits_event {now = after} label.event (fits_on fits step)
+
+pub fits_first : Fits start
+unfolding through
+fits_first = record {
+  facts = record { may_start = true; made = none; content = bytes_at start.memory attribute_at 64 };
+  grown = record {
+    code = refl;
+    entries = refl;
+    pages = λ _ _ is_it. is_it;
+    registers = refl;
+    stack_from = refl;
+    errno = refl;
+  };
+  made = refl;
+  saw = record { slots = λ _ _. refl; attribute = refl };
+  own = inside_none;
+  first = rests (refl, inl (Spot.init_name, refl, refl));
+  second = inl (refl, refl, refl, refl);
+  no_others = λ id late. (rw (apart_from id 0 omega late) refl, refl);
+}
+
+pub fits_reached : {now : Process buffers} → Reachable start now → Fits now
+fits_reached Reachable.at_start = fits_first
+fits_reached (Reachable.later before step) = fits_step (fits_reached before) step

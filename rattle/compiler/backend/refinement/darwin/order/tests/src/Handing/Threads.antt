@@ -1,0 +1,427 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is so of each of the two threads wherever it is in the program or in a function of libSystem, with store
+-- buffers, and that each instruction and each contract keeps to it.
+
+use A64.Machine.Program as Program
+from A64.Machine.Program use Exit, LoadKind, Program, StoreKind, ask, exit, ret
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+from A64.Meaning.Integer use same
+use A64.Meaning.Memory
+from MacOS.Bytes use are_bytes, bytes_of, number_of
+from MacOS.Contracts.Contract use contract
+from MacOS.Function use Function
+from MacOS.Machine.Environment use Environment, Page, page_of
+from MacOS.Machine.Process use
+    Next, Pin, Thread, absent, arguments, call, calling, disturbs_any, instruction, next_at, ready,
+    running, stays_fenced
+from MacOS.Machine.Service use Ask, Service, give
+from MacOS.Numbers use page_bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDarwinOrderTests.Handing.Start use
+    Spot, attribute_at, base, code_at, decoded, functions_at, name_at, no_entry, place, slots_at,
+    start, there, top, word, word_at
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What stays in the environment
+
+pub record Grown (now : Environment) : Type 0 where
+  pub code : now.code ≡ there.code
+  pub entries : now.entries ≡ there.entries
+  pub pages : (page : ℕ) (it : Page) → there.pages page ≡ some it → now.pages page ≡ some it
+  pub registers : now.first_registers 0 ≡ there.first_registers 0
+  pub stack_from : now.stack_from 0 ≡ there.stack_from 0
+  pub errno : now.errno_at 0 ≡ top
+
+in_range : (spot : Spot)
+    → (place spot ≡ code_at + 4 * ((place spot - code_at) / 4))
+      × (code_at ≤ place spot)
+      × (place spot < code_at + 128)
+in_range spot = grind_qf
+
+pub code_page : (spot : Spot) (k : ℕ) → k < 4 → page_of (place spot + k) ≡ base / page_bytes
+code_page spot k small = omega (in_range spot)
+
+pub next_in : {now : Environment} (id : ℕ) (spot : Spot)
+    → Grown now
+    → eqb (place spot) ((now.first_registers id).x 30) ≡ false
+    → next_at now id (place spot) ≡ instruction (word spot)
+next_in {now} id spot grown apart =
+    let page = grown.pages (base / page_bytes) _ refl in
+    rw apart (
+      rw grown.entries (
+        rw (no_entry spot) (
+          rw (code_page spot 0 omega, code_page spot 1 omega, code_page spot 2 omega,
+              code_page spot 3 omega)
+            (rw page (
+              rw (let e : place spot % 4 ≡ 0 = omega (in_range spot) in e)
+                (rw grown.code (rw (decoded spot) refl)))))))
+
+-- ## The three calls
+
+pub data Call : Type 0 where
+  init set make : Call
+
+abbrev pub entry : Call → ℕ
+entry init = functions_at
+entry set = functions_at + 1
+entry make = functions_at + 2
+
+abbrev pub slot : Call → ℕ
+slot init = slots_at
+slot set = slots_at + 8
+slot make = slots_at + 16
+
+abbrev pub function_of : Call → Function
+function_of init = Function.attribute_init
+function_of set = Function.attribute_set_detached
+function_of make = Function.create_thread
+
+-- Where each returns to.
+abbrev pub back_of : Call → Spot
+back_of init = Spot.init_back
+back_of set = Spot.set_back
+back_of make = Spot.make_back
+
+pub next_call : {now : Environment} (id : ℕ) (which : Call)
+    → Grown now
+    → eqb (entry which) ((now.first_registers id).x 30) ≡ false
+    → next_at now id (entry which) ≡ call (function_of which)
+next_call id init grown apart = rw apart (rw grown.entries refl)
+next_call id set grown apart = rw apart (rw grown.entries refl)
+next_call id make grown apart = rw apart (rw grown.entries refl)
+
+-- ## What the first thread knows
+
+pub record Facts : Type 0 where
+  -- There is no second thread yet.
+  pub may_start : Bool
+  -- What the model knows of the attribute.
+  pub made : Option (List ℕ × Bool)
+  -- The attribute's bytes, as this thread sees them.
+  pub content : List ℕ
+
+-- After each call, with this in x0.
+abbrev pub Back : Facts → Call → (x0 : ℕ) → Type 0
+Back it init x0 = (it.may_start ≡ true) × (x0 % 2 ^ 32 ≡ 0 → it.made ≡ some (it.content, false))
+Back it set _ = (it.may_start ≡ true) × (it.made ≡ some (it.content, true))
+Back _ make _ = Unit
+
+abbrev pub Args : Facts → Call → (x0 x1 x2 : ℕ) → Type 0
+Args it init x0 _ _ = (it.may_start ≡ true) × (x0 ≡ attribute_at)
+Args it set x0 x1 _ =
+    (it.may_start ≡ true) × (it.made ≡ some (it.content, false)) × (x0 ≡ attribute_at) × (x1 ≡ 2)
+Args it make x0 x1 x2 =
+    (it.may_start ≡ true)
+    × (it.made ≡ some (it.content, true))
+    × (x0 ≡ name_at)
+    × (x1 ≡ attribute_at)
+    × (x2 ≡ place Spot.second_fence)
+
+-- Before each instruction.
+abbrev pub Here : Facts → Spot → (is_fenced : Bool) (x0 x1 x2 x16 : ℕ) → Type 0
+Here it Spot.init_name _ _ _ _ _ = it.may_start ≡ true
+Here it Spot.init_slot _ x0 x1 x2 _ = Args it init x0 x1 x2
+Here it Spot.init_fence _ x0 x1 x2 x16 = Args it init x0 x1 x2 × (x16 ≡ entry init)
+Here it Spot.init_call is_fenced x0 x1 x2 x16 =
+    Args it init x0 x1 x2 × (x16 ≡ entry init) × (is_fenced ≡ true)
+Here it Spot.init_back _ x0 _ _ _ = Back it init x0
+Here it Spot.init_test _ x0 _ _ _ = Back it init x0
+Here it Spot.set_name _ _ _ _ _ = (it.may_start ≡ true) × (it.made ≡ some (it.content, false))
+Here it Spot.set_mode _ x0 _ _ _ =
+    (it.may_start ≡ true) × (it.made ≡ some (it.content, false)) × (x0 ≡ attribute_at)
+Here it Spot.set_slot _ x0 x1 x2 _ = Args it set x0 x1 x2
+Here it Spot.set_fence _ x0 x1 x2 x16 = Args it set x0 x1 x2 × (x16 ≡ entry set)
+Here it Spot.set_call is_fenced x0 x1 x2 x16 =
+    Args it set x0 x1 x2 × (x16 ≡ entry set) × (is_fenced ≡ true)
+Here it Spot.set_back _ x0 _ _ _ = Back it set x0
+Here it Spot.make_name _ x0 _ _ _ = Back it set x0
+Here it Spot.make_attribute _ x0 _ _ _ = Back it set x0 × (x0 ≡ name_at)
+Here it Spot.make_start _ x0 x1 _ _ = Back it set x0 × (x0 ≡ name_at) × (x1 ≡ attribute_at)
+Here it Spot.make_slot _ x0 x1 x2 _ = Args it make x0 x1 x2
+Here it Spot.make_fence _ x0 x1 x2 x16 = Args it make x0 x1 x2 × (x16 ≡ entry make)
+Here it Spot.make_call is_fenced x0 x1 x2 x16 =
+    Args it make x0 x1 x2 × (x16 ≡ entry make) × (is_fenced ≡ true)
+Here _ Spot.make_back _ _ _ _ _ = Unit
+Here _ Spot.make_test _ _ _ _ _ = Unit
+Here _ Spot.wait_name _ _ _ _ _ = Unit
+Here _ Spot.wait_load _ x0 _ _ _ = x0 ≡ word_at
+Here _ Spot.wait_test _ x0 _ _ _ = x0 ≡ word_at
+Here _ Spot.ends _ _ _ _ _ = Unit
+Here _ Spot.fails _ _ _ _ _ = Unit
+Here _ _ _ _ _ _ _ = ⊥
+
+-- Between two instructions: at one of the program, or at the entry of a function.
+abbrev pub Ready : Facts → (is_fenced : Bool) → State → Type 0
+Ready it is_fenced s =
+    (s.sp ≡ top)
+    × (((spot : Spot) × (s.pc ≡ place spot)
+          × Here it spot is_fenced (s.x 0) (s.x 1) (s.x 2) (s.x 16))
+        ⊎ ((which : Call) × (s.pc ≡ entry which)
+            × (s.x 30 ≡ place (back_of which))
+            × (is_fenced ≡ true)
+            × Args it which (s.x 0) (s.x 1) (s.x 2)))
+
+unfoldable pub Runs : Facts → (is_fenced : Bool) → Program State → Type 0
+Runs it is_fenced (ret after) = Ready it is_fenced after
+Runs it is_fenced (ask (Program.load LoadKind.plain address size) rest) =
+    (which : Call) × (address ≡ slot which) × (size ≡ 8) × Runs it is_fenced (rest (entry which))
+Runs it is_fenced (ask (Program.load LoadKind.acquires address size) rest) =
+    (address ≡ word_at) × (size ≡ 4) × ((given : ℕ) → Runs it is_fenced (rest given))
+Runs it is_fenced (ask (Program.barrier _) rest) = Runs it is_fenced (rest tt)
+Runs _ _ (ask _ _) = ⊥
+Runs _ _ (exit (Exit.stuck _)) = ⊥
+Runs _ _ (exit _) = Unit
+
+branches : (it : Facts) (is_fenced : Bool) (s : State) (away : Bool → ℕ) (test : Bool)
+    → (test ≡ true → Ready it is_fenced (record s { pc = (s.pc + away true) % 2 ^ 64 }))
+    → (test ≡ false → Ready it is_fenced (record s { pc = (s.pc + away false) % 2 ^ 64 }))
+    → Ready it is_fenced (record s { pc = (s.pc + away test) % 2 ^ 64 })
+branches _ _ _ _ true first _ = first refl
+branches _ _ _ _ false _ second = second refl
+
+pub begins : (it : Facts) (is_fenced : Bool) (s : State) (spot : Spot)
+    → s.sp ≡ top
+    → s.pc ≡ place spot
+    → Here it spot is_fenced (s.x 0) (s.x 1) (s.x 2) (s.x 16)
+    → Runs it (stays_fenced (word spot) is_fenced) (step (word spot) s)
+unfolding Runs step A64.Meaning.Integer.integer_step A64.Meaning.Integer.move_result
+    A64.Meaning.Memory.memory_step A64.Meaning.Memory.move_one A64.Meaning.Memory.with_atomic
+    A64.Meaning.Memory.with_base
+begins it _ s Spot.init_name stack at may = (stack, inl (Spot.init_slot, omega at, (may, omega at)))
+begins it _ s Spot.init_slot stack at args =
+    (init, omega at, refl, (stack, inl (Spot.init_fence, omega at, (args, refl))))
+begins it _ s Spot.init_fence stack at (args, to) =
+    (stack, inl (Spot.init_call, omega at, (args, to, refl)))
+begins it _ s Spot.init_call stack at (args, to, fenced) =
+    (stack, inr (init, omega to, omega at, fenced, args))
+begins it _ s Spot.init_back stack at back = (stack, inl (Spot.init_test, omega at, back))
+begins it is_fenced s Spot.init_test stack at (may, made) =
+    branches it is_fenced s (λ is_zero. cond (same is_zero true) 4 76) (eqb (s.x 0 % 2 ^ 32) 0)
+      (λ zero. (stack, inl (Spot.set_name, omega at, (may, made ((eqb-eq-true_iff _ _).0 zero)))))
+      λ _. (stack, inl (Spot.fails, omega at, tt))
+begins it _ s Spot.set_name stack at (may, made) =
+    (stack, inl (Spot.set_mode, omega at, (may, made, omega at)))
+begins it _ s Spot.set_mode stack at (may, made, name) =
+    (stack, inl (Spot.set_slot, omega at, (may, made, name, refl)))
+begins it _ s Spot.set_slot stack at args =
+    (set, omega at, refl, (stack, inl (Spot.set_fence, omega at, (args, refl))))
+begins it _ s Spot.set_fence stack at (args, to) =
+    (stack, inl (Spot.set_call, omega at, (args, to, refl)))
+begins it _ s Spot.set_call stack at (args, to, fenced) =
+    (stack, inr (set, omega to, omega at, fenced, args))
+begins it _ s Spot.set_back stack at back = (stack, inl (Spot.make_name, omega at, back))
+begins it _ s Spot.make_name stack at back =
+    (stack, inl (Spot.make_attribute, omega at, (back, omega at)))
+begins it _ s Spot.make_attribute stack at (back, name) =
+    (stack, inl (Spot.make_start, omega at, (back, name, omega at)))
+begins it _ s Spot.make_start stack at ((may, made), name, attribute) =
+    (stack, inl (Spot.make_slot, omega at, (may, made, name, attribute, omega at)))
+begins it _ s Spot.make_slot stack at args =
+    (make, omega at, refl, (stack, inl (Spot.make_fence, omega at, (args, refl))))
+begins it _ s Spot.make_fence stack at (args, to) =
+    (stack, inl (Spot.make_call, omega at, (args, to, refl)))
+begins it _ s Spot.make_call stack at (args, to, fenced) =
+    (stack, inr (make, omega to, omega at, fenced, args))
+begins it _ s Spot.make_back stack at _ = (stack, inl (Spot.make_test, omega at, tt))
+begins it is_fenced s Spot.make_test stack at _ =
+    branches it is_fenced s (λ is_zero. cond (same is_zero true) 4 20) (eqb (s.x 0 % 2 ^ 32) 0)
+      (λ _. (stack, inl (Spot.wait_name, omega at, tt)))
+      λ _. (stack, inl (Spot.fails, omega at, tt))
+begins it _ s Spot.wait_name stack at _ = (stack, inl (Spot.wait_load, omega at, omega at))
+begins it _ s Spot.wait_load stack at name =
+    rw name (refl, refl, λ given. (stack, inl (Spot.wait_test, omega at, name)))
+begins it is_fenced s Spot.wait_test stack at name =
+    branches it is_fenced s (λ is_zero. cond (same is_zero false) 4 (2 ^ 64 - 4))
+      (eqb (s.x 8 % 2 ^ 32) 0) (λ _. (stack, inl (Spot.wait_load, omega at, name)))
+      λ _. (stack, inl (Spot.ends, omega at, tt))
+begins _ _ _ Spot.ends _ _ _ = tt
+begins _ _ _ Spot.fails _ _ _ = tt
+begins _ _ _ Spot.second_fence _ _ nope = absurd nope
+begins _ _ _ Spot.second_number _ _ nope = absurd nope
+begins _ _ _ Spot.second_name _ _ nope = absurd nope
+begins _ _ _ Spot.second_store _ _ nope = absurd nope
+begins _ _ _ Spot.second_loop _ _ nope = absurd nope
+
+-- ## The first thread in a function
+
+-- What is lent out: the attribute or the name.
+abbrev pub IsLent : (address size : ℕ) → Type 0
+IsLent address size = ((address ≡ attribute_at) × (size ≡ 64)) ⊎ ((address ≡ name_at) × (size ≡ 8))
+
+-- The rest of the function `which` keeps to what the invariant says and never comes to `undefined`.
+unfoldable pub Does : Facts → Call → Service → Type 0
+Does it which (Service.ask (Ask.lend address size) rest) =
+    IsLent address size × Does it which (rest tt)
+Does it which (Service.ask (Ask.read address size) rest) =
+    (address ≡ attribute_at) × (size ≡ 64) × Does it which (rest it.content)
+Does it which (Service.ask Ask.look rest) =
+    (now : Environment) → now.attributes attribute_at ≡ it.made → Does it which (rest now)
+Does it which (Service.ask (Ask.choose _) rest) = (n : ℕ) → Does it which (rest n)
+Does it which (Service.ask (Ask.fill address bytes) rest) =
+    ((address ≡ attribute_at)
+      × (length bytes ≡ 64)
+      × (are_bytes bytes ≡ true)
+      × Does (record it { content = bytes }) which (rest tt))
+    ⊎ ((address ≡ name_at) × (length bytes ≡ 8) × Does it which (rest tt))
+Does it which (Service.ask (Ask.change f) rest) =
+    (made : Option (List ℕ × Bool)) × ((now : Environment) → (f now).attributes attribute_at ≡ made)
+    × Does (record it { made = made }) which (rest tt)
+Does it which (Service.ask (Ask.notify _) rest) = Does it which (rest tt)
+Does it which (Service.ask (Ask.spawn begin_at _) rest) =
+    (it.may_start ≡ true)
+    × (begin_at ≡ place Spot.second_fence)
+    × Does (record it { may_start = false }) which (rest true)
+    × Does it which (rest false)
+Does it which (give is_int result _) =
+    (is_int ≡ true) × ((x0 : ℕ) → x0 % 2 ^ 32 ≡ result → Back it which x0)
+Does _ _ _ = ⊥
+
+small_bytes : (count number : ℕ) → are_bytes (bytes_of count number) ≡ true
+small_bytes zero _ = refl
+small_bytes (suc count) number = grind_qf (small_bytes count (number / 256), below)
+  where
+    below : ltb (number % 256) 256 ≡ true
+    below = grind
+
+length_bytes : (count number : ℕ) → length (bytes_of count number) ≡ count
+length_bytes zero _ = refl
+length_bytes (suc count) number = ap suc (length_bytes count (number / 256))
+
+itself : (n : ℕ) → eqb n n ≡ true
+itself n = (eqb-eq-true_iff n n).1 refl
+
+does_if : {it : Facts} {which : Call} (test : Bool) {one two : Service}
+    → (test ≡ true → Does it which one)
+    → (test ≡ false → Does it which two)
+    → Does it which (cond test one two)
+does_if true one _ = one refl
+does_if false _ two = two refl
+
+does_init : (it : Facts) (s : State)
+    → Args it init (s.x 0) (s.x 1) (s.x 2)
+    → Does it init (contract Function.attribute_init 0 (arguments s))
+unfolding Does
+does_init it s (may, name) = (inl (name, refl),
+    λ refusal.
+      does_if (eqb refusal 0)
+        (λ _ content. inl (name, length_bytes 64 content, small_bytes 64 content,
+          (some (bytes_of 64 content, false), λ now. rw name refl, (refl,
+          λ _ _. (may, λ _. refl)))))
+        λ isnt. (refl,
+          λ x0 same. (may,
+            λ zero.
+              absurd (true≢false (sym ((eqb-eq-true_iff refusal 0).1 (sym same ∙ zero)) ∙ isnt)))))
+
+does_set : (it : Facts) (s : State)
+    → Args it set (s.x 0) (s.x 1) (s.x 2)
+    → Does it set (contract Function.attribute_set_detached 0 (arguments s))
+unfolding Does
+does_set it s (may, made, name, mode) = rw mode (inl (name, refl), (name, refl,
+    λ now is_made.
+      let found : now.attributes (s.x 0) ≡ some (it.content, false) =
+        ap now.attributes name ∙ is_made ∙ made in
+      rw (found, itself (number_of it.content))
+        λ content. inl (name, length_bytes 64 content, small_bytes 64 content,
+          (some (bytes_of 64 content, true), λ now. rw name refl, (refl, λ _ _. (may, refl))))))
+
+does_make : (it : Facts) (s : State)
+    → Args it make (s.x 0) (s.x 1) (s.x 2)
+    → Does it make (contract Function.create_thread 0 (arguments s))
+unfolding Does
+does_make it s (may, made, name, attribute, to) = (inr (name, refl), (attribute, refl,
+    λ now is_made.
+      let found : now.attributes (s.x 1) ≡ some (it.content, true) =
+        ap now.attributes attribute ∙ is_made ∙ made in
+      rw (found, itself (number_of it.content)) (may, to,
+          λ number. inr (name, length_bytes 8 number, (refl, λ _ _. tt)),
+          λ number. inr (name, length_bytes 8 number, λ _. (refl, λ _ _. tt)))))
+
+pub does : (it : Facts) (which : Call) (s : State)
+    → Args it which (s.x 0) (s.x 1) (s.x 2)
+    → Does it which (contract (function_of which) 0 (arguments s))
+does it init s args = does_init it s args
+does it set s args = does_set it s args
+does it make s args = does_make it s args
+
+-- ## The two threads
+
+pub data First (it : Facts) (is_fenced : Bool) : Thread → Type 0 where
+  rests : {s : State} → Ready it is_fenced s → First it is_fenced (ready s)
+  works : {s : State} {rest : Program State}
+      → Runs it is_fenced rest
+      → First it is_fenced (running s rest)
+  -- No function that has begun uses the word that the second thread stores to.
+  calls : {function : Function} {s : State} {pins : List Pin} {rest : Service} (which : Call)
+      → s.sp ≡ top
+      → s.x 30 ≡ place (back_of which)
+      → disturbs_any true word_at 4 pins ≡ false
+      → Does it which rest
+      → First it is_fenced (calling function s pins rest)
+
+abbrev pub HereToo : Spot → (x0 : ℕ) → Type 0
+HereToo Spot.second_fence _ = Unit
+HereToo Spot.second_number _ = Unit
+HereToo Spot.second_name _ = Unit
+HereToo Spot.second_store x0 = x0 ≡ word_at
+HereToo Spot.second_loop _ = Unit
+HereToo _ _ = ⊥
+
+abbrev pub ReadyToo : State → Type 0
+ReadyToo s = (spot : Spot) × (s.pc ≡ place spot) × HereToo spot (s.x 0)
+
+unfoldable pub RunsToo : Program State → Type 0
+RunsToo (ret after) = ReadyToo after
+RunsToo (ask (Program.barrier _) rest) = RunsToo (rest tt)
+RunsToo (ask (Program.store StoreKind.releases address size _) rest) =
+    (address ≡ word_at) × (size ≡ 4) × RunsToo (rest tt)
+RunsToo _ = ⊥
+
+pub data Second : Thread → Type 0 where
+  rests_too : {s : State} → ReadyToo s → Second (ready s)
+  works_too : {s : State} {rest : Program State} → RunsToo rest → Second (running s rest)
+
+pub begins_too : (s : State) (spot : Spot)
+    → s.pc ≡ place spot
+    → HereToo spot (s.x 0)
+    → RunsToo (step (word spot) s)
+unfolding RunsToo step A64.Meaning.Integer.integer_step A64.Meaning.Integer.move_result
+    A64.Meaning.Memory.memory_step A64.Meaning.Memory.with_atomic A64.Meaning.Memory.with_base
+begins_too s Spot.second_fence at _ = (Spot.second_number, omega at, tt)
+begins_too s Spot.second_number at _ = (Spot.second_name, omega at, tt)
+begins_too s Spot.second_name at _ = (Spot.second_store, omega at, omega at)
+begins_too s Spot.second_store at name = rw name (refl, refl, (Spot.second_loop, omega at, tt))
+begins_too s Spot.second_loop at _ = (Spot.second_loop, omega at, tt)
+begins_too _ Spot.init_name _ nope = absurd nope
+begins_too _ Spot.init_slot _ nope = absurd nope
+begins_too _ Spot.init_fence _ nope = absurd nope
+begins_too _ Spot.init_call _ nope = absurd nope
+begins_too _ Spot.init_back _ nope = absurd nope
+begins_too _ Spot.init_test _ nope = absurd nope
+begins_too _ Spot.set_name _ nope = absurd nope
+begins_too _ Spot.set_mode _ nope = absurd nope
+begins_too _ Spot.set_slot _ nope = absurd nope
+begins_too _ Spot.set_fence _ nope = absurd nope
+begins_too _ Spot.set_call _ nope = absurd nope
+begins_too _ Spot.set_back _ nope = absurd nope
+begins_too _ Spot.make_name _ nope = absurd nope
+begins_too _ Spot.make_attribute _ nope = absurd nope
+begins_too _ Spot.make_start _ nope = absurd nope
+begins_too _ Spot.make_slot _ nope = absurd nope
+begins_too _ Spot.make_fence _ nope = absurd nope
+begins_too _ Spot.make_call _ nope = absurd nope
+begins_too _ Spot.make_back _ nope = absurd nope
+begins_too _ Spot.make_test _ nope = absurd nope
+begins_too _ Spot.wait_name _ nope = absurd nope
+begins_too _ Spot.wait_load _ nope = absurd nope
+begins_too _ Spot.wait_test _ nope = absurd nope
+begins_too _ Spot.ends _ nope = absurd nope
+begins_too _ Spot.fails _ nope = absurd nope
