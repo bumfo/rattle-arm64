@@ -71,7 +71,11 @@ VARIANTS = [
     ('fills.rt', 'start_all', 'start(asm, *id);', ''),
     ('fills.rt', 'fill_all', 'hole.fill(asm);', ''),
     ('macos/start.rt', 'enter_region', 'Mov(R12, Reg(R11))', 'Mov(R11, Reg(R12))'),
+    ('macos/start.rt', 'enter_region', 'Alu(Add, R15, Imm(pages::PAGE_BYTES))', 'Alu(Add, R15, Imm(0))'),
+    ('macos/start.rt', 'enter_region', 'stack_end + GAP_BYTES as u64', 'stack_end'),
     ('macos/start.rt', 'copy_strings', 'Mov(R10, Reg(R11))', 'Mov(R10, Reg(Rsi))'),
+    ('macos/start.rt', 'copy_strings', 'end_list(asm);\n    asm.emit(Mov(Rcx', 'asm.emit(Mov(Rcx'),
+    ('macos/start.rt', 'end_list', 'at(R11, -8)', 'at(R11, 0)'),
     ('macos/start.rt', 'ignore_broken_pipes', 'Imm(SIGPIPE)', 'Imm(SIGPIPE + 1)'),
 ]
 
