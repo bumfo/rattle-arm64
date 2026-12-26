@@ -6,24 +6,25 @@
 # that is proved, in the TREE that tree.sh made (its folder `rattle`).
 #
 # The compiler on a Mac is built of this tree with darwin/overlay over it, and the proofs are about TREE, which has other
-# contracts. So this compiles each crate below compiler/cli/mac in both to MIR, where contracts and proofs leave nothing, and
-# same_code/src/main.rt compares each item that `mac_file::write` reaches. The items that may differ are in same_code.txt,
-# each with the sums of the two versions that somebody has read and the reason why the difference is right. It fails if
-# any other item differs, if one of these has changed, or if one no longer differs.
+# contracts. So this compiles each crate below compiler/cli/mac in both to MIR, with the libraries. Contracts and proofs
+# leave nothing there. same_code/src/main.rt compares each item that `mac_file::write` reaches. The items that may differ
+# are in same_code.txt, each with the sums of the two versions that somebody has read and the reason why the difference is
+# right. It fails if any other item differs, if one of these has changed, or if one no longer differs.
 #
 # What only the compiler on a Mac reaches needs no line there: an item that is the same in both names the same others, so
 # the way to it goes through an item that differs.
 #
 # - The checked modules of darwin/host.sh get the line `#![dialect(Rust)]` in TREE's copies too. It only adds panics,
 #   and the proofs say that the code without them never gets there.
-# - Both are compiled with the std of macOS. The proofs are about Linux's.
+# - Each is compiled as it is used: this tree for macOS with macOS's std, and TREE for x86-64 Linux with Linux's, which its
+#   proofs are about. So the items of the libraries are compared too.
+# - The runtime isn't in MIR. Where MIR says `spawn`, or asks for memory, the compiler on a Mac calls macOS's functions.
 #
 #   --compiler FILE  by default build/rattle
 #   --work DIR       by default build/same-code
 #   --image FILE     the Rust part, as rebuild.py takes it, to build same_code/src/main.rt
 #   --tool FILE      that program, if it is built already
-#   --changed        tests this script: it changes a line in five crates of this tree's sources, not in the files themselves, and
-#                    each has to be found
+#   --changed        tests this script: it changes a line in copies of five of this tree's crates, and each has to be found
 #   --show           prints the lines for same_code.txt of all that differs, without a reason
 
 import collections, os, re, shutil, subprocess, sys, tempfile, threading
@@ -98,7 +99,7 @@ def order(tree):
 LISTINGS = 'compiler/backend/abi/tables/listings'
 def folder_of(tree, crate):
     folder = crate.partition(':')[0]
-    if folder == 'library/std':
+    if folder == 'library/std' and tree == own:
         return own + '/build/library/darwin/std/src'
     if folder.startswith('library/'):
         return '%s/%s/src' % (own, folder)
@@ -158,9 +159,8 @@ def compile_all(tree, at):
             os.symlink((checked if tree == proved else edited).get(folder) or folder_of(tree, crate), '%s/%s' % (at, path))
             interfaces = [word for it in below[crate] for kind in ('interface', 'codegen-interface') for word in ('--' + kind, '%s/%s.%s' % (at, name(it), kind))]
             for kind in ('interface', 'codegen-interface', 'mir'):
-                if kind == 'mir' and crate.startswith('library/'): continue
                 with slots:
-                    done = subprocess.run([compiler, kind, '--target', 'aarch64-darwin', '--library-crates', LIBRARY, '--crate-name', name(crate),
+                    done = subprocess.run([compiler, kind, '--target', 'aarch64-darwin' if tree == own else 'x86_64-linux', '--library-crates', LIBRARY, '--crate-name', name(crate),
                                            '--output', '%s/%s.%s' % (at, name(crate), kind), *interfaces, path + '/lib.rt'], cwd=at, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 if done.returncode:
                     failed.append('%s of %s in %s:\n%s' % (kind, crate, tree, done.stdout.decode(errors='replace')[:3000]))
@@ -171,7 +171,7 @@ def compile_all(tree, at):
     for it in threads: it.start()
     for it in threads: it.join()
     if failed: sys.exit(failed[0])
-    return ['%s/%s.mir' % (at, name(crate)) for crate in crates if not crate.startswith('library/')]
+    return ['%s/%s.mir' % (at, name(crate)) for crate in crates]
 
 ours, theirs = compile_all(own, work + '/built/mac'), compile_all(proved, work + '/built/proved')
 tool = options['tool']

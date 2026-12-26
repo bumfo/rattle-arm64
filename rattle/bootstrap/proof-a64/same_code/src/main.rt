@@ -13,8 +13,8 @@ use cli::header::Kind;
 use codegen::Unit;
 use limits::CompilationConfig;
 use mir_library::Foreign;
-use pool::Pool;
-use std::collections::BTreeMap;
+use pruning::{add_declaration, add_function};
+use std::collections::{BTreeMap, HashMap};
 
 /// Each item's name and bytes, by its id.
 type Items = BTreeMap<u64, (String, Vec<u8>)>;
@@ -67,25 +67,63 @@ fn reached(paths: &[String], root: ItemId) -> Result<Items, String> {
         )?;
         units.push(unit);
     }
-    let Ok(kept) = pruning::prune(units.as_slice(), root, &Pool::new(1)) else {
-        return Err(String::from("error: two items have one id"));
-    };
 
-    let mut items = BTreeMap::new();
-    for unit in &kept {
+    // `prune` would keep the statics that nothing names too, and its names leave out those of statics.
+    let (mut all, mut others) = (HashMap::new(), Vec::new());
+    for unit in &units {
         for it in unit.functions() {
             let bytes = encoding::to_bytes(it.item());
-            items.insert(it.id().to_bits(), (String::from(it.name().as_str()), bytes));
+            let mut named = Vec::new();
+            add_function(it.item().get(), &mut named);
+            all.insert(it.id().to_bits(), (String::from(it.name().as_str()), bytes));
+            others.push((it.id().to_bits(), named));
         }
         for it in unit.declarations() {
             let bytes = encoding::to_bytes(it.item());
-            items.insert(it.id().to_bits(), (String::from(it.name().as_str()), bytes));
+            let mut named = Vec::new();
+            add_declaration(it.item().get(), &mut named);
+            all.insert(it.id().to_bits(), (String::from(it.name().as_str()), bytes));
+            others.push((it.id().to_bits(), named));
         }
+    }
+    let pruned: HashMap<u64, Vec<ItemId>> = others.into_iter().collect();
+
+    let (mut items, mut waiting) = (BTreeMap::new(), Vec::new());
+    waiting.push(root.to_bits());
+    while let Some(id) = waiting.pop() {
+        let Some((name, bytes)) = all.get(&id) else {
+            continue;
+        };
+        if items.contains_key(&id) {
+            continue;
+        }
+        let named = ids_in(bytes, &all);
+        for it in pruned.get(&id).into_iter().flatten() {
+            if all.contains_key(&it.to_bits()) && !named.contains(&it.to_bits()) {
+                return Err(format!("error: `{name}` names an item that its bytes don't have"));
+            }
+        }
+        items.insert(id, (name.clone(), bytes.clone()));
+        waiting.extend(named);
     }
     if !items.contains_key(&root.to_bits()) {
         return Err(String::from("error: the function is missing"));
     }
     Ok(items)
+}
+
+/// An id is always written as its eight bytes. So this finds each item that the bytes name, in whatever way.
+fn ids_in(bytes: &[u8], all: &HashMap<u64, (String, Vec<u8>)>) -> Vec<u64> {
+    let (mut found, mut last) = (Vec::new(), 0u64);
+    for (at, byte) in bytes.iter().enumerate() {
+        last = last >> 8 | (*byte as u64) << 56;
+        if at >= 7 && all.contains_key(&last) {
+            found.push(last);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// FNV-1a, to see that an item is still the one that somebody has read.
