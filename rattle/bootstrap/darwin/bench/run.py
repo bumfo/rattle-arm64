@@ -13,7 +13,9 @@
 #   --library DIR     the library's files, by default the tree's build/stage2
 #   --side NAME=LEVEL[,RATTLE[,LIBRARY[,TREE]]]   a Rattle build to compare, in place of the three options above. It can
 #                     be given many times, as for an old and a new compiler. The ratios are always over LLVM's. With TREE,
-#                     that tree's sources and scripts make the program, as an old compiler may need its own
+#                     another folder `rattle`, its sources and scripts make the program, as an old compiler may need its
+#                     own. The small programs of bench/programs are this script's on each side, and the held-out ones
+#                     need TREE's build/held-out
 #   --only NAMES      benchmarks or groups, with commas between them. A name also takes in those that start with it
 #   --quick           smaller inputs and fewer runs: under a minute, once all is built
 #   --runs N          runs of each side, by default 10 (5 with --quick). A slow side stops earlier, see --seconds
@@ -281,6 +283,8 @@ class Side:
         self.name, self.level, self.rattle, self.library = name, level, os.path.realpath(rattle), os.path.realpath(library)
         darwin = os.path.join(os.path.realpath(tree), 'bootstrap/darwin')
         self.tree, self.target_script = os.path.realpath(tree), os.path.join(darwin, 'build-target.py')
+        if not os.path.exists(self.target_script):
+            sys.exit('error: %s is no folder `rattle` of a repository' % tree)
         parts = [self.target_script] + [os.path.join(darwin, it) for it in ('link-image.sh', 'start.c', 'sys.c')]
         self.link_digest = digest(*map(file_digest, parts))
         if level not in ('baseline', 'dev', 'o3'):
@@ -311,9 +315,14 @@ class Builder:
                                                        + [it.partition('=')[2] for it in benchmark.defines] + [self.checks]
                                                        + (['malloc'] if self.heap == 'system' else [])))
 
+    # sources.txt has the files that to-rust.py read in `self.tree`. Another tree's crates may have more.
     def sources_digest(self, benchmark, tree=None):
         with open(os.path.join(self.folder(benchmark), 'sources.txt')) as file:
             paths = [os.path.join(tree or self.tree, it) for it in file.read().split('\n') if it]
+        if tree not in (None, self.tree):
+            folders = {os.path.dirname(it) for it in paths}
+            paths = sorted({*paths, *(os.path.join(at, name) for folder in folders for at, _, names in os.walk(folder)
+                                      for name in names if name.endswith(('.rt', '.rs', '.bazel', '.txt')))})
         return digest(*[file_digest(it) if os.path.exists(it) else it for it in paths])
 
     def finish(self, command, environment, what):
@@ -415,7 +424,7 @@ class Runner:
         path = self.programs[side]
         if not self.benchmark.one_thread:
             return path
-        copy = os.path.join(self.scratch, 'signed-%s-%s' % (self.benchmark.name, re.sub(r'\W+', '-', side)))
+        copy = os.path.join(self.scratch, 'signed-%s-%d' % (self.benchmark.name, list(self.programs).index(side)))
         if not os.path.exists(copy):
             shutil.copy(path, copy)
             subprocess.run(['codesign', '--force', '--sign', '-', copy], check=True, stderr=subprocess.DEVNULL)
