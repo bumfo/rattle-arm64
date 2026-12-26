@@ -1,0 +1,454 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by the rattle-arm64 authors, 2026-12-26
+
+-- The first thread begins with MIR: `sigaction` returns, the start code calls `main`, and once that has returned the
+-- process exits. This is `main_begins` of `runtime/theory/lemmas/Threads.antt` for the Mac's chip.
+
+use MacOS.Function.{Function}
+from MacOS.Function use Function, sigaction
+from MacOS.Machine.Process use is_kept
+from MacOS.Numbers use room
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, a64_chip, code_only, register_of
+from Rattle.assembler.specs.Aarch64.Registers use is_sp, x_number
+from Rattle.assembler.specs.Assembler use Fragment, Is, IsWord, Nothing, Placement, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass, Shows, core_of as core_of_chip
+from Rattle.assembler.specs.Instructions use
+    Bits8, Mov, R11, R14, R15, Rax, Rdi, Reg, Register, Rsp, ZeroExtend
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, entered, leave_return
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.object.types use
+    FirstLocal, symbol-Marker as Markers, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Mac use CallsFunction, slot_of
+from Rattle.runtime.specs.MacLaunch use RunsMain
+from Rattle.runtime.types use macos-library-Function as Listed
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for, signature_for
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int
+from RattleBehavior.Behavior use exited
+from RattleDenotation.Operations use call
+from RattleFunction.Agreement use is_private
+from RattleFunction.Cache use Updates
+from RattleFunction.Processor use Cpu, Image, Routine, plain
+from RattleFunction.Simulation use HoldsTables, the_cache
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId, Ty, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, int
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use ends_process
+from RattleThreads.Stubs use
+    Begins, Condition, Finishes, HasImage, IsCalled, Knowledge, Requests, RunsTo, RunsWithin,
+    encoding_in, stack_below
+from RattleWhole.Convention use InOrder, SameNotes, same_notes, still_in_order, with_notes
+from RattleWhole.InWords use InWords
+from RattleWhole.Libsystem use
+    Fixed, Ghost, comes_back, in_code, is_at_code, mac_chip, may_change, returns, runs_at_code
+from RattleWhole.Runtime.Calling use Covers, IsReturned, SameOutside, exits_with, takes
+from RattleWhole.Runtime.Placed use IsBuilt, Parts, first_local, slot_address
+from RattleWhole.Runtime.Registers use in_link, in_sp, in_x
+from RattleWhole.Runtime.Start.Bridge use AreBytes, From, Task, runs_own
+from RattleWhole.Runtime.Start.Calls use core_of, keeps_named, shows_itself, still_words
+from RattleWhole.Runtime.Start.Fenced use calls_after_fence
+from RattleWhole.Runtime.Start.Functions use File, gets_ready
+from RattleWhole.Runtime.Start.Rules use Goes, calls, cuts, fences, moves, symbol_is_low, ◌◁◌
+from RattleWhole.Runtime.Start.Slots use is_entry_in, is_there
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The main thread's stack when the start code is done with it.
+pub record IsReady (at : Placement) (parts : Parts) (region : Region) (file : File) : Type 0 where
+  pub on_top : file Rsp ≡ end_of region.stack
+  pub limit : file R15 ≡ region.stack.start + parts.reserve
+  pub no_locals : file R14 ≡ 0
+  pub first_local : region.first_local ≡ first_local at.image
+  pub is_aligned : end_of region.stack % 16 ≡ 0
+  pub has_room : region.stack.start + parts.reserve + room ≤ end_of region.stack
+  pub is_low : end_of region.stack < 2 ^ 47
+
+still_ready : {at : Placement} {parts : Parts} {region : Region} {old new : File}
+    → new Rsp ≡ old Rsp
+    → new R14 ≡ old R14
+    → new R15 ≡ old R15
+    → IsReady at parts region old
+    → IsReady at parts region new
+still_ready sp locals limit it = record {
+  on_top = sp ∙ it.on_top;
+  limit = limit ∙ it.limit;
+  no_locals = locals ∙ it.no_locals;
+  first_local = it.first_local;
+  is_aligned = it.is_aligned;
+  has_room = it.has_room;
+  is_low = it.is_low;
+}
+
+mod _ {fixed : Fixed} {region_start : ℕ} {interface : Interface} {at : Placement} {parts : Parts}
+    {build : Build (processor_of (mac_chip fixed) (with_notes fixed (abi_for a64_chip interface)))}
+    (built : IsBuilt fixed region_start interface at.image parts build) (region : Region) where
+  abbrev abi : Abi (mac_chip fixed)
+  abi = with_notes fixed (abi_for a64_chip interface)
+
+  abbrev scratch : ℕ → Bool
+  scratch = stack_below build region (end_of region.stack)
+
+  -- The thread's own instructions, with rights that `RunsWithin` gives it.
+  abbrev task_within : (readable writable : ℕ → Bool) (Done : Condition build) → Task
+  task_within readable writable Done = record {
+    image = build.host.image;
+    at = at;
+    has_code = built.has_constants.has_code;
+    has_bytes = built.has_constants.are_bytes;
+    readable = readable;
+    writable = writable;
+    Safe = λ registers ghost bytes.
+        RunsTo build (plain readable writable) Done
+          (record { registers = (registers, ghost); bytes = bytes });
+    before_step = λ cpu ghost may then.
+        let code = runs_at_code build.host.image _ cpu may in
+        RunsTo.runs_one (inl (code, may)) λ after step. elim step [
+          | inl (_, noted, own) ↦
+              subst⁻¹
+                (λ later.
+                  RunsTo build (plain readable writable) Done
+                    (record { registers = (after.registers.0, later); bytes = after.bytes }))
+                noted (then (record { registers = after.registers.0; bytes = after.bytes }) own)
+          | inr (never, _) ↦ absurd (false≢true (sym never ∙ code))
+        ];
+  }
+
+  reads_slot : {readable writable : ℕ → Bool}
+      → ((address : ℕ)
+          → writable address || is_some (build.host.image.bytes address) || false ≡ true
+          → readable address ≡ true)
+      → AllPass readable (range (slot_address at.image (slot_of Listed.Exit)) 8)
+  reads_slot may_read =
+      let there = is_there built.has_constants Listed.Exit in
+      record {
+        each = λ address above below. may_read address (or_known (there.each address above below));
+        is_low = there.is_low;
+      }
+    where
+      or_known : {one other : Bool} → other ≡ true → one || other || false ≡ true
+      or_known is = grind only is
+
+  abbrev Exits : (code : ℕ) (base : ℕ → ℕ) → Condition build
+  Exits code base =
+      SameOutside build scratch base λ cpu.
+        (build.host.kernel.service_at cpu.registers ≡ some (ends_process (exited code))) × Unit
+
+  abbrev IsRoom : Type 0
+  IsRoom =
+      (end_of region.stack % 16 ≡ 0)
+      × (region.stack.start + room ≤ end_of region.stack)
+      × (end_of region.stack < 2 ^ 47)
+
+  -- The process exits with the byte that `main` has left in Rax.
+  exits_there : {readable writable : ℕ → Bool} (code : ℕ) {s : Core} {noted : Ghost}
+      → HasImage build s.bytes
+      → ((address : ℕ) → scratch address ≡ true → writable address ≡ true)
+      → ((address : ℕ)
+          → writable address || is_some (build.host.image.bytes address) || false ≡ true
+          → readable address ≡ true)
+      → noted.doing ≡ in_code
+      → s.register Rsp ≡ end_of region.stack
+      → s.register Rax % 256 ≡ code
+      → IsRoom
+      → Goes
+          (task_within readable writable (Exits code s.bytes))
+          noted
+          (Is (Mov Rdi (Reg Rax)) ▹ Is (ZeroExtend Rdi Bits8) ▹ CallsFunction Listed.Exit ▹ Nothing)
+          s
+  exits_there {readable} {writable} code {s} has_image may_write may_read runs on_top is_code
+        stack =
+      moves
+      ◁ cuts
+      ◁ gets_ready Listed.Exit (reads_slot may_read) λ _ t call is_target.
+        let on_top_still : t.register Rsp ≡ end_of region.stack = call.keeps Rsp refl ∙ on_top in
+        let is_function : fixed.entries (t.register R11) ≡ some Function.exit =
+          ap fixed.entries (call.is_target ∙ is_target)
+          ∙ is_entry_in built.has_constants s.bytes has_image.1 Listed.Exit in
+        let no_code : (code_only build.host.image).bytes (t.register R11) ≡ none =
+          (λ i. built.same_code i (t.register R11))
+          ∙ built.functions_are_outside (t.register R11) Function.exit is_function in
+        record {
+          from = λ call_code.
+              calls_after_fence (task_within readable writable (Exits code s.bytes)) call_code.first
+                call_code.rest.first
+                (built.functions_are_low (t.register R11) Function.exit is_function)
+                (omega only (on_top_still, stack)) no_code
+                λ registers ghost shows words same _.
+                  let sp : registers.state.sp ≡ end_of region.stack =
+                    in_sp shows words ∙ on_top_still in
+                  subst⁻¹
+                    (λ (bytes : ℕ → ℕ).
+                      RunsTo build (plain readable writable) (Exits code s.bytes)
+                        (record { registers = (registers, ghost); bytes = bytes }))
+                    call.keeps_bytes
+                    (exits_with fixed region_start abi build built.is_kernel scratch code
+                      (record { registers = (registers, ghost); bytes = s.bytes })
+                      (ap fixed.entries shows.is_at ∙ is_function)
+                      (ap is_some (ap (code_only build.host.image).bytes shows.is_at ∙ no_code))
+                      (same.doing ∙ runs) (grind only (sp, stack))
+                      (rw (in_x shows words Rax refl, call.first) (omega only is_code))
+                      (λ address inside. grind only (inside, sp, stack)) readable writable may_write
+                      may_read);
+        }
+
+  exits : (code : ℕ) {after to : ℕ}
+      → (Is (Mov Rdi (Reg Rax)) ▹ Is (ZeroExtend Rdi Bits8) ▹ CallsFunction Listed.Exit) at after to
+      → (last : Cpu (Registers × Ghost)) → last.registers.0.state.pc ≡ after
+      → InWords last.registers.0.state
+      → last.registers.1.doing ≡ in_code
+      → register_of last.registers.0.state Rsp ≡ end_of region.stack
+      → register_of last.registers.0.state Rax % 256 ≡ code
+      → IsRoom
+      → Requests build scratch (ends_process (exited code)) (λ _. Unit) last
+  exits code {after} {to} has_code last is_at words runs on_top is_code stack readable writable
+        may_write may_read =
+      RunsTo.knows_image λ has_image.
+        (exits_there {readable = readable} {writable = writable} code
+            {s = core_of last.registers.0 last.bytes} {noted = last.registers.1} has_image may_write
+            may_read runs on_top is_code stack).from
+          (record {
+            middle = has_code.middle;
+            first = has_code.first;
+            rest = record {
+              middle = has_code.rest.middle;
+              first = has_code.rest.first;
+              rest = record { middle = to; first = has_code.rest.rest; rest = refl };
+            };
+          })
+          has_image.0 last.registers.0 last.registers.1
+          (subst (λ at. Shows a64_chip last.registers.0 at (core_of last.registers.0 last.bytes))
+            is_at (shows_itself last.registers.0 last.bytes))
+          words (same_notes last.registers.1)
+
+  -- ## The call of `main`
+
+  abbrev main_routine : (main : FunctionId) (way : ℕ) → Routine
+  main_routine main way =
+      Routine.function (record { id = main; generic_args = [] }) (scalar (Ty.int u8)) way
+
+  same_both : (test : Bool) (passing : Convention.Passing) → cond test passing passing ≡ passing
+  same_both true _ = refl
+  same_both false _ = refl
+
+  main_signature : (main : FunctionId) (way : ℕ)
+      → signature_for interface (setting_of build region) (main_routine main way) []
+        ≡ record { parameters = []; result = Convention.in_word }
+  main_signature _ zero = refl
+  main_signature _ (suc _) =
+      ap (λ it. record { parameters = []; result = it }) (same_both interface.returns_by_size _)
+
+  -- What `entered` stores is where the function returns to.
+  pushed : {s : Core}
+      → IsUserAddress s.link
+      → Convention.return_address
+          (setting_of build region)
+          (record { parameters = []; result = Convention.in_word })
+          (entered s)
+        ≡ s.link
+  pushed {s} is_low = load-stored 8 (s.register Rsp - 8) s.link s.bytes ∙ omega only is_low
+
+  -- The registers are as the convention wants them for a function without arguments that gives a word.
+  is_start : (known : Knowledge build) (main : FunctionId) (way : ℕ) {s : Core}
+      → IsUserAddress s.link
+      → IsReady at parts region s.register
+      → Convention.IsStart
+          (setting_of build region)
+          (signature_for interface (setting_of build region) (main_routine main way) [])
+          (entered s)
+          (encoding_in build known)
+          (is_private (setting_of build region) known.memory)
+          (interface.view known.tables (record { id = main; generic_args = [] }))
+          (record { id = main; generic_args = [] })
+          []
+          (scalar (Ty.int u8))
+  is_start known main way {s} is_low ready =
+      let room = ready.has_room in
+      let on_top = ready.on_top in
+      record {
+        has_arguments = rw (main_signature main way) tt;
+        has_descriptor = λ _ is_generic. absurd (omega only is_generic);
+        has_result_place = rw (main_signature main way) (record {
+          is_above = (omega, omega only (on_top, room));
+          each = λ address inside. absurd (grind only inside);
+        });
+        can_return = rw (pushed is_low) is_low;
+        is_aligned = omega only (on_top, room, ready.is_aligned);
+        has_thread_pointer =
+            ready.no_locals
+            ∙ omega only (ready.first_local, built.thread_pointer_offset,
+                symbol_is_low at.image (Symbols.Marker FirstLocal));
+        has_limit = ready.limit ∙ ap (λ reserve. region.stack.start + reserve) built.counts_reserve;
+        is_above_limit = omega only (on_top, room, ready.limit);
+      }
+
+  read_byte : (known : Knowledge build) (byte word : ℕ)
+      → Convention.Holds build.source.program.declarations
+          (encoding_in build known)
+          (int u8 (pos byte))
+          (Convention.word_bytes word)
+      → word % 256 ≡ byte
+  read_byte known byte word holds =
+      let it =
+        (holds_int build.source.program.declarations built.is_for_target
+            (interface.cache.Describes known.tables) known.memory u8 (pos byte) word).0
+          holds in
+      grind_qf only it
+
+  -- What `Begins` asks of the thread once `main` is called.
+  abbrev Began : Knowledge build → (main : FunctionId) (base : ℕ → ℕ) → Condition build
+  Began known main base = SameOutside build scratch base λ start.
+      (way : ℕ) × let routine = main_routine main way in
+        IsCalled build (setting_of build region) known routine [] start
+        × ((later : Knowledge build) (result : Value) (last : Cpu (Registers × Ghost))
+            → abi.Returns (setting_of build region) (encoding_in build later) routine [] start
+                result last
+            → Finishes build 0 region result last)
+
+  calls_main :
+      {readable writable : ℕ → Bool} (known : Knowledge build) (main : FunctionId) (way : ℕ)
+      {entry : Symbol} {noted : Ghost} {s : Core} (base : ℕ → ℕ)
+      → interface.way_in (record { id = main; generic_args = [] }) way ≡ some entry
+      → IsReady at parts region s.register
+      → InOrder noted
+      → ((address : ℕ) → scratch address ≡ false → s.bytes address ≡ base address)
+      → Goes
+          (task_within readable writable (Began known main base))
+          noted
+          (IsWord 0xD503_3BBF ▹ RunsMain entry)
+          s
+  calls_main known main way {s = s} base has_entry ready in_order outside = fences ◁ record {
+    from = λ code.
+        runs_own (task_within _ _ (Began known main base)) code.first tt tt
+          λ _ are_bytes registers now shows words same.
+            let start : Cpu (Registers × Ghost) = record {
+              registers = (registers, now);
+              bytes = s.bytes;
+            } in
+            let link = shows.link in
+            let is_low =
+              subst⁻¹ IsUserAddress (link ∙ code.first.ends) code.first.has_text.in_user_space in
+            let named : (r : Register) → register_of registers.state r ≡ s.register r =
+              λ r. ap (λ (file : File). file r) shows.register in
+            RunsTo.has_run (outside, (way,
+              ((built.entry (main_routine main way) has_entry ∙ ap some (sym shows.is_at),
+                (is_start known main way
+                  {s = core_of_chip a64_chip (record { registers = registers; bytes = s.bytes })}
+                  is_low (still_ready (named Rsp) (named R14) (named R15) ready),
+                still_in_order same in_order, words)),
+              λ later result last returned byte is_byte.
+                let (gives, noted, words) = returned in
+                let start_sp = named Rsp in
+                let holds = rw (is_byte, main_signature main way) at gives.has_result in
+                let low_byte : register_of last.registers.0.state Rax % 256 ≡ byte =
+                  read_byte later byte _ holds in
+                exits byte code.rest last
+                  (gives.is_back.0
+                    ∙ pushed
+                        {s = core_of_chip a64_chip
+                          (record { registers = registers; bytes = s.bytes })}
+                        is_low
+                    ∙ link)
+                  words (noted.doing ∙ same.doing ∙ in_order.runs)
+                  (gives.is_back.1 ∙ (omega only (start_sp, ready.on_top, ready.has_room))) low_byte
+                  (ready.is_aligned, omega only ready.has_room, ready.is_low))));
+  }
+
+  pub main_begins : (known : Knowledge build) (main : FunctionId) (way : ℕ) {entry : Symbol}
+      → interface.way_in (record { id = main; generic_args = [] }) way ≡ some entry
+      → {s : Core} {back to : ℕ} (registers : Registers) (ghost : Ghost)
+      → (IsWord 0xD503_3BBF ▹ RunsMain entry) at back to
+      → fixed.entries (s.register R11) ≡ some sigaction
+      → IsReady at parts region s.register
+      → Shows a64_chip registers (s.register R11) (leave_return back s)
+      → InWords registers.state
+      → AreBytes s.bytes
+      → InOrder ghost
+      → Begins build 0 region known
+          (call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8)))
+          (record {
+            registers = (registers, record ghost { doing = returns (pos 0) });
+            bytes = s.bytes;
+          })
+  main_begins known main way has_entry {s} {back} registers ghost code is_there ready shows words
+        are_bytes in_order _ _ readable writable may_write may_read =
+      takes fixed region_start abi build built.is_kernel scratch sigaction (pos 0) before
+        at_function no_code (rw at_function refl) in_room comes_back_there first
+        (rw built.is_kernel (refl, rw at_function refl)) (λ _ _. refl) readable writable may_write
+        λ address is. may_read address (or_more is)
+    where
+      before : Cpu (Registers × Ghost)
+      before = record { registers = (registers, ghost); bytes = s.bytes }
+
+      first : Cpu (Registers × Ghost)
+      first = record {
+        registers = (registers, record ghost { doing = returns (pos 0) });
+        bytes = s.bytes;
+      }
+
+      at_function : fixed.entries registers.state.pc ≡ some sigaction
+      at_function = ap fixed.entries shows.is_at ∙ is_there
+
+      no_code : is_at_code build.host.image registers ≡ false
+      no_code = ap is_some (
+          (λ i. built.same_code i registers.state.pc)
+          ∙ built.functions_are_outside registers.state.pc sigaction at_function)
+
+      in_room : (address : ℕ)
+          → may_change (comes_back sigaction (pos 0)) registers.state address ≡ true
+          → scratch address ≡ true
+      in_room address inside =
+          let sp : registers.state.sp ≡ end_of region.stack = in_sp shows words ∙ ready.on_top in
+          grind only (sp, inside, ready.has_room, ready.is_low)
+
+      or_more : {one other : Bool} → one || false ≡ true → one || other ≡ true
+      or_more is = grind only is
+
+      comes_back_there : (readable writable : ℕ → Bool)
+          → Covers build scratch readable writable
+          → (base : ℕ → ℕ) (last : Cpu (Registers × Ghost))
+          → IsReturned fixed region_start abi build built.is_kernel scratch sigaction
+              (pos 0)
+              before last
+          → ((address : ℕ)
+              → scratch address ≡ true
+              → may_change (comes_back sigaction (pos 0)) registers.state address ≡ false
+              → last.bytes address ≡ s.bytes address)
+          → ((address : ℕ) → scratch address ≡ false → last.bytes address ≡ base address)
+          → RunsTo build (plain readable writable) (Began known main base) last
+      comes_back_there readable writable covers base last returned _ outside =
+          RunsTo.knows_image λ has_image.
+            (calls_main {readable = readable} {writable = writable} known main way
+                {noted = last.registers.1} {s = core_of last.registers.0 last.bytes} base has_entry
+                (still_ready (kept Rsp refl) (kept R14 refl) (kept R15 refl) ready)
+                (still_in_order
+                  (record {
+                    doing = ap (λ (it : Ghost). it.doing) returned.notes ∙ sym in_order.runs;
+                    home = ap (λ (it : Ghost). it.home) returned.notes;
+                    c_stack = ap (λ (it : Ghost). it.c_stack) returned.notes;
+                    attribute = ap (λ (it : Ghost). it.attribute) returned.notes;
+                  })
+                  in_order)
+                outside).from
+              code has_image.0 last.registers.0 last.registers.1
+              (subst
+                (λ at. Shows a64_chip last.registers.0 at (core_of last.registers.0 last.bytes))
+                (returned.is_back.at_caller ∙ in_link shows words)
+                (shows_itself last.registers.0 last.bytes))
+              (still_words returned.is_back words) (same_notes last.registers.1)
+        where
+          kept : (r : Register)
+              → is_sp r || is_kept (x_number r) ≡ true
+              → register_of last.registers.0.state r ≡ s.register r
+          kept r is =
+              keeps_named returned.is_back r is ∙ ap (λ (file : File). file r) shows.register
