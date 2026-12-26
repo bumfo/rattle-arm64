@@ -4,7 +4,8 @@
 """Compares a real start of a file that the compiler wrote, and the calls that follow, with the model.
 
     first.py run FOLDER FILE [ARG..]    prints the calls, and what isn't as the model says
-    first.py launches FOLDER FILE       starts FILE in about 40 ways. It should end by itself and look at its arguments
+    first.py launches FOLDER FILE       starts FILE in 34 ways. It has to end by itself, and not by a panic: that never
+                                        ends if the parent ignores its signal
 
 A copy of FILE gets first.c into the free part of its first segment. That says what the process is like when the file's
 code would begin, puts a function that notes each call into each slot, and goes on at the file's own entry. All else
