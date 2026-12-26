@@ -54,7 +54,7 @@ def only(crate, *kept):
         for f in files:
             it = os.path.join(folder, f)
             if f.endswith('.antt') and it not in kept and not os.path.exists('bootstrap/proof-a64/tree/' + it): os.remove(it)
-only('runtime/theory', 'lemmas/Initial', *('lemmas/Memory/' + it for it in ('Lists', 'Pointers', 'Statics', 'Locals')))
+only('runtime/theory', 'lemmas/Initial', *('lemmas/Memory/' + it for it in ('Lists', 'Targets', 'Pointers', 'Statics', 'Locals')))
 only('codegen/common/interface', *('specs/' + it for it in ('Lib', 'Direct', 'Compiled', 'Names', 'Held', 'Frame', 'Boundary', 'Emitted', 'Lowered', 'Instance')))
 edit('compiler/backend/codegen/common/interface/specs/Compiled.antt', ('use IsVersion3, X86, host_of', 'use X86, host_of'))
 only('codegen/common/linking', *('specs/' + it for it in ('Objects', 'Foreign', 'Statics', 'Fills', 'Lemmas/Foreign')),
