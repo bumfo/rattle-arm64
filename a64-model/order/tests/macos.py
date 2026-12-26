@@ -102,7 +102,7 @@ def main():
             continue
         copy = os.path.join(changed, "a64-model")
         shutil.rmtree(changed, ignore_errors=True)
-        for part in ("macos/antt", "a64/antt", "order/bytes", "order/instructions", "order/macos"):
+        for part in ("macos/antt", "macos/table", "a64/antt", "order/bytes", "order/instructions", "order/macos"):
             shutil.copytree(os.path.join(TOP, part), os.path.join(copy, part))
         for other in ("antt", "x86-model"):
             os.symlink(os.path.realpath(os.path.join(TOP, "..", other)), os.path.join(changed, other))
