@@ -55,7 +55,7 @@ VARIANTS = [
      "`1` (expected)"),
     ("the statics have their values before the start code runs", LINKING, PROGRAM,
      "HasStatics source mapped (λ _. ⊥) [] ⊥", "HasStatics source mapped (λ _. ⊥) [] Unit",
-     "expected type `HasStatics run mapped_of (λ x. ⊥) [] (Unit {0})`"),
+     "expected type `HasStatics run (mapped_of inputs) (λ x. ⊥) [] (Unit {0})`"),
     ("a processor that needn't do what the model of A64 does", LINKING, PROGRAM,
      "(follows : Performs chip) (region : Region) (id : FunctionId)", "(region : Region) (id : FunctionId)",
      "expected type `Performs chip`, but this has type `Region`"),
