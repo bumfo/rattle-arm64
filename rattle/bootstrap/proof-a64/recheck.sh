@@ -13,10 +13,11 @@
 # that left them are trusted. AnTT checks the claim (../recheck/claims/mac_verified.antt) from source, and then antt-core
 # checks the caches, that claim and a term of the type `Wanted` of recheck/Result.antt.
 #
-# - The result is about the program's MIR. recheck.sh also makes an executable for x86-64 Linux with a backend that AnTT
-#   runs. That backend has no proof in this tree, whose processes have pages of 16 KiB, and there is none for the Mac.
-# - With MIR and LISTING set, as for recheck.sh, it also checks that the proof is of that file of MIR, which mir.sh makes
-#   of this tree's source. Without them a pass says nothing about the source.
+# - The result is about the program's MIR. ../recheck/recheck.sh also makes an executable for x86-64 Linux with a backend
+#   that AnTT runs. The theorem about that backend is not part of this tree, and there is no such backend for the Mac.
+# - With MIR and LISTING set, as for ../recheck/recheck.sh, it also checks that the proof is of that file of MIR. The step
+#   `../recheck/mir.sh LISTING bootstrap/proof-a64/mac_program/verified:mac_verified` makes it of this tree's source.
+#   Without them a pass says nothing about the source.
 #
 # ANTT and ANTT_CORE are the two programs of ../../../antt, WORK a folder to work in, JOBS the number of threads.
 

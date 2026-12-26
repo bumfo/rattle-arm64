@@ -114,3 +114,24 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 ```
 
 [`a64-model/README.md`](a64-model/README.md) names the tests on hardware. The proofs of the x86-64 compiler are checked by [`prove.py`](ARM64-BOOTSTRAP.md#the-recheck-on-a-mac), and `rattle/bootstrap/proof`, which `prove.py` leaves out, by `antt check`. The crates of the compiler that writes A64 code are proved in a tree of their own, which [`tree.sh`](rattle/bootstrap/proof-a64/tree.sh) makes; its first lines say how, and which crates pass.
+
+### The recheck of the code that writes the file
+
+`rattle verdict` for macOS makes the file with `mac_program::compile`. [`mac_verified`](rattle/bootstrap/proof-a64/mac_program/verified) is a program around that function: it reads MIR and writes the file. Like every program with a verdict in that tree it is one for x86-64 Linux. Its verdict covers the crates below it, and [`recheck.sh`](rattle/bootstrap/proof-a64/recheck.sh) checks that verdict again without trust in the compiler that made the proof or in what it left. This is what [the recheck of the x86-64 compiler](ARM64-BOOTSTRAP.md#the-recheck-on-a-mac) does, up to its last step. In the folder `rattle` that `tree.sh` made, with the GNU tools first on `PATH` and `RATTLE`, `ANTT` and `ANTT_CORE` set:
+
+```sh
+verified=bootstrap/proof-a64/mac_program/verified
+python3 bootstrap/darwin/prove.py --verdicts --caches //$verified:mac_verified
+bootstrap/recheck/mir.sh $LISTING $verified:mac_verified > build/mac_verified.mir
+RUN_UNDER= MIR=$PWD/build/mac_verified.mir KERNEL=both bootstrap/proof-a64/recheck.sh \
+  $(cat build/proofs/$verified/mac_verified.verdict.caches)
+```
+
+`LISTING` is the program that `bootstrap/recheck/listing.sh` builds with AnTT alone. With `BOOTSTRAP_TARGET=a64` it runs on a Mac without the VM.
+
+- **What a pass says:** AnTT's own kernel and its proved one both accept, without an axiom, that the MIR of `mac_verified` keeps [this claim](rattle/bootstrap/recheck/claims/mac_verified.antt), which AnTT has checked from source. If the program ends with status 0, the bytes that it wrote are a file of which `IsBuiltForMac` holds, for the program whose MIR it has read. That MIR is what the front end makes of this source when AnTT, and not our compiler, has built the front end.
+- **What it doesn't say:** nothing about an executable. The recheck of the x86-64 compiler also makes one, with a small backend that AnTT runs and that has a theorem. That theorem is about Linux on x86-64, whose logic this tree doesn't have, and there is no such backend for the Mac. So the `rattle` that runs on a Mac is a program that a compiler without a theorem has built. `same_code.py` compares its MIR for this step with the proved one: 17 of 6,124 items differ, each listed with a reason. It gets both from our compiler.
+- **What it doesn't check again:** the verdict of a program of yours for macOS. That is the work of `rattle verdict` alone.
+- **What it trusts:** AnTT and `antt-core`, as Cargo has built them; the scripts; the source of the front end and of `listing`; the claim, and the definitions that it cites, the models of the processor and of macOS among them; and the machine.
+
+[`recheck/refused.sh`](rattle/bootstrap/proof-a64/recheck/refused.sh) checks that it refuses a stronger claim, other specs, missing proofs and the MIR of another program.
