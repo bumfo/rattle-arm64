@@ -98,7 +98,7 @@ def awaits(w):
         return (KNOWS, 16) if d == 16 and n == 16 else (ANYTHING, 0)
     if w & 0x3FE00000 == 0x0B200000 and d == 31:  # add, sub with an extended register
         return (KNOWS, m) if n == 31 and m != 31 else (NOTHING, 0)
-    if w & 0xFFE0FC00 == 0x8B000000 and d == 17 and m == 9:
+    if w & 0xFF200000 == 0x8B000000 and d == 17 and m == 9:  # whatever the shift
         return ZEROES, 0
     if w & 0xFFE0FFE0 == 0xAA0003E0 and d == 16 and m == 0:
         return ADDS, 0
@@ -189,7 +189,8 @@ def reads(w):
             return (n, m)
         moved = () if vector or w >> 22 & 3 else (d,)
         return (n, m, *moved) if w & 0x3B200C00 == 0x38200800 else (n, *moved)
-    if group in (7, 15) and (w & 0x5F20FC00 == 0x1E200000 or w & 0x5F200000 == 0x1E000000):  # general and vector registers
+    # Between general and vector registers.
+    if group in (7, 15) and (w & 0x5F20FC00 == 0x1E200000 or w & 0x5F200000 == 0x1E000000):
         return (n,)
     if w & 0xBFE0FC00 in (0x0E000C00, 0x4E001C00):  # dup, ins
         return (n,)
