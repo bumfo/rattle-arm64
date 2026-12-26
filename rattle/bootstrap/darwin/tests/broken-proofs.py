@@ -37,8 +37,8 @@ cases = [
     ('missing-goal', CAT, PROOFS + 'Lib.antt', '  copy-always = λ _ _ copying. copying;\n', '', 'theorem'),
     ('wrong-opcode', ASSEMBLER, ENCODE, 'Ret => head(out, NO_REX, 0xC3, 0, 0)', 'Ret => head(out, NO_REX, 0xC2, 0, 0)', 'theorem'),
     ('wrong-trap', ASSEMBLER, ENCODE, 'Ud2 => head(out, NO_REX, 0x0F0B, 0, 0)', 'Ud2 => head(out, NO_REX, 0x0F0A, 0, 0)', 'theorem'),
-    ('wrong-field', OBJECT, RELOCATION, '| Field::Adr => distance.wrapping_sub(4),', '| Field::Adr => distance.wrapping_sub(8),', 'theorem'),
-    ('wrong-page', LINK, SECTION, '    (size / PAGE_BYTES + 1) * PAGE_BYTES', '    (size / PAGE_BYTES) * PAGE_BYTES', 'theorem'),
+    ('wrong-field', OBJECT, RELOCATION, '| Field::Adr(_) => distance.wrapping_sub(4),', '| Field::Adr(_) => distance.wrapping_sub(8),', 'theorem'),
+    ('wrong-page', LINK, SECTION, '    (size / page() + 1) * page()', '    (size / page()) * page()', 'theorem'),
 ]
 
 # name, what differs, and what recheck.sh has to say
@@ -77,8 +77,8 @@ def copy_results(to):
 
 def copy_tree(scratch):
     os.makedirs(scratch + '/rattle')
-    # The tree has antt's libraries and the model of x86-64 beside it.
-    for beside in ('antt', 'x86-model'):
+    # The tree has antt's libraries and the two models of processors beside it.
+    for beside in ('antt', 'x86-model', 'a64-model'):
         os.symlink(os.path.realpath(os.path.join(tree, '..', beside)), os.path.join(scratch, beside))
     for part in os.listdir(tree):
         if part not in ('build', '.git'):
