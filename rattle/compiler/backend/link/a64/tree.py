@@ -123,6 +123,11 @@ edit(L + 'specs/Placement.antt',
     (1, '(offset (Marker LocalsEnd) % 4096 ≡ 0)', '(offset (Marker LocalsEnd) % 16384 ≡ 0)'),
     (1, '(4096 ≤ offset (Marker PointersStart))', '(32768 ≤ offset (Marker PointersStart))'),
     (1, '    -- Linux never maps the first or the last page of user space.\n    pub is_above_null : 4096 ≤ base', '    -- macOS maps nothing below 4 GiB, and not the last 32 MiB of user space.\n    pub is_above_null : 2 ^ 32 ≤ base'),
+    (1, '    pub first : ', '''    -- The linker counts from pages of 4096 bytes. Each thread's room starts at a page of the Mac's, so an alignment
+    -- below that makes no difference.
+    pub is_power :
+        let align = offset (Marker LocalsAlign) in (16384 % align ≡ 0) ⊎ (align % 16384 ≡ 0)
+    pub first : '''),
     (1, 'offset (Marker LocalsEnd) + 4096 ≤ 2 ^ 47', 'offset (Marker LocalsEnd) + 16384 ≤ 2 ^ 47'))
 
 # ---- What is in memory
@@ -261,6 +266,17 @@ edit(L + 'proofs/Answers/Mac.antt', (1, 'from native.List use drop, take\n', 'fr
     (1, 'from Rattle.link.specs.Internal.Bound use HasNames, names_from\n', 'from Rattle.link.specs.Internal.Bound use HasNames, names_from\nfrom Rattle.link.specs.Internal.Layout use address_in\n'))
 edit(L + 'lemmas/Program.antt',
     (12, '4096', '32768'),
+    (1, 'aligned-add, aligned_for_less, is_pages\n', 'aligned-add, aligned_for_less, divides_more, is_pages\n'),
+    (1, '            omega, first_local-near layout.sizes);\n', '''            omega, first_local-near layout.sizes);
+      is_power =
+          let align = layout.sizes.widest.align in
+          let is_alignment = layout.sizes.widest.fits.0 in
+          let either : (align ≤ 16384) ⊎ (16384 ≤ align) = omega only in
+          elim either [
+            | inl small ↦ inl (divides_more align 16384 is_alignment (omega, refl) small)
+            | inr large ↦ inr (divides_more 16384 align (omega, refl) is_alignment large)
+          ];
+'''),
     (1, 'use CanWrite, MapsBody, body_of, padded\n', 'use CanWrite, body_of, padded\n'),
     (1, 'from Rattle.link.specs.Internal.References use', 'from Rattle.link.specs.Internal.Maps use MapsBody\nfrom Rattle.link.specs.Internal.References use'),
     (1, 'from X86User.Linux.Execve.Loaded use ProcessImage\n', ''),
