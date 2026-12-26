@@ -55,12 +55,12 @@ def refused_foreign():
 def prove(*words):
     return run([sys.executable, 'bootstrap/darwin/prove.py', '--target', 'aarch64-darwin', '--work', work, '--threads', '2', '--cpus', '2', *words])
 
-def refused(package, expected, status, advice=ADVICE):
+def refused(package, expected, status):
     name = os.path.basename(package)
     prove('--verdicts', '//%s:%s' % (package, name))
     at = '%s/%s/%s.verdict' % (work, package, name)
     said = open(at + '.log').read() if os.path.exists(at + '.log') else 'it has no verdict step'
-    check(name + ' has no verdict', expected in said and advice in said and PROVED not in said and not os.path.exists(at), said)
+    check(name + ' has no verdict', expected in said and ADVICE in said and PROVED not in said and not os.path.exists(at), said)
     with tempfile.TemporaryDirectory() as folder:
         library = ['--library', os.environ['LIBRARY']] if os.environ.get('LIBRARY') else []
         done, said = run([sys.executable, 'bootstrap/darwin/build-target.py', '--level', 'baseline', *library, '//%s:%s' % (package, name), folder + '/made'])
@@ -68,7 +68,7 @@ def refused(package, expected, status, advice=ADVICE):
         check(name + ' built without proofs', found == status and UNPROVED in said and PROVED not in said, '%s %s' % (found, said))
 
 refused('tests/darwin/uncovered/text', 'its file names `getpwuid_r` of libSystem', 12)
-refused('tests/programs/assembly/instructions', "can't have an `asm fn`", 7, '')
+refused('tests/programs/assembly/instructions', "can't have an `asm fn`", 7)
 refused_foreign()
 print('%d are wrong' % len(wrong))
 sys.exit(1 if wrong else 0)
