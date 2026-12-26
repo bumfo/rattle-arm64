@@ -6,13 +6,14 @@
 -- of the file with this path.
 
 from MacOS.Function use Function as MacFunction
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.assembler.specs.Lemmas.Detours use all_direct, one_is_near
-from Rattle.assembler.specs.Loaded use Linked
+from Prim.Native.Nat use max, min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Detours use all_direct
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
 use Rattle.assembler.specs.Loaded as Assembled
 from Rattle.assembler.specs.Machine use test
+from Rattle.base.specs.Item use input_bytes_id, input_pointers_id
 from Rattle.link.specs.Image use Image as Process
-from Rattle.link.specs.Link use CanLink, IsPlaceable, definitions_of, is_cache
+from Rattle.link.specs.Link use CanLink, IsPlaceable, definitions_of, is_cache, is_from_linux
 use Rattle.link.specs.Loading
 from Rattle.link.specs.Loading use HasBytes
 from Rattle.link.specs.Memory use HasItem, HasProgram, initial_bytes, rights_of
@@ -28,10 +29,13 @@ from Rattle.object.types use
     relocation-Relocation as Relocation, symbol-Symbol as Symbol, symbol-Symbol as Symbols
 from Rattle.runtime.specs.Object use IsSettings
 from Rattle.runtime_theory.specs.Lemmas.Environment use ram_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Inside use field_is_inside
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use
     IsIn, holds_of_one, one_passes, which_passes
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
     Misses, PointerFits, Spans, entries_of, filling_is_pointwise, others_miss, pointers_miss
+from Rattle.runtime_theory.specs.Lemmas.Memory.Targets use
+    IsLinked, is_either, item_is_linked, same_code, targets_are_linked
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, Space, filled_in, told_bytes, with_settings
 from RattleFunction.Processor use Image, Routine
 from RattleInstances.Program use Instances
@@ -40,13 +44,14 @@ from RattleLanguage.Options use any, only_if
 from RattleLanguage.Syntax use StaticId
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Quantifiers use All
+from RattleFunction.Proofs.Blocks use by_test
 from native.Bool use eqb
 from native.List use get_or, length
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, []
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, bind, none, some
-from std.Path use ap, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- The program never writes these.
 abbrev pub is_fixed : Contents → Bool
@@ -63,6 +68,20 @@ is_local id size align (Symbols.ThreadLocal own) (Kinds.ThreadLocal own_size own
     eqb own id && eqb own_size size && eqb own_align align
 is_local _ _ _ _ _ = false
 
+-- Where the start code puts the strings that macOS gives the process and the list of their addresses: at the end of
+-- the first thread's pages, so macOS decides where that is. `is_from_linux` holds of the two symbols, and no item that
+-- the linker placed refers to them.
+pub record Inputs : Type 0 where
+  pub strings : ℕ
+  pub lists : ℕ
+  pub are_low : IsUserAddress strings × IsUserAddress lists
+
+abbrev pub moved : (strings lists : ℕ) → (Symbol → ℕ) → Symbol → ℕ
+moved strings lists address (Symbols.Static id) =
+    cond (eqb id input_bytes_id) strings
+      (cond (eqb id input_pointers_id) lists (address (Symbols.Static id)))
+moved _ _ address symbol = address symbol
+
 -- A process at its first instruction, which has what the linker placed.
 pub record Mapped : Type 0 where
   pub objects : List Object
@@ -75,6 +94,11 @@ pub record Mapped : Type 0 where
   pub settings : Definition
   pub has_settings : IsIn (definitions_of objects) settings × IsSettings tables settings
   pub instances : Instances
+  pub inputs : Inputs
+
+-- The same process, if macOS gives the first thread other pages.
+abbrev pub with_inputs : Mapped → Inputs → Mapped
+with_inputs mapped inputs = record mapped { inputs = inputs }
 
 mod _ (mapped : Mapped) where
   abbrev pub items : List Definition
@@ -82,6 +106,19 @@ mod _ (mapped : Mapped) where
 
   abbrev pub address_of : Symbol → ℕ
   address_of symbol = mapped.program.base + mapped.program.offset symbol
+
+  -- Only the inputs are elsewhere.
+  abbrev pub linked_at : Symbol → ℕ
+  linked_at = moved mapped.inputs.strings mapped.inputs.lists address_of
+
+  pub stays_linked : (symbol : Symbol) → IsLinked symbol → linked_at symbol ≡ address_of symbol
+  stays_linked (Symbols.Static id) is_linked = grind_qf only is_linked
+  stays_linked _ _ = refl
+
+  pub item_is_at :
+      {it : Definition} → IsIn items it → linked_at (symbol_of it) ≡ address_of (symbol_of it)
+  item_is_at {it} is_item =
+      stays_linked (symbol_of it) (item_is_linked mapped.can_link is_item)
 
   abbrev pub place_of : Definition → Range
   place_of it = range (address_of (symbol_of it)) (size_of it.contents)
@@ -165,7 +202,7 @@ mod _ (mapped : Mapped) where
             (only_if (in_range constant_settings address) (settings_bytes space address)));
     code = text_range;
     entry = λ routine. bind (symbol_for routine) λ symbol. some (address_of symbol);
-    static_address = λ id. address_of (Symbols.Static id);
+    static_address = λ id. linked_at (Symbols.Static id);
     thread_local_offset = λ id size align.
         only_if (any (λ (it : Definition). is_local id size align (symbol_of it) it.contents) items)
           (address_of (Symbols.ThreadLocal id));
@@ -184,12 +221,18 @@ mod _ (mapped : Mapped) where
         text = λ address.
             only_if (in_range text_range address && in_an_item is_fixed address)
               (final_ram address);
-        address = address_of;
-        start = mapped.program.base;
-        end = image_end;
-        has_symbol = λ symbol. omega only (bounds.last symbol);
-        in_user_space = omega only bounds.in_user_space;
-        fits = omega only mapped.program.is_close;
+        address = linked_at;
+        start = min mapped.program.base (min mapped.inputs.strings mapped.inputs.lists);
+        end = max image_end (max mapped.inputs.strings mapped.inputs.lists);
+        has_symbol = λ symbol.
+            by_test (is_from_linux symbol)
+              (λ is. elim (is_either symbol is) [
+                | inl same ↦ omega only (ap linked_at same)
+                | inr same ↦ omega only (ap linked_at same)
+              ])
+              λ is_linked.
+                omega only (stays_linked symbol is_linked, bounds.last symbol is_linked);
+        in_user_space = omega only (bounds.in_user_space, mapped.inputs.are_low);
       }
 
   pub pointers_are_inside :
@@ -423,7 +466,7 @@ mod _ (mapped : Mapped) where
   pub code_is_loaded : {it : Definition} (code : Machine.Code)
       → IsIn items it
       → it.contents ≡ Kinds.Code code
-      → Assembled.IsLoaded linked_of (address_of (symbol_of it)) code
+      → Assembled.IsLoaded linked_of (linked_at (symbol_of it)) code
   code_is_loaded {it} code is_item is_code =
       let offset = mapped.program.offset in
       let start = start_of_item offset it in
@@ -435,13 +478,23 @@ mod _ (mapped : Mapped) where
       let is_low : start + length code.bytes ≤ offset (Symbols.Marker LocalsEnd) =
         omega only
           (in_text, mapped.program.has_text.is_in_range, mapped.program.has_bounds.has_locals) in
+      -- A page of headers and one of slots come first.
+      let starts : 32768 ≤ start =
+        omega only (in_text, mapped.program.has_text.is_in_range, mapped.program.has_bounds.first,
+          mapped.program.has_pointers.1) in
+      -- The thread locals behind the code take a page or more.
+      let is_far_below : start + length code.bytes + 16384 ≤ offset (Symbols.Marker LocalsEnd) =
+        omega only (in_text, mapped.program.has_text.is_in_range,
+          mapped.program.has_bounds.has_locals, mapped.program.has_bounds.is_aligned) in
       let base = address_of (symbol_of it) in
       let HasText = λ (all : List (Relocation Symbol)).
-        Assembled.HasText linked_of.text base (relocate address_of base all code.bytes) in
+        Assembled.HasText linked_of.text base (relocate linked_at base all code.bytes) in
+      let are_linked = rw is_code at (targets_are_linked mapped.can_link is_item).0 in
       let has_text : HasText code.relocations =
         rw
-          (relocate-shift mapped.program.base offset start code.relocations code.bytes
-            (omega only mapped.program.has_bounds.is_aligned.0))
+          (same_code linked_at address_of stays_linked base code.relocations code.bytes are_linked,
+            relocate-shift mapped.program.base offset start code.relocations code.bytes
+              (omega only mapped.program.has_bounds.is_aligned.0))
           (record {
             in_user_space = omega only (is_low, relocated, mapped.program.has_bounds.in_user_space);
             byte = λ i below.
@@ -456,7 +509,7 @@ mod _ (mapped : Mapped) where
                 rw (is_text, is_in_item is_fixed owns (ap is_fixed is_code), item_holds owns,
                   is_code, is_index);
           }) in
-      record {
+      subst⁻¹ (λ at. Assembled.IsLoaded linked_of at code) (item_is_at is_item) (record {
         detours = λ _. none;
         is_inside = omega only is_low;
         is_aligned =
@@ -469,10 +522,11 @@ mod _ (mapped : Mapped) where
               | inr aligned ↦ omega only (aligned, mapped.program.has_bounds.is_aligned.0)
             ];
         has_text = subst⁻¹ HasText (all_direct base code.relocations) has_text;
-        reaches = λ k default is_index near is_inside.
-            let is_small =
-              (rw is_code at (has_item is_item).reaches)
-                (one_is_near code.relocations k default is_index near) in
-            omega only (is_small, is_inside,
-              mapped.program.has_bounds.last (get_or code.relocations k default).target);
-      }
+        reaches = λ k default is_index is_a64 _.
+            let target = (get_or code.relocations k default).target in
+            let is_linked = are_linked k default is_index in
+            omega only (mapped.program.is_close, stays_linked target is_linked,
+              mapped.program.has_bounds.last target is_linked, starts, is_far_below, relocated,
+              field_is_inside offset start code.relocations code.bytes (omega only relocated) k default
+                is_index is_a64);
+      })

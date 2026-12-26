@@ -94,7 +94,7 @@ edit(L + 'specs/Internal.antt', (1, 'pub mod Layout\n', 'pub mod Layout\npub mod
 # ---- Pages of 16 KiB, of which the second has the slots
 
 edit(L + 'specs/Link.antt',
-    (1, "-- These two lie on Linux's stack. No", "-- On Linux these two lie on the stack. No"),
+    (1, "-- These two lie on Linux's stack. No", "-- These two lie on the first thread's pages. No"),
     (1, "  -- Linux also needs room to load the file at an aligned address. The limit allows for a page.\n", "  -- Upstream leaves room to load the file at an aligned address. `macho` refuses more than a page.\n"),
     (1, '-- The items, a page of headers, and a page of padding for each section.', '-- The items, a page of headers, one of slots, and a page of padding for each section.'),
     (1, 'definitions_of objects) + 8 * 4096', 'definitions_of objects) + 9 * 16384'),
@@ -113,10 +113,7 @@ between(L + 'src/section.rt', '    /// The same for AArch64 code for macOS, whos
 between(L + 'src/section.rt', '\n    fn padded_image(&self)', '}\n\n/// A section\'s size')
 between(L + 'src/section.rt', 'fn in_image_pages(size', 'impl std::marker::Model for Widest')
 edit(L + 'specs/Placement.antt',
-    (1, "    -- The runtime's proof puts the two exceptions on Linux's stack.\n", ''),
-    (1, '    pub last :\n        (symbol : Symbol) → is_from_linux symbol ≡ false → offset symbol ≤', '    pub last : (symbol : Symbol) → offset symbol ≤'),
-    (1, 'use Bool, false\n', 'use Bool\n'),
-    (1, 'use is_code, is_from_linux\n', 'use is_code\n'),
+    (1, "    -- The runtime's proof puts the two exceptions on Linux's stack.\n", "    -- The start code puts the two exceptions on the first thread's pages.\n"),
     (1, '--   LoadAddress      a page of headers', '--   LoadAddress      a page of headers, and a page of slots'),
     (1, '(base % 4096 ≡ 0)', '(base % 16384 ≡ 0)'),
     (1, '(offset (Marker LocalsStart) % 4096 ≡ 0)', '(offset (Marker LocalsStart) % 16384 ≡ 0)'),
@@ -294,6 +291,5 @@ edit(L + 'lemmas/Program.antt',
           functions process
       → HasProgram objects functions process
 """),
-    (1, 'last = λ symbol _. address_in-last', 'last = λ symbol. address_in-last'),
     (1, '    is_small = omega only layout.sizes.fits;\n', '    is_small = omega only layout.sizes.fits;\n    is_close = maps.is_close;\n    fits = omega only is_layout.sizes_of.in_total;\n'),
     (1, '    starts = maps.starts;\n', '    has_slots = maps.has_slots;\n    is_code = maps.is_code;\n    starts = maps.starts;\n'))
