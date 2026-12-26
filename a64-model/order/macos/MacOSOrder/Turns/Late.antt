@@ -1,0 +1,218 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread can always do what it asks of memory so that no load takes anything older than the latest store.
+
+from A64.Machine.Program use
+    Answer, Request, acquires, acquires_pc, barrier, load, plain, releases, store, update
+from A64Order.Proofs.Stopping use Sound
+from ByteOrder.Promising use Memory, Views
+from ByteOrder.Proofs.Bytes use all_in_so
+from ByteOrder.Proofs.Within use Within, still_within
+from MacOS.Bytes use bytes_of, has_zero, repeat
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use IsString, ends, goes_on
+from MacOS.Machine.Service use Errno
+from MacOS.Machine.Step use SetsErrno
+from MacOS.Numbers use path_bytes
+from MacOSOrder.Model use
+    Calls, Compares, Fills, LoadsAll, Loads, Reads, Serves, View, after_request, all_loaded, arm, calls, fills, compares,
+    loads_next, reads, serves, took_late
+from MacOSOrder.Proofs.Calling use calls_within, can_call
+from MacOSOrder.Proofs.Serving use IsLate
+from MacOSOrder.Proofs.Usable use can_ask, compares_within, fills_keep, fills_there, reads_within
+from MacOSOrder.Proofs.Whole use can_look, can_look_all, loads_within
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the thread knows after the step, if it has loaded something.
+abbrev pub TookLate : (memory : Memory) (before after : View) → Type 0
+TookLate memory before after =
+    (after.loads ≡ before.loads) ⊎ IsLate memory.length after.is_late
+
+request_late : (length : ℕ) (choice : ℕ → ℕ) (asked : Request)
+    → ((n : ℕ) → length ≤ choice n)
+    → IsLate length (took_late asked choice)
+request_late length choice (load kind address bytes) is_new time early =
+    all_in_so bytes address _ λ _ _. is_before (is_new _) early
+  where
+    is_before : {time length chosen : ℕ} → length ≤ chosen → time ≤ length → leb time chosen ≡ true
+    is_before later early = grind (later, early)
+request_late length choice (update _ _ _) is_new time early = grind (is_new 0, early)
+request_late _ _ (store _ _ _ _) _ _ _ = refl
+request_late _ _ (barrier _) _ _ _ = refl
+
+pub answers_late : {memory : Memory} {id : ThreadId} (v : View)
+    → Within memory.length v.views
+    → (asked : Request)
+    → (given : Answer asked) × (after : Memory) × (view : View)
+      × Serves id memory v asked given after view
+      × TookLate memory v view
+answers_late {memory} {id} v within asked =
+    let can = can_ask {memory = memory} {id = id} v within asked in
+    (_, _, _, serves can.writes can.choice can.does can.adds, by_kind asked can.is_new)
+  where
+    by_kind : (asked : Request) {choice : ℕ → ℕ} {after : Views}
+        → ((n : ℕ) → memory.length ≤ choice n)
+        → TookLate memory v (after_request v asked choice after)
+    by_kind (load kind address bytes) {choice} is_new =
+        inr (request_late memory.length choice (load kind address bytes) is_new)
+    by_kind (update address bytes new) {choice} is_new =
+        inr (request_late memory.length choice (update address bytes new) is_new)
+    by_kind (store _ _ _ _) _ = inl refl
+    by_kind (barrier _) _ = inl refl
+
+mod _ {memory : Memory} {id : ThreadId} (v : View) (within : Within memory.length v.views) where
+  pub reads_late : (address size : ℕ)
+      → (bytes : List ℕ) × (view : View) × (length bytes ≡ size)
+        × Reads id memory v address bytes memory view
+        × TookLate memory v view
+  reads_late address size =
+      let (bytes, _, _, size_so, goes, late) =
+        can_look_all {memory = memory} {id = id} size address v.views within in
+      (bytes, _, size_so, reads goes, inr late)
+
+  pub compares_late : (address : ℕ)
+      → (number : ℕ) × (view : View)
+        × Compares id memory v address number memory view
+        × TookLate memory v view
+  compares_late address =
+      let (number, _, _, goes, late) =
+        can_look {memory = memory} {id = id} v.views acquires address 4 within in
+      (number, _, compares goes, inr late)
+
+-- ## A string
+
+-- What loads one byte after the other until there is a zero.
+record Found (id : ThreadId) (memory : Memory) (address most : ℕ) (s : Views) : Type 0 where
+  bytes : List ℕ
+  after : List ℕ
+  is_late : ℕ → Bool
+  last : Views
+  goes : LoadsAll id memory address (bytes ++ after) s is_late last
+  late : IsLate memory.length is_late
+  no_zero : has_zero bytes ≡ false
+  stops : ((length bytes < most) × (after ≡ [ 0 ])) ⊎ ((length bytes ≡ most) × (after ≡ []))
+
+finds : {memory : Memory} {id : ThreadId} (most address : ℕ) (s : Views)
+    → Within memory.length s
+    → Found id memory address most s
+finds zero _ s _ = record {
+  bytes = [];
+  after = [];
+  is_late = λ _. true;
+  last = s;
+  goes = all_loaded;
+  late = λ _ _. refl;
+  no_zero = refl;
+  stops = inr (refl, refl);
+}
+finds {memory} {id} (suc most) address s within =
+    let (byte, is_late, next, first, late) =
+      can_look {memory = memory} {id = id} s plain address 1 within in
+    go byte is_late next first late
+      (finds {memory = memory} {id = id} most (suc address) next (loads_within first within))
+      (eqb byte 0) refl
+  where
+    both : {one other : Bool} → one ≡ true → other ≡ true → one && other ≡ true
+    both one other = grind (one, other)
+
+    go : (byte : ℕ) (is_late : ℕ → Bool) (next : Views)
+        → Loads id memory plain address 1 byte s is_late next
+        → IsLate memory.length is_late
+        → Found id memory (suc address) most next
+        → (is_zero : Bool) → eqb byte 0 ≡ is_zero
+        → Found id memory address (suc most) s
+    go byte is_late next first late _ true zero_there = record {
+      bytes = [];
+      after = [ 0 ];
+      is_late = λ time. is_late time && true;
+      last = next;
+      goes =
+          loads_next
+            (subst (λ byte. Loads id memory plain address 1 byte s is_late next)
+              ((eqb-eq-true_iff _ _).0 zero_there) first)
+            all_loaded;
+      late = λ time early. both (late time early) refl;
+      no_zero = refl;
+      stops = inl (omega, refl);
+    }
+    go byte is_late next first late more false isnt_zero = record {
+      bytes = byte ∷ more.bytes;
+      after = more.after;
+      is_late = λ time. is_late time && more.is_late time;
+      last = more.last;
+      goes = loads_next first more.goes;
+      late = λ time early. both (late time early) (more.late time early);
+      no_zero = grind (isnt_zero, more.no_zero);
+      stops = longer more.stops;
+    }
+      where
+        longer : {length_so : ℕ} {after : List ℕ}
+            → ((length_so < most) × (after ≡ [ 0 ])) ⊎ ((length_so ≡ most) × (after ≡ []))
+            → ((suc length_so < suc most) × (after ≡ [ 0 ]))
+              ⊎ ((suc length_so ≡ suc most) × (after ≡ []))
+        longer (inl (less, same)) = inl (omega less, same)
+        longer (inr (all, same)) = inr (ap suc all, same)
+
+pub reads_string_late : {memory : Memory} {id : ThreadId} (v : View)
+    → Within memory.length v.views
+    → (address : ℕ)
+    → (bytes after : List ℕ) × (view : View)
+      × IsString bytes after
+      × Reads id memory v address (bytes ++ after) memory view
+      × TookLate memory v view
+reads_string_late {memory} {id} v within address =
+    let it = finds {memory = memory} {id = id} path_bytes address v.views within in
+    (it.bytes, it.after, _, is_string it.no_zero it.stops, reads it.goes, inr it.late)
+  where
+    is_string : {bytes after : List ℕ}
+        → has_zero bytes ≡ false
+        → ((length bytes < path_bytes) × (after ≡ [ 0 ]))
+          ⊎ ((length bytes ≡ path_bytes) × (after ≡ []))
+        → IsString bytes after
+    is_string {bytes} no_zero (inl (less, same)) =
+        subst (IsString bytes) (sym same) (ends (grind (no_zero, less)))
+    is_string {bytes} no_zero (inr (all, same)) =
+        subst (IsString bytes) (sym same) (goes_on (grind (no_zero, all)))
+
+-- ## Steps that load nothing
+
+pub calls_late : {is_drained : Bool} {id : ThreadId} {memory after : Memory} {v view : View}
+    → Calls is_drained id memory v after view
+    → (view.loads ≡ v.loads) × (view.is_late ≡ v.is_late)
+calls_late (calls _) = (refl, refl)
+
+pub fills_late :
+    {id : ThreadId} {memory : Memory} {v : View} {address : ℕ} {bytes : List ℕ} {after : Memory}
+    {view : View}
+    → Fills id memory v address bytes after view
+    → view.loads ≡ v.loads
+fills_late (fills _ _ _) = refl
+
+mod _ {memory : Memory} {id : ThreadId} (v : View) (within : Within memory.length v.views) where
+  pub fills_so : (address : ℕ) (bytes : List ℕ)
+      → (after : Memory) × (view : View) × Fills id memory v address bytes after view
+        × Within after.length view.views
+        × (view.loads ≡ v.loads)
+  fills_so address bytes =
+      let (after, view, goes) =
+        fills_there {memory = memory} {views = λ _. v} (λ _. within) id address bytes in
+      (after, view, goes, (fills_keep within goes).0, fills_late goes)
+
+  pub errno_so : (address : ℕ) (errno : Errno)
+      → (after : Memory) × (view : View)
+        × SetsErrno {M = arm} id address memory v errno after view
+        × (view.loads ≡ v.loads)
+  errno_so address (Errno.holds error) =
+      let (after, view, goes, _, same) = fills_so address (bytes_of 4 error) in
+      (after, view, SetsErrno.holds goes, same)
+  errno_so address Errno.anything =
+      let (after, view, goes, _, same) = fills_so address (repeat 4 0) in
+      (after, view, SetsErrno.anything refl goes, same)
+  errno_so address Errno.as_before = (memory, v, SetsErrno.as_before, refl)
