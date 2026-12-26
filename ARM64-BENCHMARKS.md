@@ -176,7 +176,7 @@ On 2026-12-26 the [proof for macOS](ARM64-PROOF.md) was finished. For it, the ba
 | dev 2 over dev 1 | +0.2 % | `words` and `exprc` +3 % |
 | O3 2 over O3 1 | +0.2 % | `exprc` +3.5 %, `words` +2.3 % |
 
-- **Lists that grow:** the proved runtime never extends a mapping, so the heap copied a list of many pages each time it grew. Pushing 20 million numbers took 102 ms at O3 in place of 37. Since dev 3 and O3 3, O3 writes its own code for this, also in the library that dev programs use, and the 37 ms are back, as are the times of `exprc` and `words`. No proof is about that code. The baseline still copies.
+- **Lists that grow:** the proved runtime never extends a mapping, so the heap copied a list of many pages each time it grew. A program that pushes 20 million numbers of 8 bytes into a new list, four times over, took 102 ms at O3 in place of 37. Since dev 3 and O3 3, O3 writes its own code for this, also in the library that dev programs use, and the 37 ms are back, as are the times of `exprc` and `words`. No proof is about that code. The baseline still copies.
 - **Barriers:** the runtime has one before and after each call of libSystem, since Arm's order of memory needs them in the proof. A call that reads the clock takes 15 ns in place of 12.
 - **What we can't explain:** `lean-zip` at level 9 takes 2 % longer at dev and 1 % at O3, with as many instructions as before.
 
