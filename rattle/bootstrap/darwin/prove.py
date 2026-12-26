@@ -10,8 +10,8 @@
 #   --work DIR     where the results go, by default build/proofs
 #   --target aarch64-darwin
 #                  prove them for macOS. std is then the one that library/darwin/make-std.sh writes, less the proofs
-#                  that library/darwin/std/unproved.txt names, and a verdict's executable is for macOS. No theorem
-#                  covers that file yet: the verdict is about the program's MIR
+#                  that library/darwin/std/unproved.txt names, and a verdict's executable is for macOS. It is made by
+#                  the code that bootstrap/proof-a64 proves, or not at all
 #   --threads N    how many threads each step may take, 12 by default
 #   --cpus N       how many processors all the steps may take, by default the machine's
 #   --list         print the crates and stop
