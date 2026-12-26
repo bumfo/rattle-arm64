@@ -132,8 +132,8 @@ def compile_all(tree, at):
         try:
             if failed: return
             # Messages of panics have the path, so it is the same in both.
-            folder, path = crate.partition(':')[0], '%s/src' % crate.partition(':')[0]
-            os.makedirs('%s/%s' % (at, folder), exist_ok=True)
+            folder, path = crate.partition(':')[0], 'crates/%s' % name(crate)
+            os.makedirs(at + '/crates', exist_ok=True)
             os.symlink(checked[folder] if tree == proved and folder in checked else folder_of(tree, crate), '%s/%s' % (at, path))
             interfaces = [word for it in below[crate] for kind in ('interface', 'codegen-interface') for word in ('--' + kind, '%s/%s.%s' % (at, name(it), kind))]
             for kind in ('interface', 'codegen-interface', 'mir'):

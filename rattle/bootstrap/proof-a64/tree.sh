@@ -46,8 +46,9 @@ put('bootstrap/proof-a64/assembler', a)
 put('bootstrap/proof-a64/object', 'compiler/backend/object')
 put('bootstrap/darwin/overlay/' + a + '/src', a + '/src')
 # The build of a file for a program with a verdict: what the compiler on a Mac calls is this same code.
-for it in ('bootstrap/proof-a64/program', 'bootstrap/proof-a64/mac_program', 'compiler/cli/mac'):
-    put('bootstrap/darwin/overlay/' + it + '/src', it + '/src')
+for it, to in (('/program', 'bootstrap/proof-a64/program'), ('/whole', 'bootstrap/proof-a64/mac_program'), ('', 'compiler/cli/mac')):
+    put('bootstrap/darwin/overlay/compiler/cli/mac' + it + '/src', to + '/src')
+for it in 'program', 'whole': shutil.rmtree('compiler/cli/mac/' + it)
 os.remove(a + '/proofs/Answers/Encode.antt')
 put('bootstrap/proof-a64/tree', '.')
 # These crates are also about Linux, x86-64's features or O3. Only these files of theirs stay, beside those in `tree`.
