@@ -127,7 +127,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | Its features | `Host.Feature` and `IsMacHost.has_features` |
 | Order of memory | `arm` in `a64-model/order/macos`, given for the parameter `M` of `IsCompiledForMac` |
 | What the system reads and fills for a call are plain loads and stores of the calling thread, and each of its steps on what threads share has a place in the order of memory | `Reads`, `Fills` and `Calls` of `arm` |
-| Before and after each call of libSystem the program has a `dmb ish` | Nothing: a file without them can meet the claim, and then `arm` doesn't describe it on a Mac, since functions such as `getpid` order nothing. See [Calls that order nothing](../../../../../a64-model/README.md#calls-that-order-nothing) |
+| With a `dmb ish` before and after it, a call of libSystem has the place in the order of memory that `arm` gives it | `Calls` of `arm`. That each call has the two barriers is no assumption: `IsCallDefined` in `M/Machine/Process` asks for them, so a file without them doesn't meet the claim (`tests/src/NoBarrier.antt`). See [Calls that order nothing](../../../../../a64-model/README.md#calls-that-order-nothing) |
 | Each store reaches the other threads in finite time | `IsFair` of `arm`, which `is_allowed` uses |
 | FPCR is 0 at the start and in new threads, and functions keep it | `HasFirstThread.fpcr` in `M/Start`, `Birth.fpcr` in `M/Machine/Step`, `IsKept.fpcr` in `M/Machine/Process` |
 | Pages of 16 KiB | `IsMacHost.has_pages` |
@@ -172,6 +172,7 @@ These weren't in the plan, and are assumed too:
 - `StartsThread`: `threaded_is_compiled`. A fourth file makes a detached thread and waits until that has stored 1 at an address. The thread wakes it and returns, and the file ends with 42. It ends with 255 if there is no thread, and traps if `pthread_attr_init` fails. It holds however the steps of the two threads mix, and for waits that end early.
 - `Keeps`: `tiny_meets_claim`. The program that returns 42 is verified, by hand, so its file meets the claim that it returns 42 and asks the system nothing. `tiny_meets_no_other`: it doesn't meet the same with 43.
 - `Examples`: `tiny_is_not_compiled_from_41`. The same file isn't compiled from the program that returns 41, although no premise fails.
+- `NoBarrier`: `no_program_does_this`. The second file with a wrong call of `write` isn't compiled from any program with a run: without the `dmb ish` before the branch, with a load between the two, or without the one to which the call returns. Each comes to a call that isn't defined.
 - `Shown`: what a snapshot has of calls, failures, panics, memory, threads, waits and ways to end, and which flags a message may have.
 - `FirstRegion`: `region_is_shown`. A process may show the region that its start maps, though its program asks for nothing. `start_takes_no_more`: it may ask for no more than that.
 - `KernelSteps`: the premises of the lemmas in `Kernel` can be met. One thread sleeps, and another wakes it, sleeps there too, or gets a page.
@@ -194,6 +195,7 @@ Faults that these proofs found in the statement or in the model, all repaired:
 - A mapping could end at 2^47, which upstream's machine with threads refuses. Apple's last address is 0x7FFFFE000000 (`MACH_VM_MAX_ADDRESS`), and the model has that now.
 - `close` freed its number only when it returned. A `close` that hangs may have freed it before, and another thread may get it. The model changes the descriptors with the outside's answer now, before the reply shows. `tests/late.c` of the model shows it on a Mac.
 - The bytes that the start maps for the first thread's stack were counted as the program's. No program asks for any before its first step, so no file with a stack of its own could have met the claim, and the runtime of `bootstrap/darwin` makes one. The four files have none, so they didn't show it. `start_takes` is the result.
+- A file could meet the claim without a `dmb ish` before and after its calls, though Arm's memory in the model gives each call the place of a full barrier, which functions such as `getpid` aren't on a Mac. The model asks for both now.
 - A refused mapping of an impossible size counted as one of no bytes, and so could excuse a refused thread. The ledger leaves it out now.
 
 ## Checking

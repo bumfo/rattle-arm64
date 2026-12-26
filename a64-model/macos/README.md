@@ -39,6 +39,19 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 
 `getpwuid_r` isn't there, nor are signals that a program subscribes to.
 
+### The barriers at a call
+
+macOS doesn't say what a function of libSystem orders for its caller, and on a Mac seven of them order nothing (`barriers.c` below). So the model asks the program for it. **A thread may call a function only if it has run `dmb ish` since its last access to memory, and only if a `dmb ish` stands at the address to which the function returns.** A call without one of the two isn't defined, like one with a bad `sp`. It is a part of `IsCallDefined` in [`Process`](antt/MacOS/Machine/Process.antt).
+
+- Between the first barrier and the call any instructions on general registers may stand: moves, sums, `cbz`, `b`, `blr`. The compiler's runtime has `dmb ish`, `cbz x8` to the next instruction, `blr x8`, `dmb ish`. A load, a store or an instruction on vector registers in between makes the call undefined.
+- `Process.fenced` says of each thread whether it is behind a barrier. A `dmb ish` that the thread runs sets it, each instruction with an access to memory clears it (`stays_fenced`), and so does a call. The words before the call wouldn't do: a program could jump to the `blr` behind the barrier. It depends on the thread's instructions alone, so it is the same for every model of memory.
+- dyld enters the program with an ordinary call, so the first thread starts without one (`Loaded.fenced`), and the first call needs its barriers as all others do.
+- A function that never returns, such as `_exit`, needs both too. The model asks before the call, and doesn't look which function it is.
+- A thread that ends by a jump to a function, which then returns to libpthread, needs only the first. Nothing of the program comes after it.
+- The first instruction of a new thread has to be `dmb ish` (`spawn` in `IsAskDefined`). libpthread has run in the thread before, as a function does before it returns.
+
+What stays assumed at a call is in the [README of the order](../README.md#calls-that-order-nothing).
+
 ## What a model of memory must give
 
 `MemoryModel` is a parameter of the machine, for `../order` to fill. It has a type for memory and one for what a thread has seen, and says:
@@ -49,7 +62,7 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Moves` | how memory changes by itself |
 | `changes` | that the system changed x18 |
 | `enters`, `Reads`, `Fills`, `returns` | what a function of libSystem does to its thread, and to the bytes of a call |
-| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores have to be made before it. With `arm` of `../order/macos` they always are, which holds on a Mac only with a `dmb ish` before and after the call: see `barriers.c` below |
+| `Calls` | a step on what the threads share. It takes whether the thread's earlier stores have to be made before it. With `arm` of `../order/macos` they always are. On a Mac the two `dmb ish` see to it that the model asks for at each call |
 | `Compares` | the load with which a thread that falls asleep compares the word |
 | `IsReal`, `IsSettled` | for models with stores that are promised: that each promise can still be kept, and that each is |
 | `IsFair` | what a run without an end must do, such as that stores arrive |
@@ -67,13 +80,13 @@ A thread that jumps to an import's address is `calling`. It takes the function's
 | `Loading` | Every valid file has a `Loaded` state, for every launch and model of memory |
 | `Reading` | A file has only one layout, whichever description it came from |
 | `Tiny` | A description and the 33,280 bytes that `encode` gives for it. macOS runs them. It calls `_exit` between two `dmb ish` |
-| `Hello`, `Maps`, `Threaded` | Three more descriptions with their bytes: a file that writes a line, one that maps a page and uses it, and one that starts a thread and waits for it. macOS runs all three |
+| `Hello`, `Maps`, `Threaded` | Three more descriptions with their bytes: a file that writes a line, one that maps a page and uses it, and one that starts a thread and waits for it. macOS runs all three. Each call in them stands between two `dmb ish`, and the new thread begins with one |
 | `Placed` | Where the parts of such a small file lie, whatever launch it has: which pages are mapped, what they hold, that the 64 KiB below the first `sp` are apart from them, and the same of a page that `mmap` gave |
 | `Running` | In the model the file of `Tiny` can end with status 42 |
 | `Always` | It always does: on every run, from every `Loaded` state, unless it is killed. That is with each model of memory that meets `LoadsFirst` |
 | `Unchanged` | `LoadsFirst`: as long as no thread stores, each load gives the first bytes. `Simple` meets it |
 | `Fair` | The run that ends with 42 is a fair one, and nobody kills it. So what is said of fair runs is said of at least one |
-| `Buffers` | Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it. An empty buffer may lie anywhere, even among bytes that another thread is storing to. While a call only reads a buffer, an atomic operation of another thread that finds something else there than it wants is defined, and one that changes the bytes isn't |
+| `Buffers` | A call between two `dmb ish` is defined, also with `cbz` between the first and the call. It isn't without one of them, with a load behind the first, after a jump past it, or with `dmb ishst` in its place, and a new thread that doesn't begin with one isn't either. Calls with buffers beside the 64 KiB below `sp` are defined. The same with a byte in them aren't, nor is a `munmap` of the caller's stack, or the end of a thread whose stack another's call uses. While a buffer is lent, no other thread may read it. An empty buffer may lie anywhere, even among bytes that another thread is storing to. While a call only reads a buffer, an atomic operation of another thread that finds something else there than it wants is defined, and one that changes the bytes isn't |
 | `Refused` | 26 wrong descriptions aren't valid. No page of a valid file is both writable and executable |
 | `Steps` | Of single steps: new pages are none that the program has, `mmap` gives zeros, a new thread sees what its maker did, an answer follows its row, what is kept over a call and what is lost, and which accesses fault |
 | `Answers` | Examples of answers that `allows` accepts and refuses |
@@ -89,8 +102,9 @@ No axiom, no hole. As in `../a64`, AnTT's native numbers, characters and strings
 | `check.py run FOLDER` | calls each function in ordinary and failing ways and compares registers, buffers, `errno` and results with the contracts. Then it changes each record and expects a refusal | 201 calls of all 58 functions agree, on both chips. 66 other properties hold. All of 1,335 changed records are refused. The most stack that a call used is 1,720 bytes |
 | `tiny.py FILE [NAME]` | writes the file of `Proofs/Tiny`, `Hello`, `Maps` or `Threaded` without AnTT, for `NAME` in small letters | The bytes are those of the proofs. When run they end with 42, with 4 after `hi!`, with 42, and with 42, on both chips. `Threaded` did so in 556 runs on the M1 Max and 300 on the M5 Max. `hello` ends with 255 if descriptor 1 is closed |
 | `barriers.c` | lets two threads store and load around a call, for 56 of the 58 functions (all but `_exit` and `pthread_create`), and counts how often a load passed an earlier store or load, or a store an earlier store: once with the call alone, once with a `dmb ish` before and after it | Alone, seven functions let it pass, the same on both chips: `clock_gettime` for the real time, `getpid`, `sysconf`, `_NSGetExecutablePath`, `__error`, `pthread_attr_init`, `pthread_attr_setdetachstate`. The others were never seen to: those that enter the kernel, and `clock_gettime` for the monotonic time. For these seven stores also passed stores, far less often, on both chips, and loads passed loads, on the M5 Max only once. The functions that enter the kernel are too slow to show either. Between two `dmb ish` nothing was seen for any function |
+| `effects.c` | one thread stores eight words and then sends a byte by a pipe, a local socket or a file. Another gets the byte and loads the words. It counts how often one of them was old, with no barrier, with one of the two and with both, in about 3.5 seconds for each. As a control a store and a load take the place of the calls | Through the kernel no old word was seen on either chip, also with no barrier, in 0.9 to 4.4 million rounds for each. The control shows old words with no barrier (19 of 19 million rounds on the M5 Max, 333 of 21 million on the M1 Max), and none with both. So the barriers weren't seen to be needed for these calls, but Apple promises nothing |
 | `late.c` | closes a terminal whose output nobody reads, so that `close` hangs, and calls `dup` in another thread meanwhile | It gets the number that is being closed, on both chips |
 | `files.py make FOLDER 20`, `files.py run FOLDER` | makes files with `encode`, 20 of them with random segments and imports, whose program looks at 15 properties of its first state | 25 files end with 42, and 45 with 40 random ones on 26C91. 3 with one changed byte are killed. All on both chips |
-| `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 101 mistakes are found, 55 of them by a proof that fails |
+| `refused.py FILE FOLDER` | makes one mistake in the model after another, and expects one of the tests to fail | All 112 mistakes are found, 77 of them by a proof that fails |
 
 What the tests don't show: a wait that ended early without a reason, which the contract allows; a `munmap`, `mprotect` or `pthread_create` that fails for lack of memory, because no test uses up a limit; a signal that arrives in a call; and any other build.
