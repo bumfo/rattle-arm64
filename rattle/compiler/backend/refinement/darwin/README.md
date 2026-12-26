@@ -151,7 +151,7 @@ These weren't in the plan, and are assumed too:
 
 | Assumption | Stated by |
 |---|---|
-| `RLIMIT_STACK` is at least 2 MiB | `IsLaunch.has_stack`. It is why `HasFirstThread.has_stack` holds on a real Mac. No proof uses it |
+| `RLIMIT_STACK` is at least 2 MiB | `IsLaunch.has_stack`. It is why `HasFirstThread.has_stack` holds on a real Mac for a file that leaves the size of its stack to macOS. The compiler's files ask for 8 MiB and got it with a limit of 512 KiB too (`first.py launches` in the tests of the model). No proof uses it |
 | The arguments and variables have less than 2 GiB together | `IsLaunch.are_short`. macOS allows 1 MiB |
 | A new thread has 256 KiB of stack, and its `errno` lies above its first `sp` in the same new pages | `Birth.has_stack`, `Birth.has_errno` |
 | `sigaction` can't fail if it ignores SIGPIPE | `ignore_signal` in `M/Contracts/Contract` |
