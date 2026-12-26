@@ -102,14 +102,17 @@ static void strings(const char *name, word list) {
   say("end\n");
 }
 
-static struct note *note(word kind, word which) {
-  struct note *it = SHARED->notes + __atomic_fetch_add(&SHARED->next, 1, __ATOMIC_SEQ_CST);
+static struct note *note(word which) {
+  word n = __atomic_fetch_add(&SHARED->next, 1, __ATOMIC_SEQ_CST), last = NOTES_SIZE / sizeof(struct note) - 1;
+  struct note *it = SHARED->notes + (n < last ? n : last);  // all that come too late share one, which isn't read
   it->which = which;
   __asm__("mrs %0, tpidrro_el0" : "=r"(it->thread));
   it->time = USE(TIME, word (*)(void))();
-  it->kind = kind;
   return it;
 }
+
+// The process may end while another thread writes a note. That has no kind yet.
+static void end(struct note *it, word kind) { __atomic_store_n(&it->kind, kind, __ATOMIC_RELEASE); }
 
 static void below(struct note *it, word sp) {
   word start, size;
@@ -120,13 +123,14 @@ static void below(struct note *it, word sp) {
 
 __attribute__((used)) word before(struct frame *f) {
   int own = *USE(ERROR, int *(*)(void))();
-  struct note *it = note(1, f->which);
+  struct note *it = note(f->which);
   for (int i = 0; i < 8; i++) it->x[i] = f->x[i];
   it->x30 = f->x30;
   it->stack = f->above[0];
   it->words = *(word *)(f->x30 - 4);         // blr, and what stands behind it
   it->below_words = *(word *)(f->x30 - 12);  // dmb ish; cbz x8
   below(it, (word)f->above);
+  end(it, 1);
   if (f->which == CREATE) {
     word n = __atomic_fetch_add(&SHARED->started, 1, __ATOMIC_SEQ_CST) % 256;
     SHARED->threads[n].start = f->x[2], SHARED->threads[n].argument = f->x[3];
@@ -138,13 +142,14 @@ __attribute__((used)) word before(struct frame *f) {
 
 __attribute__((used)) void after(struct frame *f) {
   int own = *USE(ERROR, int *(*)(void))();
-  struct note *it = note(2, f->which);
+  struct note *it = note(f->which);
   it->x[0] = f->x[0];
   it->error = own;
+  end(it, 2);
 }
 
 __attribute__((used)) void born(word *at) {
-  struct note *it = note(3, 0);
+  struct note *it = note(0);
   it->x30 = at[1];
   it->x[1] = at[3];
   below(it, at[2]);
@@ -154,7 +159,7 @@ __attribute__((used)) void born(word *at) {
   word start, size;
   vm_region_submap_info_data_64_t info;
   if (!region(it->error, &start, &size, &info)) it->x[4] = start, it->x[5] = start + size, it->x[6] = info.protection;
-  it->x[7] = *(word *)at[0];
+  end(it, 3);
 }
 
 __attribute__((used)) word look(struct first *f) {

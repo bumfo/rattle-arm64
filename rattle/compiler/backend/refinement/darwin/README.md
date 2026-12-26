@@ -140,7 +140,7 @@ For the file with two threads, `Threads` says what a step of any thread may lead
 | No other code acts on the process's memory | No constructor of `RawStep` does so but `memory`, which is the model of memory's own. Of libSystem's own threads nothing else is said |
 | The program doesn't open its own memory, or special files | Nothing. An answer never changes other memory than the call's buffers, so the model is wrong for a program that does |
 | Descriptors 0 to 2 are open | `IsLaunch.has_standard_files` |
-| No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that has none in the model would be one: `sigaction` for SIGPIPE, a wake with a sleeper, and the address of `errno` |
+| No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that has none in the model would be one: `sigaction` for SIGPIPE, a wake with a sleeper, and the address of `errno`. A profile that denies `sysctl-read` makes `sysconf` say that a page has -1 bytes, which the row allows. The program then ends at its start as after an overflow, before `main` |
 | Signals | `kill` of `RawStep` with `Environment.is_deadly`, `Loaded.signals` and `ends_by_default` in `M/Numbers`. SIGPIPE is one of them until `sigaction` ignores it. The signals of faults, such as SIGSEGV, aren't: nobody may send one. That none comes with a handler or stops the process for good is said nowhere |
 | New memory is used after the call returned | Not assumed: `RunsAs.waits_for_return` demands it |
 | The first stack | `HasFirstThread.has_stack`: 256 KiB below the first `sp` |

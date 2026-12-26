@@ -13,6 +13,7 @@ of ../antt/MacOS/Start.antt, each call with `IsCallDefined` of Machine/Process, 
 Machine/Step."""
 
 import argparse
+import mmap
 import os
 import resource
 import signal
@@ -29,7 +30,7 @@ OWN = """dprintf mach_vm_region_recurse mach_task_self_ task_threads dladdr fcnt
     pthread_get_stacksize_np pthread_self _exit""".split()  # in the order of first.c
 FIELDS = """kind which thread x0 x1 x2 x3 x4 x5 x6 x7 sp x30 stack words before stack_at stack_size stack_rights error
     time more""".split()  # of its `struct note`
-NOTE, NOTES = 8 * len(FIELDS), 1 << 16
+NOTE, NOTES = 8 * len(FIELDS), 1 << 20
 ADDRESS_END, ROOM, NEW_STACK, DMB_ISH = 0x7FFFFE000000, 1 << 16, 1 << 18, 0xD5033BBF
 FILE_AT, TEXT_AT, NOTES_AT = 97, 98, 99
 
@@ -185,12 +186,15 @@ def start_faults(first, it, arguments, environment, is_open):
 
 
 def notes(folder):
-    data = (folder / "notes").read_bytes()
-    for at in range(0, len(data), NOTE):
-        it = dict(zip(FIELDS, struct.unpack_from(f"<{len(FIELDS)}Q", data, at)))
-        if not it["kind"]:
-            return
-        yield it
+    """All but the last, which those share that came too late"""
+    with open(folder / "notes", "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for at in range(0, len(data) - NOTE, NOTE):
+            it = dict(zip(FIELDS, struct.unpack_from(f"<{len(FIELDS)}Q", data, at)))
+            if not it["time"]:
+                return
+            if it["kind"]:
+                yield it
+    raise ValueError(f"more than {NOTES} notes")
 
 
 def call_faults(it):
