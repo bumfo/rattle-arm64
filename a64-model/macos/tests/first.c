@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 
 typedef uint64_t word;
@@ -47,7 +48,7 @@ static uint8_t *base(void) { uint8_t *here; __asm__("adr %0, ." : "=r"(here)); r
 #define SLOT(i) (((word *)(base() + SLOTS_AT))[i])
 #define SHARED ((struct shared *)(base() + SLOTS_AT + 8192))
 #define USE(name, type) ((type)SLOT(OWN + name))
-enum { DPRINTF, REGION, TASK, THREADS, DLADDR, FCNTL, SIGACTION, SIGMASK, RLIMIT, IMAGES, IMAGE, ERROR, MMAP, PREAD, TIME, STACKADDR, STACKSIZE, SELF, EXIT };
+enum { DPRINTF, REGION, TASK, THREADS, DLADDR, FCNTL, FSTAT, SIGACTION, SIGMASK, RLIMIT, IMAGES, IMAGE, ERROR, MMAP, PREAD, TIME, STACKADDR, STACKSIZE, SELF, EXIT };
 #define say(...) USE(DPRINTF, int (*)(int, const char *, ...))(TEXT_AT, __VA_ARGS__)
 
 __asm__(".text\n.globl _entry\n.p2align 2\n_entry:\n"
@@ -182,8 +183,13 @@ __attribute__((used)) word look(struct first *f) {
   Dl_info it = {0};
   USE(DLADDR, int (*)(const void *, Dl_info *))((void *)f->x[30], &it);
   say("caller %s %s\n", it.dli_sname, it.dli_fname);
-  for (int i = 0; i < 256; i++)
-    if (USE(FCNTL, int (*)(int, int, ...))(i, 1 /* F_GETFD */) >= 0) say("open %d\n", i);
+  for (int i = 0; i < 256; i++) {
+    struct stat its;
+    its.st_mode = 0;
+    if (USE(FCNTL, int (*)(int, int, ...))(i, 1 /* F_GETFD */) < 0) continue;
+    USE(FSTAT, int (*)(int, struct stat *))(i, &its);
+    say("open %d %o\n", i, its.st_mode);
+  }
   sigset_t blocked = 0;
   USE(SIGMASK, int (*)(int, const sigset_t *, sigset_t *))(1, 0, &blocked);
   say("blocked %x\n", blocked);
