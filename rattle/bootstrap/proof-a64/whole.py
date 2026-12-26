@@ -73,7 +73,7 @@ def modules(project, folder):
         out |= more
     for name in out:
         above, _, last = name.rpartition('.')
-        found[above or 'Lib'] = re.sub(r'^pub mod %s\n' % last, '', found[above or 'Lib'], flags=re.M)
+        found[above or 'Lib'] = re.sub(r'^(?:pub )?mod %s\n' % last, '', found[above or 'Lib'], flags=re.M)
     return {name: text for name, text in found.items() if name not in out}
 
 for project, (folder, crate) in CRATES.items():
