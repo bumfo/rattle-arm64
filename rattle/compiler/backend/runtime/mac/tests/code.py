@@ -39,6 +39,8 @@ VARIANTS = [
     ('macos/pages.rt', 'round_up_to_pages', 'PAGE_BYTES - 1', 'PAGE_BYTES'),
     ('macos.rt', 'wait', 'Imm(CLOCK)', 'Imm(0)'),
     ('macos.rt', 'wake', 'Function::WakeAll', 'Function::WakeOne'),
+    ('macos.rt', 'wake', 'Imm(WORD_BYTES - 1)', 'Imm(WORD_BYTES)'),
+    ('macos.rt', 'wake', 'asm.jump(JumpIf(Condition::NotEqual), done.label());', ''),
     ('macos.rt', 'report', 'MovAbs(Rdi, REPORT_DESCRIPTOR)', 'MovAbs(Rdi, 2)'),
     ('inputs.rt', 'pass_list', 'Alu(Add, Rsi, Imm(1))', 'Alu(Add, Rsi, Imm(2))'),
     ('macos.rt', 'object', 'routine(Runtime::Wait, "_wait", wait())', 'routine(Runtime::Wait, "_wait", wake())'),
