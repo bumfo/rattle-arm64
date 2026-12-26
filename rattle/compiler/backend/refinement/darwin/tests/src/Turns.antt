@@ -8,6 +8,7 @@ from A64.Encoding.Instruction use decode
 use A64.Machine.Program as Code
 from A64.Machine.State use State, change as set_register
 from A64.Meaning.Instruction use step
+use A64.Meaning.Integer
 from A64.Syntax.Instruction use Instruction
 from MacOS.Bytes use bytes_at, bytes_of, number_of
 from MacOS.Contracts.Contract use contract, with_attribute
@@ -15,8 +16,8 @@ from MacOS.Function use Function
 from MacOS.Machine.Environment use Environment, change as changed, may_write, page_of
 from MacOS.Machine.Interface use thread_refused
 from MacOS.Machine.Process use
-    IsKept, Next, Pin, Process, Thread, allowed, arguments, call, calling, instruction, next_at,
-    pins_of, ready, running, verdict
+    IsKept, Next, Pin, Process, Thread, allowed, arguments, call, calling, instruction, is_fence,
+    may_come_back_to, next_at, pins_of, ready, running, stays_fenced, verdict
 use MacOS.Machine.Service
 from MacOS.Machine.Service use Ask, Errno, Gives, Service
 from MacOS.Machine.Step use IsReturn
@@ -45,7 +46,7 @@ from RattleDarwinTests.Pair use
     filled, fresh, has_attribute, has_stored, idle, in_range, is_file's, made, name_at, over,
     refused, same_after_first, same_after_second, same_beside, stored, unborn, woke, word_at
 from RattleDarwinTests.Room use IsRoom
-from RattleDarwinTests.Rules use Has, after_step, leaves, room_below, still_has
+from RattleDarwinTests.Rules use Has, after_step, dmb_ish, leaves, room_below, still_has
 from RattleDarwinTests.Threads use
     KeepsBut, Shared, after_access, after_ask, after_next, sleeps_from
 from RattleDarwinTests.Waiting use
@@ -57,15 +58,19 @@ from std.Bool use Bool, cond, false, true
 from std.List use List, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
 
 mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launch}
     {initial : Process simple}
     (loaded : Loaded {M = simple} (shape imports entry) bytes launch initial) (before : Memory)
     (address : ℕ) (room_there : IsRoom 4 before address) (config : RuntimeConfig)
     (may_hang : HangingCalls) (Newborn : Born → Thread → Type 0) where
+  abbrev pub RunsIf : ℕ → Role → (is_fenced : Bool) → Thread → Type 0
+  RunsIf = RunsWith loaded before address room_there config may_hang Newborn
+
+  -- Whether it is fenced or not.
   abbrev pub Runs : ℕ → Role → Thread → Type 0
-  Runs = RunsWith loaded before address room_there config may_hang Newborn
+  Runs left role thread = (is_fenced : Bool) → RunsIf left role is_fenced thread
 
   -- ## What is known of a thread between its instructions
 
@@ -109,6 +114,22 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           let isnt : eqb n register ≡ false = grind_qf only less in
           ap (λ x. x n) same_x ∙ ap (λ test. cond test value (s.x n)) isnt
 
+  pub kept_so : (role : Role) (s : State) {after : State}
+      → after.x ≡ s.x
+      → after.sp ≡ s.sp
+      → after.v ≡ s.v
+      → after.fpcr ≡ s.fpcr
+      → Kept role s
+      → Kept role after
+  kept_so (first _) _ _ _ _ _ _ = tt
+  kept_so (second born _) s same_x same_sp same_v same_fpcr (kept, back) = (record {
+        registers = λ n low high. ap (λ x. x n) same_x ∙ kept.registers n low high;
+        stack = same_sp ∙ kept.stack;
+        vectors = λ n low high. ap (λ v. v n % 2 ^ 64) same_v ∙ kept.vectors n low high;
+        fpcr = same_fpcr ∙ kept.fpcr;
+      },
+      ap (λ x. x 30) same_x ∙ back)
+
   pub at_without_x18 : (role : Role) {pc : ℕ} (known : List (ℕ × ℕ)) (s : State) (value : ℕ)
       → leaves_x18 known ≡ true
       → At role pc known s
@@ -120,13 +141,14 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
   -- ## Nothing shared changes
 
   pub same_role :
-      {left : ℕ} {role : Role} {other : Other} {mine : Mine} {here after : Shared} {thread : Thread}
+      {left : ℕ} {role : Role} {other : Other} {mine : Mine} {here after : Shared}
+      {is_fenced : Bool} {thread : Thread}
       → Fills role other mine
       → Share loaded other mine after
-      → Runs left role thread
+      → RunsIf left role is_fenced thread
       → Onward loaded before address room_there config may_hang Newborn
-          (Runs left)
-          role other mine here after thread
+          (RunsIf left)
+          role other mine here after is_fenced thread
   same_role as_first share later = record {
     now_at = _;
     share = share;
@@ -140,32 +162,49 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
     later = later;
   }
 
-  abbrev Steps_ : ℕ → (role : Role) → Other → Mine → Shared → Thread → Type 0
-  Steps_ left = Steps loaded before address room_there config may_hang Newborn (Runs left)
+  abbrev Steps_ :
+      ℕ → (role : Role) → Other → Mine → Shared → (is_fenced : Bool) → Thread → Type 0
+  Steps_ left = Steps loaded before address room_there config may_hang Newborn (RunsIf left)
 
   -- A thread that the loss of x18 doesn't change.
-  pub settled : {left : ℕ} {role : Role} (thread : Thread)
+  settled_if : {left : ℕ} {role : Role} (is_fenced : Bool) (thread : Thread)
       → ((value : ℕ) → with_x18 value thread ≡ thread)
       → ArePinned (Pinned loaded before address room_there config may_hang role) (pins_of thread)
       → ((other : Other) (mine : Mine) (here : Shared)
           → Fills role other mine
           → Share loaded other mine here
-          → Steps_ left role other mine here thread)
-      → Runs (suc left) role thread
-  settled {left} {role} thread same pins steps = λ value. by_value value
+          → Steps_ left role other mine here is_fenced thread)
+      → RunsIf (suc left) role is_fenced thread
+  settled_if {left} {role} is_fenced thread same pins steps = λ value. by_value value
     where
-      body : Body loaded before address room_there config may_hang Newborn (Runs left) role thread
+      body : Body loaded before address room_there config may_hang Newborn
+          (RunsIf left)
+          role is_fenced
+          thread
       body = record { pins = pins; steps = λ here fills share. steps _ _ here fills share }
 
       by_value : (value : Option ℕ)
           → Body loaded before address room_there config may_hang Newborn
-              (Runs left)
-              role
+              (RunsIf left)
+              role is_fenced
               (lose (this before address room_there config may_hang) may_hang value thread)
       by_value none = body
       by_value (some value) =
-          subst (Body loaded before address room_there config may_hang Newborn (Runs left) role)
+          subst
+            (Body loaded before address room_there config may_hang Newborn (RunsIf left) role
+              is_fenced)
             (sym (same value)) body
+
+  pub settled : {left : ℕ} {role : Role} (thread : Thread)
+      → ((value : ℕ) → with_x18 value thread ≡ thread)
+      → ArePinned (Pinned loaded before address room_there config may_hang role) (pins_of thread)
+      → ((is_fenced : Bool) (other : Other) (mine : Mine) (here : Shared)
+          → Fills role other mine
+          → Share loaded other mine here
+          → Steps_ left role other mine here is_fenced thread)
+      → Runs (suc left) role thread
+  settled {left} thread same pins steps is_fenced =
+      settled_if {left = left} is_fenced thread same pins (steps is_fenced)
 
   -- ## Instructions
 
@@ -192,43 +231,87 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
       }
 
   -- What holds after the thread's next step from the state `s`, if that step is `next`.
-  abbrev pub AfterNext : ℕ → (role : Role) → Other → Mine → (here : Shared) → State → Next → Type 0
-  AfterNext left role other mine here =
-      after_next here
-        (Onward loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
-        (Forks loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
-        (Leaves loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
-        (Ends loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
+  abbrev pub AfterNext :
+      ℕ
+      → (role : Role) → Other
+      → Mine
+      → (here : Shared) (is_fenced : Bool) → State
+      → Next
+      → Type 0
+  AfterNext left role other mine here is_fenced =
+      after_next here is_fenced
+        (Onward loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
+        (Forks loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
+        (Leaves loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
+        (Ends loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
         (id_of role)
 
   -- At a place whose next step is known, with no call going on.
-  begins : {left : ℕ} {role : Role} {s : State}
+  begins : {left : ℕ} {role : Role} {is_fenced : Bool} {s : State}
       → ((other : Other) (mine : Mine) (here : Shared)
           → Fills role other mine
           → Share loaded other mine here
           → (next : Next) × (next_at here.environment (id_of role) s.pc ≡ next)
-            × NextClear loaded before address room_there config may_hang role here.environment s
-                next
-            × AfterNext left role other mine here s next)
-      → Body loaded before address room_there config may_hang Newborn (Runs left) role (ready s)
-  begins {left} {role} {s} steps = record {
+            × NextClear loaded before address room_there config may_hang role is_fenced
+                here.environment s next
+            × AfterNext left role other mine here is_fenced s next)
+      → Body loaded before address room_there config may_hang Newborn
+          (RunsIf left)
+          role is_fenced
+          (ready s)
+  begins {left} {role} {is_fenced} {s} steps = record {
     pins = tt;
     steps = λ here fills share.
         let (next, found, clear, after) = steps _ _ here fills share in
         record {
           clear =
               subst
-                (NextClear loaded before address room_there config may_hang role here.environment s)
+                (NextClear loaded before address room_there config may_hang role is_fenced
+                  here.environment s)
                 (sym found) clear;
-          after = subst (AfterNext left role _ _ here s) (sym found) after;
+          after = subst (AfterNext left role _ _ here is_fenced s) (sym found) after;
         };
   }
 
   -- An instruction starts.
+  pub starts_if :
+      {left : ℕ} {role : Role} (is_fenced : Bool) (known : List (ℕ × ℕ)) (offset : ℕ)
+      {i : Instruction}
+      → leaves_x18 known ≡ true
+      → IsCode offset i
+      → ((s : State)
+          → At role (base loaded + offset) known s
+          → RunsIf left role (stays_fenced i is_fenced) (running s (step i s)))
+      → (s : State) → At role (base loaded + offset) known s
+      → RunsIf (suc left) role is_fenced (ready s)
+  starts_if {left} {role} is_fenced known offset {i} fine (small, is_whole, is_it) later s it =
+      λ value. by_value value
+    where
+      from_here : (s : State)
+          → At role (base loaded + offset) known s
+          → Body loaded before address room_there config may_hang Newborn
+              (RunsIf left)
+              role is_fenced
+              (ready s)
+      from_here s it = begins λ other mine here fills share. (instruction i,
+          ap (next_at here.environment (id_of role)) it.0
+            ∙ instruction_of loaded share.stays (away fills share) offset i small is_whole is_it,
+          tt, same_role fills share (later s it))
+
+      by_value : (value : Option ℕ)
+          → Body loaded before address room_there config may_hang Newborn
+              (RunsIf left)
+              role is_fenced
+              (lose (this before address room_there config may_hang) may_hang value (ready s))
+      by_value none = from_here s it
+      by_value (some value) =
+          from_here (record s { x = set_register s.x 18 value })
+            (at_without_x18 role known s value fine it)
+
   pub starts : {left : ℕ} {role : Role} (known : List (ℕ × ℕ)) (offset : ℕ) {i : Instruction}
       → leaves_x18 known ≡ true
       → IsCode offset i
@@ -237,33 +320,64 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           → Runs left role (running s (step i s)))
       → (s : State) → At role (base loaded + offset) known s
       → Runs (suc left) role (ready s)
-  starts {left} {role} known offset {i} fine (small, is_whole, is_it) later s it =
-      λ value. by_value value
-    where
-      from_here : (s : State)
-          → At role (base loaded + offset) known s
-          → Body loaded before address room_there config may_hang Newborn (Runs left) role (ready s)
-      from_here s it = begins λ other mine here fills share. (instruction i,
-          ap (next_at here.environment (id_of role)) it.0
-            ∙ instruction_of loaded share.stays (away fills share) offset i small is_whole is_it,
-          tt, same_role fills share (later s it))
+  starts {left} known offset {i} fine is_code later s it is_fenced =
+      starts_if {left = left} is_fenced known offset fine is_code
+        (λ s it. later s it (stays_fenced i is_fenced)) s it
 
-      by_value : (value : Option ℕ)
-          → Body loaded before address room_there config may_hang Newborn
-              (Runs left)
-              role
-              (lose (this before address room_there config may_hang) may_hang value (ready s))
-      by_value none = from_here s it
-      by_value (some value) =
-          from_here (record s { x = set_register s.x 18 value })
-            (at_without_x18 role known s value fine it)
+  pub is_done_if : {left : ℕ} {role : Role} (is_fenced : Bool) {s after : State}
+      → RunsIf left role is_fenced (ready after)
+      → RunsIf (suc left) role is_fenced (running s (Code.ret after))
+  is_done_if {left} is_fenced later =
+      settled_if {left = left} is_fenced _ (λ _. refl) tt
+        λ _ _ here fills share. record { clear = tt; after = same_role fills share later }
 
   pub is_done : {left : ℕ} {role : Role} {s after : State}
       → Runs left role (ready after)
       → Runs (suc left) role (running s (Code.ret after))
-  is_done later =
-      settled _ (λ _. refl) tt
-        λ _ _ here fills share. record { clear = tt; after = same_role fills share later }
+  is_done {left} later is_fenced = is_done_if {left = left} is_fenced (later is_fenced)
+
+  -- A barrier.
+  orders :
+      {left : ℕ} {role : Role} (is_fenced : Bool) {s : State} {kind : _}
+      {rest : Unit → Code.Program State}
+      → RunsIf left role is_fenced (running s (rest tt))
+      → RunsIf (suc left) role is_fenced (running s (Code.ask (Code.barrier kind) rest))
+  orders {left} is_fenced later =
+      settled_if {left = left} is_fenced _ (λ _. refl) tt
+        λ _ _ here fills share. record { clear = tt; after = (refl, same_role fills share later) }
+
+  -- `dmb ish`, after which the thread is fenced.
+  pub fences_if :
+      {left : ℕ} {role : Role} (is_fenced : Bool) (known : List (ℕ × ℕ)) (offset : ℕ)
+      → leaves_x18 known ≡ true
+      → IsCode offset dmb_ish
+      → (0x3000 ≤ offset) × (offset + 4 ≤ 0x4000)
+      → ((s : State)
+          → At role (base loaded + (offset + 4)) known s
+          → RunsIf left role true (ready s))
+      → (s : State) → At role (base loaded + offset) known s
+      → RunsIf (suc (suc (suc left))) role is_fenced (ready s)
+  unfolding step A64.Meaning.Integer.integer_step
+  fences_if {left} {role} is_fenced known offset fine is_code in_page later =
+      let low = loaded.has_file.is_low in
+      starts_if {left = suc (suc left)} is_fenced known offset fine is_code λ s it.
+        orders {left = suc left} true {s = s}
+          (is_done_if {left = left} true {s = s}
+            (later _
+              (omega (it.0, low, in_page), it.1, it.2,
+                kept_so role s refl refl refl refl it.3)))
+
+  pub fences :
+      {left : ℕ} {role : Role} (known : List (ℕ × ℕ)) (offset : ℕ)
+      → leaves_x18 known ≡ true
+      → IsCode offset dmb_ish
+      → (0x3000 ≤ offset) × (offset + 4 ≤ 0x4000)
+      → ((s : State) → At role (base loaded + (offset + 4)) known s → Runs left role (ready s))
+      → (s : State) → At role (base loaded + offset) known s
+      → Runs (suc (suc (suc left))) role (ready s)
+  fences {left} known offset fine is_code in_page later s it is_fenced =
+      fences_if {left = left} is_fenced known offset fine is_code in_page
+        (λ s it. later s it true) s it
 
   -- One that asks nothing of memory. The premise about `step` is `λ _. refl`.
   pub steps :
@@ -283,37 +397,56 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
         subst (λ rest. Runs (suc left) role (running s rest)) (sym (is_ret s))
           (is_done {left = left} (later _ (moves s it)))
 
+  -- One that keeps the thread fenced.
+  pub steps_fenced :
+      {left : ℕ} {role : Role} (known : List (ℕ × ℕ)) (offset : ℕ) {i : Instruction} (pc' : ℕ)
+      (known' : List (ℕ × ℕ))
+      → leaves_x18 known ≡ true
+      → IsCode offset i
+      → stays_fenced i true ≡ true
+      → ((s : State) → step i s ≡ Code.ret (after_step (step i s) s))
+      → ((s : State)
+          → At role (base loaded + offset) known s
+          → At role pc' known' (after_step (step i s) s))
+      → ((s : State) → At role pc' known' s → RunsIf left role true (ready s))
+      → (s : State) → At role (base loaded + offset) known s
+      → RunsIf (suc (suc left)) role true (ready s)
+  steps_fenced {left} {role} known offset _ _ fine is_code stays_so is_ret moves later =
+      starts_if {left = suc left} true known offset fine is_code λ s it.
+        subst₂ (λ rest is_fenced. RunsIf (suc left) role is_fenced (running s rest))
+          (sym (is_ret s)) (sym stays_so) (is_done_if {left = left} true (later _ (moves s it)))
+
   -- ## Memory
 
   pub accesses :
       {left : ℕ} {role : Role} {s : State} {asked : Code.Request}
       {rest : Code.Answer asked → Code.Program State}
-      → ((other : Other) (mine : Mine) (here : Shared)
+      → ((is_fenced : Bool) (other : Other) (mine : Mine) (here : Shared)
           → Fills role other mine
           → Share loaded other mine here
-          → Clear loaded before address room_there config may_hang role here.environment
+          → Clear loaded before address room_there config may_hang role is_fenced here.environment
               (running s (Code.ask asked rest))
             × (verdict here.environment (id_of role) asked ≡ allowed)
-            × after_access here
+            × after_access here is_fenced
                 (Onward loaded before address room_there config may_hang Newborn
-                  (Runs left)
+                  (RunsIf left)
                   role other mine here)
                 (Forks loaded before address room_there config may_hang Newborn
-                  (Runs left)
+                  (RunsIf left)
                   role other mine here)
                 (Leaves loaded before address room_there config may_hang Newborn
-                  (Runs left)
+                  (RunsIf left)
                   role other mine here)
                 (Ends loaded before address room_there config may_hang Newborn
-                  (Runs left)
+                  (RunsIf left)
                   role other mine here)
                 (id_of role)
                 s asked rest)
       → Runs (suc left) role (running s (Code.ask asked rest))
   accesses each =
       settled _ (λ _. refl) tt
-        λ other mine here fills share.
-          let (clear, may, after) = each other mine here fills share in
+        λ is_fenced other mine here fills share.
+          let (clear, may, after) = each is_fenced other mine here fills share in
           record { clear = clear; after = (may, after) }
 
   -- ## Calls
@@ -408,29 +541,39 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           → Fills role other mine
           → Share loaded other mine here
           → next_at here.environment (id_of role) pc ≡ call function)
+      → ((s : State) (other : Other) (mine : Mine) (here : Shared)
+          → At role pc known s
+          → Fills role other mine
+          → Share loaded other mine here
+          → may_come_back_to (next_at here.environment (id_of role) (s.x 30)) ≡ true)
       → ((s : State)
           → At role pc known s
           → Runs left role
               (calling function s (room_below s) (contract function (id_of role) (arguments s))))
       → (s : State) → At role pc known s
-      → Runs (suc left) role (ready s)
-  enters {left} {role} known {pc} {function} fine is_there later s it = λ value. by_value value
+      → RunsIf (suc left) role true (ready s)
+  enters {left} {role} known {pc} {function} fine is_there comes_back later s it =
+      λ value. by_value value
     where
       from_here : (s : State)
           → At role pc known s
-          → Body loaded before address room_there config may_hang Newborn (Runs left) role (ready s)
+          → Body loaded before address room_there config may_hang Newborn
+              (RunsIf left)
+              role true
+              (ready s)
       from_here s it = begins λ other mine here fills share.
           let (is_aligned, is_high, is_low, may) = has_room_there fills share it.1 in
           (call function,
             ap (next_at here.environment (id_of role)) it.0 ∙ is_there other mine here fills share,
             (is_aligned, is_high, is_low, may,
-              λ a low high. may_use_own role a (room_is_its fills share it.1 a low high)),
-            same_role fills share (later s it))
+              (λ a low high. may_use_own role a (room_is_its fills share it.1 a low high)), refl,
+              comes_back s other mine here it fills share),
+            same_role fills share (later s it false))
 
       by_value : (value : Option ℕ)
           → Body loaded before address room_there config may_hang Newborn
-              (Runs left)
-              role
+              (RunsIf left)
+              role true
               (lose (this before address room_there config may_hang) may_hang value (ready s))
       by_value none = from_here s it
       by_value (some value) =
@@ -444,21 +587,21 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
       → (role : Role) → Other
       → Mine
       → Shared
-      → Function
+      → (is_fenced : Bool) → Function
       → State
       → List Pin
       → (asked : Ask) → (Gives asked → Service)
       → Type 0
-  AfterAsk left role other mine here =
-      after_ask here
-        (Onward loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
-        (Forks loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
-        (Leaves loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
-        (Ends loaded before address room_there config may_hang Newborn (Runs left) role other mine
-          here)
+  AfterAsk left role other mine here is_fenced =
+      after_ask here is_fenced
+        (Onward loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
+        (Forks loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
+        (Leaves loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
+        (Ends loaded before address room_there config may_hang Newborn (RunsIf left) role other
+          mine here)
         (id_of role)
 
   abbrev pub OwnPins : Role → List Pin → Type 0
@@ -481,17 +624,17 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
     In = calling function s pins
 
     pub asks : {left : ℕ} {asked : Ask} {rest : Gives asked → Service}
-        → ((other : Other) (mine : Mine) (here : Shared)
+        → ((is_fenced : Bool) (other : Other) (mine : Mine) (here : Shared)
             → Fills role other mine
             → Share loaded other mine here
             → ServiceClear loaded before address room_there config may_hang role here.environment s
                 (Service.ask asked rest)
-              × AfterAsk left role other mine here function s pins asked rest)
+              × AfterAsk left role other mine here is_fenced function s pins asked rest)
         → Runs (suc left) role (In (Service.ask asked rest))
     asks each =
         settled _ (λ _. refl) pinned
-          λ other mine here fills share.
-            let (clear, after) = each other mine here fills share in
+          λ is_fenced other mine here fills share.
+            let (clear, after) = each is_fenced other mine here fills share in
             record { clear = clear; after = after }
 
     -- Any number that passes the test.
@@ -499,7 +642,8 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
         → ((number : ℕ) → test number ≡ true → Runs left role (In (rest number)))
         → Runs (suc left) role (In (Service.ask (Service.choose test) rest))
     chooses later =
-        asks λ _ _ _ fills share. (tt, λ number passes. same_role fills share (later number passes))
+        asks λ is_fenced _ _ _ fills share. (tt,
+          λ number passes. same_role fills share (later number passes is_fenced))
 
     pub gives : {left : ℕ} {is_int : Bool} {result : ℕ} {errno : Errno}
         → s.sp ≡ sp_of role
@@ -507,12 +651,12 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
         → Runs (suc left) role (In (Service.give is_int result errno))
     gives same later =
         settled _ (λ _. refl) pinned
-          λ other mine here fills share. record {
+          λ is_fenced other mine here fills share. record {
             clear = tt;
             after = λ after memory returns keeps.
                 same_role fills
                   (after_memory loaded share memory (same_file {s = s} fills share same keeps))
-                  (later after returns);
+                  (later after returns is_fenced);
           }
       where
         same_file :
@@ -578,12 +722,12 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
             (suc left)
             (first mine)
             (calling function s pins (Service.ask (Service.lend (base loaded + offset) size) rest))
-    lends later = asks pinned λ other mine' here fills share. ((has_some,
+    lends later = asks pinned λ is_fenced other mine' here fills share. ((has_some,
           omega (small, loaded.has_file.is_low),
           may_write_data loaded share.stays offset size omega omega,
           outside {s = s} offset size has_some omega same,
           λ a from to. may_use_own (first mine) a (its_own mine offset size low small a from to)),
-        same_role fills share later)
+        same_role fills share (later is_fenced))
 
     pub reads : {left : ℕ} {rest : List ℕ → Service}
         → ((other : Other) (here : Shared)
@@ -598,7 +742,7 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
             (calling function s pins (Service.ask (Service.read (base loaded + offset) size) rest))
     reads {left} {rest} later = asks pinned each
       where
-        each : (other : Other) (mine' : Mine) (here : Shared)
+        each : (is_fenced : Bool) (other : Other) (mine' : Mine) (here : Shared)
             → Fills (first mine) other mine'
             → Share loaded other mine' here
             → ServiceClear loaded before address room_there config may_hang
@@ -607,14 +751,14 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
                 (Service.ask (Service.read (base loaded + offset) size) rest)
               × AfterAsk left
                   (first mine)
-                  other mine' here function s pins
+                  other mine' here is_fenced function s pins
                   (Service.read (base loaded + offset) size)
                   rest
-        each other _ here as_first share = ((has_some, omega (small, loaded.has_file.is_low),
+        each is_fenced other _ here as_first share = ((has_some, omega (small, loaded.has_file.is_low),
               (may_read_buffer loaded share.stays offset size omega).1,
               outside {s = s} offset size has_some omega same,
               λ a from to. (its_own mine offset size low small a from to).0),
-            same_role as_first share (later other here share))
+            same_role as_first share (later other here share is_fenced))
 
   -- The function reads the attribute, which is as it was made.
   pub finds_attribute :
@@ -635,7 +779,8 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           (is_pinned {mine = made content is_detached} pinned attribute_at 64 false omega omega
             omega)
           {left = left}
-          λ other mine now fills share'. (tt, each _ share.attribute.0 other mine now fills share')
+          λ is_fenced other mine now fills share'. (tt,
+            each is_fenced _ share.attribute.0 other mine now fills share')
     where
       own : ℕ
       own = base loaded + attribute_at
@@ -648,23 +793,23 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
         | none ↦ Service.undefined
       ]
 
-      each : (bytes : List ℕ)
+      each : (is_fenced : Bool) (bytes : List ℕ)
           → bytes ≡ bytes_of 64 content
           → (other : Other) (mine : Mine) (here : Shared)
           → Fills (first (made content is_detached)) other mine
           → Share loaded other mine here
           → AfterAsk left
               (first (made content is_detached))
-              other mine here function s
+              other mine here is_fenced function s
               (pin_of attribute_at 64 false ∷ pins)
               Service.look
               λ now. then (now.attributes own) bytes
-      each bytes same_bytes other _ here as_first share = same_role as_first share (
+      each is_fenced bytes same_bytes other _ here as_first share = same_role as_first share (
           subst
             (λ service.
-              Runs left (first (made content is_detached))
+              RunsIf left (first (made content is_detached)) is_fenced
                 (calling function s (pin_of attribute_at 64 false ∷ pins) service))
-            (sym (rw (share.attribute.1, same_bytes, number_same) refl)) later)
+            (sym (rw (share.attribute.1, same_bytes, number_same) refl)) (later is_fenced))
         where
           number_same :
               eqb (number_of (bytes_of 64 content)) (number_of (bytes_of 64 content)) ≡ true
@@ -725,24 +870,24 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
             calling function s pins
               (Service.ask (Service.fill (base loaded + attribute_at) (bytes_of 64 content)) rest))
     fills_attribute {left} {mine} {rest} content pinned has later =
-        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+        asks pinned λ is_fenced other mine' here fills share. (tt, each is_fenced other mine' here fills share)
       where
-        each : (other : Other) (mine' : Mine) (here : Shared)
+        each : (is_fenced : Bool) (other : Other) (mine' : Mine) (here : Shared)
             → Fills (first mine) other mine'
             → Share loaded other mine' here
             → AfterAsk left
                 (first mine)
-                other mine' here function s pins
+                other mine' here is_fenced function s pins
                 (Service.fill (base loaded + attribute_at) (bytes_of 64 content))
                 rest
-        each (alive born progress) _ _ as_first share =
+        each _ (alive born progress) _ _ as_first share =
             isnt_born {born = born} {progress = progress} mine share.fits has
-        each over _ _ as_first share = isnt_over mine share.fits has
-        each unborn _ here as_first share = record {
+        each _ over _ _ as_first share = isnt_over mine share.fits has
+        each is_fenced unborn _ here as_first share = record {
           now_at = filled content;
           share = after_filling loaded share has content;
           moved = still_begins mine (filled content) has refl;
-          later = later;
+          later = later is_fenced;
         }
 
     -- The model notes what it has filled it with.
@@ -760,14 +905,14 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
                 })
                 rest))
     notes_attribute {left} {content} {rest} is_detached pinned later =
-        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+        asks pinned λ is_fenced other mine' here fills share. (tt, each is_fenced other mine' here fills share)
       where
-        each : (other : Other) (mine' : Mine) (here : Shared)
+        each : (is_fenced : Bool) (other : Other) (mine' : Mine) (here : Shared)
             → Fills (first (filled content)) other mine'
             → Share loaded other mine' here
             → AfterAsk left
                 (first (filled content))
-                other mine' here function s pins
+                other mine' here is_fenced function s pins
                 (Service.change λ now. record now {
                   attributes =
                       changed now.attributes
@@ -775,13 +920,13 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
                         (some (bytes_of 64 content, is_detached));
                 })
                 rest
-        each (alive _ _) _ _ as_first share = absurd share.fits
-        each over _ _ as_first share = absurd share.fits
-        each unborn _ here as_first share = record {
+        each _ (alive _ _) _ _ as_first share = absurd share.fits
+        each _ over _ _ as_first share = absurd share.fits
+        each is_fenced unborn _ here as_first share = record {
           now_at = made content is_detached;
           share = after_noting loaded is_detached share;
           moved = stays;
-          later = later;
+          later = later is_fenced;
         }
 
     -- It writes the name, which nothing here reads.
@@ -791,11 +936,11 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
         → Runs (suc left) (first mine) (
             calling function s pins
               (Service.ask (Service.fill (base loaded + name_at) (bytes_of 8 name)) rest))
-    fills_name name pinned later = asks pinned λ other mine' here fills share. (tt,
+    fills_name name pinned later = asks pinned λ is_fenced other mine' here fills share. (tt,
         same_role fills
           (after_memory loaded share (written (base loaded + name_at) (bytes_of 8 name) here.memory)
             (same_beside loaded here.memory name_at (bytes_of 8 name) omega (inl omega)))
-          later)
+          (later is_fenced))
 
     -- There is no second thread, and MIR hears so.
     pub is_refused : {left : ℕ} {mine : Mine} {rest : Unit → Service}
@@ -807,33 +952,36 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
             (first mine)
             (calling function s pins (Service.ask (Service.notify thread_refused) rest))
     is_refused {left} {mine} {rest} pinned has later =
-        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+        asks pinned λ is_fenced other mine' here fills share. (tt, each is_fenced other mine' here fills share)
       where
-        each : (other : Other) (mine' : Mine) (here : Shared)
+        each : (is_fenced : Bool) (other : Other) (mine' : Mine) (here : Shared)
             → Fills (first mine) other mine'
             → Share loaded other mine' here
             → AfterAsk left
                 (first mine)
-                other mine' here function s pins
+                other mine' here is_fenced function s pins
                 (Service.notify thread_refused)
                 rest
-        each (alive born progress) _ _ as_first share =
+        each _ (alive born progress) _ _ as_first share =
             isnt_born {born = born} {progress = progress} mine share.fits has
-        each over _ _ as_first share = isnt_over mine share.fits has
-        each unborn _ here as_first share = record {
+        each _ over _ _ as_first share = isnt_over mine share.fits has
+        each is_fenced unborn _ here as_first share = record {
           now_at = refused;
           share = after_refusal loaded share has;
           moved =
               subst
                 (λ point. Moves mir point (refused_at before address room_there config may_hang))
                 (sym (begins_at mine has)) (to_refused before address room_there config may_hang);
-          later = later;
+          later = later is_fenced;
         }
 
     -- There is one.
     pub starts_thread : {left : ℕ} {mine : Mine} {start argument : ℕ} {rest : Bool → Service}
         → OwnPins (first mine) pins
         → has_attribute mine ≡ true
+        → ((other : Other) (here : Shared)
+            → Share loaded other mine here
+            → is_fence (next_at here.environment 0 start) ≡ true)
         → ((born : Born)
             → IsBorn loaded born
             → born.registers.pc ≡ start
@@ -844,21 +992,28 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
             (suc left)
             (first mine)
             (calling function s pins (Service.ask (Service.spawn start argument) rest))
-    starts_thread {left} {mine} {start} {argument} {rest} pinned has newborn if_so if_not =
-        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+    starts_thread {left} {mine} {start} {argument} {rest} pinned has begins_with newborn if_so if_not =
+        asks pinned λ is_fenced other mine' here fills share. (is_ready other mine' here fills share,
+          each is_fenced other mine' here fills share)
       where
-        each : (other : Other) (mine' : Mine) (here : Shared)
+        is_ready : (other : Other) (mine' : Mine) (here : Shared)
+            → Fills (first mine) other mine'
+            → Share loaded other mine' here
+            → is_fence (next_at here.environment 0 start) ≡ true
+        is_ready other _ here as_first share = begins_with other here share
+
+        each : (is_fenced : Bool) (other : Other) (mine' : Mine) (here : Shared)
             → Fills (first mine) other mine'
             → Share loaded other mine' here
             → AfterAsk left
                 (first mine)
-                other mine' here function s pins
+                other mine' here is_fenced function s pins
                 (Service.spawn start argument)
                 rest
-        each (alive born progress) _ _ as_first share =
+        each _ (alive born progress) _ _ as_first share =
             isnt_born {born = born} {progress = progress} mine share.fits has
-        each over _ _ as_first share = isnt_over mine share.fits has
-        each unborn _ here as_first share =
+        each _ over _ _ as_first share = isnt_over mine share.fits has
+        each is_fenced unborn _ here as_first share =
             (λ birth memory keeps.
                 let after = after_start loaded share birth memory keeps has in
                 record {
@@ -871,10 +1026,10 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
                           Moves mir point (started_at before address room_there config may_hang))
                         (sym (begins_at mine has))
                         (to_started before address room_there config may_hang);
-                  later = if_so;
+                  later = if_so is_fenced;
                   newborn = newborn (born_from loaded birth) after.on_other.is_born birth.at_start;
                 },
-              same_role as_first share if_not)
+              same_role as_first share (if_not is_fenced))
 
     -- ## Waiting
 
@@ -899,25 +1054,26 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
             (first idle)
             (calling function s pins (Service.ask (Service.sleep (base loaded + word_at) 0) rest))
     falls_asleep {left} {rest} pinned same if_so if_not =
-        asks pinned λ other mine' here fills share. each other mine' here fills share
+        asks pinned λ is_fenced other mine' here fills share. each is_fenced other mine' here fills share
       where
-        sleeps : (other : Other) (here : Shared)
+        sleeps : (is_fenced : Bool) (other : Other) (here : Shared)
             → Share loaded other idle here
             → (does : Bool)
             → eqb (number_of (bytes_at here.memory (base loaded + word_at) 4)) 0 ≡ does
             → Onward loaded before address room_there config may_hang Newborn
-                (Runs left)
+                (RunsIf left)
                 (first idle)
                 other idle here
                 (record here {
                   environment = sleeps_from 0 (base loaded + word_at) does here.environment;
                 })
+                is_fenced
                 (calling function s pins (rest does))
-        sleeps other here share true is_equal = started_both other share.fits λ to_sleep _. record {
+        sleeps is_fenced other here share true is_equal = started_both other share.fits λ to_sleep _. record {
           now_at = asleep;
           share = after_sleeping loaded true share λ _. isnt other share is_equal;
           moved = to_sleep;
-          later = if_so;
+          later = if_so is_fenced;
         }
           where
             isnt : (other : Other)
@@ -931,14 +1087,14 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
                 by_test true has =
                     let is_zero = (eqb-eq-true_iff _ _).0 is_equal in
                     absurd (omega (is_zero, share.word has))
-        sleeps other here share false _ = record {
+        sleeps is_fenced other here share false _ = record {
           now_at = idle;
           share = share;
           moved = stays;
-          later = if_not;
+          later = if_not is_fenced;
         }
 
-        each : (other : Other) (mine' : Mine) (here : Shared)
+        each : (is_fenced : Bool) (other : Other) (mine' : Mine) (here : Shared)
             → Fills (first idle) other mine'
             → Share loaded other mine' here
             → ServiceClear loaded before address room_there config may_hang
@@ -947,10 +1103,10 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
                 (Service.ask (Service.sleep (base loaded + word_at) 0) rest)
               × AfterAsk left
                   (first idle)
-                  other mine' here function s pins
+                  other mine' here is_fenced function s pins
                   (Service.sleep (base loaded + word_at) 0)
                   rest
-        each other _ here as_first share = ((omega, omega loaded.has_file.is_low,
+        each is_fenced other _ here as_first share = ((omega, omega loaded.has_file.is_low,
               (may_read_buffer loaded share.stays word_at 4 omega).1,
               outside {s = s} word_at 4 omega omega same,
               λ a from to.
@@ -958,7 +1114,7 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
                 subst (IsThere loaded before address room_there config may_hang)
                   (let e : base loaded + k ≡ a = omega from in e)
                   (is_file's loaded k (omega (from, to)))),
-            sleeps other here share _ refl)
+            sleeps is_fenced other here share _ refl)
 
     -- The wait is over, for whatever reason.
     pub wakes : {left : ℕ} {has_limit : Bool} {rest : Bool → Service}
@@ -969,27 +1125,27 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
             (first asleep)
             (calling function s pins (Service.ask (Service.wait has_limit) rest))
     wakes {left} {has_limit} {rest} pinned later =
-        asks pinned λ other mine' here fills share. (tt, each other mine' here fills share)
+        asks pinned λ is_fenced other mine' here fills share. (tt, each is_fenced other mine' here fills share)
       where
         fits_idle : (other : Other) → Fits other asleep → Fits other idle
         fits_idle unborn never = never
         fits_idle (alive _ _) fits = fits
         fits_idle over fits = fits
 
-        each : (other : Other) (mine' : Mine) (here : Shared)
+        each : (is_fenced : Bool) (other : Other) (mine' : Mine) (here : Shared)
             → Fills (first asleep) other mine'
             → Share loaded other mine' here
             → AfterAsk left
                 (first asleep)
-                other mine' here function s pins
+                other mine' here is_fenced function s pins
                 (Service.wait has_limit)
                 rest
-        each other _ here as_first share =
+        each is_fenced other _ here as_first share =
             started_both other (fits_idle other share.fits) λ _ to_wake. record {
               now_at = idle;
               share = after_waking loaded share;
               moved = to_wake;
-              later = later _;
+              later = later _ is_fenced;
             }
 
     -- ## Ends
@@ -1002,7 +1158,7 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
         → Runs (suc left) (first mine) (calling function s pins (Service.exit code))
     exits {mine} {code} pinned ends =
         settled _ (λ _. refl) pinned
-          λ other mine' here fills share. record { clear = tt; after = by_role fills share }
+          λ is_fenced other mine' here fills share. record { clear = tt; after = by_role fills share }
       where
         by_role : {other : Other} {mine' : Mine} {here : Shared}
             → Fills (first mine) other mine'
@@ -1017,7 +1173,7 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
       → Runs (suc left) (first mine) (running s (Code.exit (Code.trap number)))
   traps {mine} ends =
       settled _ (λ _. refl) tt
-        λ other mine' here fills share. record { clear = tt; after = by_role fills share }
+        λ is_fenced other mine' here fills share. record { clear = tt; after = by_role fills share }
     where
       by_role : {other : Other} {mine' : Mine} {here : Shared}
           → Fills (first mine) other mine'
@@ -1049,7 +1205,8 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           (second born early)
           (running s (Code.ask (Code.store kind (base loaded + word_at) 4 1) rest))
   stores_word {left} {born} {s} {kind} {rest} later =
-      accesses λ other mine here fills share. (word_is_there, may fills share, each fills share)
+      accesses λ is_fenced other mine here fills share. (word_is_there, may fills share,
+        each is_fenced fills share)
     where
       word_is_there :
           (0 < 4)
@@ -1065,20 +1222,21 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           → verdict here.environment 1 (Code.store kind (base loaded + word_at) 4 1) ≡ allowed
       may _ share = may_store_by loaded share.stays 1 kind word_at 4 1 omega omega
 
-      each : {other : Other} {mine : Mine} {here : Shared}
+      each : (is_fenced : Bool) {other : Other} {mine : Mine} {here : Shared}
           → Fills (second born early) other mine
           → Share loaded other mine here
           → Onward loaded before address room_there config may_hang Newborn
-              (Runs left)
+              (RunsIf left)
               (second born early)
               other mine here
               (record here { memory = written (base loaded + word_at) (bytes_of 4 1) here.memory })
+              is_fenced
               (running s (rest tt))
-      each as_second share = record {
+      each is_fenced as_second share = record {
         now_at = stored;
         share = after_storing loaded share;
         moved = stays;
-        later = later;
+        later = later is_fenced;
       }
 
   -- It wakes who sleeps there.
@@ -1092,36 +1250,50 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
           (second born stored)
           (calling function s pins (Service.ask (Service.wake (base loaded + word_at) true) rest))
   wakes_all {left} {born} {function} {s} {pins} {rest} pinned later =
-      asks pinned λ other mine here fills share. (tt, each fills share)
+      asks pinned λ is_fenced other mine here fills share. (tt, each is_fenced fills share)
     where
-      each : {other : Other} {mine : Mine} {here : Shared}
+      each : (is_fenced : Bool) {other : Other} {mine : Mine} {here : Shared}
           → Fills (second born stored) other mine
           → Share loaded other mine here
           → AfterAsk left
               (second born stored)
-              other mine here function s pins
+              other mine here is_fenced function s pins
               (Service.wake (base loaded + word_at) true)
               rest
-      each as_second share = record {
+      each is_fenced as_second share = record {
         now_at = woke;
         share = after_waking_all loaded share;
         moved = stays;
-        later = later _;
+        later = later _ is_fenced;
       }
+
+  -- The address that the second thread came from is where it ends.
+  pub comes_from :
+      {born : Born} {progress : Progress} {other : Other} {mine : Mine} {here : Shared} {s : State}
+      → Fills (second born progress) other mine
+      → Share loaded other mine here
+      → s.x 30 ≡ born.registers.x 30
+      → may_come_back_to (next_at here.environment 1 (s.x 30)) ≡ true
+  comes_from {here = here} {s} as_second share back =
+      let same = ap (λ (first : State). first.x 30) share.on_other.first_registers in
+      let is_it : eqb (s.x 30) ((here.environment.first_registers 1).x 30) ≡ true =
+        (eqb-eq-true_iff _ _).1 (back ∙ sym same) in
+      rw is_it refl
 
   -- It returns to where it came from.
   pub finishes : {left : ℕ} {born : Born} {s : State}
       → s.pc ≡ born.registers.x 30
       → IsKept born.registers s
       → Runs (suc left) (second born woke) (ready s)
-  finishes {left} {born} {s} back kept = λ value. by_value value
+  finishes {left} {born} {s} back kept is_fenced = λ value. by_value value
     where
       from_here : (s : State)
           → s.pc ≡ born.registers.x 30
           → IsKept born.registers s
           → Body loaded before address room_there config may_hang Newborn
-              (Runs left)
+              (RunsIf left)
               (second born woke)
+              is_fenced
               (ready s)
       from_here s back kept = begins λ other mine here fills share.
           let (found, leaves) = each s back fills share in (Next.finish, found, kept, leaves)
@@ -1131,7 +1303,7 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
               → Fills (second born woke) other mine
               → Share loaded other mine here
               → (next_at here.environment 1 s.pc ≡ Next.finish)
-                × AfterNext left (second born woke) other mine here s Next.finish
+                × AfterNext left (second born woke) other mine here is_fenced s Next.finish
           each {here} s back as_second share =
               let same = ap (λ (first : State). first.x 30) share.on_other.first_registers in
               let is_it : eqb s.pc ((here.environment.first_registers 1).x 30) ≡ true =
@@ -1140,8 +1312,9 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
 
       by_value : (value : Option ℕ)
           → Body loaded before address room_there config may_hang Newborn
-              (Runs left)
+              (RunsIf left)
               (second born woke)
+              is_fenced
               (lose (this before address room_there config may_hang) may_hang value (ready s))
       by_value none = from_here s back kept
       by_value (some value) =

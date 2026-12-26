@@ -17,7 +17,7 @@ from MacOS.Machine.Interface use
     Event, Status, ThreadId, crashed, exited, killed, noticed, thread_ended, thread_started
 from MacOS.Machine.Process use
     Next, Pin, Process, Thread, allowed, arguments, call, calling, ended, instruction, next_at,
-    ready, running, verdict
+    ready, running, stays_fenced, verdict
 use MacOS.Machine.Service
 from MacOS.Machine.Service use Ask, Errno, Gives, Service
 use MacOS.Machine.Step.{RawStep, Serves, SetsErrno}
@@ -29,13 +29,13 @@ from MacOS.Proofs.Simple use
     Bytes, Fills, calls, fills, length_of_bytes, loads, reads, simple, stores, updates, waits,
     written, written_apart
 from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.Bool use eqb
+from native.Bool use eqb, eqb-eq-true_iff
 from native.List use length
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option
-from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What the threads share, but for their views, of which the simple model has none.
 pub record Shared : Type 0 where
@@ -87,13 +87,18 @@ KeepsOutside here first count after =
 -- `Goes` is what is to hold after a step, `Forks` after one that made a thread, `Leaves` after a thread's
 -- end, and `Ends` of the status that the process ends with.
 
-mod _ (here : Shared) (Goes : Shared → Thread → Type 0)
-    (Forks : (start argument : ℕ) → Birth here.environment start argument → Bytes → Thread → Type 0)
+mod _ (here : Shared) (is_fenced : Bool) (Goes : Shared → (is_fenced : Bool) → Thread → Type 0)
+    (Forks : (start argument : ℕ)
+      → Birth here.environment start argument
+      → Bytes
+      → (is_fenced : Bool) → Thread
+      → Type 0)
     (Leaves : Type 0) (Ends : Status → Type 0) where
   mod _ (id : ThreadId) where
     abbrev pub after_next : State → Next → Type 0
-    after_next s (instruction i) = Goes here (running s (A64.Meaning.Instruction.step i s))
-    after_next s (call function) = Goes here (
+    after_next s (instruction i) =
+        Goes here (stays_fenced i is_fenced) (running s (A64.Meaning.Instruction.step i s))
+    after_next s (call function) = Goes here false (
         calling function s [ record { address = s.sp - room; size = room; is_lent = true } ]
           (contract function id (arguments s)))
     after_next _ Next.finish = Leaves
@@ -102,15 +107,16 @@ mod _ (here : Shared) (Goes : Shared → Thread → Type 0)
     abbrev pub after_access :
         (s : State) (asked : Code.Request) → (Code.Answer asked → Code.Program State) → Type 0
     after_access s (Code.load _ address bytes) rest =
-        Goes here (running s (rest (number_of (bytes_at here.memory address bytes))))
+        Goes here is_fenced (running s (rest (number_of (bytes_at here.memory address bytes))))
     after_access s (Code.store _ address bytes value) rest =
-        Goes (record here { memory = written address (bytes_of bytes value) here.memory })
+        Goes (record here { memory = written address (bytes_of bytes value) here.memory }) is_fenced
           (running s (rest tt))
+    after_access s (Code.barrier _) rest = Goes here is_fenced (running s (rest tt))
     after_access _ _ _ = ⊥
 
     mod _ (function : Function) (s : State) (pins : List Pin) where
       abbrev Then : Shared → List Pin → Service → Type 0
-      Then there pins service = Goes there (calling function s pins service)
+      Then there pins service = Goes there is_fenced (calling function s pins service)
 
       abbrev pub pinned : (address size : ℕ) (is_lent : Bool) → List Pin
       pinned address size is_lent =
@@ -132,7 +138,7 @@ mod _ (here : Shared) (Goes : Shared → Thread → Type 0)
       after_ask (Service.spawn start argument) rest =
           ((birth : Birth here.environment start argument) (memory : Bytes)
             → KeepsOutside here.memory birth.first_page birth.page_count memory
-            → Forks start argument birth memory (calling function s pins (rest true)))
+            → Forks start argument birth memory is_fenced (calling function s pins (rest true)))
           × Then here pins (rest false)
       after_ask (Service.sleep address value) rest =
           let is_equal = eqb (number_of (bytes_at here.memory address 4)) value in
@@ -152,13 +158,13 @@ mod _ (here : Shared) (Goes : Shared → Thread → Type 0)
         (after : State) (memory : Bytes)
         → IsReturn s is_int result after
         → KeepsBut here id s memory
-        → Goes (record here { memory = memory }) (ready after)
+        → Goes (record here { memory = memory }) is_fenced (ready after)
     after_service _ _ _ (Service.exit code) = Ends (exited code)
     after_service _ _ _ Service.undefined = ⊥
 
     abbrev pub After : Thread → Type 0
     After (ready s) = after_next s (next_at here.environment id s.pc)
-    After (running s (Code.ret after)) = Goes here (ready after)
+    After (running s (Code.ret after)) = Goes here is_fenced (ready after)
     After (running s (Code.ask asked rest)) =
         (verdict here.environment id asked ≡ allowed) × after_access s asked rest
     After (running _ (Code.exit (Code.trap _))) = Ends (crashed SIGTRAP)
@@ -173,29 +179,50 @@ filled_apart : {start : ℕ} {bytes : List ℕ} {memory after : Bytes} (address 
 filled_apart {start} {bytes} {memory} address apart fills =
     written_apart bytes start memory address apart
 
+mod _ (now : Process simple) where
+  -- Which threads are fenced after a step of one of them.
+  pub record IsFencedNow (id : ThreadId) (is_fenced : Bool) (fenced : ThreadId → Bool)
+      : Type 0 where
+    pub own : fenced id ≡ is_fenced
+    pub others : (other : ThreadId) → eqb other id ≡ false → fenced other ≡ now.fenced other
+
+  as_it_was : {id : ThreadId} → IsFencedNow id (now.fenced id) now.fenced
+  as_it_was = record { own = refl; others = λ _ _. refl }
+
+  fenced_as : {id : ThreadId} (is_fenced : Bool)
+      → IsFencedNow id is_fenced (change now.fenced id is_fenced)
+  fenced_as {id} is_fenced = record {
+    own = ap (λ test. cond test is_fenced (now.fenced id)) ((eqb-eq-true_iff id id).1 refl);
+    others = λ other isnt. ap (λ test. cond test is_fenced (now.fenced other)) isnt;
+  }
+
 -- ## Every step is one of these
 
-mod _ (now : Process simple) (Goes : ThreadId → Shared → Thread → Type 0)
+mod _ (now : Process simple) (Goes : ThreadId → Shared → (is_fenced : Bool) → Thread → Type 0)
     (Forks : ThreadId
       → (start argument : ℕ) → Birth now.environment start argument
       → Bytes
-      → Thread
+      → (is_fenced : Bool) → Thread
       → Type 0)
     (Leaves : ThreadId → Type 0) (Ends : ThreadId → Status → Type 0) where
   pub data Result : Activity → Process simple → Type 0 where
-    goes_on : {id : ThreadId} {there : Shared} {thread : Thread} {views : ThreadId → simple.View}
-        → Goes id there thread
+    goes_on :
+        {id : ThreadId} {there : Shared} {is_fenced : Bool} {thread : Thread}
+        {views : ThreadId → simple.View} {fenced : ThreadId → Bool}
+        → Goes id there is_fenced thread
+        → IsFencedNow now id is_fenced fenced
         → Result (progress id) (record now {
           threads = change now.threads id thread;
           environment = there.environment;
           memory = there.memory;
           trace = there.trace;
           views = views;
+          fenced = fenced;
         })
     forks :
         {id : ThreadId} {start argument : ℕ} (birth : Birth now.environment start argument)
         {thread : Thread} {memory : Bytes} {views : ThreadId → simple.View}
-        → Forks id start argument birth memory thread
+        → Forks id start argument birth memory (now.fenced id) thread
         → Result (progress id) (record now {
           threads = change (change now.threads now.thread_count (ready birth.registers)) id thread;
           thread_count = suc now.thread_count;
@@ -220,7 +247,7 @@ mod _ (now : Process simple) (Goes : ThreadId → Shared → Thread → Type 0)
     dies : {signal : ℕ} → Result background (ends_with now (killed signal))
 
   abbrev Own : ThreadId → Thread → Type 0
-  Own id = After (shared now) (Goes id) (Forks id) (Leaves id) (Ends id) id
+  Own id = After (shared now) (now.fenced id) (Goes id) (Forks id) (Leaves id) (Ends id) id
 
   one_serve :
       {id : ThreadId} (function : Function) (s : State) (pins : List Pin) {asked : Ask}
@@ -228,6 +255,7 @@ mod _ (now : Process simple) (Goes : ThreadId → Shared → Thread → Type 0)
       {after : Process simple}
       → after_ask
           (shared now)
+          (now.fenced id)
           (Goes id)
           (Forks id)
           (Leaves id)
@@ -242,30 +270,32 @@ mod _ (now : Process simple) (Goes : ThreadId → Shared → Thread → Type 0)
       let same_size : size ≡ long = sym is_long ∙ length_of_bytes now.memory address long in
       goes_on {id = id} {there = shared now} (
         subst
-          (λ size'. Goes id (shared now) (
+          (λ size'. Goes id (shared now) (now.fenced id) (
             calling function s (record { address = address; size = size; is_lent = false } ∷ pins)
               (rest (bytes_at now.memory address size'))))
           same_size holds)
-  one_serve {id} _ _ _ _ holds Serves.lend = goes_on {id = id} {there = shared now} holds
+        (as_it_was now)
+  one_serve {id} _ _ _ _ holds Serves.lend = goes_on {id = id} {there = shared now} holds (as_it_was now)
   one_serve {id} _ _ _ {asked = Service.fill address bytes} _ holds (Serves.fill fills) =
       goes_on {id = id} {there = record (shared now) { memory = written address bytes now.memory }}
-        holds
+        holds (as_it_was now)
   one_serve {id} _ _ _ _ holds (Serves.choose {number} passes) =
-      goes_on {id = id} {there = shared now} (holds number passes)
-  one_serve {id} _ _ _ _ holds (Serves.look calls) = goes_on {id = id} {there = shared now} holds
+      goes_on {id = id} {there = shared now} (holds number passes) (as_it_was now)
+  one_serve {id} _ _ _ _ holds (Serves.look calls) = goes_on {id = id} {there = shared now} holds (as_it_was now)
   one_serve {id} _ _ _ _ holds (Serves.change {f} calls) =
       goes_on {id = id}
         {there = record (shared now) {
           environment = with_settings (f now.environment) now.environment;
         }}
-        holds
+        holds (as_it_was now)
   one_serve {id} _ _ _ _ holds (Serves.notify {notice} calls) =
       goes_on {id = id} {there = logged (shared now) (noticed id notice)} holds
+        (as_it_was now)
   one_serve {id} _ _ _ _ holds (Serves.spawn birth {bytes} calls calls is_long filled) =
       forks {id = id} birth (
         holds.0 birth _
           λ address apart. filled_apart {bytes = bytes} address (omega (apart, is_long)) filled)
-  one_serve {id} _ _ _ _ holds Serves.refuse_spawn = goes_on {id = id} {there = shared now} holds.1
+  one_serve {id} _ _ _ _ holds Serves.refuse_spawn = goes_on {id = id} {there = shared now} holds.1 (as_it_was now)
   one_serve {id} function s pins {asked = Service.sleep address value} rest holds
         (Serves.sleep calls loads calls) =
       let is_equal = eqb (number_of (bytes_at now.memory address 4)) value in
@@ -273,17 +303,20 @@ mod _ (now : Process simple) (Goes : ThreadId → Shared → Thread → Type 0)
         {there = record (shared now) {
           environment = sleeps_from id address is_equal now.environment;
         }}
-        holds
+        holds (as_it_was now)
   one_serve {id} function s pins rest holds (Serves.wait is_it calls) =
       goes_on {id = id} {there = record (shared now) { environment = awake id now.environment }} (
         subst
           (λ is_woken.
             Goes id (record (shared now) { environment = awake id now.environment })
+              (now.fenced id)
               (calling function s pins (rest is_woken)))
           is_it holds)
+        (as_it_was now)
   one_serve {id} _ _ _ _ holds (Serves.wake_all {address} calls) =
       goes_on {id = id}
         {there = record (shared now) { environment = all_woken address now.environment }} holds
+        (as_it_was now)
   one_serve _ _ _ _ never _ = absurd never
 
   errno_apart : {id : ThreadId} {memory with_errno : Bytes} {errno : Errno} (address : ℕ)
@@ -300,26 +333,29 @@ mod _ (now : Process simple) (Goes : ThreadId → Shared → Thread → Type 0)
       → ((id : ThreadId) → Own id (now.threads id))
       → RawStep now label after
       → Result label.activity (add_event label.event after)
-  one_step own (RawStep.start {id} {s} found next) = goes_on {id = id} {there = shared now} (
-      subst (after_next (shared now) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
+  one_step own (RawStep.start {id} {s} {i} found next) = goes_on {id = id} {there = shared now} (
+      subst (after_next (shared now) (now.fenced id) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
         (subst (Own id) found (own id)))
+      (fenced_as now {id = id} (stays_fenced i (now.fenced id)))
   one_step own (RawStep.enter {id} {s} found next) = goes_on {id = id} {there = shared now} (
-      subst (after_next (shared now) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
+      subst (after_next (shared now) (now.fenced id) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
         (subst (Own id) found (own id)))
+      (fenced_as now {id = id} false)
   one_step own (RawStep.commit {id} found) =
-      goes_on {id = id} {there = shared now} (subst (Own id) found (own id))
+      goes_on {id = id} {there = shared now} (subst (Own id) found (own id)) (as_it_was now)
   one_step own (RawStep.access {id} found _ loads) =
-      goes_on {id = id} {there = shared now} (subst (Own id) found (own id)).1
+      goes_on {id = id} {there = shared now} (subst (Own id) found (own id)).1 (as_it_was now)
   one_step own (RawStep.access {id} found _ (stores {address} {bytes} {value})) =
       goes_on {id = id}
         {there = record (shared now) { memory = written address (bytes_of bytes value) now.memory }}
-        (subst (Own id) found (own id)).1
+        (subst (Own id) found (own id)).1 (as_it_was now)
   one_step own (RawStep.access {id} found _ updates) = absurd (subst (Own id) found (own id)).1
-  one_step own (RawStep.access {id} found _ waits) = absurd (subst (Own id) found (own id)).1
+  one_step own (RawStep.access {id} found _ waits) =
+      goes_on {id = id} {there = shared now} (subst (Own id) found (own id)).1 (as_it_was now)
   one_step own (RawStep.fault {id} found never _) =
       let fine = (subst (Own id) found (own id)).0 in cc (fine, never)
   one_step own (RawStep.fault_at_code {id} {s} found next _) = absurd (
-      subst (after_next (shared now) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
+      subst (after_next (shared now) (now.fenced id) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
         (subst (Own id) found (own id)))
   one_step own (RawStep.trap {id} found) = ends {id = id} (subst (Own id) found (own id))
   one_step own (RawStep.illegal {id} found) = absurd (subst (Own id) found (own id))
@@ -330,8 +366,9 @@ mod _ (now : Process simple) (Goes : ThreadId → Shared → Thread → Type 0)
         subst (Own id) found (own id) _ _ is_return λ address outside_room outside_errno.
           errno_apart {id = id} address outside_errno sets
           ∙ written_apart left (s.sp - room) now.memory address (omega (is_long, outside_room)))
+        (as_it_was now)
   one_step own (RawStep.finish {id} {s} found next calls) = leaves {id = id} (
-      subst (after_next (shared now) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
+      subst (after_next (shared now) (now.fenced id) (Goes id) (Forks id) (Leaves id) (Ends id) id s) next
         (subst (Own id) found (own id)))
   one_step own (RawStep.exit {id} found) = ends {id = id} (subst (Own id) found (own id))
   one_step _ (RawStep.lose_x18 {id} {value} found _) = loses_x18 id value found

@@ -11,7 +11,7 @@ from MacOS.Machine.Environment use Environment, Page, free_thread, may_read, may
 use MacOS.Machine.Interface as Mac
 from MacOS.Machine.Interface use noticed, thread_ended, thread_started
 from MacOS.Machine.Process use
-    IsKept, Next, Pin, Process, Thread, call, calling, disturbs_any, finish, instruction, next_at,
+    IsKept, Next, Pin, Process, Thread, call, calling, disturbs_any, finish, instruction, is_fence, may_come_back_to, next_at,
     overlaps, pins_of, ready, running
 use MacOS.Machine.Service
 from MacOS.Machine.Service use Service
@@ -191,16 +191,18 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
 
   -- ## What a thread's next step needs, besides the rights that `After` asks for
 
-  abbrev pub NextClear : Role → Environment → State → Next → Type 0
-  NextClear _ _ _ (instruction _) = Unit
-  NextClear role now s (call _) =
+  abbrev pub NextClear : Role → (is_fenced : Bool) → Environment → State → Next → Type 0
+  NextClear _ _ _ _ (instruction _) = Unit
+  NextClear role is_fenced now s (call _) =
       (s.sp % 16 ≡ 0)
       × (room ≤ s.sp)
       × (s.sp ≤ tagged_from)
       × (may_write now (s.sp - room) room ≡ true)
       × Within (May role) (s.sp - room) room
-  NextClear (second born _) _ s finish = IsKept born.registers s
-  NextClear _ _ _ _ = ⊥
+      × (is_fenced ≡ true)
+      × (may_come_back_to (next_at now (id_of role) (s.x 30)) ≡ true)
+  NextClear (second born _) _ _ s finish = IsKept born.registers s
+  NextClear _ _ _ _ _ = ⊥
 
   abbrev pub IsOutsideRoom : (caller : State) (address size : ℕ) → Type 0
   IsOutsideRoom caller address size = (address + size ≤ caller.sp - room) ⊎ (caller.sp ≤ address)
@@ -222,17 +224,20 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
       BufferClear role caller (may_read now (id_of role) address 4) address 4
   ServiceClear (first asleep) _ _ (Service.ask (Service.wait _) _) = Unit
   ServiceClear _ _ _ (Service.ask (Service.wait _) _) = ⊥
+  ServiceClear role now _ (Service.ask (Service.spawn start _) _) =
+      is_fence (next_at now (id_of role) start) ≡ true
   ServiceClear _ _ _ _ = Unit
 
-  abbrev pub Clear : Role → Environment → Thread → Type 0
-  Clear role now (ready s) = NextClear role now s (next_at now (id_of role) s.pc)
-  Clear role _ (running _ (Code.ask (Code.load _ address size) _)) =
+  abbrev pub Clear : Role → (is_fenced : Bool) → Environment → Thread → Type 0
+  Clear role is_fenced now (ready s) =
+      NextClear role is_fenced now s (next_at now (id_of role) s.pc)
+  Clear role _ _ (running _ (Code.ask (Code.load _ address size) _)) =
       (0 < size) × Within (May role) address size
-  Clear role _ (running _ (Code.ask (Code.store _ address size _) _)) =
+  Clear role _ _ (running _ (Code.ask (Code.store _ address size _) _)) =
       (0 < size) × Within (May role) address size
-  Clear _ _ (running _ _) = Unit
-  Clear role now (calling _ caller _ service) = ServiceClear role now caller service
-  Clear _ _ _ = ⊥
+  Clear _ _ _ (running _ _) = Unit
+  Clear role _ now (calling _ caller _ service) = ServiceClear role now caller service
+  Clear _ _ _ _ = ⊥
 
   -- ## What a thread's step leads to
 
@@ -242,20 +247,20 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
       cond (eqb signal SIGILL) Mir.panicked (cond (eqb signal SIGTRAP) Mir.overflowed Mir.crashed)
   shown_as (Mac.Status.killed _) = Mir.running
 
-  mod _ (Newborn : Born → Thread → Type 0) (Later : Role → Thread → Type 0) (role : Role)
-      (other : Other) (mine : Mine) (here : Shared) where
-    pub record Onward (after : Shared) (thread : Thread) : Type 0 where
+  mod _ (Newborn : Born → Thread → Type 0) (Later : Role → (is_fenced : Bool) → Thread → Type 0)
+      (role : Role) (other : Other) (mine : Mine) (here : Shared) where
+    pub record Onward (after : Shared) (is_fenced : Bool) (thread : Thread) : Type 0 where
       pub now_at : Change role
       pub share : Here (next_other role now_at other) (next_mine role now_at mine) after
       pub moved :
           Moves mir
             (point_of other mine)
             (point_of (next_other role now_at other) (next_mine role now_at mine))
-      pub later : Later (next_role role now_at) thread
+      pub later : Later (next_role role now_at) is_fenced thread
 
     -- The first thread has made the second.
     pub record Forked {start argument : ℕ} (birth : Birth here.environment start argument)
-        (memory : Bytes) (thread : Thread) : Type 0 where
+        (memory : Bytes) (is_fenced : Bool) (thread : Thread) : Type 0 where
       pub born : Born
       pub same_registers : born.registers ≡ birth.registers
       pub share : Here (alive born early) idle (record {
@@ -264,13 +269,17 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
         trace = here.trace ++ [ noticed 0 (thread_started 1) ];
       })
       pub moved : Moves mir (point_of other mine) (point_of (alive born early) idle)
-      pub later : Later (first idle) thread
+      pub later : Later (first idle) is_fenced thread
       pub newborn : Newborn born (ready birth.registers)
 
     abbrev pub Forks :
-        (start argument : ℕ) → Birth here.environment start argument → Bytes → Thread → Type 0
-    Forks _ _ birth memory thread = elim role [
-      | first _ ↦ elim other [ unborn ↦ Forked birth memory thread | _ ↦ ⊥ ]
+        (start argument : ℕ)
+        → Birth here.environment start argument
+        → Bytes
+        → (is_fenced : Bool) → Thread
+        → Type 0
+    Forks _ _ birth memory is_fenced thread = elim role [
+      | first _ ↦ elim other [ unborn ↦ Forked birth memory is_fenced thread | _ ↦ ⊥ ]
       | second _ _ ↦ ⊥
     ]
 
@@ -286,29 +295,32 @@ mod _ {imports : List Function} {entry : ℕ} {bytes : List ℕ} {launch : Launc
     abbrev pub Ends : Mac.Status → Type 0
     Ends status = EndsAs mir may_hang (events_of other mine) (point_of other mine) (shown_as status)
 
-    pub record Steps (thread : Thread) : Type 0 where
-      pub clear : Clear role here.environment thread
-      pub after : After here Onward Forks Leaves Ends (id_of role) thread
+    pub record Steps (is_fenced : Bool) (thread : Thread) : Type 0 where
+      pub clear : Clear role is_fenced here.environment thread
+      pub after : After here is_fenced Onward Forks Leaves Ends (id_of role) thread
 
-  pub record Body (Newborn : Born → Thread → Type 0) (Later : Role → Thread → Type 0) (role : Role)
+  pub record Body (Newborn : Born → Thread → Type 0)
+      (Later : Role → (is_fenced : Bool) → Thread → Type 0) (role : Role) (is_fenced : Bool)
       (thread : Thread) : Type 0 where
     pub pins : ArePinned (Pinned role) (pins_of thread)
     pub steps : {other : Other} {mine : Mine} (here : Shared)
         → Fills role other mine
         → Here other mine here
-        → Steps Newborn Later role other mine here thread
+        → Steps Newborn Later role other mine here is_fenced thread
 
   -- The thread runs well from here on, whatever the other does, and ends in fewer steps than this.
-  abbrev pub RunsWith : (Born → Thread → Type 0) → (left : ℕ) → Role → Thread → Type 0
-  RunsWith _ zero _ _ = ⊥
-  RunsWith Newborn (suc left) role thread =
+  abbrev pub RunsWith :
+      (Born → Thread → Type 0) → (left : ℕ) → Role → (is_fenced : Bool) → Thread → Type 0
+  RunsWith _ zero _ _ _ = ⊥
+  RunsWith Newborn (suc left) role is_fenced thread =
       (value : Option ℕ)
-      → Body Newborn (RunsWith Newborn left) role (lose mir may_hang value thread)
+      → Body Newborn (RunsWith Newborn left) role is_fenced (lose mir may_hang value thread)
 
   -- Only the first makes a thread.
-  abbrev pub SecondRuns : (left : ℕ) → Role → Thread → Type 0
+  abbrev pub SecondRuns : (left : ℕ) → Role → (is_fenced : Bool) → Thread → Type 0
   SecondRuns = RunsWith λ _ _. ⊥
 
   -- `most` is what the second may take in all.
-  abbrev pub FirstRuns : (most left : ℕ) → Role → Thread → Type 0
-  FirstRuns most = RunsWith λ born thread. SecondRuns most (second born early) thread
+  abbrev pub FirstRuns : (most left : ℕ) → Role → (is_fenced : Bool) → Thread → Type 0
+  FirstRuns most = RunsWith λ born thread.
+      (is_fenced : Bool) → SecondRuns most (second born early) is_fenced thread
