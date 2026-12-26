@@ -162,7 +162,7 @@ What the claim doesn't say:
 | No other code acts on the process's memory | No constructor of `RawStep` does so but `memory`, which is the model of memory's own. Of libSystem's own threads nothing else is said |
 | The program doesn't open its own memory, or special files | Nothing. An answer never changes other memory than the call's buffers, so the model is wrong for a program that does |
 | Descriptors 0 to 2 are open | `IsLaunch.has_standard_files` |
-| No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that has none in the model would be one: `sigaction` for SIGPIPE, a wake with a sleeper, and the address of `errno` |
+| No sandbox profile adds other failures | `Allowed.allows`: a row allows every error's number, so only a failure of a function that has none in the model would be one: `sigaction` for SIGPIPE, a wake with a sleeper, and the address of `errno`. A profile that denies `sysctl-read` makes `sysconf` say that a page has -1 bytes, which the row allows. The program then ends at its start as after an overflow, before `main` |
 | Signals | `kill` of `RawStep` with `Environment.is_deadly`, `Loaded.signals` and `ends_by_default` in `M/Numbers`. SIGPIPE is one of them until `sigaction` ignores it. The signals of faults, such as SIGSEGV, aren't: nobody may send one. That none comes with a handler or stops the process for good is said nowhere |
 | The parent has neither blocked nor ignored SIGTRAP and SIGILL | `IsLaunch.lets_faults_in`. Else a stack overflow or a panic doesn't end the process: its thread runs the same instruction for ever, and the others go on (`launches.py` in the tests of the model) |
 | New memory is used after the call returned | Not assumed: `RunsAs.waits_for_return` demands it |
@@ -174,7 +174,7 @@ These weren't in the plan, and are assumed too:
 
 | Assumption | Stated by |
 |---|---|
-| `RLIMIT_STACK` is at least 2 MiB | `IsLaunch.has_stack`. It is why `HasFirstThread.has_stack` holds on a real Mac. No proof uses it |
+| `RLIMIT_STACK` is at least 2 MiB | `IsLaunch.has_stack`. It is why `HasFirstThread.has_stack` holds on a real Mac for a file that leaves the size of its stack to macOS. The compiler's files ask for 8 MiB and got it with a limit of 512 KiB too (`first.py launches` in the tests of the model). No proof uses it |
 | The arguments and variables have less than 2 GiB together | `IsLaunch.are_short`. macOS allows 1 MiB |
 | A new thread has 256 KiB of stack, and its `errno` lies above its first `sp` in the same new pages | `Birth.has_stack`, `Birth.has_errno` |
 | `sigaction` can't fail if it ignores SIGPIPE | `ignore_signal` in `M/Contracts/Contract` |
