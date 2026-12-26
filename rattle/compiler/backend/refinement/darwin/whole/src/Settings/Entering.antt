@@ -1,0 +1,221 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread's call of a function that only changes settings. The chip knows three of them, and its step waits until the
+-- function returns. The kernel beside serves `sigaction`.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use contract, int_in
+from MacOS.Function use
+    Function, attribute_init, attribute_set_detached, errno_address, mmap, sigaction
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Pin, Process, arguments, call, calling, next_at, ready
+from MacOS.Machine.Service use Service as MacService
+from MacOS.Machine.Step use progress, set_all
+from MacOS.Numbers use PTHREAD_CREATE_DETACHED, SIGPIPE, attribute_bytes, room
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use only_if
+from RattleThreads.Kernel use kernel_reads, Service, found_in
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use entered, in_kernel
+from RattleWhole.Asking use asked_so, if_asked
+from RattleWhole.Calling.Entering use enters_quiet, enters_served, is_called
+use RattleWhole.Calling.Entering as Entering
+from RattleWhole.Calling.Serving use Arrives
+from RattleWhole.Calls use IsQuiet, IsServed, PinFits, enough
+from RattleWhole.Host use Loading, PlaceOf, call_service, is_mmap, later_service, mac_host
+from RattleWhole.Libsystem use
+    Attribute, Fixed, Ghost, Quiet, detached, detaches, is_outside, low, mac_chip, made, quiet_call, room_of, unmade
+from RattleWhole.Positions use InCode, IsAsked, Position
+from RattleWhole.Services use
+    is_attribute_init, is_attribute_set_detached, is_errno_address, is_sigaction
+from RattleWhole.Settings.Ignoring use knows
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage
+from RattleWhole.World use World, world_of
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from RattleThreads.Buffers use seen_by
+
+-- The three that the chip knows.
+abbrev is_quiet : Function → Bool
+is_quiet attribute_init = true
+is_quiet attribute_set_detached = true
+is_quiet errno_address = true
+is_quiet _ = false
+
+mod _ (fixed : Fixed) (region_start : ℕ) (s : State) (ghost : Ghost) where
+  isnt_mapping : (function : Function) → is_quiet function ≡ true → is_mmap function ≡ true → ⊥
+  isnt_mapping mmap never _ = absurd (false≢true never)
+  isnt_mapping _ _ never = absurd (false≢true never)
+
+  none_later : (function : Function) → is_quiet function ≡ true
+      → later_service fixed region_start s ghost function ≡ none
+  none_later attribute_init _ = refl
+  none_later attribute_set_detached _ = refl
+  none_later errno_address _ = refl
+  none_later _ never = absurd (false≢true never)
+
+  -- The kernel beside has no service for them.
+  pub isnt_served : (function : Function) {asked : Service}
+      → is_quiet function ≡ true
+      → call_service fixed region_start s ghost function ≡ some asked
+      → ⊥
+  isnt_served function is asks = elim (asked_so fixed region_start s ghost function asks) [
+    | inl (_, maps, _) ↦ isnt_mapping function is maps
+    | inr (_, later) ↦ none-ne-some _ (sym (none_later function is) ∙ later)
+  ]
+
+  asks_detached : {what : Quiet}
+      → quiet_call fixed s ghost attribute_set_detached ≡ some what
+      → eqb (int_in s 1) PTHREAD_CREATE_DETACHED ≡ true
+  asks_detached = by_note ghost.attribute
+    where
+      by_note : (note : Attribute) {what : Quiet}
+          → elim note [
+            | made ↦
+                only_if
+                  (eqb (s.x 0) fixed.attribute_at
+                    && eqb (low (s.x 1)) PTHREAD_CREATE_DETACHED
+                    && is_outside s (range (s.x 0) attribute_bytes))
+                  detaches
+            | _ ↦ none
+          ]
+            ≡ some what
+          → eqb (int_in s 1) PTHREAD_CREATE_DETACHED ≡ true
+      by_note made asks = let are = (if_asked _ asks).0 in grind only are
+      by_note unmade never = absurd (none-ne-some _ never)
+      by_note detached never = absurd (none-ne-some _ never)
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) {s : State}
+    {registers : Registers} {ghost : Ghost} (is_ready : now.threads id ≡ ready s)
+    (is_beside : beside.tasks id ≡ Middle.ready (registers, ghost))
+    (there : InCode loading.fixed place.start id (world_of loading.fixed.attribute_at is_chosen now id) (old.left id)
+      s registers ghost)
+    (keeps : Keeps (mac_host loading abi place) beside) (some_place : PlaceOf loading)
+    (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+    (may_hang : HangingCalls) where
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev lent_room : Pin
+  lent_room = record { address = s.sp - room; size = room; is_lent = true }
+
+  abbrev Entered : Function → Type 0
+  Entered function =
+      Arrives loading abi old id some_place first may_hang none
+        (set_all now id (calling function s [ lent_room ] (contract function id (arguments s))) now.memory
+          (now.views id))
+
+  room_fits : {reads writes : ℕ → Bool} → PinFits loading.fixed registers.state reads writes lent_room
+  room_fits address inside =
+      let here : in_range (room_of registers.state) address ≡ true =
+        subst (λ sp. in_range (range (sp - room) room) address ≡ true) (ap (λ (it : State). it.sp) there.alike.1)
+          inside in
+      rw here refl
+
+  enters_so : {function : Function} {rest : MacService} {left : ℕ}
+      → is_quiet function ≡ true
+      → next_at now.environment id s.pc ≡ call function
+      → ((what : Quiet)
+          → quiet_call loading.fixed registers.state ghost function ≡ some what
+          → contract function id (arguments s) ≡ rest)
+      → ((what : Quiet)
+          → quiet_call loading.fixed registers.state ghost function ≡ some what
+          → IsQuiet loading.fixed place.start id w ghost s registers.state function left true rest)
+      → left < old.left id
+      → Entered function
+  enters_so {function} {left} is_one fetched is goes fewer =
+      elim (is_called loading abi old id is_ready is_beside there fetched keeps) [
+        | Entering.IsCalled.served _ _ asks _ ↦
+            absurd (isnt_served loading.fixed place.start registers.state ghost function is_one asks)
+        | Entering.IsCalled.quiet what may asks _ ↦
+            enters_quiet loading abi old id is_ready is_beside there fetched some_place first may_hang
+              (subst⁻¹
+                (λ rest.
+                  Position loading.fixed abi place.start id w left (calling function s [ lent_room ] rest)
+                    (Middle.ready (registers, ghost)))
+                (is what asks)
+                (Position.in_quiet_call (record {
+                  in_function = record {
+                    alike = there.alike;
+                    is_there = Entering.is_there loading abi old id is_ready is_beside there fetched;
+                    may_call = may;
+                  };
+                  runs = there.runs;
+                  what = what;
+                  is_quiet = asks;
+                  pins_fit = (room_fits {reads = λ _. false}, tt);
+                  keeps_attribute = true;
+                  goes_on = goes what asks;
+                  owns = there.usual.owns;
+                  attribute = there.usual.attribute;
+                })))
+              fewer
+      ]
+
+  pub enters_init : next_at now.environment id s.pc ≡ call attribute_init → Entered attribute_init
+  enters_init fetched =
+      enters_so refl fetched (λ _ _. is_attribute_init s id) (λ _ _. IsQuiet.lends_attribute {left = 12} omega)
+        (let more = there.has_left in omega only more)
+
+  pub enters_errno : next_at now.environment id s.pc ≡ call errno_address → Entered errno_address
+  enters_errno fetched =
+      enters_so refl fetched (λ _ _. is_errno_address s id) (λ _ _. IsQuiet.asks_errno {left = 30} omega)
+        (let more = there.has_left in omega only more)
+
+  pub enters_set : next_at now.environment id s.pc ≡ call attribute_set_detached → Entered attribute_set_detached
+  enters_set fetched =
+      enters_so refl fetched
+        (λ _ asks.
+          is_attribute_set_detached s id (
+            ap (λ (it : State). eqb (int_in it 1) PTHREAD_CREATE_DETACHED) there.alike.1
+            ∙ asks_detached loading.fixed place.start registers.state ghost asks))
+        (λ _ _. IsQuiet.lends_made {left = 13} omega) (let more = there.has_left in omega only more)
+
+  pub enters_sigaction : next_at now.environment id s.pc ≡ call sigaction → Entered sigaction
+  enters_sigaction fetched =
+      elim (is_called loading abi old id is_ready is_beside there fetched keeps) [
+        | Entering.IsCalled.quiet _ _ never _ ↦ absurd (none-ne-some _ never)
+        | Entering.IsCalled.served asked may asks serves ↦
+            let known = knows loading.fixed place.start registers.state ghost asks in
+            enters_served loading abi old id is_ready is_beside there fetched some_place first may_hang asked serves
+              (subst⁻¹
+                (λ rest.
+                  Position loading.fixed abi place.start id w (enough + 8)
+                    (calling sigaction s [ lent_room ] rest)
+                    (in_kernel (registers, ghost) (found_in (seen_by beside.memory id) asked) entered))
+                (is_sigaction s id (
+                  ap (λ (it : State). eqb (int_in it 0) SIGPIPE && eqb (it.x 2) 0) there.alike.1 ∙ known.is_for))
+                (Position.in_call (record {
+                  in_function = record {
+                    alike = there.alike;
+                    is_there = Entering.is_there loading abi old id is_ready is_beside there fetched;
+                    may_call = may;
+                  };
+                  runs = there.runs;
+                  asked = asked;
+                  asks = asks;
+                  is_asked =
+                      subst⁻¹ (λ asked. IsAsked asked (found_in (seen_by beside.memory id) asked)) known.same refl;
+                  pins_fit = (room_fits {reads = kernel_reads (found_in (seen_by beside.memory id) asked)}, tt);
+                  has_place = false;
+                  asleep = [];
+                  is_served = IsServed.reads_action (there.usual.is_clean known.is_clean) omega;
+                  owns = there.usual.owns;
+                  attribute = there.usual.attribute;
+                })))
+      ]
