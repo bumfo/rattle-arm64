@@ -1,0 +1,217 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the five functions about waiting have in common, and which service the kernel beside does for each.
+
+from A64.Machine.State use State
+from MacOS.Contracts.Contract use int_in, is_plain_wait
+use MacOS.Function.{Function}
+from MacOS.Function use Function, sched_yield, wait_on, wait_on_with_timeout, wake_all, wake_any
+from MacOS.Numbers use OS_CLOCK_MACH_ABSOLUTE_TIME
+from Prim.Native.Nat use ℕ
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use only_if
+use RattleThreads.Kernel.{Service}
+from RattleThreads.Kernel use Service, finds_transfer, kernel_writes, waits, wakes, yields
+from RattleWhole.Asking use HasRegion, asked_so, if_asked
+from RattleWhole.Calls use claims, has_limit, writes_in
+from RattleWhole.Host use call_service, is_mmap, later_service, resumed, wakes_plainly
+from RattleWhole.Libsystem use FindsAfter, Fixed, Ghost, is_outside, quiet_call, returns
+use RattleWhole.Pieces as Pieces
+from RattleWhole.Pieces use Area, area_of
+from RattleWhole.Positions use IsAsked
+from RattleWhole.Services use answers_by
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_waiting : Function → Bool
+is_waiting wait_on = true
+is_waiting wait_on_with_timeout = true
+is_waiting wake_any = true
+is_waiting wake_all = true
+is_waiting sched_yield = true
+is_waiting _ = false
+
+abbrev pub is_waits : Area → Bool
+is_waits Pieces.waits = true
+is_waits _ = false
+
+pub in_area : (function : Function) → area_of function ≡ Pieces.waits → is_waiting function ≡ true
+in_area wait_on _ = refl
+in_area wait_on_with_timeout _ = refl
+in_area wake_any _ = refl
+in_area wake_all _ = refl
+in_area sched_yield _ = refl
+in_area Function.mmap never = absurd (false≢true (ap is_waits never))
+in_area Function.munmap never = absurd (false≢true (ap is_waits never))
+in_area Function.mprotect never = absurd (false≢true (ap is_waits never))
+in_area Function.attribute_init never = absurd (false≢true (ap is_waits never))
+in_area Function.attribute_set_detached never = absurd (false≢true (ap is_waits never))
+in_area Function.create_thread never = absurd (false≢true (ap is_waits never))
+in_area Function.sigaction never = absurd (false≢true (ap is_waits never))
+in_area Function.errno_address never = absurd (false≢true (ap is_waits never))
+in_area Function.exit never = absurd (false≢true (ap is_waits never))
+in_area _ never = absurd (false≢true (ap is_waits never))
+
+pub has_no_row : (function : Function) → is_waiting function ≡ true → answers_by function ≡ none
+has_no_row wait_on _ = refl
+has_no_row wait_on_with_timeout _ = refl
+has_no_row wake_any _ = refl
+has_no_row wake_all _ = refl
+has_no_row sched_yield _ = refl
+has_no_row _ never = absurd (false≢true never)
+
+pub isnt_quiet : (fixed : Fixed) (s : State) (ghost : Ghost) (function : Function)
+    → is_waiting function ≡ true
+    → quiet_call fixed s ghost function ≡ none
+isnt_quiet _ _ _ wait_on _ = refl
+isnt_quiet _ _ _ wait_on_with_timeout _ = refl
+isnt_quiet _ _ _ wake_any _ = refl
+isnt_quiet _ _ _ wake_all _ = refl
+isnt_quiet _ _ _ sched_yield _ = refl
+isnt_quiet _ _ _ _ never = absurd (false≢true never)
+
+isnt_mmap : (function : Function) → is_waiting function ≡ true → is_mmap function ≡ true → ⊥
+isnt_mmap Function.mmap never _ = false≢true never
+isnt_mmap _ _ never = false≢true never
+
+-- The runtime looks at no result of these, and at no `errno` after them.
+pub finds_anything : (function : Function) (s : State) (result : ℤ) (x0 errno : ℕ)
+    → is_waiting function ≡ true
+    → FindsAfter function s result x0 errno
+finds_anything wait_on _ _ _ _ _ = tt
+finds_anything wait_on_with_timeout _ _ _ _ _ = tt
+finds_anything wake_any _ _ _ _ _ = tt
+finds_anything wake_all _ _ _ _ _ = tt
+finds_anything sched_yield _ _ _ _ _ = tt
+finds_anything _ _ _ _ _ never = absurd (false≢true never)
+
+pub keeps_region :
+    (fixed : Fixed) (region_start : ℕ) (s : State) (ghost : Ghost) (answer : ℤ)
+    (function : Function)
+    → fixed.entries s.pc ≡ some function
+    → is_waiting function ≡ true
+    → resumed fixed region_start s ghost answer ≡ record ghost { doing = returns answer }
+keeps_region _ _ _ _ _ Function.mmap _ never = absurd (false≢true never)
+keeps_region _ _ _ _ _ Function.munmap _ never = absurd (false≢true never)
+keeps_region _ _ _ _ _ _ is _ = rw is refl
+
+pub writes_nothing_more : (fixed : Fixed) (s : State) (service : Service) (function : Function)
+    → is_waiting function ≡ true
+    → writes_in fixed s function service ≡ kernel_writes service
+writes_nothing_more _ _ _ Function.create_thread never = absurd (false≢true never)
+writes_nothing_more _ _ _ _ _ = refl
+
+-- ## The services
+
+-- The time is in a register, so the service has an empty buffer for it.
+abbrev pub limit_of : Function → Option Range
+limit_of function = cond (has_limit function) (some (range 0 0)) none
+
+abbrev finds_none : Service → Bool
+finds_none (finds_transfer _) = false
+finds_none _ = true
+
+mod _ (fixed : Fixed) (region_start : ℕ) (s : State) (ghost : Ghost) where
+  pub has_region : (function : Function) {asked : Service}
+      → is_waiting function ≡ true
+      → call_service fixed region_start s ghost function ≡ some asked
+      → HasRegion ghost.home
+  has_region function kind asks = elim (asked_so fixed region_start s ghost function asks) [
+    | inl (_, is_map, _) ↦ absurd (isnt_mmap function kind is_map)
+    | inr (region, _) ↦ region
+  ]
+
+  -- What a call with such a condition asks for.
+  pub asks_if : {function : Function} (test : Bool) {service asked : Service}
+      → is_waiting function ≡ true
+      → later_service fixed region_start s ghost function ≡ only_if test service
+      → call_service fixed region_start s ghost function ≡ some asked
+      → (test ≡ true) × (service ≡ asked)
+  asks_if {function} test kind same asks =
+      elim (asked_so fixed region_start s ghost function asks) [
+        | inl (_, is_map, _) ↦ absurd (isnt_mmap function kind is_map)
+        | inr (_, later) ↦ if_asked test (sym same ∙ later)
+      ]
+
+  -- Such a service isn't one that finds its buffers in memory.
+  its : {asked service wanted : Service}
+      → finds_none wanted ≡ true
+      → wanted ≡ asked
+      → IsAsked asked service
+      → service ≡ wanted
+  its {service} {wanted} plain same =
+      subst (λ asked. IsAsked asked service → service ≡ wanted) same (by_kind wanted plain)
+    where
+      by_kind :
+          (wanted : Service) → finds_none wanted ≡ true → IsAsked wanted service → service ≡ wanted
+      by_kind (finds_transfer _) never _ = absurd (false≢true never)
+      by_kind _ _ is = is
+
+  pub waits_so : (function : Function) {asked service : Service}
+      → (function ≡ wait_on) ⊎ (function ≡ wait_on_with_timeout)
+      → call_service fixed region_start s ghost function ≡ some asked
+      → IsAsked asked service
+      → service ≡ waits (s.x 0) (s.x 1) (limit_of function)
+  waits_so function {asked} {service} (inl is) =
+      subst⁻¹
+        (λ function.
+          call_service fixed region_start s ghost function ≡ some asked
+          → IsAsked asked service
+          → service ≡ waits (s.x 0) (s.x 1) (limit_of function))
+        is
+        λ asks.
+          its refl
+            (asks_if {function = wait_on} (is_plain_wait s && is_outside s (range (s.x 0) 4)) refl
+              refl asks).1
+  waits_so function {asked} {service} (inr is) =
+      subst⁻¹
+        (λ function.
+          call_service fixed region_start s ghost function ≡ some asked
+          → IsAsked asked service
+          → service ≡ waits (s.x 0) (s.x 1) (limit_of function))
+        is
+        λ asks.
+          its refl
+            (asks_if {function = wait_on_with_timeout}
+              (is_plain_wait s
+                && eqb (int_in s 4) OS_CLOCK_MACH_ABSOLUTE_TIME
+                && ltb 0 (s.x 5)
+                && is_outside s (range (s.x 0) 4))
+              refl refl asks).1
+
+  pub wakes_one_so : {asked service : Service}
+      → call_service fixed region_start s ghost wake_any ≡ some asked
+      → IsAsked asked service
+      → service ≡ wakes (s.x 0) (some 1)
+  wakes_one_so asks = its refl (asks_if {function = wake_any} (wakes_plainly s) refl refl asks).1
+
+  pub wakes_all_so : {asked service : Service}
+      → call_service fixed region_start s ghost wake_all ≡ some asked
+      → IsAsked asked service
+      → service ≡ wakes (s.x 0) none
+  wakes_all_so asks = its refl (asks_if {function = wake_all} (wakes_plainly s) refl refl asks).1
+
+  pub yields_so : {asked service : Service}
+      → call_service fixed region_start s ghost sched_yield ≡ some asked
+      → IsAsked asked service
+      → service ≡ yields
+  yields_so asks = its refl (asks_if {function = sched_yield} true refl refl asks).1
+
+  -- None of them claims the first thread's stack.
+  pub claims_nothing : (function : Function) {asked service : Service}
+      → is_waiting function ≡ true
+      → call_service fixed region_start s ghost function ≡ some asked
+      → IsAsked asked service
+      → claims service ≡ false
+  claims_nothing wait_on _ asks is = ap claims (waits_so wait_on (inl refl) asks is)
+  claims_nothing wait_on_with_timeout _ asks is =
+      ap claims (waits_so wait_on_with_timeout (inr refl) asks is)
+  claims_nothing wake_any _ asks is = ap claims (wakes_one_so asks is)
+  claims_nothing wake_all _ asks is = ap claims (wakes_all_so asks is)
+  claims_nothing sched_yield _ asks is = ap claims (yields_so asks is)
+  claims_nothing _ never _ _ = absurd (false≢true never)

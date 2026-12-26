@@ -1,0 +1,270 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Scene` with another program: its code is what the runtime has behind a thread's last `munmap`, and `brk #1`. The
+-- first thread is at the `brk`. The second has done with its region. Before the call its stores had come to memory,
+-- so that memory has what `save_c` stored.
+
+use ByteOrder.Buffers as Small
+from MacOS.Function use Function, munmap
+from MacOS.Machine.Environment use Environment, Page, is_in, is_some, no_rights, page_of
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use Thread
+from MacOS.Numbers use address_end, page_bytes
+from MacOSOrder.Buffers use Buffer
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use code_only
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use in_range, range
+from RattleWhole.Examples use other_c_stack, saves
+from RattleWhole.Filling use through_apart
+from RattleWhole.Host use Loading, child_ends, has_words
+from RattleWhole.Libsystem use Fixed
+from RattleWhole.Memory use is_live
+from RattleWhole.Saved use saved_places, saved_words
+use RattleWhole.Scene
+from RattleWhole.Scene use
+    code_at, code_page, data_at, open_page, other_region, page_with, pages, pages_fit, region_at,
+    region_bytes, registers_at_start
+from RattleWhole.Stage use PagesFit
+from RattleWhole.Stores use words_within
+from native.Bool use eqb
+from native.List use get_or, replicate
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub code_words : List ℕ
+code_words = child_ends ++ [ 0xd4200020 ]
+
+abbrev pub is_code : (address : ℕ) → Bool
+is_code = in_range (range code_at 72)
+
+abbrev pub code_byte : (address : ℕ) → ℕ
+code_byte address =
+    get_or code_words ((address - code_at) / 4) 0 / 256 ^ ((address - code_at) % 4) % 256
+
+abbrev pub image : Image
+image = record {
+  bytes = λ address. cond (is_code address) (some (code_byte address)) none;
+  code = range code_at 72;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+pub has_ends : has_words image code_at child_ends ≡ true
+unfolding Rattle.assembler.specs.Aarch64.Chip.word_at
+has_ends = refl
+
+abbrev pub entries : (address : ℕ) → Option Function
+entries address = cond (eqb address 4096) (some munmap) none
+
+abbrev pub fixed : Fixed
+fixed = record {
+  image = image;
+  entries = entries;
+  attribute_at = data_at;
+  region_size = region_bytes;
+}
+
+abbrev pub loading : Loading
+loading = record {
+  fixed = fixed;
+  is_loaded = RattleWhole.Scene.loading.is_loaded;
+  is_loaded_writable = RattleWhole.Scene.loading.is_loaded_writable;
+}
+
+is_there : (test : Bool) {byte some_byte : ℕ}
+    → cond test (cond test (some some_byte) none) none ≡ some byte
+    → test ≡ true
+is_there true _ = refl
+is_there false never = absurd (none-ne-some _ never)
+
+is_byte : (test : Bool) {byte some_byte : ℕ}
+    → cond test (cond test (some some_byte) none) none ≡ some byte
+    → cond test some_byte 0 ≡ byte
+is_byte true is = some-injective _ _ is
+is_byte false never = absurd (none-ne-some _ never)
+
+outside : (address : ℕ) (test : Bool) {function : Function}
+    → eqb address 4096 ≡ test
+    → cond test (some munmap) none ≡ some function
+    → (code_only image).bytes address ≡ none
+outside address true is _ = let isnt : is_code address ≡ false = grind only is in rw isnt refl
+outside _ false _ never = absurd (none-ne-some _ never)
+
+-- ## Memory
+
+-- What `save_c` has stored is there.
+abbrev pub code_bytes : (address : ℕ) → ℕ
+code_bytes address = cond (is_code address) (code_byte address) 0
+
+abbrev pub memory : (address : ℕ) → ℕ
+memory = Small.through saves code_bytes
+
+pub constants : (address byte : ℕ)
+    → (code_only image).bytes address ≡ some byte
+    → (loading.is_loaded address ≡ true)
+      × (loading.is_loaded_writable address ≡ false)
+      × (memory address ≡ byte)
+constants address byte found =
+    let inside = is_there (is_code address) found in
+    (grind only inside, grind only inside,
+      through_apart {own = in_range (range other_c_stack 224)} saves code_bytes address
+          (words_within other_c_stack 28 (saved_words (registers_at_start 1))
+            (in_range (range other_c_stack 224)) (saved_places (registers_at_start 1)) λ _ is. is)
+          (grind only inside)
+        ∙ is_byte (is_code address) found)
+
+-- A store changes bytes to bytes.
+through_small : (stores : Buffer) {ram : ℕ → ℕ}
+    → ((address : ℕ) → ram address < 256)
+    → (address : ℕ) → Small.through stores ram address < 256
+unfolding Small.through ByteOrder.Language.byte
+through_small [] small = small
+through_small (first ∷ rest) small =
+    through_small rest
+      λ address. by_test (ByteOrder.Language.covers first.write address) (small address)
+  where
+    by_test : (test : Bool) {new old : ℕ} → old < 256 → cond test (new % 256) old < 256
+    by_test true _ = omega
+    by_test false is = is
+
+code_is_small : (address : ℕ) → code_bytes address < 256
+code_is_small address = by_test (is_code address)
+  where
+    by_test : (test : Bool) → cond test (code_byte address) 0 < 256
+    by_test true = omega
+    by_test false = omega
+
+pub are_small : (address : ℕ) → memory address < 256
+are_small = through_small saves code_is_small
+
+-- ## Pages
+
+-- The pages of the first thread's region, and of the second's while it has one.
+mod _ (has_region : Bool) where
+  abbrev pub regions : (page : ℕ) → Option Page
+  regions page = cond (eqb page 786432) (some (page_with no_rights none)) (
+      cond (is_in 786433 7 page) (some open_page)
+        (cond (has_region && is_in 1048576 8 page) (some open_page) none))
+
+  abbrev pub mapped : (address : ℕ) → Bool
+  mapped address =
+      in_range (range (region_at + 2 ^ 14) (7 * 2 ^ 14)) address
+      || has_region && in_range (range other_region (2 ^ 17)) address
+
+  abbrev pub is_made : (address : ℕ) → Option (List ℕ × Bool)
+  is_made address = cond (eqb address data_at) (some (replicate 64 0, true)) none
+
+  abbrev pub environment : Environment
+  environment = record (RattleWhole.Scene.environment regions is_made []) {
+    code = λ address. cond (is_code address) (code_byte address) 0;
+    entries = entries;
+  }
+
+  low : (page : ℕ) (it : Page) → regions page ≡ some it → page * page_bytes < address_end
+  low page it =
+      by_test (eqb page 786432) (is_in 786433 7 page) (has_region && is_in 1048576 8 page) refl refl
+        refl
+    where
+      by_test : (one two three : Bool)
+          → eqb page 786432 ≡ one
+          → is_in 786433 7 page ≡ two
+          → has_region && is_in 1048576 8 page ≡ three
+          → cond one
+              (some (page_with no_rights none))
+              (cond two (some open_page) (cond three (some open_page) none))
+            ≡ some it
+          → page * page_bytes < address_end
+      by_test true _ _ same _ _ _ = grind only same
+      by_test false true _ _ same _ _ = grind only same
+      by_test false false true _ _ same _ = grind only same
+      by_test false false false _ _ _ never = absurd (none-ne-some _ never)
+
+  none_opens : (page : ℕ) (it : Page) → regions page ≡ some it → is_some it.opened_by ≡ false
+  none_opens page it =
+      by_test (eqb page 786432) (is_in 786433 7 page) (has_region && is_in 1048576 8 page)
+    where
+      closed : {one : Page} → some one ≡ some it → is_some one.opened_by ≡ is_some it.opened_by
+      closed same = ap (λ (page : Page). is_some page.opened_by) (some-injective _ _ same)
+
+      by_test : (one two three : Bool)
+          → cond one
+              (some (page_with no_rights none))
+              (cond two (some open_page) (cond three (some open_page) none))
+            ≡ some it
+          → is_some it.opened_by ≡ false
+      by_test true _ _ same = sym (closed same)
+      by_test false true _ same = sym (closed same)
+      by_test false false true same = sym (closed same)
+      by_test false false false never = absurd (none-ne-some _ never)
+
+  pub are_open :
+      (address : ℕ) → mapped address ≡ true → pages regions (page_of address) ≡ some open_page
+  are_open address is =
+      let page = page_of address in
+      let not_1 : eqb page 262144 ≡ false = grind only is in
+      let not_2 : eqb page 262145 ≡ false = grind only is in
+      let not_3 : is_in 524224 65 page ≡ false = grind only is in
+      let not_4 : is_in 2097152 17 page ≡ false = grind only is in
+      let not_5 : eqb page 786432 ≡ false = grind only is in
+      let one : is_in 786433 7 page || has_region && is_in 1048576 8 page ≡ true = grind only is in
+      rw (not_1, not_2, not_3, not_4, not_5) (either_way (is_in 786433 7 page) one)
+    where
+      either_way : (first : Bool) {second : Bool}
+          → first || second ≡ true
+          → cond first (some open_page) (cond second (some open_page) none) ≡ some open_page
+      either_way true _ = refl
+      either_way false is = rw is refl
+
+  has_code_page :
+      (address : ℕ) → is_code address ≡ true → pages regions (page_of address) ≡ some code_page
+  has_code_page address inside =
+      ap (pages regions) let is : page_of address ≡ 262144 = grind only inside in is
+
+  mod _ (threads : ThreadId → Thread)
+      (two : (id : ThreadId) → is_live (threads id) ≡ true → id < 2) where
+    fits_there :
+        PagesFit RattleWhole.Scene.loading region_at
+          (RattleWhole.Scene.environment regions is_made [])
+          threads mapped
+          (λ _. false)
+          true
+    fits_there =
+        pages_fit regions is_made [] threads mapped true two are_open (λ _. (no_rights, refl))
+          (λ address is same. grind only (is, same))
+          (λ page it is opens. absurd (false≢true (sym (none_opens page it is) ∙ opens))) low
+
+    pub fits : PagesFit loading region_at environment threads mapped (λ _. false) true
+    fits = record {
+      entries = refl;
+      code = λ address byte found.
+          let inside = is_there (is_code address) found in
+          (is_byte (is_code address) found, code_page, has_code_page address inside, refl, refl,
+            refl);
+      functions = λ address _ is. outside address (eqb address 4096) refl is;
+      loaded = fits_there.loaded;
+      writable = fits_there.writable;
+      writable_too = fits_there.writable_too;
+      loaded_elsewhere = fits_there.loaded_elsewhere;
+      loaded_apart = fits_there.loaded_apart;
+      opening = fits_there.opening;
+      inputs = fits_there.inputs;
+      mapped_too = fits_there.mapped_too;
+      none_leaves = fits_there.none_leaves;
+      are_low = fits_there.are_low;
+      attribute = fits_there.attribute;
+      guard = fits_there.guard;
+      first_errno = fits_there.first_errno;
+      first_errno_is_aligned = fits_there.first_errno_is_aligned;
+      stacks = λ id live isnt.
+          let it = fits_there.stacks id live isnt in
+          record { pages = it.pages; is_enough = it.is_enough; errno_is_above = it.errno_is_above };
+      returns_outside = λ _ _. (refl, refl);
+    }

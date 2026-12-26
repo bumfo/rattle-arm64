@@ -1,0 +1,511 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A state in which the second thread is where its first function returns to, with everything that the relation asks for,
+-- and the Mac's step from there. Then what isn't true of the end of a thread. `Scene` has neither `munmap` nor the
+-- thread's last instructions, so this process has both besides.
+
+from A64.Machine.State use State
+use ByteOrder.Buffers as Small
+from MacOS.Function use Function, munmap
+from MacOS.Machine.Environment use
+    Environment, Page, free_thread, is_in, is_some, no_rights, ours, page_of, read_write
+from MacOS.Machine.Interface use
+    Event, ThreadId, mapped, noticed, thread_ended, thread_started, unmapped
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Process, Thread, ended, ready
+use MacOS.Machine.Step.{RawStep, Serves}
+from MacOS.Machine.Step use Step, progress, takes
+from MacOS.Numbers use address_end, page_bytes
+use MacOSOrder.Buffers.{Calls}
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Aarch64.Chip use but_x18, code_only
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use mapped_bytes, new_threads, unmappings
+from RattleFunction.Processor use Image, Processor
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Store
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task
+from RattleWhole.Alike use HasLeft
+from RattleWhole.Ends.Region use HasRegion
+from RattleWhole.Examples use
+    both_of, first_ghost, first_state, other_c_stack, other_ghost, other_state, registers_with,
+    takes as asks_for
+from RattleWhole.Host use Loading, PlaceOf, child_ends, has_words, mac_host
+from RattleWhole.Lands use Mirrors, store_of
+from RattleWhole.Libsystem use Fixed, Ghost, is_over, mac_chip
+from RattleWhole.Memory use is_live, is_own
+from RattleWhole.Pieces use StepsOf
+from RattleWhole.Positions use Position
+from RattleWhole.Scene use
+    code_at, code_page, code_words, data_at, entries, environment, fixed, isnt_own, loading, on_mac,
+    open_page, page_with, pages, pages_fit, place, region_at, region_bytes, registers_at_start
+from RattleWhole.Sides use Keeps, Next
+from RattleWhole.Stage use HaveBytes, PagesFit, Stage, mac_relation
+from RattleWhole.Stores use plain_store
+from RattleWhole.Threads.Whole use threads as follows_threads
+from native.Bool use eqb
+from native.List use get_or, replicate
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The file
+
+abbrev all_words : List ℕ
+all_words = code_words ++ child_ends
+
+abbrev byte_at : (address : ℕ) → ℕ
+byte_at address =
+    get_or all_words ((address - code_at) / 4) 0 / 256 ^ ((address - code_at) % 4) % 256
+
+abbrev in_code_bytes : (address : ℕ) → Bool
+in_code_bytes = in_range (range code_at 136)
+
+abbrev with_ends : Image
+with_ends = record fixed.image {
+  bytes = λ address. cond (in_code_bytes address) (some (byte_at address)) none;
+  code = range code_at 136;
+}
+
+abbrev entries_too : (address : ℕ) → Option Function
+entries_too address = cond (eqb address 28672) (some munmap) (entries address)
+
+abbrev fixed_too : Fixed
+fixed_too = record fixed { image = with_ends; entries = entries_too }
+
+abbrev loading_too : Loading
+loading_too = record {
+  fixed = fixed_too;
+  is_loaded = loading.is_loaded;
+  is_loaded_writable = loading.is_loaded_writable;
+}
+
+ends_there : has_words with_ends (code_at + 68) child_ends ≡ true
+unfolding Rattle.assembler.specs.Aarch64.Chip.word_at
+ends_there = refl
+
+abbrev place_too : PlaceOf loading_too
+place_too = record {
+  start = place.start;
+  is_aligned = place.is_aligned;
+  is_high = place.is_high;
+  is_low = place.is_low;
+  is_apart = place.is_apart;
+}
+
+-- ## Memory
+
+-- The first thread's region is left. The second one has unmapped what it ran on.
+abbrev region_pages : (page : ℕ) → Option Page
+region_pages page =
+    cond (eqb page 786432) (some (page_with no_rights none))
+      (cond (is_in 786433 7 page) (some open_page) none)
+
+abbrev still_mapped : (address : ℕ) → Bool
+still_mapped = in_range (range (region_at + 2 ^ 14) (7 * 2 ^ 14))
+
+abbrev bytes_too : (address : ℕ) → ℕ
+bytes_too address = cond (in_code_bytes address) (byte_at address) 0
+
+abbrev is_made : (address : ℕ) → Option (List ℕ × Bool)
+is_made address = cond (eqb address data_at) (some (replicate 64 0, true)) none
+
+abbrev environment_too : Environment
+environment_too = record (environment region_pages is_made []) {
+  code = bytes_too;
+  entries = entries_too;
+}
+
+abbrev events : List Event
+events = [ noticed 0 (mapped region_bytes), noticed 0 (mapped (2 ^ 17)),
+    noticed 0 (thread_started 1), noticed 1 unmapped ]
+
+is_inside : (test : Bool) {byte some_byte : ℕ}
+    → cond test (cond test (some some_byte) none) none ≡ some byte
+    → test ≡ true
+is_inside true _ = refl
+is_inside false never = absurd (none-ne-some _ never)
+
+is_byte : (test : Bool) {byte some_byte : ℕ}
+    → cond test (cond test (some some_byte) none) none ≡ some byte
+    → cond test some_byte 0 ≡ byte
+is_byte true is = some-injective _ _ is
+is_byte false never = absurd (none-ne-some _ never)
+
+-- No function is there.
+isnt_code : (address : ℕ) (function : Function)
+    → entries_too address ≡ some function
+    → in_code_bytes address ≡ false
+isnt_code address function is = by_test (in_code_bytes address) refl
+  where
+    by_test : (test : Bool) → in_code_bytes address ≡ test → in_code_bytes address ≡ false
+    by_test false isnt = isnt
+    by_test true inside =
+        let not_1 : eqb address 4096 ≡ false = grind only inside in
+        let not_2 : eqb address 8192 ≡ false = grind only inside in
+        let not_3 : eqb address 12288 ≡ false = grind only inside in
+        let not_4 : eqb address 16384 ≡ false = grind only inside in
+        let not_5 : eqb address 20480 ≡ false = grind only inside in
+        let not_6 : eqb address 24576 ≡ false = grind only inside in
+        let not_7 : eqb address 28672 ≡ false = grind only inside in
+        let not_8 : eqb address 32768 ≡ false = grind only inside in
+        absurd
+          (none-ne-some _ (sym (rw (not_1, not_2, not_3, not_4, not_5, not_6, not_7, not_8) refl) ∙ is))
+
+are_small : (address : ℕ) → bytes_too address < 256
+are_small address = by_test (in_code_bytes address)
+  where
+    by_test : (test : Bool) → cond test (byte_at address) 0 < 256
+    by_test true = omega
+    by_test false = omega
+
+constants : (address byte : ℕ)
+    → (code_only with_ends).bytes address ≡ some byte
+    → (loading.is_loaded address ≡ true)
+      × (loading.is_loaded_writable address ≡ false)
+      × (bytes_too address ≡ byte)
+constants address byte found =
+    let inside = is_inside (in_code_bytes address) found in
+    (grind only inside, grind only inside, is_byte (in_code_bytes address) found)
+
+mod _ (threads : ThreadId → Thread) (views : ThreadId → Buffer) where
+  abbrev on_the_mac : Process buffers
+  on_the_mac = record (on_mac region_pages is_made [] threads 2 views events) {
+    environment = environment_too;
+    memory = bytes_too;
+  }
+
+is_open : (address : ℕ)
+    → still_mapped address ≡ true
+    → pages region_pages (page_of address) ≡ some open_page
+is_open address is =
+    let page = page_of address in
+    let not_1 : eqb page 262144 ≡ false = grind only is in
+    let not_2 : eqb page 262145 ≡ false = grind only is in
+    let not_3 : is_in 524224 65 page ≡ false = grind only is in
+    let not_4 : is_in 2097152 17 page ≡ false = grind only is in
+    let not_5 : eqb page 786432 ≡ false = grind only is in
+    let one : is_in 786433 7 page ≡ true = grind only is in
+    rw (not_1, not_2, not_3, not_4, not_5, one) refl
+
+mod _ (threads : ThreadId → Thread)
+    (two : (id : ThreadId) → is_live (threads id) ≡ true → id < 2) where
+  fits : PagesFit loading_too region_at environment_too threads still_mapped (λ _. false) true
+  fits =
+      let there =
+        pages_fit region_pages is_made [] threads still_mapped true two is_open
+          (λ _. (no_rights, refl)) (λ address is same. grind only (is, same)) are_ours are_low in
+      record {
+        entries = refl;
+        code = λ address byte found.
+            let inside = is_inside (in_code_bytes address) found in
+            (is_byte (in_code_bytes address) found, code_page,
+              ap (pages region_pages) let is : page_of address ≡ 262144 = grind only inside in is,
+              refl, refl, refl);
+        functions =
+            λ address function is. let outside = isnt_code address function is in rw outside refl;
+        loaded = there.loaded;
+        writable = there.writable;
+        writable_too = there.writable_too;
+        loaded_elsewhere = there.loaded_elsewhere;
+        loaded_apart = there.loaded_apart;
+        opening = there.opening;
+        inputs = there.inputs;
+        mapped_too = there.mapped_too;
+        none_leaves = there.none_leaves;
+        are_low = there.are_low;
+        attribute = there.attribute;
+        guard = there.guard;
+        first_errno = there.first_errno;
+        first_errno_is_aligned = there.first_errno_is_aligned;
+        stacks = λ id lives isnt_first.
+            let its = there.stacks id lives isnt_first in
+            record {
+              pages = its.pages;
+              is_enough = its.is_enough;
+              errno_is_above = its.errno_is_above;
+            };
+        returns_outside = λ _ _. (refl, refl);
+      }
+    where
+      are_ours : (page : ℕ) (it : Page)
+          → region_pages page ≡ some it
+          → is_some it.opened_by ≡ true
+          → (it.owner ≡ ours) × (it.rights ≡ read_write)
+      are_ours page it = by_test (eqb page 786432) (is_in 786433 7 page)
+        where
+          -- No call has yet to give a page over.
+          by_test : (one two : Bool)
+              → cond one (some (page_with no_rights none)) (cond two (some open_page) none)
+                ≡ some it
+              → is_some it.opened_by ≡ true
+              → (it.owner ≡ ours) × (it.rights ≡ read_write)
+          by_test true _ same opens = absurd (false≢true
+                (ap (λ (page : Page). is_some page.opened_by) (some-injective _ _ same) ∙ opens))
+          by_test false true same opens = absurd (false≢true
+                (ap (λ (page : Page). is_some page.opened_by) (some-injective _ _ same) ∙ opens))
+          by_test false false never _ = absurd (none-ne-some _ never)
+
+      are_low :
+          (page : ℕ) (it : Page) → region_pages page ≡ some it → page * page_bytes < address_end
+      are_low page it = by_test (eqb page 786432) (is_in 786433 7 page) refl refl
+        where
+          by_test : (one two : Bool)
+              → eqb page 786432 ≡ one
+              → is_in 786433 7 page ≡ two
+              → cond one (some (page_with no_rights none)) (cond two (some open_page) none)
+                ≡ some it
+              → page * page_bytes < address_end
+          by_test true _ same _ _ = grind only same
+          by_test false true _ inside _ = grind only inside
+          by_test false false _ _ never = absurd (none-ne-some _ never)
+
+-- ## The second thread has come to its end
+
+is_empty : Buffer → Bool
+is_empty [] = true
+is_empty _ = false
+
+is_ready : Thread → Bool
+is_ready (ready _) = true
+is_ready _ = false
+
+mod _ (abi : Abi (mac_chip fixed_too)) where
+  -- C's registers are as libpthread left them.
+  abbrev at_end : State
+  at_end = record (registers_at_start 1) { pc = (registers_at_start 1).x 30 }
+
+  -- Beside, the thread is still at the `munmap` that has given up its region.
+  abbrev at_munmap : State
+  at_munmap = record other_state { pc = 28672; x = λ n. cond (eqb n 30) (code_at + 68) 0 }
+
+  abbrev is_done_ghost : Ghost
+  is_done_ghost = record other_ghost { doing = is_over }
+
+  abbrev Q : Processor
+  Q = processor_of (mac_chip fixed_too) abi
+
+  abbrev first_beside : Task Q
+  first_beside = Middle.ready (registers_with first_state refl, first_ghost)
+
+  abbrev ends_beside : Task Q
+  ends_beside = Middle.ready (registers_with at_munmap refl, is_done_ghost)
+
+  only_two : (second : Thread) (id : ThreadId)
+      → is_live (both_of (ready (but_x18 7 first_state)) second Mac.absent id) ≡ true
+      → id < 2
+  only_two _ zero _ = omega
+  only_two _ (suc zero) _ = omega
+  only_two _ (suc (suc _)) never = absurd (false≢true never)
+
+  abbrev with_second : (second : Thread) (view : Buffer) → Process buffers
+  with_second second view =
+      on_the_mac (both_of (ready (but_x18 7 first_state)) second Mac.absent) (both_of [] view [])
+
+  abbrev beside_so : (second : Task Q) (buffer : List Store) → Middle.Process Q
+  beside_so second buffer = record {
+    tasks = both_of first_beside second Middle.absent;
+    task_count = 2;
+    memory = record { ram = bytes_too; buffers = both_of [] buffer [] };
+    mapped = still_mapped;
+    leaving = λ _. false;
+    stable = λ _ _. false;
+    trace = [];
+    ledger = record {
+      asked = elim [ mapped_bytes ↦ 2 ^ 17 | unmappings ↦ 1 | new_threads ↦ 1 ];
+      refused_maps = λ _. 0;
+      refused_threads = 0;
+    };
+    is_set_up = true;
+    has_stack = true;
+    main_stack = range (region_at + 2 ^ 14) (7 * 2 ^ 14);
+    ended = none;
+  }
+
+  stage_so : (view : Buffer) (buffer : List Store)
+      → Mirrors (is_own data_at (with_second (ready at_end) view) 1) false view buffer
+      → HaveBytes loading_too abi view
+      → Stage loading_too abi asks_for true place_too
+          (with_second (ready at_end) view)
+          (beside_so ends_beside buffer)
+  unfolding load Small.through replicate ByteOrder.Language.covers ByteOrder.Language.in_part
+      Rattle.assembler.specs.Aarch64.Chip.word_at RattleWhole.Alike.runs_alone
+  stage_so view buffer same have = record {
+    left = λ _. 3000;
+    positions = elim [
+      | zero ↦ Position.in_code (record {
+        alike = (7, refl);
+        runs = refl;
+        usual = record {
+          owns = record { errno = refl; home = (refl, refl, refl); place = tt; sleeps = refl };
+          attribute = record { known = replicate 64 0; is_noted = refl; is_there = refl };
+          is_clean = λ never. absurd (false≢true never);
+        };
+        has_left = omega;
+      })
+      | suc zero ↦ Position.ending (record {
+        is_there = refl;
+        runs = refl;
+        isnt_first = λ never. absurd (omega only never);
+        is_other = refl;
+        stack = refl;
+        count = 0;
+        has_left = HasLeft.between omega;
+        last = record { state = at_end; memory = Small.through view bytes_too };
+        ends_in = refl;
+        goes_back = refl;
+        keeps = record {
+          registers = λ _ _ _. refl;
+          stack = refl;
+          vectors = λ _ _ _. refl;
+          fpcr = refl;
+        };
+        awake = refl;
+        has_code = refl;
+        stands = λ never. absurd (false≢true (sym never));
+      })
+      | suc (suc _) ↦ Position.isnt_there (refl, refl)
+    ];
+    memory = record {
+      ram = λ _ _. refl;
+      stores = elim [ zero ↦ Mirrors.nothing | suc zero ↦ same | suc (suc _) ↦ Mirrors.nothing ];
+      apart =
+          isnt_own region_pages is_made []
+            (both_of (ready (but_x18 7 first_state)) (ready at_end) Mac.absent) 2
+            (both_of [] view []) events (only_two (ready at_end)) still_mapped is_open
+            λ address is. (grind only is, grind only is);
+    };
+    constants = constants;
+    have_bytes = elim [ zero ↦ tt | suc zero ↦ have | suc (suc _) ↦ tt ];
+    are_bytes = are_small;
+    stable = λ _ _ never. absurd (false≢true never);
+    same_count = refl;
+    none_beyond = elim [
+      | zero ↦ λ never. absurd (omega only never)
+      | suc zero ↦ λ never. absurd (omega only never)
+      | suc (suc _) ↦ λ _. refl
+    ];
+    runs = refl;
+    same_trace = refl;
+    ledger = record {
+      asked = elim [ mapped_bytes ↦ omega | unmappings ↦ omega | new_threads ↦ omega ];
+      starts = λ never. absurd (false≢true (sym never));
+      refused_maps = λ _. omega;
+      refused_threads = omega;
+    };
+    is_early = λ never. absurd (false≢true (sym never));
+    pages =
+        fits (both_of (ready (but_x18 7 first_state)) (ready at_end) Mac.absent)
+          (only_two (ready at_end));
+  }
+
+  pub about_to_end :
+      Stage loading_too abi asks_for true place_too
+        (with_second (ready at_end) [])
+        (beside_so ends_beside [])
+  about_to_end = stage_so [] [] Mirrors.nothing tt
+
+  -- Its stack goes with it.
+  pub ends_it :
+      (after : Process buffers) × Step
+        (with_second (ready at_end) [])
+        (record { activity = progress 1; event = some (noticed 1 thread_ended) })
+        after
+      × (after.environment.pages (page_of other_c_stack) ≡ none)
+  ends_it = (_, takes refl (RawStep.finish {id = 1} refl refl (Calls.calls λ _. refl)) tt, refl)
+
+  -- So whatever keeps the machine beside sound and calm has a step beside this one, and the relation after it.
+  pub is_followed :
+      (may_hang : HangingCalls) (first : PlaceOf loading_too → Middle.Process Q)
+      (keeps : Keeps (mac_host loading_too abi place_too) (beside_so ends_beside []))
+      → HasRegion loading_too abi place_too (beside_so ends_beside [])
+      → Next
+          (mac_relation loading_too abi asks_for place_too first)
+          may_hang about_to_end
+          (record { activity = progress 1; event = some (noticed 1 thread_ended) })
+          ends_it.0 none
+  unfolding ends_it
+  is_followed may_hang first keeps known =
+      StepsOf.next
+        (follows_threads
+          (record {
+            loading = loading_too;
+            abi = abi;
+            start_takes = asks_for;
+            some_place = place_too;
+            first = first;
+            region_fits = omega;
+          })
+          may_hang)
+        about_to_end keeps known ends_it.1 refl refl tt
+
+  -- ## What isn't true of an end
+
+  -- The thread's last store, which is still in its buffer.
+  abbrev last_store : Small.Store
+  last_store = plain_store (data_at + 2048) 8 7
+
+  pub has_stored :
+      Stage loading_too abi asks_for true place_too
+        (with_second (ready at_end) [ last_store ])
+        (beside_so ends_beside [ store_of last_store ])
+  has_stored =
+      stage_so [ last_store ] [ store_of last_store ] (Mirrors.both last_store Mirrors.nothing)
+        (omega, tt)
+
+  -- What an end might promise.
+  abbrev EndsAlways : Type 0
+  EndsAlways =
+      (now : Process buffers) (beside : Middle.Process Q) (s : State)
+      → Stage loading_too abi asks_for true place_too now beside
+      → now.threads 1 ≡ ready s
+      → s.pc ≡ (now.environment.first_registers 1).x 30
+      → (after : Process buffers) × Step now
+          (record { activity = progress 1; event = some (noticed 1 thread_ended) }) after
+
+  isnt_empty : (it : Small.Store) → ¬ ([ it ] ≡ [])
+  unfolding is_empty
+  isnt_empty _ never = absurd (false≢true (ap is_empty never))
+
+  -- The store lands first.
+  pub waits_for_the_store : ¬ EndsAlways
+  unfolding is_ready
+  waits_for_the_store all = never (all _ _ _ has_stored refl refl)
+    where
+      never : ¬ (
+          (after : Process buffers) × Step
+            (with_second (ready at_end) [ last_store ])
+            (record { activity = progress 1; event = some (noticed 1 thread_ended) })
+            after)
+      never (_, takes _ (RawStep.finish _ _ (Calls.calls drained)) _) =
+          isnt_empty last_store (drained refl)
+      never (_, takes _ (RawStep.serve is_there (Serves.notify _)) _) =
+          absurd (false≢true (sym (ap is_ready is_there)))
+
+  -- A store of C's registers, which only the Mac has.
+  abbrev saves_one : Small.Store
+  saves_one = plain_store other_c_stack 8 9
+
+  -- The thread has ended and its stack is gone, but that store waits.
+  abbrev too_early : Process buffers
+  too_early = record (with_second ended [ saves_one ]) {
+    environment = free_thread 1 environment_too;
+  }
+
+  -- No state of the relation is like that: the store would be to a page that nobody has.
+  pub keeps_the_stack : ¬ (
+      (beside : Middle.Process Q) × (beside.memory.buffers 1 ≡ [])
+      × Stage loading_too abi asks_for true place_too too_early beside)
+  unfolding ByteOrder.Language.covers ByteOrder.Language.in_part
+  keeps_the_stack (beside, is_drained, stage) = never (
+      subst (λ buffer. Mirrors (is_own data_at too_early 1) false [ saves_one ] buffer) is_drained
+        (stage.memory.stores 1))
+    where
+      never : ¬ (Mirrors (is_own data_at too_early 1) false [ saves_one ] [])
+      never (Mirrors.only_there within _) = absurd (false≢true (within other_c_stack refl))

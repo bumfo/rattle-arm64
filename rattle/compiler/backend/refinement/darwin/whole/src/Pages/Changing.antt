@@ -1,0 +1,496 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One thread takes a step in `mmap`, `munmap` or `mprotect`, and with it the pages change, or what the program has
+-- asked for. The relation still holds if it holds of that thread, and if the others may rely on what they did before.
+
+use ByteOrder.Buffers as Small
+from MacOS.Machine.Environment use Environment, Page, change, page_of
+from MacOS.Machine.Interface use Event, ThreadId
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Process, Thread
+from MacOS.Machine.Run use IsStepOf
+from MacOS.Machine.Step use Label
+from MacOS.Numbers use attribute_bytes
+from MacOSOrder.Buffers use Buffer, buffers
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls, Ledger
+from RattleBehavior.Budget use Resource, Usage, mapped_bytes
+from RattleDarwin.Observe use ledger_of, trace_of
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleThreads.Buffers use Store, assigned
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task
+from RattleThreads.Runs use ProcessSteps, is_landing_of
+from RattleWhole.Frames use or_right
+from RattleWhole.Going use has_asked_as
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Lands use Mirrors
+from RattleWhole.Libsystem use mac_chip
+from RattleWhole.Memory use is_errno, is_live, is_own, is_own_page
+from RattleWhole.Positions use Position
+from RattleWhole.Sides use Next, has_gone, has_landed, or_found
+from RattleWhole.Stage use
+    AreMapped, Arrives, HaveBytes, PagesFit, Stage, hidden_first, mac_relation, still_owed
+from RattleWhole.Tables use at_own, elsewhere
+from RattleWhole.World use World, world_of
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use length, length-append
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev attribute_at : ℕ
+  attribute_at = loading.fixed.attribute_at
+
+  -- What may be other than before: what the thread has of its own, and what all share.
+  pub record Change : Type 0 where
+    -- On the Mac.
+    pub thread : Thread
+    pub view : Buffer
+    pub pages : (page : ℕ) → Option Page
+    pub trace : List Event
+    pub knows_place : Bool
+    -- Beside.
+    pub task : Task P
+    pub ram : ℕ → ℕ
+    pub mapped : (address : ℕ) → Bool
+    pub leaving : (address : ℕ) → Bool
+    pub stable : ThreadId → (address : ℕ) → Bool
+    pub ledger : Ledger
+    pub has_stack : Bool
+    pub main_stack : Range
+
+  -- The thread has only got further.
+  abbrev pub no_change : Thread → Task P → Change
+  no_change thread task = record {
+    thread = thread;
+    view = now.views id;
+    pages = now.environment.pages;
+    trace = now.trace;
+    knows_place = is_chosen;
+    task = task;
+    ram = beside.memory.ram;
+    mapped = beside.mapped;
+    leaving = beside.leaving;
+    stable = beside.stable;
+    ledger = beside.ledger;
+    has_stack = beside.has_stack;
+    main_stack = beside.main_stack;
+  }
+
+  -- No store beside waits.
+  pub has_landed_all : (may_hang : HangingCalls) (labels : List Middle.Label)
+      → beside.memory.buffers id ≡ []
+      → has_landed may_hang beside labels id ≡ true
+  has_landed_all _ labels empty =
+      or_right (is_some beside.ended || any (is_landing_of id) labels)
+        (ap (λ (buffer : List Store). eqb (length buffer) 0) empty)
+
+  mod _ (it : Change) where
+    abbrev pub environment : Environment
+    environment = record now.environment { pages = it.pages }
+
+    abbrev pub after : Process buffers
+    after = record now {
+      threads = change now.threads id it.thread;
+      views = change now.views id it.view;
+      environment = environment;
+      trace = it.trace;
+    }
+
+    abbrev pub last : Middle.Process P
+    last = record beside {
+      tasks = assigned beside.tasks id it.task;
+      memory = record beside.memory { ram = it.ram };
+      mapped = it.mapped;
+      leaving = it.leaving;
+      stable = it.stable;
+      ledger = it.ledger;
+      has_stack = it.has_stack;
+      main_stack = it.main_stack;
+    }
+
+    -- The same with the threads as they were.
+    abbrev pub with_pages : Process buffers
+    with_pages = record now { environment = environment }
+
+    abbrev pub world_after : ThreadId → World
+    world_after = world_of attribute_at it.knows_place with_pages
+
+    abbrev pub own_world : World
+    own_world = record (world_after id) {
+      sees = Small.through it.view now.memory;
+      stores = it.view;
+    }
+
+    abbrev pub is_shown : (address : ℕ) → Bool
+    is_shown address = loading.is_loaded address || it.mapped address
+
+    abbrev pub owned : ThreadId → (address : ℕ) → Bool
+    owned = is_own attribute_at with_pages
+
+    -- What a step has to come with.
+    pub record Holds : Type 0 where
+      pub was_there : is_live (now.threads id) ≡ true
+      pub is_there : is_live it.thread ≡ true
+      pub left : ℕ
+      pub position : Position loading.fixed abi place.start id own_world left it.thread it.task
+      pub others : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → Position loading.fixed abi place.start other
+              (world_after other)
+              (old.left other)
+              (now.threads other)
+              (beside.tasks other)
+      pub ram : (address : ℕ) → is_shown address ≡ true → it.ram address ≡ now.memory address
+      pub mirrors : Mirrors (owned id) false it.view (beside.memory.buffers id)
+      pub other_mirrors : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → (mirrors : Mirrors (owned other) false (now.views other) (beside.memory.buffers other))
+            × (hidden_first loading abi mirrors
+                ≤ hidden_first loading abi (old.memory.stores other))
+      pub apart :
+          (other : ThreadId) (address : ℕ) → is_shown address ≡ true → owned other address ≡ false
+      pub have_bytes : HaveBytes loading abi it.view
+      pub are_mapped : AreMapped loading abi it.stable it.mapped
+      pub same_trace : trace_of it.trace ≡ trace_of now.trace
+      pub asked : (resource : Resource)
+          → (ledger_of it.trace).asked resource + still_owed after resource
+            ≤ it.ledger.asked resource + start_takes resource
+      pub starts :
+          has_asked_as loading abi old id (after.threads 0) (last.tasks 0) ≡ false
+          → (ledger_of it.trace).asked mapped_bytes ≡ 0
+      pub refused_maps : (has_size : ℕ → Bool)
+          → it.ledger.refused_maps has_size ≤ (ledger_of it.trace).refused_maps has_size
+      pub refused_threads : it.ledger.refused_threads ≤ (ledger_of it.trace).refused_threads
+      pub is_early : it.knows_place ≡ false → it.has_stack ≡ false
+      pub pages :
+          PagesFit loading place.start environment now.threads it.mapped it.leaving it.has_stack
+
+    mod _ (holds : Holds) where
+      lives : (other : ThreadId) → is_live (after.threads other) ≡ is_live (now.threads other)
+      lives other = elim (ℕ_discrete other id) [
+        | yes is ↦
+            subst⁻¹ (λ who. is_live (after.threads who) ≡ is_live (now.threads who)) is
+              (ap is_live (at_own now.threads id it.thread) ∙ holds.is_there ∙ sym holds.was_there)
+        | no differs ↦ ap is_live (elsewhere now.threads id it.thread differs)
+      ]
+
+      still_owns : (other : ThreadId) → owned other ≡ is_own attribute_at after other
+      still_owns other =
+          ap
+            (λ (live : Bool) address.
+              live
+              && (is_errno environment other address
+                  || is_own_page other (it.pages (page_of address))
+                  || (eqb other 0 && eqb now.thread_count 1)
+                    && in_range (range attribute_at attribute_bytes) address))
+            (sym (lives other))
+
+      position_of : (other : ThreadId)
+          → Position loading.fixed abi place.start other
+              (world_of attribute_at it.knows_place after other)
+              (assigned old.left id holds.left other)
+              (after.threads other)
+              (last.tasks other)
+      position_of other = elim (ℕ_discrete other id) [
+        | yes is ↦
+            subst⁻¹
+              (λ who.
+                Position loading.fixed abi place.start who
+                  (world_of attribute_at it.knows_place after who)
+                  (assigned old.left id holds.left who) (after.threads who) (last.tasks who))
+              is
+              (subst⁻¹
+                (λ left.
+                  Position loading.fixed abi place.start id
+                    (world_of attribute_at it.knows_place after id) left (after.threads id)
+                    (last.tasks id))
+                (at_own old.left id holds.left)
+                (subst⁻¹
+                  (λ view.
+                    Position loading.fixed abi place.start id
+                      (record (world_after id) {
+                        sees = Small.through view now.memory;
+                        stores = view;
+                      })
+                      holds.left (after.threads id) (last.tasks id))
+                  (at_own now.views id it.view)
+                  (subst⁻¹
+                    (λ thread.
+                      Position loading.fixed abi place.start id own_world holds.left thread
+                        (last.tasks id))
+                    (at_own now.threads id it.thread)
+                    (subst⁻¹
+                      (Position loading.fixed abi place.start id own_world holds.left it.thread)
+                      (at_own beside.tasks id it.task) holds.position))))
+        | no differs ↦
+            subst⁻¹
+              (λ left.
+                Position loading.fixed abi place.start other
+                  (world_of attribute_at it.knows_place after other) left (after.threads other)
+                  (last.tasks other))
+              (elsewhere old.left id holds.left differs)
+              (subst⁻¹
+                (λ view.
+                  Position loading.fixed abi place.start other
+                    (record (world_after other) {
+                      sees = Small.through view now.memory;
+                      stores = view;
+                    })
+                    (old.left other) (after.threads other) (last.tasks other))
+                (elsewhere now.views id it.view differs)
+                (subst⁻¹
+                  (λ thread.
+                    Position loading.fixed abi place.start other (world_after other)
+                      (old.left other) thread (last.tasks other))
+                  (elsewhere now.threads id it.thread differs)
+                  (subst⁻¹
+                    (Position loading.fixed abi place.start other (world_after other)
+                      (old.left other) (now.threads other))
+                    (elsewhere beside.tasks id it.task differs) (holds.others other differs))))
+      ]
+
+      -- How many stores that only the Mac has wait before one that both have, no matter how the entry is written.
+      mirrors_of : (other : ThreadId)
+          → (mirrors : Mirrors
+              (is_own attribute_at after other)
+              false
+              (after.views other)
+              (beside.memory.buffers other))
+            × ((other ≡ id)
+                ⊎ (hidden_first loading abi mirrors
+                    ≤ hidden_first loading abi (old.memory.stores other)))
+            × ((other ≡ id)
+                → hidden_first loading abi mirrors ≡ hidden_first loading abi holds.mirrors)
+      mirrors_of other =
+          subst
+            (λ own.
+              (mirrors : Mirrors own false (after.views other) (beside.memory.buffers other))
+              × ((other ≡ id)
+                  ⊎ (hidden_first loading abi mirrors
+                      ≤ hidden_first loading abi (old.memory.stores other)))
+              × ((other ≡ id)
+                  → hidden_first loading abi mirrors ≡ hidden_first loading abi holds.mirrors))
+            (still_owns other)
+            (elim (ℕ_discrete other id) [
+              | yes is ↦
+                  subst⁻¹
+                    (λ who.
+                      (mirrors : Mirrors (owned who) false (after.views who)
+                        (beside.memory.buffers who))
+                      × ((who ≡ id)
+                          ⊎ (hidden_first loading abi mirrors
+                              ≤ hidden_first loading abi (old.memory.stores who)))
+                      × ((who ≡ id)
+                          → hidden_first loading abi mirrors
+                            ≡ hidden_first loading abi holds.mirrors))
+                    is
+                    (subst⁻¹
+                      (λ view.
+                        (mirrors : Mirrors (owned id) false view (beside.memory.buffers id)) × ((id
+                            ≡ id)
+                          ⊎ (hidden_first loading abi mirrors
+                              ≤ hidden_first loading abi (old.memory.stores id)))
+                        × ((id ≡ id)
+                            → hidden_first loading abi mirrors
+                              ≡ hidden_first loading abi holds.mirrors))
+                      (at_own now.views id it.view) (holds.mirrors, inl refl, λ _. refl))
+              | no differs ↦
+                  let (mirrors, fewer) = holds.other_mirrors other differs in
+                  subst⁻¹
+                    (λ view.
+                      (mirrors : Mirrors (owned other) false view (beside.memory.buffers other))
+                      × ((other ≡ id)
+                          ⊎ (hidden_first loading abi mirrors
+                              ≤ hidden_first loading abi (old.memory.stores other)))
+                      × ((other ≡ id)
+                          → hidden_first loading abi mirrors
+                            ≡ hidden_first loading abi holds.mirrors))
+                    (elsewhere now.views id it.view differs)
+                    (mirrors, inr fewer, λ is. absurd (differs is))
+            ])
+
+      pub stage_after : Stage loading abi start_takes it.knows_place place after last
+      stage_after = record {
+        left = assigned old.left id holds.left;
+        positions = position_of;
+        memory = record {
+          ram = holds.ram;
+          stores = λ other. (mirrors_of other).0;
+          apart = λ other address shown.
+              subst (λ (own : ℕ → Bool). own address ≡ false) (still_owns other)
+                (holds.apart other address shown);
+        };
+        constants = old.constants;
+        have_bytes = λ other. elim (ℕ_discrete other id) [
+          | yes is ↦
+              subst⁻¹ (λ who. HaveBytes loading abi (after.views who)) is
+                (subst⁻¹ (HaveBytes loading abi) (at_own now.views id it.view) holds.have_bytes)
+          | no differs ↦
+              subst⁻¹ (HaveBytes loading abi) (elsewhere now.views id it.view differs)
+                (old.have_bytes other)
+        ];
+        stable = holds.are_mapped;
+        same_count = old.same_count;
+        none_beyond = λ other late. elim (ℕ_discrete other id) [
+          | yes is ↦
+              let gone : now.threads id ≡ Mac.absent =
+                subst (λ who. now.threads who ≡ Mac.absent) is (old.none_beyond other late) in
+              absurd (false≢true (sym (ap is_live gone) ∙ holds.was_there))
+          | no differs ↦ elsewhere now.threads id it.thread differs ∙ old.none_beyond other late
+        ];
+        runs = old.runs;
+        same_trace = old.same_trace ∙ sym holds.same_trace;
+        ledger = record {
+          asked = holds.asked;
+          starts = holds.starts;
+          refused_maps = holds.refused_maps;
+          refused_threads = holds.refused_threads;
+        };
+        are_bytes = old.are_bytes;
+        is_early = holds.is_early;
+        pages = record {
+          entries = holds.pages.entries;
+          code = holds.pages.code;
+          functions = holds.pages.functions;
+          loaded = holds.pages.loaded;
+          writable = holds.pages.writable;
+          loaded_elsewhere = holds.pages.loaded_elsewhere;
+          loaded_apart = holds.pages.loaded_apart;
+          inputs = holds.pages.inputs;
+          mapped_too = holds.pages.mapped_too;
+          none_leaves = holds.pages.none_leaves;
+          are_low = holds.pages.are_low;
+          opening = holds.pages.opening;
+          writable_too = holds.pages.writable_too;
+          attribute = holds.pages.attribute;
+          guard = holds.pages.guard;
+          first_errno = holds.pages.first_errno;
+          first_errno_is_aligned = holds.pages.first_errno_is_aligned;
+          stacks = λ other is_live_ isnt_first.
+              let there = holds.pages.stacks other (sym (lives other) ∙ is_live_) isnt_first in
+              record {
+                pages = there.pages;
+                is_enough = there.is_enough;
+                errno_is_above = there.errno_is_above;
+              };
+          returns_outside =
+              λ other is_live_. holds.pages.returns_outside other (sym (lives other) ∙ is_live_);
+        };
+      }
+
+      never_shrinks :
+          ((more : Buffer) × (it.view ≡ now.views id ++ more))
+          → (who : ThreadId) → Arrives loading abi who now after
+          → ⊥
+      never_shrinks (more, longer) who (oldest, newer, before, gone) =
+          let (rest, same) =
+            elim (ℕ_discrete who id)
+              as (λ _. (rest : Buffer) × (after.views who ≡ now.views who ++ rest)) [
+                | yes is ↦ (more,
+                    subst⁻¹ (λ who. after.views who ≡ now.views who ++ more) is
+                      (at_own now.views id it.view ∙ longer))
+                | no differs ↦
+                    ([], elsewhere now.views id it.view differs ∙ sym (append-nil (now.views who)))
+              ] in
+          let counted : length newer ≡ suc (length newer) + length rest =
+            ap length (sym gone ∙ same)
+            ∙ length-append (now.views who) rest
+            ∙ ap (λ (all : Buffer). length all + length rest) before in
+          absurd (omega only counted)
+
+      -- With such steps beside it, this is what `Sides.next` asks for.
+      mod _ (may_hang : HangingCalls) {label : Label} {labels : List Middle.Label}
+          (whose_step : (who : ThreadId) → IsStepOf {M = buffers} who (some label) → who ≡ id)
+          (gets_nearer : (has_gone may_hang beside labels id ≡ true) ⊎ (holds.left < old.left id))
+          (lands_too : (has_landed may_hang beside labels id ≡ true)
+            ⊎ (hidden_first loading abi holds.mirrors
+                ≤ hidden_first loading abi (old.memory.stores id))) where
+        abbrev Goes : (chosen : Bool) → Type 0
+        Goes chosen =
+            (stage : Stage loading abi start_takes chosen place after last) × ((who : ThreadId)
+              → (has_gone may_hang beside labels who ≡ true) ⊎ (stage.left who ≤ old.left who))
+            × ((who : ThreadId)
+                → IsStepOf {M = buffers} who (some label)
+                → (has_gone may_hang beside labels who ≡ true) ⊎ (stage.left who < old.left who))
+            × ((who : ThreadId)
+                → (has_landed may_hang beside labels who ≡ true)
+                  ⊎ (hidden_first loading abi (stage.memory.stores who)
+                      ≤ hidden_first loading abi (old.memory.stores who)))
+
+        nearer_or_gone : {who : ThreadId}
+            → who ≡ id
+            → (has_gone may_hang beside labels who ≡ true)
+              ⊎ (assigned old.left id holds.left who < old.left who)
+        nearer_or_gone is = elim gets_nearer [
+          | inl gone ↦ inl (subst⁻¹ (λ who. has_gone may_hang beside labels who ≡ true) is gone)
+          | inr less ↦ inr (
+              subst⁻¹ (λ who. assigned old.left id holds.left who < old.left who) is
+                (subst⁻¹ (λ (count : ℕ). count < old.left id) (at_own old.left id holds.left) less))
+        ]
+
+        goes : Goes it.knows_place
+        unfolding stage_after
+        goes = (stage_after,
+            λ who. elim (ℕ_discrete who id) [
+              | yes is ↦ elim (nearer_or_gone is) [ inl gone ↦ inl gone | inr less ↦ inr omega ]
+              | no differs ↦ inr (
+                  subst⁻¹ (λ (count : ℕ). count ≤ old.left who)
+                    (elsewhere old.left id holds.left differs) omega)
+            ],
+            λ who its. nearer_or_gone (whose_step who its),
+            λ who.
+              let (mirrors, fewer, same) = mirrors_of who in
+              elim fewer [
+                | inr fewer ↦ inr fewer
+                | inl is ↦ elim lands_too [
+                  | inl landed ↦
+                      inl (subst⁻¹ (λ who. has_landed may_hang beside labels who ≡ true) is landed)
+                  | inr fewer ↦ inr (
+                      subst⁻¹
+                        (λ (count : ℕ). count ≤ hidden_first loading abi (old.memory.stores who))
+                        (same is)
+                        (subst⁻¹
+                          (λ who.
+                            hidden_first loading abi holds.mirrors
+                            ≤ hidden_first loading abi (old.memory.stores who))
+                          is fewer))
+                ]
+              ])
+
+        pub changes_so :
+            (some_place : PlaceOf loading) (first : PlaceOf loading → Middle.Process P)
+            (found : Option (PlaceOf loading))
+            → or_found is_chosen found ≡ it.knows_place
+            → ProcessSteps (mac_host loading abi place) beside labels last
+            → ((more : Buffer) × (it.view ≡ now.views id ++ more))
+            → Next
+                (mac_relation loading abi start_takes some_place first)
+                may_hang old label after found
+        changes_so _ _ found knows steps longer =
+            let (stage, quiet, gets_on, lands_quiet) = subst⁻¹ Goes knows goes in
+            record {
+              labels = labels;
+              last = last;
+              steps = steps;
+              stage = stage;
+              quiet = quiet;
+              gets_on = gets_on;
+              lands_quiet = lands_quiet;
+              lands = λ who arrives. absurd (never_shrinks longer who arrives);
+            }

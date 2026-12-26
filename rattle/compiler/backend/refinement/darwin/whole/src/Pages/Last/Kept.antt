@@ -1,0 +1,420 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine beside the Mac, from the second thread's last `munmap` on: whatever the kernel answers and whichever
+-- thread goes on, no state is unsound and none has a race. The first thread is about to run `brk #1`.
+
+from A64.Machine.State use State
+from A64.Syntax.Instruction use integer
+from A64.Syntax.Integer use breakpoint
+from MacOS.Function use munmap
+from MacOS.Machine.Interface use ThreadId
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use overflowed
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use any, is_some
+use RattleRaces.Races as Calm
+use RattleRacesA64.Steps as Steps
+from RattleThreads.Buffers use Log, Store, assigned, seen_by
+from RattleThreads.Kernel use
+    Service, claims_stack, discards, ends_process, ends_thread, found_in, remaps, transfers, unmaps
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    KernelStep, Label, ProcessStep, Task, UserStep, answered, entered, in_kernel
+from RattleThreads.Runs use
+    IsSound, ProcessSteps, is_being_filled, is_buffered, is_leaving, is_pinned, is_unmapping,
+    is_waiting_on, service_of, stays, then_steps
+from RattleWhole.Calls use IsRightAfter
+from RattleWhole.Examples use first_state, other_c_stack, other_ghost, registers_with
+from RattleWhole.Frames use or_left
+from RattleWhole.Host use call_service, gives_up_region, mac_host, resumed
+from RattleWhole.Libsystem use Ghost, is_over, mac_chip
+from RattleWhole.Pages.Last.Scene use fixed, has_ends, image, loading, mapped
+from RattleWhole.Scene use code_at, other_region, place, region_at
+from RattleWhole.Sides use Keeps
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- `munmap(other_region, 2 ^ 17)` on the stack that libpthread made, whose `sp` is in x24 too.
+abbrev pub last_call : State
+last_call = record first_state {
+  x = λ n.
+      cond (eqb n 0) other_region
+        (cond (eqb n 1) (2 ^ 17) (cond (eqb n 24) other_c_stack (cond (eqb n 30) code_at 0)));
+  sp = other_c_stack;
+  pc = 4096;
+}
+
+abbrev pub last_ghost : Ghost
+last_ghost = record other_ghost { is_clean = true }
+
+-- The first thread's.
+abbrev pub trap_at : ℕ
+trap_at = code_at + 68
+
+abbrev pub at_trap : State
+at_trap = record first_state { pc = trap_at }
+
+mod _ (abi : Abi (mac_chip fixed)) where
+  abbrev pub P : Processor
+  P = processor_of (mac_chip fixed) abi
+
+  abbrev pub host : Middle.Host P
+  host = mac_host loading abi place
+
+  -- ## The second thread
+
+  abbrev pub start : P.Registers
+  start = (registers_with last_call refl, last_ghost)
+
+  abbrev over : P.Registers
+  over = (start.0, record last_ghost { doing = is_over })
+
+  abbrev pub its_part : Service
+  its_part = unmaps (range other_region (2 ^ 17))
+
+  pub gives_up : gives_up_region fixed region_at last_call last_ghost ≡ true
+  gives_up = rw has_ends refl
+
+  pub calls_it : call_service fixed region_at last_call last_ghost munmap ≡ some its_part
+  calls_it = rw has_ends refl
+
+  -- Nothing is asked of what the function gives then: the thread doesn't look at it.
+  pub any_is_right : (result : ℤ) (x0 errno : ℕ)
+      → IsRightAfter munmap last_call
+          (resumed fixed region_at last_call last_ghost result).doing
+          x0 errno
+  any_is_right _ _ _ = rw gives_up tt
+
+  -- ## The first thread
+
+  is_a_trap : Steps.code_at image trap_at ≡ some (integer (breakpoint 1))
+  unfolding Rattle.assembler.specs.Aarch64.Chip.word_at A64.Encoding.Instruction.decode
+      A64.Encoding.Part.decode_among A64.Encoding.Layout.read A64.Encoding.Field.read_item
+  is_a_trap = refl
+
+  pub traps : (registers : P.Registers)
+      → registers.0.state.pc ≡ trap_at
+      → host.kernel.service_at registers ≡ some (ends_process overflowed)
+  traps registers same = rw (same, is_a_trap) refl
+
+  -- ## Where they are
+
+  pub data IsAt (has : (address : ℕ) → Bool) : ThreadId → Task P → Type 0 where
+    before_it : {registers : P.Registers}
+        → host.kernel.service_at registers ≡ some (ends_process overflowed)
+        → IsAt has 0 (Middle.ready registers)
+    trapped : {registers : P.Registers}
+        → IsAt has 0 (in_kernel registers (ends_process overflowed) entered)
+    asking : has ≡ mapped true → IsAt has 1 (in_kernel start its_part entered)
+    told : (result : ℤ) → IsAt has 1 (in_kernel start its_part (answered result))
+    at_end : IsAt has 1 (Middle.ready over)
+    leaving : IsAt has 1 (in_kernel over ends_thread entered)
+    gone : {n : ℕ} → IsAt has (suc n) Middle.absent
+
+  pub record Near (now : Middle.Process P) : Type 0 where
+    pub tasks : (id : ThreadId) → IsAt now.mapped id (now.tasks id)
+    pub no_stores : (id : ThreadId) → now.memory.buffers id ≡ []
+    pub has_stack : now.has_stack ≡ true
+
+  -- ## Every state is sound
+
+  record UsesNothing (task : Task P) (address : ℕ) : Type 0 where
+    pinned : is_pinned task address ≡ false
+    filled : is_being_filled task address ≡ false
+    waited_on : is_waiting_on task address ≡ false
+    new : Middle.is_new task address ≡ false
+
+  uses : {has : (address : ℕ) → Bool} {id : ThreadId} {task : Task P}
+      → IsAt has id task
+      → (address : ℕ) → UsesNothing task address
+  uses (before_it _) _ = record { pinned = refl; filled = refl; waited_on = refl; new = refl }
+  uses trapped _ = record { pinned = refl; filled = refl; waited_on = refl; new = refl }
+  uses (asking _) _ = record { pinned = refl; filled = refl; waited_on = refl; new = refl }
+  uses (told _) _ = record { pinned = refl; filled = refl; waited_on = refl; new = refl }
+  uses at_end _ = record { pinned = refl; filled = refl; waited_on = refl; new = refl }
+  uses leaving _ = record { pinned = refl; filled = refl; waited_on = refl; new = refl }
+  uses gone _ = record { pinned = refl; filled = refl; waited_on = refl; new = refl }
+
+  abbrev is_usual : Service → Bool
+  is_usual service = elim service [
+    | unmaps _ ↦ true
+    | ends_process _ ↦ true
+    | ends_thread ↦ true
+    | _ ↦ false
+  ]
+
+  asks_usual : {has : (address : ℕ) → Bool} {id : ThreadId} {task : Task P}
+      → IsAt has id task
+      → is_usual (service_of task) ≡ true
+  asks_usual (before_it _) = refl
+  asks_usual trapped = refl
+  asks_usual (asking _) = refl
+  asks_usual (told _) = refl
+  asks_usual at_end = refl
+  asks_usual leaving = refl
+  asks_usual gone = refl
+
+  abbrev is_executing : Task P → Bool
+  is_executing (Middle.executing _ _) = true
+  is_executing _ = false
+
+  none_executes : {has : (address : ℕ) → Bool} {id : ThreadId} {task : Task P}
+      → IsAt has id task
+      → is_executing task ≡ false
+  none_executes (before_it _) = refl
+  none_executes trapped = refl
+  none_executes (asking _) = refl
+  none_executes (told _) = refl
+  none_executes at_end = refl
+  none_executes leaving = refl
+  none_executes gone = refl
+
+  stays_there : {has : (address : ℕ) → Bool} {id : ThreadId} {task : Task P}
+      → IsAt has id task
+      → id ≡ 0
+      → is_leaving task ≡ false
+  stays_there (before_it _) _ = refl
+  stays_there trapped _ = refl
+  stays_there (asking _) _ = refl
+  stays_there (told _) _ = refl
+  stays_there at_end _ = refl
+  stays_there leaving never = absurd (omega only never)
+  stays_there gone never = absurd (omega only never)
+
+  -- What it is about to unmap is there.
+  unmaps_there : {has : (address : ℕ) → Bool} {id : ThreadId} {task : Task P}
+      → IsAt has id task
+      → (address : ℕ) → is_unmapping task address ≡ true
+      → has address ≡ true
+  unmaps_there (before_it _) _ never = absurd (false≢true never)
+  unmaps_there trapped _ never = absurd (false≢true never)
+  unmaps_there (asking same) address is =
+      ap (λ (it : ℕ → Bool). it address) same
+      ∙ let there : mapped true address ≡ true = grind only is in there
+  unmaps_there (told _) _ never = absurd (false≢true never)
+  unmaps_there at_end _ never = absurd (false≢true never)
+  unmaps_there leaving _ never = absurd (false≢true never)
+  unmaps_there gone _ never = absurd (false≢true never)
+
+  abbrev is_end : Service → Bool
+  is_end service = elim service [ ends_process _ ↦ true | ends_thread ↦ true | _ ↦ false ]
+
+  -- A thread between two calls is about to end, or to end the process.
+  ends_next : {has : (address : ℕ) → Bool} {id : ThreadId} {registers : P.Registers}
+      → IsAt has id (Middle.ready registers)
+      → (service : Service) × (host.kernel.service_at registers ≡ some service)
+        × ((memory : ℕ → ℕ) → IsAt has id (in_kernel registers (found_in memory service) entered))
+  ends_next (before_it is) = (_, is, λ _. trapped)
+  ends_next at_end = (_, refl, λ _. leaving)
+
+  mod _ {now : Middle.Process P} (near : Near now) where
+    is_at : (id : ThreadId) {task : Task P} → now.tasks id ≡ task → IsAt now.mapped id task
+    is_at id is = subst (IsAt now.mapped id) is (near.tasks id)
+
+    its : (id : ThreadId) (address : ℕ) → UsesNothing (now.tasks id) address
+    its id = uses (near.tasks id)
+
+    not_running : (id : ThreadId) {from : P.Registers} {log : Log}
+        → ¬ (now.tasks id ≡ Middle.executing from log)
+    not_running id is = false≢true (sym (none_executes (near.tasks id)) ∙ ap is_executing is)
+
+    asks_other : (id : ThreadId) (service : Service)
+        → is_usual service ≡ false
+        → ¬ (service_of (now.tasks id) ≡ service)
+    asks_other id _ isnt is =
+        false≢true (sym isnt ∙ sym (ap is_usual is) ∙ asks_usual (near.tasks id))
+
+    no_store : (id : ThreadId) (address : ℕ) → ¬ (is_buffered now.memory id address ≡ true)
+    no_store id address is = false≢true (
+        sym (
+          ap (λ stores. any (λ (it : Store). is_some (it.patch address)) stores)
+            (near.no_stores id))
+        ∙ is)
+
+    is_sound : (id : ThreadId) → IsSound host now id
+    is_sound id = record {
+      instruction = λ _ _ is. absurd (not_running id is);
+      update = λ _ _ _ _ _ is. absurd (not_running id is);
+      is_set_up = λ it is. absurd (asks_other id (transfers it) refl is);
+      has_stack = λ _. near.has_stack;
+      claims_once =
+          λ _ probe is. absurd (asks_other id (claims_stack probe) refl (ap service_of is));
+      main_stays = stays_there (near.tasks id);
+      buffer = λ address is. absurd (no_store id address is);
+      pins = λ address is. absurd (false≢true (sym (its id address).pinned ∙ is));
+      fills = λ address is. absurd (false≢true (sym (its id address).filled ∙ is));
+      is_found = λ _ it _ is. absurd (asks_other id (transfers it) refl (ap service_of is));
+      lends = λ _ it is. absurd (asks_other id (transfers it) refl (ap service_of is));
+      gathered = λ _ it _ is. absurd (asks_other id (transfers it) refl (ap service_of is));
+      futex = λ address is. absurd (false≢true (sym (its id address).waited_on ∙ is));
+      unmapping = λ address is. or_left _ (unmaps_there (near.tasks id) address is);
+      discarding = λ _ part _ is. absurd (asks_other id (discards part) refl (ap service_of is));
+      still_leaving = λ _ part _ is. absurd (asks_other id (discards part) refl (ap service_of is));
+      remapping =
+          λ _ part size is. absurd (asks_other id (remaps part size) refl (ap service_of is));
+      uses_delivered =
+          λ address _ other new. absurd (false≢true (sym (its other address).new ∙ new));
+      claims_alone = λ probe _ is. absurd (asks_other id (claims_stack probe) refl is);
+    }
+
+    is_calm : Calm.IsCalm host now
+    is_calm = record {
+      keeps_apart = record {
+        stores_alone = λ _ other address _ is. absurd (no_store other address is);
+        unseen = λ _ other _ _ _ _ is. absurd (not_running other is);
+        unseen_by_waits =
+            λ _ other address _ is. absurd (false≢true (sym (its other address).waited_on ∙ is));
+        plainly_apart = λ id _ _ _ _ is. absurd (not_running id is);
+        locks_nothing = λ id _ _ _ _ _ _ _ _ is. absurd (not_running id is);
+        remaps_apart = λ id _ _ _ _ _ _ _ is. absurd (not_running id is);
+      };
+      unseen_before = λ _ other _ _ _ is asks_none. absurd (is_asked other is asks_none);
+      loads_alone = λ id _ _ _ _ _ loading. absurd (isnt_loading id loading);
+    }
+      where
+        is_asked : (id : ThreadId) {from : P.Registers}
+            → now.tasks id ≡ Middle.ready from
+            → ¬ (host.kernel.service_at from ≡ none)
+        is_asked id is isnt = none-ne-some _ (sym isnt ∙ (ends_next (is_at id is)).1)
+
+        isnt_loading : (id : ThreadId) {address : ℕ} → ¬ (Calm.IsLoading host now id address)
+        isnt_loading id (Calm.IsLoading.in_instruction _ _ is _) = not_running id is
+        isnt_loading id (Calm.IsLoading.before_it _ is isnt _) = is_asked id is isnt
+
+  -- ## Every step ends the process or keeps it so
+
+  for_each :
+      {A : Type 0} (Holds : ThreadId → A → Type 0) (table : ThreadId → A) (id : ThreadId) (new : A)
+      → ((other : ThreadId) → ¬ (other ≡ id) → Holds other (table other))
+      → Holds id new
+      → (other : ThreadId) → Holds other (assigned table id new other)
+  for_each Holds table id new all one other = by_test (eqb other id) refl
+    where
+      by_test : (test : Bool) → eqb other id ≡ test → Holds other (cond test new (table other))
+      by_test true is = let same : id ≡ other = grind only is in subst (λ id. Holds id new) same one
+      by_test false isnt = all other λ same. false≢true (sym isnt ∙ grind only same)
+
+  with_state : {now : Middle.Process P} {id : ThreadId} {task : Task P}
+      → Near now
+      → IsAt now.mapped id task
+      → Near (Middle.with_task now id task)
+  with_state {now} {id} {task} near is = record {
+    tasks = for_each (IsAt now.mapped) now.tasks id task (λ other _. near.tasks other) is;
+    no_stores = near.no_stores;
+    has_stack = near.has_stack;
+  }
+
+  by_task :
+      {now : Middle.Process P} {id : ThreadId} {task : Task P} {label : Label}
+      {next : Middle.Process P}
+      → UserStep host now id task label next
+      → Near now
+      → IsAt now.mapped id task
+      → Near next
+  by_task (UserStep.begins isnt) _ it = absurd (none-ne-some _ (sym isnt ∙ (ends_next it).1))
+  by_task (UserStep.acts _ _ _) _ it = elim it [ ]
+  by_task (UserStep.retires _ _ _ _) _ it = elim it [ ]
+  by_task (UserStep.fails _ _ _ _ _) _ it = elim it [ ]
+  by_task {now} {id} (UserStep.enters {registers} found) near it =
+      let (_, is, goes) = ends_next it in
+      with_state near (
+        subst
+          (λ service.
+            IsAt now.mapped id
+              (in_kernel registers (found_in (seen_by now.memory id) service) entered))
+          (some-injective _ _ (sym is ∙ found)) (goes (seen_by now.memory id)))
+  by_task {now} (UserStep.resumes {result} (same, goes)) near (told _) = with_state near (
+      subst⁻¹ (λ registers. IsAt now.mapped 1 (Middle.ready registers))
+        (λ i. (same i, (goes ∙ ends_it result) i)) at_end)
+    where
+      ends_it : (result : ℤ)
+          → resumed fixed region_at last_call last_ghost result
+            ≡ record last_ghost { doing = is_over }
+      ends_it _ = rw gives_up refl
+  by_task UserStep.leaves near leaving = with_state near gone
+
+  -- What the others are doing doesn't rest on what is mapped.
+  elsewhere_so : {has later : (address : ℕ) → Bool} {id : ThreadId} {task : Task P}
+      → IsAt has id task
+      → ¬ (id ≡ 1)
+      → IsAt later id task
+  elsewhere_so (before_it is) _ = before_it is
+  elsewhere_so trapped _ = trapped
+  elsewhere_so gone _ = gone
+  elsewhere_so (asking _) differs = absurd (differs refl)
+  elsewhere_so (told _) differs = absurd (differs refl)
+  elsewhere_so at_end differs = absurd (differs refl)
+  elsewhere_so leaving differs = absurd (differs refl)
+
+  by_kernel :
+      {now : Middle.Process P} {id : ThreadId} {from : P.Registers} {service : Service}
+      {phase following : Middle.Phase} {after : Middle.Process P}
+      → IsAt now.mapped id (in_kernel from service phase)
+      → KernelStep host now id from service phase following after
+      → Near now
+      → after.ended ≡ none
+      → Near (Middle.with_task after id (in_kernel from service following))
+  by_kernel trapped KernelStep.ends _ runs = absurd (none-ne-some _ (sym runs))
+  by_kernel {now} (asking _) (KernelStep.removes_pages result _) near _ = record {
+    tasks =
+        for_each (IsAt _) now.tasks 1 _ (λ other differs. elsewhere_so (near.tasks other) differs)
+          (told result);
+    no_stores = near.no_stores;
+    has_stack = near.has_stack;
+  }
+  by_kernel (asking _) (KernelStep.keeps_pages result _) near _ = record {
+    tasks = (with_state near (told result)).tasks;
+    no_stores = near.no_stores;
+    has_stack = near.has_stack;
+  }
+  by_kernel (told _) step _ _ = elim step [ ]
+  by_kernel leaving step _ _ = elim step [ ]
+
+  next_near : {now : Middle.Process P} {id : ThreadId} {label : Label} {next : Middle.Process P}
+      → Near now
+      → ProcessStep host now id label next
+      → next.ended ≡ none
+      → Near next
+  next_near {id = id} near (ProcessStep.by_user is step) _ = by_task step near (is_at near id is)
+  next_near {id = id} near (ProcessStep.by_kernel is step) runs =
+      by_kernel (is_at near id is) step near runs
+  next_near {id = id} near (ProcessStep.flushes _ _ is) _ =
+      absurd (isnt (sym is ∙ near.no_stores id))
+    where
+      isnt : {first : Store} {rest : List Store} → ¬ (first ∷ rest ≡ [])
+      isnt never = absurd cc
+  next_near {id = id} near (ProcessStep.flushes_early older _ _ _ is _) _ =
+      absurd (isnt older (sym is ∙ near.no_stores id))
+    where
+      isnt : (older : List Store) {it : Store} {newer : List Store} → ¬ (older ++ it ∷ newer ≡ [])
+      isnt [] never = absurd cc
+      isnt (_ ∷ _) never = absurd cc
+
+  stays_near : {now last : Middle.Process P} {labels : List Label}
+      → Near now
+      → ProcessSteps host now labels last
+      → last.ended ≡ none
+      → Near last
+  stays_near near stays _ = near
+  stays_near near (then_steps _ _ step more) runs =
+      stays_near (next_near near step (still more runs)) more runs
+    where
+      still : {next last : Middle.Process P} {labels : List Label}
+          → ProcessSteps host next labels last
+          → last.ended ≡ none
+          → next.ended ≡ none
+      still stays is = is
+      still (then_steps _ is _ _) _ = is
+
+  pub keeps_near : {now : Middle.Process P} → Near now → Keeps host now
+  keeps_near near = record {
+    stays_sound = λ _ _ steps runs. is_sound (stays_near near steps runs);
+    stays_calm = λ _ _ steps runs. is_calm (stays_near near steps runs);
+  }

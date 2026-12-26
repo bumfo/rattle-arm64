@@ -1,0 +1,164 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls of the outside that order nothing by themselves, as those of libSystem that stay out of the kernel.
+-- `Promising.antt` takes each call for a barrier, and that is false for them
+-- (`../../../macos/tests/barriers.c`).
+--
+-- Here a call is no more than a store that only the outside looks at. Its place among the stores of all
+-- threads is promised like that of any store, and it comes after what a store of the thread would come after
+-- there. So loads and stores pass it both ways. What is assumed of it:
+--
+-- - `dmb ish` orders it as it orders a store.
+-- - It comes after what it was asked for, and what is computed from its answer comes after it.
+-- - A thread's calls come in their order.
+--
+-- `EndStep` has the calls that `MacOSOrder.Model` has: nobody promises one, and each stands at the end of
+-- memory when it is made. `Proofs/Placing.antt` proves that a program with a `dmb ish` before and after its
+-- calls (`RunFenced`) does nothing here that it doesn't do there.
+
+from ByteOrder.Language use
+    Instruction, Program, ThreadId, call, called, fence, full, instruction_at, load, set, store,
+    update, value_of
+from ByteOrder.Promising use
+    Arm, Memory, Message, Views, arm_start, before_store, events, execute, first_views, goes_on,
+    may_write, puts, view_of, with_message
+from Prim.Native.Nat use max, suc, ℕ, ◌-◌, ◌≤◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Calls that order nothing
+
+pub record Thread : Type 0 where
+  pub views : Views
+  pub called_at : ℕ  -- the place of its last call
+
+-- What a call comes after. If it is drained, it also comes after what a store that releases would.
+abbrev pub before_loose : Thread → (is_drained : Bool) (rests : ℕ) → ℕ
+before_loose t is_drained rests = max t.called_at (before_store t.views is_drained rests)
+
+abbrev pub after_loose : Thread → (into answer time : ℕ) → Thread
+after_loose t into answer time = record {
+  views =
+      goes_on (record (puts t.views into answer time time) { made = set t.views.made time true });
+  called_at = time;
+}
+
+abbrev pub after_full : Thread → Thread
+after_full t = record t {
+  views = goes_on (record t.views {
+    acquired = max t.called_at (max t.views.acquired (max t.views.read t.views.written));
+  });
+}
+
+mod _ (memory : Memory) (id : ThreadId) where
+  abbrev pub execute_loosely : Thread → Instruction → (choice : ℕ → ℕ) → Option Thread
+  execute_loosely t (call into asked is_drained allows) choice =
+      let time = choice 0 in
+      let answer = (memory.message time).write.at in
+      let number = value_of asked t.views.own.registers in
+      cond
+        (may_write memory id t.views (before_loose t is_drained (view_of asked.uses t.views.rests))
+            (called number answer) time
+          && allows (events memory (time - 1)) number answer)
+        (some (after_loose t into answer time)) none
+  execute_loosely t (fence full) _ = some (record t {
+    views = goes_on (record t.views {
+      acquired = max t.called_at (max t.views.acquired (max t.views.read t.views.written));
+    });
+  })
+  execute_loosely t it choice = elim (execute memory id t.views it choice) [
+    | some after ↦ some (record t { views = after })
+    | none ↦ none
+  ]
+
+pub record Loose : Type 0 where
+  pub memory : Memory
+  pub threads : ThreadId → Thread
+
+abbrev pub loose_start : Program → Loose
+loose_start program = record {
+  memory = (arm_start program).memory;
+  threads = λ id. record { views = first_views program id; called_at = 0 };
+}
+
+mod _ (program : Program) where
+  pub data LooseStep (now : Loose) : Loose → Type 0 where
+    promises : (new : Message) → LooseStep now (record now { memory = with_message now.memory new })
+    executes : (id : ThreadId) {instruction : Instruction} (choice : ℕ → ℕ) {after : Thread}
+        → instruction_at program id (now.threads id).views.own.pc ≡ some instruction
+        → execute_loosely now.memory id (now.threads id) instruction choice ≡ some after
+        → LooseStep now (record now { threads = set now.threads id after })
+
+  pub data LooseReaches : Loose → Type 0 where
+    starts : LooseReaches (loose_start program)
+    then_step :
+        {before after : Loose} → LooseReaches before → LooseStep before after → LooseReaches after
+
+-- Every promise is kept, that of each call too.
+abbrev pub IsKept : Loose → Type 0
+IsKept now =
+    (time : ℕ)
+    → 1 ≤ time
+    → time ≤ now.memory.length
+    → (now.threads (now.memory.message time).by).views.made time ≡ true
+
+-- ## Barriers around calls
+
+-- What is asked of a thread before an instruction. A `dmb ish` before a call gives the last one, unless there
+-- is a load between whose number the call isn't asked for. After a call a store needs its answer, and a load
+-- can only come after the next `dmb ish`, which gives the first one from then on.
+abbrev pub IsFenced : Thread → Instruction → Type 0
+IsFenced t (load _ _ _ _) = t.called_at ≤ t.views.acquired
+IsFenced t (update _ _ _ _ _) = t.called_at ≤ t.views.acquired
+IsFenced t (store _ _ at value) =
+    t.called_at ≤ max t.views.acquired
+      (max (view_of at.uses t.views.rests) (view_of value.uses t.views.rests))
+IsFenced t (call _ asked is_drained _) =
+    max t.views.read t.views.written ≤ before_loose t is_drained (view_of asked.uses t.views.rests)
+IsFenced _ _ = Unit
+
+abbrev pub StepFenced :
+    {program : Program} {now after : Loose} → LooseStep program now after → Type 0
+StepFenced (promises _) = Unit
+StepFenced {now = now} (executes id {instruction} _ _ _) = IsFenced (now.threads id) instruction
+
+unfoldable pub RunFenced : {program : Program} {now : Loose} → LooseReaches program now → Type 0
+RunFenced starts = Unit
+RunFenced (then_step before step) = RunFenced before × StepFenced step
+
+-- ## Calls at the end of memory
+
+abbrev pub is_call : Instruction → Bool
+is_call (call _ _ _ _) = true
+is_call _ = false
+
+mod _ (program : Program) where
+  pub data EndStep (now : Arm) : Arm → Type 0 where
+    promises : (new : Message)
+        → new.write.is_call ≡ false
+        → EndStep now (record now { memory = with_message now.memory new })
+    executes : (id : ThreadId) {instruction : Instruction} (choice : ℕ → ℕ) {after : Views}
+        → instruction_at program id (now.threads id).own.pc ≡ some instruction
+        → is_call instruction ≡ false
+        → execute now.memory id (now.threads id) instruction choice ≡ some after
+        → EndStep now (record now { threads = set now.threads id after })
+    calls : (id : ThreadId) {instruction : Instruction} (asked answer : ℕ) {after : Views}
+        → instruction_at program id (now.threads id).own.pc ≡ some instruction
+        → is_call instruction ≡ true
+        → execute
+            (with_message now.memory (record { by = id; write = called asked answer }))
+            id
+            (now.threads id)
+            instruction
+            (λ _. suc now.memory.length)
+          ≡ some after
+        → EndStep now (record {
+          memory = with_message now.memory (record { by = id; write = called asked answer });
+          threads = set now.threads id after;
+        })
+
+  pub data EndReaches : Arm → Type 0 where
+    starts : EndReaches (arm_start program)
+    then_step : {before after : Arm} → EndReaches before → EndStep before after → EndReaches after

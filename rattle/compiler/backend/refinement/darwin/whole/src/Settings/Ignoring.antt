@@ -1,0 +1,510 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `sigaction`, by which the runtime has a broken pipe ignored before the program begins. The kernel beside serves the
+-- call: it sets the process up as the Mac's note changes, and it answers as the program is told.
+
+from A64.Machine.State use State
+use ByteOrder.Buffers as Small
+from MacOS.Bytes use bytes_at, number_of
+from MacOS.Contracts.Contract use int_in
+from MacOS.Function use sigaction
+from MacOS.Machine.Environment use change
+from MacOS.Machine.Interface use Event, Notice, ThreadId, ignored_signal, noticed
+from MacOS.Machine.Process use Pin, Process, Thread, calling
+from MacOS.Machine.Service use Errno, Service as MacService, ask, choose, give
+from MacOS.Machine.Step use Serves, set_all, set_thread
+from MacOS.Numbers use SIGPIPE, SIG_IGN, attribute_bytes
+from MacOSOrder.Buffers use Buffer, Calls, Reads, buffers
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, code_only
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Observe use
+    asked_bytes, asks_for_thread, count, is_refused_map, is_refused_thread, is_unmapping, ledger_of,
+    trace_of
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use Store, assigned
+from RattleThreads.Kernel use Service, kernel_reads, sets_up
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, answered, entered, in_kernel, working
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Asking use HasRegion, asked_so, if_asked, left_of, right_of
+from RattleWhole.Calling.Answered use Returns
+from RattleWhole.Calling.Entering use asked_with_region, with_region
+from RattleWhole.Calling.Outside use has_one, trace_ends
+from RattleWhole.Calling.Returning use has_answered, returns_home
+from RattleWhole.Calling.Rows use size_of_bytes
+from RattleWhole.Calling.Serving use Arrives, Follows
+from RattleWhole.Calls use
+    IsGoing, IsRightAfter, IsServed, PinFits, PinsFit, enough, is_claimed, writes_in
+from RattleWhole.Ends.Held use isnt_transfer
+from RattleWhole.Going use Outside, goes_own, its_own, nothing_beside, turns, turns_outside
+from RattleWhole.Host use Loading, PlaceOf, call_service, has_code_bytes, ignores, mac_host, resumed
+from RattleWhole.Libsystem use Fixed, Ghost, is_outside, mac_chip, returns, room_of
+from RattleWhole.Memory use is_drained, is_live
+from RattleWhole.Positions use InCall, IsAsked, Position
+from RattleWhole.Services use gives_int, tells_ignored, to_ignore, to_read_action
+from RattleWhole.Settings.Changing use after_change, after_set_up, from_before, from_there
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use Stage, has_asked, owes
+from RattleWhole.Tables use unchanged
+from RattleWhole.World use Owns, World, world_of
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The machine beside has no notices, and this one is about no resource.
+trace_same : (before : List Event) (id : ThreadId) (notice : Notice)
+    → trace_of (before ++ [ noticed id notice ]) ≡ trace_of before
+trace_same before id notice = trace_ends before (noticed id notice) ∙ append-nil (trace_of before)
+
+counts_same : (amount : Notice → ℕ) (before : List Event) (id : ThreadId) (notice : Notice)
+    → amount notice ≡ 0
+    → count amount (before ++ [ noticed id notice ]) ≡ count amount before
+counts_same amount [] _ _ nothing = ap (λ (n : ℕ). n + 0) nothing
+counts_same amount (Event.requested _ _ ∷ rest) id notice nothing =
+    counts_same amount rest id notice nothing
+counts_same amount (Event.replied _ _ _ ∷ rest) id notice nothing =
+    counts_same amount rest id notice nothing
+counts_same amount (Event.noticed _ it ∷ rest) id notice nothing =
+    ap (λ (n : ℕ). amount it + n) (counts_same amount rest id notice nothing)
+
+ledger_same : (before : List Event) (id : ThreadId)
+    → ledger_of (before ++ [ noticed id (ignored_signal SIGPIPE) ]) ≡ ledger_of before
+ledger_same before id = λ i. record {
+  asked =
+      fun_ext {f = (ledger_of (before ++ [ noticed id (ignored_signal SIGPIPE) ])).asked}
+        {g = (ledger_of before).asked}
+        (elim [
+          | mapped_bytes ↦ counts_same asked_bytes before id (ignored_signal SIGPIPE) refl
+          | unmappings ↦ counts_same is_unmapping before id (ignored_signal SIGPIPE) refl
+          | new_threads ↦ counts_same asks_for_thread before id (ignored_signal SIGPIPE) refl
+        ])
+        i;
+  refused_maps =
+      λ has_size. counts_same (is_refused_map has_size) before id (ignored_signal SIGPIPE) refl i;
+  refused_threads = counts_same is_refused_thread before id (ignored_signal SIGPIPE) refl i;
+}
+
+owes_nothing :
+    {errno : ℕ} {IsRight : ℕ → ℕ → Type 0} {steps : ℕ} {next : MacService} {s : State}
+    {pins : List Pin}
+    → IsGoing errno IsRight steps next
+    → owes (calling sigaction s pins next) ≡ false
+owes_nothing (IsGoing.gives _) = refl
+owes_nothing (IsGoing.chooses _) = refl
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) where
+  -- The file's bytes that are code or stand beside it are in memory as they were.
+  code_bytes : (start : ℕ) (bytes : List ℕ)
+      → has_code_bytes loading.fixed.image start bytes ≡ true
+      → bytes_at now.memory start (length bytes) ≡ bytes
+  code_bytes _ [] _ = refl
+  code_bytes start (byte ∷ rest) are =
+      let one = by_found ((code_only loading.fixed.image).bytes start) refl (left_of _ are) in
+      let next : start + 1 ≡ suc start = omega in
+      let others = code_bytes (start + 1) rest (right_of _ are) in
+      λ i. one i ∷ subst (λ at. bytes_at now.memory at (length rest) ≡ rest) next others i
+    where
+      by_found : (found : Option ℕ)
+          → (code_only loading.fixed.image).bytes start ≡ found
+          → elim found [ some it ↦ eqb it byte | none ↦ false ] ≡ true
+          → now.memory start ≡ byte
+      by_found (some it) is same = (old.constants start it is).2 ∙ grind only same
+      by_found none _ never = absurd (false≢true never)
+
+mod _ (fixed : Fixed) (region_start : ℕ) (s : State) (ghost : Ghost) where
+  pub record Knows (asked : Service) : Type 0 where
+    pub has_region : HasRegion ghost.home
+    pub is_clean : ghost.is_clean ≡ true
+    pub is_for : eqb (int_in s 0) SIGPIPE && eqb (s.x 2) 0 ≡ true
+    pub has_action : has_code_bytes fixed.image (s.x 1) ignores ≡ true
+    pub is_apart : is_outside s (range (s.x 1) 16) ≡ true
+    pub same : asked ≡ sets_up (range (s.x 1) 16)
+
+  pub knows : {asked : Service}
+      → call_service fixed region_start s ghost sigaction ≡ some asked
+      → Knows asked
+  knows asks = elim (asked_so fixed region_start s ghost sigaction asks) [
+    | inl (_, never, _) ↦ absurd (false≢true never)
+    | inr (region, later) ↦
+        let (are, same) = if_asked _ later in
+        record {
+          has_region = region;
+          is_clean = grind only are;
+          is_for = grind only are;
+          has_action = grind only are;
+          is_apart = grind only are;
+          same = sym same;
+        }
+  ]
+
+  -- Only `mmap` claims the first thread's region.
+  pub claims_none : {asked service : Service}
+      → call_service fixed region_start s ghost sigaction ≡ some asked
+      → IsAsked asked service
+      → (answer : ℤ) → is_claimed service answer ≡ false
+  claims_none {asked} {service} asks is answer = by_asked asked (knows asks).same is
+    where
+      by_asked : (asked : Service)
+          → asked ≡ sets_up (range (s.x 1) 16)
+          → IsAsked asked service
+          → is_claimed service answer ≡ false
+      by_asked asked same is =
+          subst⁻¹ (λ service. is_claimed service answer ≡ false)
+            (subst (λ asked. IsAsked asked service) same is) refl
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) {s : State}
+    {pins : List Pin} {rest : MacService} {registers : Registers} {ghost : Ghost}
+    {service : Service} {phase : Phase} (is_there : now.threads id ≡ calling sigaction s pins rest)
+    (is_beside : beside.tasks id ≡ in_kernel (registers, ghost) service phase)
+    (at : InCall loading.fixed place.start id
+      (world_of loading.fixed.attribute_at is_chosen now id)
+      (old.left id)
+      sigaction s pins rest registers ghost service phase)
+    (no_place : at.has_place ≡ false) (awake : at.asleep ≡ []) (some_place : PlaceOf loading)
+    (first : PlaceOf loading → Middle.Process (processor_of (mac_chip loading.fixed) abi))
+    (may_hang : HangingCalls) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev w : World
+  w = world_of loading.fixed.attribute_at is_chosen now id
+
+  abbrev Arrived : Option Event → Process buffers → Type 0
+  Arrived = Arrives loading abi old id some_place first may_hang
+
+  abbrev GoesOn : MacService → Type 0
+  GoesOn = Follows loading abi old id some_place first may_hang s pins sigaction
+
+  known : Knows loading.fixed place.start registers.state ghost at.asked
+  known = knows loading.fixed place.start registers.state ghost at.asks
+
+  abbrev settings : Service
+  settings = sets_up (range (registers.state.x 1) 16)
+
+  is_service : service ≡ settings
+  is_service = by_asked at.asked known.same at.is_asked
+    where
+      by_asked : (asked : Service) → asked ≡ settings → IsAsked asked service → service ≡ settings
+      by_asked asked same is = subst (λ asked. IsAsked asked service) same is
+
+  same_action : s.x 1 ≡ registers.state.x 1
+  same_action = ap (λ (it : State). it.x 1) at.in_function.alike.1
+
+  lives : is_live (now.threads id) ≡ true
+  lives = subst⁻¹ (λ thread. is_live thread ≡ true) is_there refl
+
+  owns : Owns loading.fixed.attribute_at place.start id w ghost false []
+  owns =
+      subst (λ has_place. Owns loading.fixed.attribute_at place.start id w ghost has_place [])
+        no_place
+        (subst (Owns loading.fixed.attribute_at place.start id w ghost at.has_place) awake at.owns)
+
+  keeps_views : {event : Option Event} {thread : Thread} {trace : List Event}
+      → Arrived event (record (set_all now id thread now.memory (now.views id)) { trace = trace })
+      → Arrived event (record (set_thread now id thread) { trace = trace })
+  keeps_views {event} {thread} {trace} =
+      subst
+        (λ (views : ThreadId → Buffer).
+          Arrived event (record (set_thread now id thread) { views = views; trace = trace }))
+        (fun_ext (unchanged now.views id))
+
+  -- The thread's position with so much of the function done. Another thread's `is_deadly` is the same one.
+  its_place : (more : List Pin) (next : MacService) {left : ℕ} (phase : Phase)
+      → PinsFit loading.fixed registers.state
+          (kernel_reads service)
+          (writes_in loading.fixed registers.state sigaction service)
+          more
+      → IsServed loading.fixed place.start id w ghost s registers.state sigaction left false [] next
+          service phase
+      → Position loading.fixed abi place.start id w left
+          (calling sigaction s more next)
+          (in_kernel (registers, ghost) service phase)
+  its_place more next phase fits goes = Position.in_call (record {
+    in_function = at.in_function;
+    runs = at.runs;
+    asked = at.asked;
+    asks = at.asks;
+    is_asked = at.is_asked;
+    pins_fit = fits;
+    has_place = false;
+    asleep = [];
+    is_served = goes;
+    owns = owns;
+    attribute = at.attribute;
+  })
+
+  asked_already :
+      (more : List Pin) (next : MacService) → has_asked (calling sigaction s more next) ghost ≡ true
+  asked_already more next =
+      asked_with_region sigaction next {s = s} {pins = more} ghost (has_one known.has_region)
+
+  goes_to : (more : List Pin) (next : MacService) {left : ℕ}
+      → owes (calling sigaction s more next) ≡ owes (calling sigaction s pins rest)
+      → PinsFit loading.fixed registers.state
+          (kernel_reads service)
+          (writes_in loading.fixed registers.state sigaction service)
+          more
+      → IsServed loading.fixed place.start id w ghost s registers.state sigaction left false [] next
+          service phase
+      → left < old.left id
+      → Arrived none (set_all now id (calling sigaction s more next) now.memory (now.views id))
+  goes_to more next {left} same_debt fits goes fewer =
+      turns loading abi old id beside.stable old.stable {left = left} some_place first may_hang
+        lives refl (same_debt ∙ sym (ap owes is_there))
+        (λ _ early. absurd (false≢true (sym early ∙ asked_already more next)))
+        (its_place more next phase fits goes) (nothing_beside loading abi old id is_beside)
+        (its_own loading abi old id) (inr fewer)
+
+  -- ## Its argument
+
+  is_ignored : w.stores ≡ [] → number_of (bytes_at w.sees (s.x 1) 16) ≡ SIG_IGN
+  unfolding Small.through
+  is_ignored no_stores =
+      let same : w.sees ≡ now.memory =
+        ap (λ (view : Buffer). Small.through view now.memory) no_stores in
+      ap (λ (it : (ℕ → ℕ) × ℕ). number_of (bytes_at it.0 it.1 16)) (λ i. (same i, same_action i))
+      ∙ ap number_of (code_bytes loading abi old (registers.state.x 1) ignores known.has_action)
+
+  pub reads_on :
+      rest ≡ to_read_action s
+      → w.stores ≡ []
+      → enough + 8 ≤ old.left id
+      → phase ≡ entered
+      → GoesOn (to_read_action s)
+  reads_on is no_stores has_left is_entered _ _ _ (Serves.read is_size (Reads.reads size)) =
+      subst⁻¹
+        (λ next. Arrived none (
+          set_all now id
+            (calling sigaction s (record { address = s.x 1; size = 16; is_lent = false } ∷ pins)
+              next)
+            now.memory (now.views id)))
+        next_is
+        (goes_to (record { address = s.x 1; size = 16; is_lent = false } ∷ pins) (to_ignore s)
+          {left = enough + 6} (sym (ap (λ rest. owes (calling sigaction s pins rest)) is))
+          (fits, at.pins_fit)
+          (subst⁻¹
+            (λ phase.
+              IsServed loading.fixed place.start id w ghost s registers.state sigaction (enough + 6)
+                false [] (to_ignore s) service phase)
+            is_entered (IsServed.ignores_next no_stores omega))
+          (omega only has_left))
+    where
+      its_size : size ≡ 16
+      its_size = sym (size_of_bytes w.sees (s.x 1) size) ∙ is_size
+
+      next_is :
+          cond
+            (eqb (number_of (bytes_at w.sees (s.x 1) size)) SIG_IGN)
+            (to_ignore s)
+            MacService.undefined
+          ≡ to_ignore s
+      next_is =
+          let same : number_of (bytes_at w.sees (s.x 1) size) ≡ SIG_IGN =
+            ap (λ size. number_of (bytes_at w.sees (s.x 1) size)) its_size ∙ is_ignored no_stores in
+          rw same refl
+
+      fits :
+          PinFits loading.fixed registers.state
+            (kernel_reads service)
+            (writes_in loading.fixed registers.state sigaction service)
+            (record { address = s.x 1; size = 16; is_lent = false })
+      fits address inside =
+          let here : in_range (range (registers.state.x 1) 16) address ≡ true =
+            subst (λ start. in_range (range start 16) address ≡ true) same_action inside in
+          let reads : kernel_reads service address ≡ true =
+            subst⁻¹ (λ service. kernel_reads service address ≡ true) is_service here in
+          rw reads (
+            either (in_range (room_of registers.state) address)
+              (in_range (range loading.fixed.attribute_at attribute_bytes) address)
+              (writes_in loading.fixed registers.state sigaction service address))
+        where
+          either : (one two three : Bool) → one || two || three || true ≡ true
+          either true _ _ = refl
+          either false true _ = refl
+          either false false true = refl
+          either false false false = refl
+
+  -- ## The two steps of the kernel beside
+
+  abbrev will_ignore : (signal : ℕ) → Bool
+  will_ignore = change now.environment.is_deadly SIGPIPE false
+
+  drained : w.stores ≡ [] → beside.memory.buffers id ≡ []
+  drained no_stores =
+      is_drained loading.fixed.attribute_at (mac_host loading abi place) old.memory id no_stores
+
+  same_buffers :
+      beside.memory.buffers ≡ assigned beside.memory.buffers id (beside.memory.buffers id)
+  same_buffers = sym (fun_ext (unchanged beside.memory.buffers id))
+
+  sets_up_beside :
+      service ≡ settings
+      → phase ≡ entered
+      → ProcessSteps (mac_host loading abi place) beside [ Middle.other_step ] (record beside {
+        is_set_up = true;
+        tasks = assigned beside.tasks id (in_kernel (registers, ghost) service working);
+        memory = record beside.memory {
+          buffers = assigned beside.memory.buffers id (beside.memory.buffers id);
+        };
+      })
+  sets_up_beside is is_entered =
+      subst
+        (λ (buffers : ThreadId → List Store).
+          ProcessSteps (mac_host loading abi place) beside [ Middle.other_step ] (record beside {
+            is_set_up = true;
+            tasks = assigned beside.tasks id (in_kernel (registers, ghost) service working);
+            memory = record beside.memory { buffers = buffers };
+          }))
+        same_buffers
+        (then_steps id old.runs
+          (Middle.by_kernel (is_beside ∙ ap (in_kernel (registers, ghost) service) is_entered) (
+            subst⁻¹
+              (λ service.
+                Middle.KernelStep (mac_host loading abi place) beside id (registers, ghost) service
+                  entered working (record beside { is_set_up = true }))
+              is Middle.set_up))
+          stays)
+
+  pub ignores_on :
+      rest ≡ to_ignore s
+      → w.stores ≡ []
+      → enough + 6 ≤ old.left id
+      → phase ≡ entered
+      → GoesOn (to_ignore s)
+  unfolding after_change after_set_up
+  ignores_on is no_stores has_left is_entered _ _ _ (Serves.change (Calls.calls _)) =
+      let changes =
+        after_change loading abi old now.environment.attributes will_ignore old.positions in
+      let sets = after_set_up loading abi changes in
+      let goes =
+        goes_own loading abi sets id beside.stable old.stable {left = enough + 4} may_hang lives
+          refl (sym (ap owes is_there ∙ ap (λ rest. owes (calling sigaction s pins rest)) is))
+          (λ _ early. absurd (false≢true (sym early ∙ asked_already pins (tells_ignored s))))
+          (old.have_bytes id) (old.memory.stores id)
+          (its_place pins (tells_ignored s) working at.pins_fit (IsServed.ignores no_stores omega))
+          (its_own loading abi sets id) (inr (omega only has_left)) (inr omega)
+          ([], sym (append-nil (now.views id))) in
+      from_before loading abi old now.environment.attributes will_ignore old.positions
+        (from_there loading abi changes goes.1 (sets_up_beside is_service is_entered))
+
+  resumes_so : (result : ℤ)
+      → resumed loading.fixed place.start registers.state ghost result
+        ≡ record ghost { doing = returns result }
+  resumes_so result = rw at.in_function.is_there refl
+
+  -- The runtime doesn't look at what the function gives.
+  is_right : (result : ℤ) (x0 later : ℕ)
+      → IsRightAfter sigaction registers.state
+          (resumed loading.fixed place.start registers.state ghost result).doing
+          x0 later
+  is_right result x0 later =
+      subst⁻¹ (λ (it : Ghost). IsRightAfter sigaction registers.state it.doing x0 later)
+        (resumes_so result) tt
+
+  -- The notice shows nowhere beside.
+  abbrev told : Outside loading abi old id
+  told = record {
+    is_open = now.environment.is_open;
+    trace = now.trace ++ [ noticed id (ignored_signal SIGPIPE) ];
+    there = beside.trace;
+    same_trace = old.same_trace ∙ sym (trace_same now.trace id (ignored_signal SIGPIPE));
+    same_ledger = ledger_same now.trace id;
+  }
+
+  pub tells_on :
+      rest ≡ tells_ignored s
+      → w.stores ≡ []
+      → enough + 4 ≤ old.left id
+      → phase ≡ working
+      → GoesOn (tells_ignored s)
+  tells_on is no_stores has_left is_working _ _ _ (Serves.notify (Calls.calls _)) =
+      turns_outside loading abi old id told beside.stable old.stable {left = enough + 1} some_place
+        first may_hang lives refl
+        (sym (ap owes is_there ∙ ap (λ rest. owes (calling sigaction s pins rest)) is))
+        (λ _ early. absurd (false≢true (sym early ∙ asked_already pins (gives_int 0))))
+        (its_place pins (gives_int 0) (answered (pos 0)) at.pins_fit (
+          subst
+            (λ has_place.
+              IsServed loading.fixed place.start id w ghost s registers.state sigaction (enough + 1)
+                has_place [] (gives_int 0) service (answered (pos 0)))
+            (ap (λ service. is_claimed service (pos 0)) is_service)
+            (IsServed.is_going {steps = 0}
+              (isnt_transfer loading.fixed place.start registers.state ghost sigaction refl at.asks
+                at.is_asked)
+              (IsGoing.gives λ x0 later _ _ _. is_right (pos 0) x0 later) omega)))
+        (then_steps id old.runs
+          (Middle.by_kernel (is_beside ∙ ap (in_kernel (registers, ghost) service) is_working) (
+            subst⁻¹
+              (λ service.
+                Middle.KernelStep (mac_host loading abi place) beside id (registers, ghost) service
+                  working (answered (pos 0)) beside)
+              is_service (Middle.has_set_up (drained no_stores))))
+          stays)
+        (its_own loading abi old id) (inr (omega only has_left))
+
+  -- The function may still choose a number before it returns.
+  pub chooses_on : {steps : ℕ} {test : ℕ → Bool} {next : ℕ → MacService} (answer : ℤ)
+      → rest ≡ ask (choose test) next
+      → ((number : ℕ)
+          → test number ≡ true
+          → IsGoing ghost.errno
+              (IsRightAfter sigaction registers.state
+                (resumed loading.fixed place.start registers.state ghost answer).doing)
+              steps
+              (next number))
+      → enough + suc (suc steps) ≤ old.left id
+      → phase ≡ answered answer
+      → GoesOn (ask (choose test) next)
+  chooses_on {steps} {next = next} answer is goes has_left is_answered _ _ _
+        (Serves.choose {number} fine) =
+      keeps_views (
+        goes_to pins (next number) {left = enough + suc steps}
+          (owes_nothing {s = s} {pins = pins} (goes number fine)
+            ∙ sym (ap (λ rest. owes (calling sigaction s pins rest)) is))
+          at.pins_fit
+          (subst⁻¹
+            (λ phase.
+              IsServed loading.fixed place.start id w ghost s registers.state sigaction
+                (enough + suc steps) false [] (next number) service phase)
+            is_answered
+            (subst
+              (λ has_place.
+                IsServed loading.fixed place.start id w ghost s registers.state sigaction
+                  (enough + suc steps) has_place [] (next number) service (answered answer))
+              (ap (λ service. is_claimed service answer) is_service)
+              (IsServed.is_going
+                (isnt_transfer loading.fixed place.start registers.state ghost sigaction refl
+                  at.asks at.is_asked)
+                (goes number fine) omega)))
+          (omega only has_left))
+
+  -- ## The return
+
+  pub comes_back : {is_int : Bool} {result : ℕ} {errno : Errno} (answer : ℤ)
+      → rest ≡ give is_int result errno
+      → phase ≡ answered answer
+      → Keeps (mac_host loading abi place) beside
+      → Returns loading abi old id some_place first may_hang s (give is_int result errno)
+  comes_back answer is has_answered_ keeps _ _ _ _ _ _ back is_room filled sets_errno =
+      returns_home loading abi old id (is_there ∙ ap (calling sigaction s pins) is)
+        (is_beside ∙ ap (in_kernel (registers, ghost) service) has_answered_) has_answered
+        at.in_function (resumes_so answer) owns at.attribute
+        (λ _ early.
+          absurd (false≢true (sym early ∙ with_region ghost.home (has_one known.has_region))))
+        (λ _ _ _ _ _. tt) keeps some_place first may_hang back is_room filled sets_errno

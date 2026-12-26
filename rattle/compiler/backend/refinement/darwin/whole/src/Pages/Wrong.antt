@@ -1,0 +1,250 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the relation and both machines refuse of `mmap`, `munmap` and `mprotect`. `Goals.Pages` names the first three:
+-- pages that the machine beside has before the function opens them, a place that no first region can have, and `munmap`
+-- while a store waits.
+
+from A64.Machine.State use State
+use ByteOrder.Buffers as Small
+from ByteOrder.Language use written
+from MacOS.Function use mmap, wait_on, wait_on_with_timeout
+from MacOS.Machine.Environment use Environment, Page, Sleeper, is_in, is_some as is_there, page_of
+from MacOS.Machine.Interface use Event, ThreadId, map_refused, mapped, noticed
+use MacOS.Machine.Process as Mac
+from MacOS.Machine.Process use Pin, Process, Thread, calling
+from MacOS.Machine.Service use Service as MacService, map as maps_pages, notify, open_up, unmap
+from MacOS.Machine.Step use RawStep, Serves, background
+from MacOS.Numbers use page_bytes
+from MacOSOrder.Buffers use Buffer, Fills, buffers, calls, lands
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Budget use Usage, mapped_bytes
+from RattleDarwin.Observe use ledger_of
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Kernel use Service, claims_stack
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Phase, entered, in_kernel
+from RattleThreads.Runs use is_buffered, stays
+from RattleWhole.Calls use IsGoing, IsServed, claims
+from RattleWhole.Examples use both_of
+from RattleWhole.Host use Loading, PlaceOf, mac_host
+from RattleWhole.Libsystem use Ghost, mac_chip
+from RattleWhole.Memory use sees
+from RattleWhole.Pages.Mapping use sees_zeros
+from RattleWhole.Pages.Whole use in_mapping
+from RattleWhole.Positions use Position
+from RattleWhole.Scene use on_mac, open_page, region_at, registers_at_start
+from RattleWhole.Services use tells_mapped
+from RattleWhole.Sides use Keeps
+from RattleWhole.Stage use PagesFit, Stage, is_place, shows_none
+from RattleWhole.Stores use plain_store
+from RattleWhole.Tables use at_own, elsewhere
+from RattleWhole.World use World, world_of
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Pages that the machine beside has too early
+
+mod _ (loading : Loading) (region_start : ℕ) {now : Environment} {threads : ThreadId → Thread}
+    {mapped leaving : ℕ → Bool} {has_stack : Bool}
+    (fits : PagesFit loading region_start now threads mapped leaving has_stack) where
+  -- From `map` on until `open_up` the pages are the call's own, and the relation has them nowhere beside.
+  not_while_opening : {page : Page} (address : ℕ)
+      → now.pages (page_of address) ≡ some page
+      → is_there page.opened_by ≡ true
+      → mapped address ≡ false
+  not_while_opening {page} address is opens = by_test (mapped address) refl
+    where
+      by_test : (test : Bool) → mapped address ≡ test → test ≡ false
+      by_test false _ = refl
+      by_test true shown = absurd (false≢true (
+            ap (λ (page : Page). is_there page.opened_by)
+              (some-injective _ _ (sym (fits.mapped_too address shown) ∙ is))
+            ∙ opens))
+
+  -- Nor does it have a page that `mprotect` has closed.
+  not_when_closed : {page : Page} (address : ℕ)
+      → now.pages (page_of address) ≡ some page
+      → page.rights.readable ≡ false
+      → mapped address ≡ false
+  not_when_closed {page} address is closed = by_test (mapped address) refl
+    where
+      by_test : (test : Bool) → mapped address ≡ test → test ≡ false
+      by_test false _ = refl
+      by_test true shown = absurd (false≢true (
+            sym closed
+            ∙ sym (
+                ap (λ (page : Page). page.rights.readable)
+                  (some-injective _ _ (sym (fits.mapped_too address shown) ∙ is)))))
+
+-- Why: when macOS has mapped the pages, the caller sees zeros there. Another thread that is told the address still sees
+-- what was there before, whatever that is. So a machine that had the pages by then would have zeros too early.
+before_the_zeros :
+    {now : Process buffers} {id other : ThreadId} {size count start : ℕ} {event : Option Event}
+    {after : Process buffers} (address : ℕ)
+    → Serves now id (maps_pages size count) (some start) event after
+    → ¬ (other ≡ id)
+    → in_range (range start (count * page_bytes)) address ≡ true
+    → (sees after id address ≡ 0) × (sees after other address ≡ sees now other address)
+before_the_zeros {now} {id = id} {other = other} {count = count} address
+      (Serves.map {first} _ (calls _) Fills.fills) differs inside =
+    (ap (λ (view : Buffer). Small.through view now.memory address) (at_own now.views id _)
+        ∙ sees_zeros (first * page_bytes) (count * page_bytes) (now.views id) now.memory address
+        ∙ rw inside refl,
+      ap (λ (view : Buffer). Small.through view now.memory address)
+        (elsewhere now.views id _ differs))
+
+-- ## A place that no first region can have
+
+-- What `mmap` gives after two more steps, and whether the next is to say that the pages are mapped.
+tells : MacService → Bool
+tells (MacService.ask (notify (mapped _)) _) = true
+tells _ = false
+
+gives_last : MacService → ℕ
+gives_last (MacService.give _ result _) = result
+gives_last _ = 0
+
+gives_next : MacService → ℕ
+gives_next (MacService.ask open_up rest) = gives_last (rest tt)
+gives_next _ = 0
+
+gives : MacService → ℕ
+gives (MacService.ask (notify _) rest) = gives_next (rest tt)
+gives _ = 0
+
+never_waits : ¬ ((mmap ≡ wait_on) ⊎ (mmap ≡ wait_on_with_timeout))
+never_waits (inl never) = absurd cc
+never_waits (inr never) = absurd cc
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) where
+  every_place_is_one : (place : PlaceOf loading) → is_place loading abi place.start ≡ true
+  every_place_is_one place =
+      let aligned = place.is_aligned in
+      let high = place.is_high in
+      let low = place.is_low in
+      let apart = shows_none loading abi page_bytes place.start place.is_apart in
+      grind only (aligned, high, low, apart)
+
+  -- However the place is chosen, with the pages of the first `mmap` elsewhere the relation holds of no state.
+  mod _ {start_takes : Usage} {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+      {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)} where
+    by_served :
+        {id : ThreadId} {w : World} {ghost : Ghost} {s registers : State} {left : ℕ}
+        {has_place : Bool} {asleep : List Sleeper} {rest : MacService} {service : Service}
+        {phase : Phase} {start : ℕ}
+        → IsServed loading.fixed place.start id w ghost s registers mmap left has_place asleep rest
+            service phase
+        → rest ≡ tells_mapped s start
+        → true ≡ claims service
+        → is_place loading abi start ≡ true
+    unfolding tells gives gives_next gives_last
+    by_served (IsServed.has_mapped _ has_pages _) same claimed =
+        subst (λ start. is_place loading abi start ≡ true)
+          (sym (has_pages.is_place (sym claimed)) ∙ ap gives same) (every_place_is_one place)
+    by_served (IsServed.takes _ never _ _ _ _) _ _ = absurd (none-ne-some _ never)
+    by_served (IsServed.has_sent _ _ never _ _ _) _ _ = absurd (none-ne-some _ never)
+    by_served (IsServed.has_answer _ _ _ never _ _ _ _) _ _ = absurd (none-ne-some _ never)
+    by_served (IsServed.fills _ _ _ _ _ never _ _ _ _) _ _ = absurd (none-ne-some _ never)
+    by_served (IsServed.maps_next _) never _ = absurd (false≢true (ap tells never))
+    by_served (IsServed.has_told _ _ _) never _ = absurd (false≢true (ap tells never))
+    by_served (IsServed.maps_nothing _) never _ = absurd (false≢true (ap tells never))
+    by_served (IsServed.decides_sleeping waits _) _ _ = absurd (never_waits waits)
+    by_served (IsServed.sleeps_next waits _) _ _ = absurd (never_waits waits)
+    by_served (IsServed.is_asleep waits _) _ _ = absurd (never_waits waits)
+    by_served (IsServed.is_awake waits _) _ _ = absurd (never_waits waits)
+    by_served (IsServed.is_going _ (IsGoing.gives _) _) never _ =
+        absurd (false≢true (ap tells never))
+    by_served (IsServed.is_going _ (IsGoing.chooses _) _) never _ =
+        absurd (false≢true (ap tells never))
+
+    only_at_a_place :
+        {id : ThreadId} {s : State} {pins : List Pin} {start probe : ℕ} {registers : Registers}
+        {ghost : Ghost}
+        → Stage loading abi start_takes is_chosen place now beside
+        → now.threads id ≡ calling mmap s pins (tells_mapped s start)
+        → beside.tasks id ≡ in_kernel (registers, ghost) (claims_stack probe) entered
+        → is_place loading abi start ≡ true
+    only_at_a_place {id} {s} {pins} {start} {probe} {registers} {ghost} old is_there is_beside =
+        let (registers', ghost', service, phase, same, at) =
+          in_mapping loading abi place is_chosen now refl (
+            subst
+              (λ thread.
+                Position loading.fixed abi place.start id
+                  (world_of loading.fixed.attribute_at is_chosen now id) (old.left id) thread
+                  (beside.tasks id))
+              is_there (old.positions id)) in
+        by_served at.is_served refl (
+          ap (λ task. elim task [ Middle.in_kernel _ service _ ↦ claims service | _ ↦ false ])
+            (sym is_beside ∙ same))
+
+-- ## `munmap` while a store waits
+
+-- The Mac's function doesn't do it.
+is_drained :
+    {now : Process buffers} {id : ThreadId} {start size : ℕ} {event : Option Event}
+    {after : Process buffers}
+    → Serves now id (unmap start size) tt event after
+    → now.views id ≡ []
+is_drained (Serves.unmap (calls empty)) = empty refl
+
+-- If it did, the thread would have a store to a page that it has no more. The thread library allows no such state.
+not_kept :
+    (loading : Loading) (abi : Abi (mac_chip loading.fixed)) (place : PlaceOf loading)
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)} {id : ThreadId}
+    (address : ℕ)
+    → is_buffered beside.memory id address ≡ true
+    → loading.is_loaded_writable address || beside.mapped address ≡ false
+    → beside.ended ≡ none
+    → ¬ (Keeps (mac_host loading abi place) beside)
+not_kept _ _ _ {id = id} address waits gone runs keeps =
+    false≢true (sym gone ∙ ((keeps.stays_sound [] _ stays runs id).buffer address waits).is_mapped)
+
+-- ### What such a store does on the Mac
+
+-- Thread 0 had pages at `region_at` and has given them back. Thread 1 has mapped them anew and has written nothing.
+abbrev late_store : Small.Store
+late_store = plain_store (region_at + 64) 8 5
+
+abbrev waiting_store : Process buffers
+waiting_store =
+    on_mac (λ page. cond (is_in 786432 8 page) (some open_page) none) (λ _. none) []
+      (both_of (Mac.ready (registers_at_start 0)) (Mac.ready (registers_at_start 1)) Mac.absent) 2
+      (both_of [ late_store ] [] []) []
+
+it_lands :
+    (after : Process buffers) × RawStep waiting_store
+      (record { activity = background; event = none })
+      after
+    × (sees waiting_store 1 (region_at + 64) ≡ 0)
+    × (sees after 1 (region_at + 64) ≡ 5)
+unfolding Small.through ByteOrder.Language.covers ByteOrder.Language.in_part ByteOrder.Language.byte
+it_lands = (_, RawStep.memory (lands 0 [] late_store [] refl (inl refl)), refl, refl)
+
+-- ## The ledger
+
+abbrev taken : Usage
+taken mapped_bytes = 2 ^ 17
+taken _ = 0
+
+-- The start has its region, and another `mmap` of the same size has told that it has its pages. A signal may end the
+-- process right then, before `open_up`. If the machine beside counted the request only when it gives the pages, the
+-- Mac's trace would show more than was asked for. It counts it before, by `reserves_pages`.
+abbrev told_twice : List Event
+told_twice = [ noticed 0 (mapped (2 ^ 17)), noticed 0 (mapped (2 ^ 17)) ]
+
+too_late : ¬ ((ledger_of told_twice).asked mapped_bytes ≤ 0 + taken mapped_bytes)
+too_late never = absurd (omega only never)
+
+in_time : (ledger_of told_twice).asked mapped_bytes ≤ 2 ^ 17 + taken mapped_bytes
+in_time = omega
+
+-- The same if it didn't count a request that it refuses.
+
+counts_refused : (ledger_of [ noticed 0 (map_refused (2 ^ 17)) ]).asked mapped_bytes ≡ 2 ^ 17
+counts_refused = refl

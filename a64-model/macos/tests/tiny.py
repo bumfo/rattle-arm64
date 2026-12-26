@@ -34,6 +34,11 @@ def call(slot):
     return [0xB0000010, 0xF9400210 | slot << 10, 0xD63F0200]
 
 
+def ordered_call(slot):
+    """The same with a `dmb ish` directly before and after the call."""
+    return call(slot)[:2] + [0xD5033BBF, 0xD63F0200, 0xD5033BBF]
+
+
 # In "threaded", whose first instruction is at 0x3f58 of the file.
 def adr(register, index, to):
     away = to - (0x3F58 + 4 * index)
@@ -47,8 +52,8 @@ def cbnz(index, to):
 
 # The functions that each imports, by their symbols, its instructions, and the data after them.
 PROGRAMS = {
-    # mov x0, #42, and `_exit`
-    "tiny": ([b"__exit"], [0xD2800540] + call(0), b""),
+    # mov x0, #42, and `_exit`. Its call is ordered as the model asks. Those of the others aren't.
+    "tiny": ([b"__exit"], [0xD2800540] + ordered_call(0), b""),
     # mov x0, #1; adr x1, TEXT; mov x2, #4, and `write`; then `_exit` with its result
     "hello": ([b"_write", b"__exit"], [0xD2800020, 0x10000101, 0xD2800082] + call(0) + call(1), b"hi!\n"),
     # `mmap` of a page: mov x0, #0; mov x1, #0x4000; mov x2, #3; mov x3, #0x1002; mov w4, #-1; mov x5, #0

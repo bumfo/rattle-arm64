@@ -1,0 +1,448 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code with a `dmb ish` before and after its calls keeps to `RunFenced` in all its runs. What stands between
+-- the two is what a function of libSystem does: it loads what it is asked with, asks, and stores what comes
+-- from the answer. The jumps to it and back to its caller stand there too, and what it leaves in registers.
+
+from ByteOrder.Language use
+    Instruction, Program, Result, ThreadId, acquires, acquires_pc, call, choose, compute, fence,
+    finish, full, instruction_at, jump, load, loads, plain, set, store, stores, update, value_of
+from ByteOrder.Loose use
+    IsFenced, Loose, LooseReaches, LooseStep, RunFenced, Thread, after_full, before_loose, is_call
+from ByteOrder.Promising use Memory, Views, finished, first_views, goes_to, view_of, with_views
+from ByteOrder.Proofs.Later use grows, makes_only
+from ByteOrder.Proofs.Placing use Does, calls, does_loosely, fences, is_full, steps
+from ByteOrder.Proofs.Reading use
+    Executes, chooses, computes, does_call, does_full, does_load, does_loads, does_store,
+    does_stores, fails, finishes, jumps, load_rests, place, rests_of, updates
+from Prim.Native.Nat use max, suc, ℕ, ◌≤◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where a thread is before an instruction.
+pub data Phase : Type 0 where
+  -- Not in a call.
+  outside : Phase
+  -- After the first barrier it has loaded these registers.
+  asks : (loaded : List ℕ) → Phase
+  -- The register has the answer of its last call, and it may have made stores since.
+  answered : (register : ℕ) (has_stored : Bool) → Phase
+  -- It makes no access any more until the second barrier.
+  leaves : Phase
+
+-- A barrier ends a call, and it can begin one.
+abbrev pub IsFresh : Phase → Type 0
+IsFresh outside = Unit
+IsFresh (asks []) = Unit
+IsFresh _ = ⊥
+
+-- What the registers rest on after the end of an A64 instruction.
+abbrev pub rests_after : Views → List Result → ℕ → ℕ
+rests_after s results = (with_views s results s.known s.rests).1
+
+-- What may stand at a place where a thread is as `s` says, and which phase the next place has.
+abbrev pub Allows : (phase : (pc : ℕ) → Phase) (pc : ℕ) (s : Views) → Phase → Instruction → Type 0
+Allows _ _ _ outside (call _ _ _ _) = ⊥
+Allows phase pc _ outside (fence full) = IsFresh (phase (suc pc))
+Allows phase _ s outside (jump to) = phase (value_of to s.own.registers) ≡ outside
+Allows phase _ s outside (finish _ to _) = phase (value_of to s.own.registers) ≡ outside
+Allows phase pc _ outside _ = phase (suc pc) ≡ outside
+-- Each load has a register of its own, and the call is asked with all of them.
+Allows phase pc s (asks loaded) (load plain into _ _) =
+    (phase (suc pc) ≡ asks (into ∷ loaded))
+    × ((new : ℕ) → view_of loaded s.rests ≤ view_of loaded (set s.rests into new))
+Allows phase pc s (asks loaded) (call into asked _ _) =
+    (phase (suc pc) ≡ answered into false) × (view_of loaded s.rests ≤ view_of asked.uses s.rests)
+Allows phase pc _ (asks _) (fence full) = IsFresh (phase (suc pc))
+Allows phase _ s (asks loaded) (jump to) = phase (value_of to s.own.registers) ≡ asks loaded
+-- The registers that the call is asked with keep what they rest on, or no access follows.
+Allows phase _ s (asks loaded) (finish results to _) =
+    (phase (value_of to s.own.registers) ≡ leaves)
+    ⊎ ((phase (value_of to s.own.registers) ≡ asks loaded)
+        × (view_of loaded s.rests ≤ view_of loaded (rests_after s results)))
+-- A store needs the answer.
+Allows phase pc s (answered register _) (store _ _ at value) =
+    (phase (suc pc) ≡ answered register true)
+    × (s.rests register ≤ max (view_of at.uses s.rests) (view_of value.uses s.rests))
+-- A call after a store waits for it.
+Allows phase pc _ (answered _ has_stored) (call into _ is_drained _) =
+    (phase (suc pc) ≡ answered into false) × ((has_stored && not is_drained) ≡ false)
+Allows phase pc _ (answered _ _) (fence full) = IsFresh (phase (suc pc))
+Allows phase _ s (answered register has_stored) (jump to) =
+    phase (value_of to s.own.registers) ≡ answered register has_stored
+Allows phase _ s (answered register has_stored) (finish results to _) =
+    (phase (value_of to s.own.registers) ≡ leaves)
+    ⊎ ((phase (value_of to s.own.registers) ≡ answered register has_stored)
+        × (s.rests register ≤ rests_after s results register))
+Allows phase pc _ leaves (fence full) = IsFresh (phase (suc pc))
+Allows phase _ s leaves (jump to) = phase (value_of to s.own.registers) ≡ leaves
+Allows phase _ s leaves (finish _ to _) = phase (value_of to s.own.registers) ≡ leaves
+Allows _ _ _ _ _ = ⊥
+
+pub record IsBarred (program : Program) : Type 0 where
+  pub phase : ThreadId → (pc : ℕ) → Phase
+  pub starts : (id : ThreadId) → phase id (program.starts_at id) ≡ outside
+  -- Where a jump takes its target from a register, this may use how the thread came there.
+  pub each : {now : Loose}
+      → LooseReaches program now
+      → (id : ThreadId) (pc : ℕ) (instruction : Instruction) → (now.threads id).views.own.pc ≡ pc
+      → instruction_at program id pc ≡ some instruction
+      → Allows (phase id) pc (now.threads id).views (phase id pc) instruction
+
+-- What is so of a thread there.
+abbrev Holds : Phase → Thread → Type 0
+Holds outside t = t.called_at ≤ t.views.acquired
+Holds (asks loaded) t =
+    (t.called_at ≤ t.views.acquired)
+    × (max t.views.read t.views.written ≤ max t.views.acquired (view_of loaded t.views.rests))
+Holds (answered register false) t =
+    (t.called_at ≤ t.views.rests register) × (max t.views.read t.views.written ≤ t.called_at)
+Holds (answered register true) t = t.called_at ≤ t.views.rests register
+Holds leaves _ = Unit
+
+fresh_holds : (phase : Phase) (t : Thread) → IsFresh phase → Holds phase (after_full t)
+unfolding view_of
+fresh_holds outside _ _ = omega
+fresh_holds (asks []) _ _ = (omega, omega)
+fresh_holds (asks (_ ∷ _)) _ never = absurd never
+fresh_holds (answered _ _) _ never = absurd never
+fresh_holds leaves _ never = absurd never
+
+abbrev IsStraight : Instruction → Type 0
+IsStraight (jump _) = ⊥
+IsStraight (finish _ _ _) = ⊥
+IsStraight _ = Unit
+
+goes_straight : {memory : Memory} {id : ThreadId} {s after : Views} {instruction : Instruction}
+    → IsStraight instruction
+    → Executes memory id s instruction after
+    → after.own.pc ≡ suc s.own.pc
+goes_straight _ (does_load _ _ _) = refl
+goes_straight _ (does_store makes) = ap (λ own. suc own.pc) (makes_only makes).own
+goes_straight _ (fails _ _ _ _) = refl
+goes_straight _ (updates _ _ _ _ _ _) = refl
+goes_straight _ does_full = refl
+goes_straight _ does_loads = refl
+goes_straight _ does_stores = refl
+goes_straight _ computes = refl
+goes_straight _ chooses = refl
+goes_straight never jumps = absurd never
+goes_straight never finishes = absurd never
+goes_straight _ (does_call _ _ _ _) = refl
+
+mod _ {memory : Memory} {id : ThreadId} (phase : (pc : ℕ) → Phase) where
+  record Keeps (t : Thread) (instruction : Instruction) (after : Thread) : Type 0 where
+    is_fenced : IsFenced t instruction
+    holds : Holds (phase after.views.own.pc) after
+
+  -- Outside of a call the thread's last one is before all that it does.
+  out : {t : Thread} {after : Views} {instruction : Instruction}
+      → t.called_at ≤ t.views.acquired
+      → Executes memory id t.views instruction after
+      → phase after.own.pc ≡ outside
+      → Holds (phase after.own.pc) (record t { views = after })
+  out {t} {after} before step is_out =
+      subst (λ phase. Holds phase (record t { views = after })) (sym is_out)
+        (omega (before, (grows step).acquired))
+
+  straight : {t : Thread} {after : Views} {instruction : Instruction}
+      → IsStraight instruction
+      → t.called_at ≤ t.views.acquired
+      → Executes memory id t.views instruction after
+      → phase (suc t.views.own.pc) ≡ outside
+      → Holds (phase after.own.pc) (record t { views = after })
+  straight is_straight before step is_out =
+      out before step (ap phase (goes_straight is_straight step) ∙ is_out)
+
+  keeps_outside : {t after : Thread} {instruction : Instruction}
+      → Does memory id t instruction after
+      → t.called_at ≤ t.views.acquired
+      → Allows phase t.views.own.pc t.views outside instruction
+      → Keeps t instruction after
+  keeps_outside {t} fences _ fresh = record {
+    is_fenced = tt;
+    holds = fresh_holds (phase (suc t.views.own.pc)) t fresh;
+  }
+  keeps_outside (calls _ _ _ _) _ never = absurd never
+  keeps_outside {t} {instruction = instruction} (steps step no_call not_full) before allows =
+      go instruction step no_call not_full allows
+    where
+      go : (instruction : Instruction) {after : Views}
+          → Executes memory id t.views instruction after
+          → is_call instruction ≡ false
+          → is_full instruction ≡ false
+          → Allows phase t.views.own.pc t.views outside instruction
+          → Keeps t instruction (record t { views = after })
+      go (load _ _ _ _) step _ _ is_out = record {
+        is_fenced = before;
+        holds = straight tt before step is_out;
+      }
+      go (store _ _ _ _) step _ _ is_out = record {
+        is_fenced = omega before;
+        holds = straight tt before step is_out;
+      }
+      go (update _ _ _ _ _) step _ _ is_out = record {
+        is_fenced = before;
+        holds = straight tt before step is_out;
+      }
+      go (fence full) _ _ never _ = absurd (true≢false never)
+      go (fence loads) step _ _ is_out = record {
+        is_fenced = tt;
+        holds = straight tt before step is_out;
+      }
+      go (fence stores) step _ _ is_out = record {
+        is_fenced = tt;
+        holds = straight tt before step is_out;
+      }
+      go (compute _ _) step _ _ is_out = record {
+        is_fenced = tt;
+        holds = straight tt before step is_out;
+      }
+      go (choose _ _ _) step _ _ is_out = record {
+        is_fenced = tt;
+        holds = straight tt before step is_out;
+      }
+      go (jump to) jumps _ _ is_out = record {
+        is_fenced = tt;
+        holds = out {t = t} before (jumps {to = to}) is_out;
+      }
+      go (finish results to control) finishes _ _ is_out = record {
+        is_fenced = tt;
+        holds =
+            out {t = t} before (finishes {results = results} {to = to} {control = control}) is_out;
+      }
+      go (call _ _ _ _) _ never _ _ = absurd (true≢false never)
+
+  to_phase :
+      {t : Thread} {is_it : Phase} (pc : ℕ) → phase pc ≡ is_it → Holds is_it t → Holds (phase pc) t
+  to_phase {t} _ same = subst (λ phase. Holds phase t) (sym same)
+
+  keeps_asking : {t after : Thread} {instruction : Instruction} (loaded : List ℕ)
+      → Does memory id t instruction after
+      → Holds (asks loaded) t
+      → Allows phase t.views.own.pc t.views (asks loaded) instruction
+      → Keeps t instruction after
+  unfolding view_of
+  keeps_asking {t} _ fences _ fresh = record {
+    is_fenced = tt;
+    holds = fresh_holds (phase (suc t.views.own.pc)) t fresh;
+  }
+  keeps_asking {t} loaded (calls {asked} {is_drained} answer time can _) (before, bounded)
+        (is_answered, uses_all) =
+      let fenced : max t.views.read t.views.written
+          ≤ before_loose t is_drained (rests_of t.views asked) =
+        omega (bounded, uses_all) in
+      record {
+        is_fenced = fenced;
+        holds = to_phase _ is_answered (grind_qf, omega (fenced, can.after_needs));
+      }
+  keeps_asking {t} loaded (steps (does_load {kind = plain} {into} {bytes} {at} time can single) _ _)
+        (before, bounded) (is_asking, stay) =
+      let rests = load_rests memory t.views bytes at plain time in
+      record {
+        is_fenced = before;
+        holds = to_phase _ is_asking (before,
+            view_first (set t.views.rests into rests)
+              (omega (bounded, stay rests, set_there t.views.rests into rests)));
+      }
+    where
+      set_there : (table : ℕ → ℕ) (n new : ℕ) → set table n new n ≡ new
+      set_there table n new = grind_qf
+
+      view_first : {read written acquired : ℕ} (rests : ℕ → ℕ)
+          → max read written ≤ max acquired (max (rests into) (view_of loaded rests))
+          → max read written ≤ max acquired (view_of (into ∷ loaded) rests)
+      view_first _ it = it
+  keeps_asking _ (steps (does_load {kind = acquires} _ _ _) _ _) _ never = absurd never
+  keeps_asking _ (steps (does_load {kind = acquires_pc} _ _ _) _ _) _ never = absurd never
+  keeps_asking _ (steps (does_store _) _ _) _ never = absurd never
+  keeps_asking _ (steps (fails _ _ _ _) _ _) _ never = absurd never
+  keeps_asking _ (steps (updates _ _ _ _ _ _) _ _) _ never = absurd never
+  keeps_asking _ (steps does_loads _ _) _ never = absurd never
+  keeps_asking _ (steps does_stores _ _) _ never = absurd never
+  keeps_asking _ (steps computes _ _) _ never = absurd never
+  keeps_asking _ (steps chooses _ _) _ never = absurd never
+  keeps_asking {t} _ (steps (jumps {to}) _ _) holds is_asking = record {
+    is_fenced = tt;
+    holds = to_phase _ is_asking holds;
+  }
+  keeps_asking {t} _ (steps (finishes {results} {to}) _ _) (before, bounded) goes = record {
+    is_fenced = tt;
+    holds = elim goes [
+      | inl is_end ↦ to_phase _ is_end tt
+      | inr (is_asking, stay) ↦ to_phase _ is_asking (before, omega (bounded, stay))
+    ];
+  }
+  keeps_asking _ (steps does_full _ never) _ _ = absurd (true≢false never)
+  keeps_asking _ (steps (does_call _ _ _ _) never _) _ _ = absurd (true≢false never)
+
+  keeps_answered : {t after : Thread} {instruction : Instruction} (register : ℕ) (has_stored : Bool)
+      → Does memory id t instruction after
+      → Holds (answered register has_stored) t
+      → Allows phase t.views.own.pc t.views (answered register has_stored) instruction
+      → Keeps t instruction after
+  keeps_answered {t} _ _ fences _ fresh = record {
+    is_fenced = tt;
+    holds = fresh_holds (phase (suc t.views.own.pc)) t fresh;
+  }
+  keeps_answered {t} register has_stored (calls {asked} {is_drained} answer time can _) holds
+        (is_answered, waits) =
+      let fenced : max t.views.read t.views.written
+          ≤ before_loose t is_drained (rests_of t.views asked) =
+        after_stores has_stored is_drained holds waits in
+      record {
+        is_fenced = fenced;
+        holds = to_phase _ is_answered (grind_qf, omega (fenced, can.after_needs));
+      }
+    where
+      after_stores : (has_stored is_drained : Bool)
+          → Holds (answered register has_stored) t
+          → (has_stored && not is_drained) ≡ false
+          → max t.views.read t.views.written ≤ before_loose t is_drained (rests_of t.views asked)
+      after_stores _ true _ _ = omega
+      after_stores false false (_, bounded) _ = omega bounded
+      after_stores true false _ never = absurd (true≢false never)
+  keeps_answered {t} register has_stored (steps (does_store {kind} {bytes} {at} {value} makes) _ _)
+        holds (is_answered, uses_it) =
+      let after_call = its has_stored holds in
+      record {
+        is_fenced = omega (after_call, uses_it);
+        holds = to_phase _ (ap (λ own. phase (suc own.pc)) (makes_only makes).own ∙ is_answered) (
+            subst (λ rests. t.called_at ≤ rests register) (sym (makes_only makes).rests)
+              after_call);
+      }
+    where
+      its : (has_stored : Bool)
+          → Holds (answered register has_stored) t
+          → t.called_at ≤ t.views.rests register
+      its true it = it
+      its false it = it.0
+  keeps_answered _ _ (steps (does_load _ _ _) _ _) _ never = absurd never
+  keeps_answered _ _ (steps (fails _ _ _ _) _ _) _ never = absurd never
+  keeps_answered _ _ (steps (updates _ _ _ _ _ _) _ _) _ never = absurd never
+  keeps_answered _ _ (steps does_loads _ _) _ never = absurd never
+  keeps_answered _ _ (steps does_stores _ _) _ never = absurd never
+  keeps_answered _ _ (steps computes _ _) _ never = absurd never
+  keeps_answered _ _ (steps chooses _ _) _ never = absurd never
+  keeps_answered {t} register has_stored (steps (jumps {to}) _ _) holds is_answered = record {
+    is_fenced = tt;
+    holds = to_phase _ is_answered (same has_stored holds);
+  }
+    where
+      same : (has_stored : Bool)
+          → Holds (answered register has_stored) t
+          → Holds (answered register has_stored) (record t {
+            views =
+                goes_to
+                  (record t.views { control = max (rests_of t.views to) t.views.control })
+                  (place t.views to);
+          })
+      same true it = it
+      same false it = it
+  keeps_answered {t} register has_stored (steps (finishes {results} {to} {control}) _ _) holds
+        goes =
+      record {
+        is_fenced = tt;
+        holds = elim goes [
+          | inl is_end ↦ to_phase _ is_end tt
+          | inr (is_answered, stay) ↦ to_phase _ is_answered (still has_stored holds stay)
+        ];
+      }
+    where
+      still : (has_stored : Bool)
+          → Holds (answered register has_stored) t
+          → t.views.rests register ≤ rests_after t.views results register
+          → Holds
+              (answered register has_stored)
+              (record t { views = finished t.views results to control })
+      still true it more = omega (it, more)
+      still false (it, bounded) more = (omega (it, more), bounded)
+  keeps_answered _ _ (steps does_full _ never) _ _ = absurd (true≢false never)
+  keeps_answered _ _ (steps (does_call _ _ _ _) never _) _ _ = absurd (true≢false never)
+
+  keeps_ending : {t after : Thread} {instruction : Instruction}
+      → Does memory id t instruction after
+      → Allows phase t.views.own.pc t.views leaves instruction
+      → Keeps t instruction after
+  keeps_ending {t} fences fresh = record {
+    is_fenced = tt;
+    holds = fresh_holds (phase (suc t.views.own.pc)) t fresh;
+  }
+  keeps_ending {t} (steps jumps _ _) is_end = record {
+    is_fenced = tt;
+    holds = to_phase _ is_end tt;
+  }
+  keeps_ending {t} (steps finishes _ _) is_end = record {
+    is_fenced = tt;
+    holds = to_phase _ is_end tt;
+  }
+  keeps_ending (calls _ _ _ _) never = absurd never
+  keeps_ending (steps (does_load {kind = plain} _ _ _) _ _) never = absurd never
+  keeps_ending (steps (does_load {kind = acquires} _ _ _) _ _) never = absurd never
+  keeps_ending (steps (does_load {kind = acquires_pc} _ _ _) _ _) never = absurd never
+  keeps_ending (steps (does_store _) _ _) never = absurd never
+  keeps_ending (steps (fails _ _ _ _) _ _) never = absurd never
+  keeps_ending (steps (updates _ _ _ _ _ _) _ _) never = absurd never
+  keeps_ending (steps does_loads _ _) never = absurd never
+  keeps_ending (steps does_stores _ _) never = absurd never
+  keeps_ending (steps computes _ _) never = absurd never
+  keeps_ending (steps chooses _ _) never = absurd never
+  keeps_ending (steps does_full _ never) _ = absurd (true≢false never)
+  keeps_ending (steps (does_call _ _ _ _) never _) _ = absurd (true≢false never)
+
+  keeps : {t after : Thread} {instruction : Instruction} (is_it : Phase)
+      → Does memory id t instruction after
+      → Holds is_it t
+      → Allows phase t.views.own.pc t.views is_it instruction
+      → Keeps t instruction after
+  keeps outside step holds allows = keeps_outside step holds allows
+  keeps (asks loaded) step holds allows = keeps_asking loaded step holds allows
+  keeps (answered register has_stored) step holds allows =
+      keeps_answered register has_stored step holds allows
+  keeps leaves step _ allows = keeps_ending step allows
+
+-- ## Runs
+
+mod _ {program : Program} (barred : IsBarred program) where
+  AllHold : Loose → Type 0
+  AllHold now =
+      (id : ThreadId) → Holds (barred.phase id (now.threads id).views.own.pc) (now.threads id)
+
+  all_hold : {now : Loose} (run : LooseReaches program now) → RunFenced run × AllHold now
+  unfolding AllHold RunFenced
+  all_hold LooseReaches.starts = (tt,
+      λ id.
+        subst (λ phase. Holds phase (record { views = first_views program id; called_at = 0 }))
+          (sym (barred.starts id)) omega)
+  all_hold (LooseReaches.then_step before (LooseStep.promises _)) =
+      let (fenced, hold) = all_hold before in ((fenced, tt), hold)
+  all_hold
+        (LooseReaches.then_step {before = now} before
+          (LooseStep.executes who {instruction} choice {after} here step)) =
+      let (fenced, hold) = all_hold before in
+      let it =
+        keeps (barred.phase who) (barred.phase who (now.threads who).views.own.pc)
+          (does_loosely {memory = now.memory} {id = who} {t = now.threads who} instruction choice
+            step)
+          (hold who) (barred.each before who _ instruction refl here) in
+      ((fenced, it.is_fenced), λ id. go hold it.holds id (eqb id who) refl)
+    where
+      go :
+          AllHold now
+          → Holds (barred.phase who after.views.own.pc) after
+          → (id : ThreadId) (same : Bool) → eqb id who ≡ same
+          → Holds
+              (barred.phase id (cond same after (now.threads id)).views.own.pc)
+              (cond same after (now.threads id))
+      go _ its id true same =
+          let equal : id ≡ who = grind_qf same in
+          subst (λ id. Holds (barred.phase id after.views.own.pc) after) (sym equal) its
+      go hold _ id false _ = hold id
+
+  pub barred_fenced : {now : Loose} (run : LooseReaches program now) → RunFenced run
+  barred_fenced run = (all_hold run).0

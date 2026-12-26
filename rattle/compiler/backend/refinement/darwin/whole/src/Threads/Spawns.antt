@@ -1,0 +1,439 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `pthread_create` starts a thread. The creator's stores have landed by then. The machine beside gives the new thread
+-- registers as they are behind `save_c`, and knows nothing of its stack but where C's registers are.
+
+from A64.Machine.State use State
+use ByteOrder.Buffers as Small
+from MacOS.Bytes use bytes_at
+from MacOS.Function use create_thread
+from MacOS.Machine.Environment use Sleeper, is_in, page_of
+from MacOS.Machine.Interface use ThreadId, noticed, thread_started
+from MacOS.Machine.Process use Pin, Process, Thread, calling, ready
+from MacOS.Machine.Step use Birth, progress, with_thread
+from MacOS.Numbers use attribute_bytes, page_bytes
+from MacOSOrder.Buffers use buffers
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Aarch64.Chip use Registers, but_x18
+from Rattle.assembler.specs.Running use Abi, processor_of
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Budget use Usage, mapped_bytes
+from RattleDarwin.Observe use ledger_of
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service, starts_thread
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, answered, charged, entered, in_kernel
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from RattleWhole.Asking use HasRegion, in_first, in_other, is_chosen as is_chosen_by
+from RattleWhole.Calling.Entering use asked_with_region
+from RattleWhole.Calling.Outside use has_one
+from RattleWhole.Calling.Serving use Within
+from RattleWhole.Calls use IsServed
+from RattleWhole.Filling use filling_within, through_apart
+from RattleWhole.Going use has_asked_as
+from RattleWhole.Host use Begins, Loading, PlaceOf, child_begins, has_words, mac_host, saved_bytes
+from RattleWhole.Libsystem use
+    Attribute, Ghost, Home, detached, mac_chip, none_yet, of_first_thread, of_other_thread
+from RattleWhole.Memory use AreWithin, is_drained, is_live
+from RattleWhole.Positions use InCall, Position
+from RattleWhole.Saved use begun, c_stack
+from RattleWhole.Services use gives_int, to_name, to_spawn
+from RattleWhole.Sides use Next
+from RattleWhole.Stage use Stage, mac_relation, owes
+from RattleWhole.Tables use at_own, elsewhere, unchanged
+from RattleWhole.Threads.Born use is_born, new_ghost, new_registers
+from RattleWhole.Threads.Grown use spawned, spawned_beside, stack, turns_grown
+from RattleWhole.Threads.Kinds use Starts, is_start, starts_so
+from RattleWhole.Threads.Nowhere use is_absent, isnt_anywhere
+from RattleWhole.Threads.Pages use brings_page, code_is_low, isnt_new
+from RattleWhole.World use
+    AttributeFits, HasAttribute, HasSaved, HomeFits, Owns, PlaceFits, World, is_opening,
+    sleepers_of, world_of
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The creator's world
+
+-- Whether it is alone, and which pages its call has mapped, doesn't matter for a thread that has its region.
+mod _ (attribute_at region_start : ℕ) (id : ThreadId) (w : World) (is_alone : Bool)
+    (opens : ℕ → Bool) where
+  abbrev pub in_company : World
+  in_company = record w { is_alone = is_alone; opens = opens }
+
+  home_stays : {c_stack : ℕ} {ghost : Ghost}
+      → HasRegion ghost.home
+      → HomeFits attribute_at region_start id w c_stack ghost.home
+      → HomeFits attribute_at region_start id in_company c_stack ghost.home
+  home_stays {c_stack} {ghost} region = by_home ghost.home region
+    where
+      by_home : (home : _)
+          → HasRegion home
+          → HomeFits attribute_at region_start id w c_stack home
+          → HomeFits attribute_at region_start id in_company c_stack home
+      by_home none_yet never _ = elim never [ ]
+      by_home Home.refused never _ = elim never [ ]
+      by_home (of_first_thread _) in_first has = has
+      by_home of_other_thread in_other (isnt_first, chosen, saved) = (isnt_first, chosen,
+          record {
+            stack = saved.stack;
+            general = saved.general;
+            vectors = saved.vectors;
+            fpcr = saved.fpcr;
+          })
+
+  pub owns_in_company : {ghost : Ghost} {asleep : List _}
+      → HasRegion ghost.home
+      → Owns attribute_at region_start id w ghost false asleep
+      → Owns attribute_at region_start id in_company ghost false asleep
+  owns_in_company {ghost} region owns = record {
+    errno = owns.errno;
+    home = home_stays {ghost = ghost} region owns.home;
+    place = place_stays ghost.home region;
+    sleeps = owns.sleeps;
+  }
+    where
+      place_stays :
+          (home : _) → HasRegion home → PlaceFits attribute_at region_start id in_company false home
+      place_stays none_yet never = elim never [ ]
+      place_stays Home.refused never = elim never [ ]
+      place_stays (of_first_thread _) in_first = tt
+      place_stays of_other_thread in_other = tt
+
+  pub attribute_in_company :
+      HasAttribute attribute_at region_start id w true
+      → HasAttribute attribute_at region_start id in_company true
+  attribute_in_company has = record {
+    known = has.known;
+    is_noted = has.is_noted;
+    is_there = has.is_there;
+  }
+
+-- ## The step
+
+mod _ (loading : Loading) (abi : Abi (mac_chip loading.fixed)) {start_takes : Usage}
+    {is_chosen : Bool} {place : PlaceOf loading} {now : Process buffers}
+    {beside : Middle.Process (processor_of (mac_chip loading.fixed) abi)}
+    (old : Stage loading abi start_takes is_chosen place now beside) (id : ThreadId) {s : State}
+    {pins : List Pin} {registers : Registers} {ghost : Ghost} {service : Service}
+    (at : Within loading abi old id s pins registers ghost create_thread
+      (to_spawn s true)
+      service entered false [])
+    (birth : Birth now.environment (s.x 2) (s.x 3)) (bytes : List ℕ)
+    (enough : length bytes ≡ birth.page_count * page_bytes) (is_empty : now.views id ≡ []) where
+  abbrev P : Processor
+  P = processor_of (mac_chip loading.fixed) abi
+
+  abbrev attribute_at : ℕ
+  attribute_at = loading.fixed.attribute_at
+
+  abbrev new : ThreadId
+  new = now.thread_count
+
+  starts : Starts loading.fixed place.start registers.state ghost at.at.asked
+  starts = starts_so loading.fixed place.start registers.state ghost at.at.asks
+
+  its_service : service ≡ starts_thread
+  its_service = is_start loading.fixed place.start registers.state ghost at.at.asks at.at.is_asked
+
+  alike : s ≡ but_x18 at.at.in_function.alike.0 registers.state
+  alike = at.at.in_function.alike.1
+
+  region : HasRegion ghost.home
+  region = starts.region
+
+  -- ## The creator
+
+  abbrev thread : Thread
+  thread = calling create_thread s pins (to_name s (gives_int 0))
+
+  abbrev task : Task P
+  task = in_kernel (registers, ghost) service (answered (pos 1))
+
+  isnt_new_one : ¬ (id ≡ new)
+  isnt_new_one is =
+      let live = ap is_live at.is_there in
+      absurd (false≢true (
+        sym (ap is_live (old.none_beyond new omega))
+        ∙ ap (λ who. is_live (now.threads who)) (sym is)
+        ∙ live))
+
+  its_world :
+      world_of attribute_at is_chosen (spawned loading abi old id birth bytes thread) id
+      ≡ in_company attribute_at place.start id
+          (world_of attribute_at is_chosen now id)
+          (eqb (suc new) 1)
+          (is_opening (with_thread new birth) id)
+  its_world =
+      let view =
+        elsewhere (assigned now.views id (now.views id)) new (stack loading abi old id birth bytes)
+          isnt_new_one
+        ∙ unchanged now.views id id in
+      let errno = elsewhere now.environment.errno_at new birth.errno_at isnt_new_one in
+      let registers = elsewhere now.environment.first_registers new birth.registers isnt_new_one in
+      λ i. record {
+        sees = Small.through (view i) now.memory;
+        stores = view i;
+        errno_at = errno i;
+        first_registers = registers i;
+        attribute = now.environment.attributes attribute_at;
+        is_alone = eqb (suc new) 1;
+        is_chosen = is_chosen;
+        sleepers = sleepers_of id now.environment.sleepers;
+        opens = is_opening (with_thread new birth) id;
+      }
+
+  has_attribute :
+      HasAttribute attribute_at place.start id (world_of attribute_at is_chosen now id) true
+  has_attribute =
+      subst (AttributeFits attribute_at place.start id (world_of attribute_at is_chosen now id))
+        starts.attribute at.at.attribute
+
+  position :
+      Position loading.fixed abi place.start id
+        (world_of attribute_at is_chosen (spawned loading abi old id birth bytes thread) id)
+        6 thread task
+  position =
+      subst⁻¹ (λ w. Position loading.fixed abi place.start id w 6 thread task) its_world
+        (Position.in_call (record {
+          in_function = at.at.in_function;
+          runs = at.at.runs;
+          asked = at.at.asked;
+          asks = at.at.asks;
+          is_asked = at.at.is_asked;
+          pins_fit = at.at.pins_fit;
+          has_place = false;
+          asleep = [];
+          is_served = IsServed.has_spawned omega;
+          owns =
+              owns_in_company attribute_at place.start id (world_of attribute_at is_chosen now id) _
+                _ region owns;
+          attribute =
+              subst⁻¹
+                (AttributeFits attribute_at place.start id (
+                  in_company attribute_at place.start id (world_of attribute_at is_chosen now id)
+                    (eqb (suc new) 1) (is_opening (with_thread new birth) id)))
+                starts.attribute
+                (attribute_in_company attribute_at place.start id
+                  (world_of attribute_at is_chosen now id) _ _ has_attribute);
+        }))
+    where
+      owns :
+          Owns attribute_at place.start id (world_of attribute_at is_chosen now id) ghost false []
+      owns =
+          subst
+            (λ (it : Bool × List Sleeper).
+              Owns attribute_at place.start id (world_of attribute_at is_chosen now id) ghost it.0
+                it.1)
+            (λ i. (at.no_place i, at.awake i)) at.at.owns
+
+  -- ## The new thread
+
+  abbrev new_world : World
+  new_world = world_of attribute_at is_chosen (spawned loading abi old id birth bytes thread) new
+
+  abbrev first : State
+  first = birth.registers
+
+  its_registers : new_world.first_registers ≡ first
+  its_registers = at_own now.environment.first_registers new birth.registers
+
+  its_view :
+      (spawned loading abi old id birth bytes thread).views new
+      ≡ stack loading abi old id birth bytes
+  its_view =
+      at_own (assigned now.views id (now.views id)) new (stack loading abi old id birth bytes)
+
+  -- The attribute is on a page of the file, and the new pages were free.
+  attribute_elsewhere : (address : ℕ)
+      → in_range (range attribute_at attribute_bytes) address ≡ true
+      → is_in birth.first_page birth.page_count (page_of address) ≡ false
+  attribute_elsewhere address inside =
+      isnt_new loading abi old birth (page_of address) (old.pages.attribute address inside).1
+
+  is_on_stack : (address : ℕ)
+      → birth.first_page * page_bytes ≤ address
+      → address < birth.first_page * page_bytes + birth.page_count * page_bytes
+      → is_in birth.first_page birth.page_count (page_of address) ≡ true
+  is_on_stack address low high =
+      let one : birth.first_page ≤ page_of address = omega only low in
+      let two : page_of address < birth.first_page + birth.page_count = omega only high in
+      grind only (one, two)
+
+  only_the_stack :
+      AreWithin {own = λ address. is_in birth.first_page birth.page_count (page_of address)}
+        (stack loading abi old id birth bytes)
+  only_the_stack =
+      filling_within (λ address. is_in birth.first_page birth.page_count (page_of address))
+        (birth.first_page * page_bytes) bytes
+        λ address inside.
+          is_on_stack address (grind only inside)
+            let high : address < birth.first_page * page_bytes + length bytes = grind only inside in
+              omega only (high, enough)
+
+  same_attribute : (at size : ℕ)
+      → ((address : ℕ)
+          → in_range (range at size) address ≡ true
+          → is_in birth.first_page birth.page_count (page_of address) ≡ false)
+      → bytes_at new_world.sees at size
+        ≡ bytes_at (world_of attribute_at is_chosen now id).sees at size
+  unfolding Small.through
+  same_attribute _ zero _ = refl
+  same_attribute at (suc size) outside = λ i.
+      (ap (λ view. Small.through view now.memory at) its_view
+          ∙ through_apart (stack loading abi old id birth bytes) now.memory at only_the_stack
+              (outside at let starts : in_range (range at (suc size)) at ≡ true = grind in starts)
+          ∙ sym (ap (λ view. Small.through view now.memory at) is_empty))
+        i
+      ∷ same_attribute (suc at) size (λ address is. outside address (grind only is)) i
+
+  new_attribute : HasAttribute attribute_at place.start new new_world true
+  new_attribute = record {
+    known = has_attribute.known;
+    is_noted = has_attribute.is_noted;
+    is_there =
+        same_attribute attribute_at attribute_bytes attribute_elsewhere ∙ has_attribute.is_there;
+  }
+
+  has_room : saved_bytes ≤ first.sp
+  has_room = omega only birth.has_stack
+
+  apart : (address : ℕ)
+      → in_range (range attribute_at attribute_bytes) address ≡ true
+      → (address < c_stack first) ⊎ (c_stack first + 8 * 28 ≤ address)
+  apart address inside =
+      by_test (ltb address (c_stack first)) (leb (c_stack first + 8 * 28) address) refl refl
+    where
+      by_test : (one other : Bool)
+          → ltb address (c_stack first) ≡ one
+          → leb (c_stack first + 8 * 28) address ≡ other
+          → (address < c_stack first) ⊎ (c_stack first + 8 * 28 ≤ address)
+      by_test true _ is _ = inl (grind only is)
+      by_test false true _ is = inr (grind only is)
+      by_test false false one other =
+          let low : c_stack first ≤ address = grind only one in
+          let high : address < c_stack first + 8 * 28 = grind only other in
+          absurd (false≢true (
+            sym (attribute_elsewhere address inside)
+            ∙ is_on_stack address (omega only (low, birth.has_stack))
+                (omega only (high, birth.has_errno.0, birth.has_errno.1, has_room))))
+
+  start_same : first.pc ≡ registers.state.x 2
+  start_same = birth.at_start ∙ ap (λ (it : State). it.x 2) alike
+
+  has_code : has_words loading.fixed.image first.pc child_begins ≡ true
+  has_code =
+      subst⁻¹ (λ pc. has_words loading.fixed.image pc child_begins ≡ true) start_same
+        starts.has_code
+
+  abbrev first_cpu : Registers × Ghost
+  first_cpu = (new_registers loading.fixed place.start new new_world first birth.fpcr,
+      new_ghost loading.fixed place.start new new_world first)
+
+  isnt_first : ¬ (new ≡ 0)
+  isnt_first is =
+      let live = ap is_live at.is_there in
+      absurd (false≢true (sym (ap is_live (old.none_beyond id (omega only is))) ∙ live))
+
+  new_position :
+      Position loading.fixed abi place.start new new_world 1300
+        (ready first)
+        (Middle.ready first_cpu)
+  new_position =
+      is_born loading.fixed place.start new new_world first abi birth.fpcr its_registers
+        birth.are_words birth.is_aligned has_room has_code
+        (ap (◌% 4) start_same ∙ starts.is_aligned) (code_is_low loading abi old first.pc has_code)
+        isnt_first
+        (is_chosen_by {attribute_at = attribute_at} {region_start = place.start} {id = id}
+          {w = world_of attribute_at is_chosen now id} {c_stack = ghost.c_stack} region
+          at.at.owns.home)
+        (isnt_anywhere loading abi place.start new (world_of attribute_at is_chosen now new)
+          (old.positions new) (ap is_absent (old.none_beyond new omega))).awake
+        new_attribute apart
+
+  -- ## The step beside
+
+  begins : Begins loading.fixed place.start registers.state ghost first_cpu.0 first_cpu.1
+  begins = record {
+    at_start = ap (◌+ 48) start_same;
+    has_argument = birth.has_argument ∙ ap (λ (it : State). it.x 3) alike;
+    are_words = record {
+      general = λ n _ _. by_test (eqb n 24) n;
+      stack = omega only birth.are_words.stack;
+    };
+    has_stack = (omega only (birth.is_aligned, has_room), refl,
+        λ is. absurd (omega only (is, birth.has_stack)));
+    forgets = refl;
+    runs = refl;
+    c_stack = refl;
+    attribute = sym starts.attribute;
+    home = refl;
+    is_stored = refl;
+  }
+    where
+      by_test : (test : Bool) (n : ℕ) → cond test (c_stack first) (first.x n) < 2 ^ 64
+      by_test true _ = omega only birth.are_words.stack
+      by_test false n = birth.are_words.general n
+
+  steps :
+      ProcessSteps
+        (mac_host loading abi place)
+        beside
+        [ Middle.other_step ]
+        (spawned_beside loading abi old id birth bytes task (Middle.ready first_cpu))
+  steps =
+      subst⁻¹
+        (λ service. ProcessSteps (mac_host loading abi place) beside [ Middle.other_step ] (
+          spawned_beside loading abi old id birth bytes
+            (in_kernel (registers, ghost) service (answered (pos 1))) (Middle.ready first_cpu)))
+        its_service
+        (subst
+          (λ count.
+            ProcessSteps (mac_host loading abi place) beside [ Middle.other_step ] (record beside {
+              tasks =
+                  assigned (assigned beside.tasks count (Middle.ready first_cpu)) id
+                    (in_kernel (registers, ghost) starts_thread (answered (pos 1)));
+              task_count = suc beside.task_count;
+              ledger = charged beside.ledger starts_thread;
+            }))
+          old.same_count
+          (then_steps id old.runs
+            (Middle.by_kernel
+              (subst (λ service. beside.tasks id ≡ in_kernel (registers, ghost) service entered)
+                its_service at.is_beside)
+              (Middle.grants_thread first_cpu 0
+                (is_drained attribute_at (mac_host loading abi place) old.memory id is_empty)
+                begins))
+            stays))
+
+  never_early :
+      id ≡ 0
+      → has_asked_as loading abi old id thread task ≡ false
+      → (ledger_of now.trace).asked mapped_bytes ≡ 0
+  never_early _ early = absurd (false≢true (
+        sym early
+        ∙ asked_with_region create_thread (to_name s (gives_int 0)) {s = s} {pins = pins} ghost
+            (has_one region)))
+
+  pub spawns_one :
+      (some_place : PlaceOf loading) (first_ : PlaceOf loading → Middle.Process P)
+      (may_hang : HangingCalls)
+      → 9 ≤ old.left id
+      → Next
+          (mac_relation loading abi start_takes some_place first_)
+          may_hang old
+          (record { activity = progress id; event = some (noticed id (thread_started new)) })
+          (spawned loading abi old id birth bytes thread)
+          none
+  spawns_one some_place first_ may_hang has_left =
+      turns_grown loading abi old id birth bytes enough (ap is_live at.is_there) refl
+        (sym (ap owes at.is_there)) is_empty never_early position new_position some_place first_
+        may_hang steps (omega only has_left)
