@@ -1,15 +1,15 @@
 # Toward proved programs on Apple Silicon
 
-What has to be proved before `rattle build` can prove a program for macOS, what of it is done, and what will still be trusted at the end. [ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md) is about the port itself.
+What has to be proved before a program for macOS can be proved as one for x86-64 Linux is, what of it is done, and what will still be trusted at the end. [ARM64-BOOTSTRAP.md](ARM64-BOOTSTRAP.md) is about the port itself.
 
 > [!WARNING]
 > **No program for macOS is proved today,** and neither is the compiler that writes it. What is done so far are models and theorems that a proof will need. Each row of [Progress](#progress) says what may be claimed of it, and no more.
 
 ## Goal
 
-On x86-64 Linux, `rattle build` proves that a program meets the contract of its `main`, and upstream has a theorem that the finished file does what the program's source says, on a model of the processor and of Linux. The goal is the same for a Mac:
+On x86-64 Linux, `rattle verdict` proves that a program meets the contract of its `main` and writes the executable, and upstream has a theorem that this file does what the program's source says, on a model of the processor and of Linux. The goal is the same for a Mac:
 
-1. `rattle build` for macOS proves the contract of `main`.
+1. `rattle verdict` for macOS proves the contract of `main`. It is the last step of a proved build. `rattle build` makes only files without a proof, and asks for `--unproved`.
 2. For the file that it writes, a theorem says: on a model of an Apple processor and of macOS, everything that the program does is something that its source allows. That includes programs with threads.
 
 **Not part of it:**
@@ -43,14 +43,16 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 | The baseline | "For each function that the baseline compiles, a theorem relates its A64 code to its source, for one thread and in the model." | **Proved, for one thread and in the model** ([`program`](rattle/bootstrap/proof-a64/program)): if the proved build of a program at the baseline returns a file, then each function in it does what its source says, in every process that has the file in its memory. That covers generic functions, tables and statics. The theorem assumes that the start code and the routines of the runtime have done their work, which isn't proved. It also asks that the program is complete, that it doesn't use `getpwuid_r`, and that a stack has at most 2^46 bytes. It is about the program without what `main` never reaches. The proved build refuses two kinds of vector operations. An example with a generic function meets all premises |
 | Whole programs without threads | "The claim is proved for programs that start no thread and can't fault, under the listed assumptions." | Not yet. Proved so far, each apart from the others: the source's semantics allows every reply that the model of macOS allows ([`Replies.antt`](rattle/compiler/backend/refinement/darwin/lemmas/src/Replies.antt)). A file that our writer of Mach-O files gives is one that the model of macOS loads, with its contents where they belong ([`file`](rattle/compiler/backend/refinement/darwin/file)). If the linker gives a file, then each part of the program is at its address with its rights ([`link/a64`](rattle/compiler/backend/link/a64)). How a process on the Mac follows the machine on which upstream's theorem about threads stands is written down as a relation, and its cases are being proved. The start and the routines of the runtime aren't proved |
 | Threads | The same, for programs with threads | Not yet. Proved so far: a linked program that can't fault has no races in any state it comes to, on the machine with store buffers for A64 ([`races`](rattle/compiler/backend/refinement/races)). The example that meets all premises is a tiny one, made by hand. The theorem about memory order has another premise: as we read Arm's text, a plain return gives no order. The baseline and the runtime now write one more instruction before each return and each jump through a register, so that their code can meet it. That a whole file does isn't proved in this version |
-| `rattle build` | "It proves the contract of `main`, and the file does what was proved." | Not yet. The first half works at the baseline: [`prove.py`](rattle/bootstrap/darwin/prove.py)` --target aarch64-darwin` proves the contract of `main` against our description of macOS, and says that no theorem covers the file. [std for macOS](rattle/library/darwin) has proofs for this, but for `io::messages` |
+| `rattle verdict` | "It proves the contract of `main`, and the file does what was proved." | Not yet. At the baseline, `rattle verdict --target aarch64-darwin --baseline` proves the contract of `main` against our description of macOS, and [`prove.py`](rattle/bootstrap/darwin/prove.py)` --target aarch64-darwin --verdicts` runs all steps for a program. It makes the file with [`mac_program::compile`](rattle/bootstrap/proof-a64/mac_program), or gives none. The checks of all this on one commit aren't finished. [std for macOS](rattle/library/darwin) has proofs for this, but for `io::messages` |
 
 ## What may be said when all checks have passed
 
 > [!IMPORTANT]
 > **Not in force.** This is the wording for the day on which all proofs, readers and tests agree on one commit. Until then the warning at the top of this page holds, and nothing in this section is a result.
 
-**The sentence:** At the baseline, `rattle build` for macOS proves that a program without foreign code keeps the contract of its `main`, and a theorem that AnTT has checked says that the file does what was proved.
+**The sentence:** At the baseline, `rattle verdict` for macOS proves that a program without foreign code keeps the contract of its `main`, and a theorem that AnTT has checked says that the file that it writes does what was proved.
+
+`rattle verdict` is the last step of a proof. [`prove.py`](rattle/bootstrap/darwin/prove.py)` --target aarch64-darwin --verdicts //FOLDER:NAME` runs all steps for a program, whose file is then `rattle/build/proofs/FOLDER/NAME.verdict`. `rattle build` makes only files without a proof, and asks for `--unproved`.
 
 "The file does what was proved" is about our model of an Apple processor and of macOS. In it, for any arguments and variables, whatever macOS answers and however the threads take turns, a process that runs the file
 
@@ -85,8 +87,9 @@ Upstream's proof goes from a function's source, step by step, down to the bytes 
 - **What becomes of the calls.** The theorem speaks of what the program asks and what it is told, not of what a file holds afterwards or what arrives elsewhere. After a call that failed, the program knows the error's number, and its buffer may be partly filled.
 - **That a call returns.** It may wait for ever, unless the contract of `main` assumes that it doesn't.
 - **A process that is killed.** What it did before keeps what `main` promises at all times, but `ensures` says nothing of it.
+- **What macOS does by itself.** After a panic, or when a program ran out of stack, it writes a crash report with the program's path to `~/Library/Logs/DiagnosticReports`.
 - **What Apple's libraries do by themselves.** If the variable `OBJC_HELP` is set to `YES`, for example, one of them writes to descriptor 2 before the program begins.
-- **Programs that aren't proved,** or that have foreign code or an `asm fn`. If a program can fault, nothing is said of its file. `rattle build` proves no program that uses `io::messages` or `getpwuid_r`, and refuses two kinds of vector operations.
+- **Programs that aren't proved,** or that have foreign code or an `asm fn`. If a program can fault, nothing is said of its file. `rattle verdict` gives no file for a program with foreign code, an `asm fn`, `io::messages`, `getpwuid_r` or two kinds of vector operations. `rattle build --unproved` can make one, and no theorem covers it.
 - **Dev and O3.** Their files are tested only, and dev is the default. The baseline's programs are slow: on the show cases they take 23 to 206 times as long as LLVM's.
 - **The compiler.** That its own file does what its source says isn't proved for the Mac.
 
