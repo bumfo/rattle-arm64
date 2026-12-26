@@ -4,20 +4,26 @@
 """Compares a real start of a file that the compiler wrote, and the calls that follow, with the model.
 
     first.py run FOLDER FILE [ARG..]    prints the calls, and what isn't as the model says
-    first.py launches FOLDER FILE       starts FILE in 34 ways. It has to end by itself, and not by a panic: that never
+    first.py launches FOLDER FILE       starts FILE in 35 ways. It has to end by itself, and not by a panic: that never
                                         ends if the parent ignores its signal
 
 A copy of FILE gets first.c into the free part of its first segment. That says what the process is like when the file's
 code would begin, puts a function that notes each call into each slot, and goes on at the file's own entry. All else
 stays where it was, and the copy is still `encode` of a description (plain.py). The first state is compared with `Loaded`
 of ../antt/MacOS/Start.antt, each call with `IsCallDefined` of Machine/Process, and each new thread with `Birth` of
-Machine/Step."""
+Machine/Step.
+
+Run it outside of a sandbox, which can hide things. With the variables in LOGS libmalloc opens a socket to the system's
+log before the program begins, and with MallocStackLoggingNoCompact also a file of its own, /tmp/stack-logs.*.index. A
+sandbox that forbids it shows a start with fewer descriptors."""
 
 import argparse
 import mmap
 import os
 import resource
 import signal
+import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -26,7 +32,7 @@ from pathlib import Path
 import plain
 
 HERE = Path(__file__).resolve().parent
-OWN = """dprintf mach_vm_region_recurse mach_task_self_ task_threads dladdr fcntl sigaction pthread_sigmask getrlimit
+OWN = """dprintf mach_vm_region_recurse mach_task_self_ task_threads dladdr fcntl fstat sigaction pthread_sigmask getrlimit
     _dyld_image_count _dyld_get_image_name __error mmap pread mach_absolute_time pthread_get_stackaddr_np
     pthread_get_stacksize_np pthread_self _exit""".split()  # in the order of first.c
 FIELDS = """kind which thread x0 x1 x2 x3 x4 x5 x6 x7 sp x30 stack words before stack_at stack_size stack_rights error
@@ -34,6 +40,9 @@ FIELDS = """kind which thread x0 x1 x2 x3 x4 x5 x6 x7 sp x30 stack words before 
 NOTE, NOTES = 8 * len(FIELDS), 1 << 20
 ADDRESS_END, ROOM, NEW_STACK, DMB_ISH = 0x7FFFFE000000, 1 << 16, 1 << 18, 0xD5033BBF
 FILE_AT, TEXT_AT, NOTES_AT = 97, 98, 99
+LOGS = """MallocStackLogging MallocStackLoggingNoCompact MallocScribble MallocGuardEdges MallocCheckHeapStart
+    MallocHelp""".split()
+WITH_FILE = "MallocStackLoggingNoCompact"
 
 
 # ## The copy
@@ -125,7 +134,8 @@ class First:
             elif kind == "slot":
                 self.slots.append((int(rest[1], 16), rest[3]))
             elif kind == "open":
-                self.open.append(int(rest[0]))
+                if int(rest[0]) < FILE_AT:
+                    self.open.append((int(rest[0]), int(rest[1], 8)))  # its number and st_mode
             elif kind == "list":
                 self.lists[rest[0]] = (int(rest[1], 16), [])
             elif kind == "item" and int(rest[1], 16):
@@ -143,6 +153,20 @@ class First:
                 return False
             start = of[0]
         return True
+
+
+def others_open(there, is_open):
+    return [(number, mode) for number, mode in there if number not in is_open]
+
+
+def are_open(there, is_open, environment):
+    """Whether all of `is_open` are there, and no other but the socket and the file that libmalloc may open"""
+    others = others_open(there, is_open)
+    names = {os.fsdecode(it).split("=")[0] for it in environment}
+    kinds = [stat.S_IFMT(mode) for _, mode in others]
+    return len(there) - len(others) == len(is_open) and (
+        not others or bool(names & set(LOGS)) and kinds == [stat.S_IFSOCK]
+        or WITH_FILE in names and kinds == [stat.S_IFSOCK, stat.S_IFREG])
 
 
 def start_faults(first, it, arguments, environment, is_open):
@@ -167,7 +191,7 @@ def start_faults(first, it, arguments, environment, is_open):
         "has_stack": sp - stack >= NEW_STACK,
         "errno": errno % 4 == 0 and first.has(errno, errno + 4, 3) and not stack <= errno < sp,
         "is_only": number["threads"] == 1,
-        "is_open": [it for it in first.open if it < FILE_AT] == is_open,
+        "is_open": are_open(first.open, is_open, environment),
         "one function for each address": len({at for at, _ in first.slots}) == len(first.slots) > 0,
     }
     for i, (name, rights, _) in enumerate(it.segments):
@@ -220,7 +244,7 @@ def calls(folder, imports, prints):
             count += 1
             line, wrong = f"{name}({', '.join('%x' % it[f'x{i}'] for i in range(6))})", call_faults(it)
         elif it["kind"] == 2:
-            line, wrong = f"  {name} = {it['x0']:x}, errno {it['error']}", []
+            line, wrong = f"  {name} = {it['x0']:x}, errno {it['error']}", ["a thread of libSystem's"] * (it["x1"] > it["x2"])
         else:
             line, wrong = f"begins with sp {it['sp']:x}", birth_faults(it)
         if prints:
@@ -269,6 +293,15 @@ def unnoticed(folder, it, arguments, environment, is_open):
     changed("an argument more", lambda first: None, [*arguments, b""], environment, is_open)
     changed("a variable less", lambda first: None, arguments, environment[1:], is_open)
     changed("a descriptor more", lambda first: None, arguments, environment, [*is_open, 9])
+    there, log, file = [(it, stat.S_IFCHR) for it in is_open], (3, stat.S_IFSOCK), (3, stat.S_IFREG)
+    with_log = [f"{LOGS[0]}=1".encode()]
+    expect("libmalloc's socket", ["as it has to be"] if are_open([*there, log], is_open, with_log) else [])
+    expect("libmalloc's file", ["as it has to be"] if are_open([*there, log, (4, stat.S_IFREG)], is_open, [f"{WITH_FILE}=1".encode()]) else [])
+    for name, more, its in (("a socket without the variable", [log], []), ("a file in the socket's place", [file], with_log),
+                            ("two sockets", [log, (4, stat.S_IFSOCK)], with_log), ("the file without its variable", [log, (4, stat.S_IFREG)], with_log),
+                            ("two files", [log, (4, stat.S_IFREG), (5, stat.S_IFREG)], [f"{WITH_FILE}=1".encode()])):
+        expect(name, [] if are_open([*there, *more], is_open, its) else [name])
+    expect("a descriptor less, with the socket", [] if are_open([*there[1:], log], is_open, with_log) else ["one less"])
     call = next(note for note in notes(folder) if note["kind"] == 1)
     for field, value in (("sp", call["sp"] + 8), ("sp", call["stack_at"] + 100 * 16), ("words", 0), ("before", 0), ("stack_rights", 1)):
         expect(f"a call's {field}", call_faults({**call, field: value}))
@@ -308,6 +341,7 @@ def launches():
     yield "descriptors 0 to 2 closed", one, plain_one, closed(0, 1, 2), [], None
     yield "descriptor 1 closed", one, plain_one, closed(1), [0, 2], None
     yield "descriptor 50 open", one, plain_one, lambda: os.dup2(0, 50), [0, 1, 2, 50], None
+    yield "a socket at 50", one, plain_one, lambda: os.dup2(socket.socket(socket.AF_UNIX).detach(), 50), [0, 1, 2, 50], None
     yield "RLIMIT_NOFILE of 100", one, plain_one, limited(resource.RLIMIT_NOFILE, 100), [0, 1, 2], None
     yield "RLIMIT_CPU of 1 s", one, plain_one, limited(resource.RLIMIT_CPU, 1), [0, 1, 2], None
     each = [it for it in range(1, 32) if it not in (signal.SIGKILL, signal.SIGSTOP)]
@@ -343,11 +377,13 @@ def main():
         first = First(given.folder)
         wants = [os.fsencode(it) for it in [str(path), *its]]
         wrong = start_faults(first, it, wants, variables(environment if gets is None else gets),
-                             [it for it in first.open if it < FILE_AT] if is_open is None else is_open)
+                             [number for number, _ in first.open] if is_open is None else is_open)
         made, threads, faults = calls(given.folder, it.imports[:count], given.command == "run")
         failed += bool(wrong or faults)
         print(f"{name}: ended with {result.returncode}, {made} calls in {threads} threads. "
               f"{'As the model says' if not wrong + faults else 'NOT AS THE MODEL SAYS: ' + '; '.join(wrong + faults)}")
+        if is_open is not None and (others := others_open(first.open, is_open)):
+            print(f"  also open: {', '.join(f'{number} ({stat.filemode(mode)})' for number, mode in others)}")
         if name == "ordinary":
             missed, tried = unnoticed(given.folder, it, wants, variables(environment), is_open)
             failed += bool(missed)

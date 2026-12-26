@@ -2,9 +2,10 @@
 # Copyright 2026 The rattle-arm64 authors
 # SPDX-License-Identifier: Apache-2.0
 
-# prove.py [OPTION..] [TARGET..]: checks proofs of this repository's crates on this Mac, for x86-64 Linux,
-# with the native compiler and without Bazel. A TARGET is a crate, a theorem_test or a test_suite, like
-# //library/core or //compiler:proved. The last is the default: the theorems of all the compiler's crates.
+# prove.py [OPTION..] [TARGET..]: checks proofs of this repository's crates on this Mac, for x86-64 Linux
+# or, with --target, for macOS. It uses the native compiler and no Bazel. A TARGET is a crate, a theorem_test or
+# a test_suite, like //library/core or //compiler:proved. The last is the default: the theorems of all the
+# compiler's crates.
 #
 #   --tree DIR     the `rattle` folder whose crates to prove, if not this one: upstream's, for example
 #   --work DIR     where the results go, by default build/proofs

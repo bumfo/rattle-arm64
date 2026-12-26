@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 
 typedef uint64_t word;
@@ -46,8 +47,12 @@ extern uint8_t begins[] __asm__("_begins");
 static uint8_t *base(void) { uint8_t *here; __asm__("adr %0, ." : "=r"(here)); return (uint8_t *)((word)here & ~(word)0x3fff); }
 #define SLOT(i) (((word *)(base() + SLOTS_AT))[i])
 #define SHARED ((struct shared *)(base() + SLOTS_AT + 8192))
+// The control of the count of threads: with -1 every look at a program with one thread has to be a fault.
+#ifndef EXTRA
+#define EXTRA 0
+#endif
 #define USE(name, type) ((type)SLOT(OWN + name))
-enum { DPRINTF, REGION, TASK, THREADS, DLADDR, FCNTL, SIGACTION, SIGMASK, RLIMIT, IMAGES, IMAGE, ERROR, MMAP, PREAD, TIME, STACKADDR, STACKSIZE, SELF, EXIT };
+enum { DPRINTF, REGION, TASK, THREADS, DLADDR, FCNTL, FSTAT, SIGACTION, SIGMASK, RLIMIT, IMAGES, IMAGE, ERROR, MMAP, PREAD, TIME, STACKADDR, STACKSIZE, SELF, EXIT };
 #define say(...) USE(DPRINTF, int (*)(int, const char *, ...))(TEXT_AT, __VA_ARGS__)
 
 __asm__(".text\n.globl _entry\n.p2align 2\n_entry:\n"
@@ -144,6 +149,13 @@ __attribute__((used)) void after(struct frame *f) {
   int own = *USE(ERROR, int *(*)(void))();
   struct note *it = note(f->which);
   it->x[0] = f->x[0];
+  // How many threads there are, and how many there can be if libSystem has started none. Each look costs a page.
+  if (it < SHARED->notes + 4096) {
+    thread_act_array_t list;
+    mach_msg_type_number_t count = 0;
+    USE(THREADS, kern_return_t (*)(task_inspect_t, thread_act_array_t *, mach_msg_type_number_t *))(*(mach_port_t *)SLOT(OWN + TASK), &list, &count);
+    it->x[1] = count, it->x[2] = 1 + __atomic_load_n(&SHARED->started, __ATOMIC_SEQ_CST) + EXTRA;
+  }
   it->error = own;
   end(it, 2);
 }
@@ -182,8 +194,13 @@ __attribute__((used)) word look(struct first *f) {
   Dl_info it = {0};
   USE(DLADDR, int (*)(const void *, Dl_info *))((void *)f->x[30], &it);
   say("caller %s %s\n", it.dli_sname, it.dli_fname);
-  for (int i = 0; i < 256; i++)
-    if (USE(FCNTL, int (*)(int, int, ...))(i, 1 /* F_GETFD */) >= 0) say("open %d\n", i);
+  for (int i = 0; i < 256; i++) {
+    struct stat its;
+    its.st_mode = 0;
+    if (USE(FCNTL, int (*)(int, int, ...))(i, 1 /* F_GETFD */) < 0) continue;
+    USE(FSTAT, int (*)(int, struct stat *))(i, &its);
+    say("open %d %o\n", i, its.st_mode);
+  }
   sigset_t blocked = 0;
   USE(SIGMASK, int (*)(int, const sigset_t *, sigset_t *))(1, 0, &blocked);
   say("blocked %x\n", blocked);
