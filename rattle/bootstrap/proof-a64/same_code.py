@@ -11,8 +11,8 @@
 # are in same_code.txt, each with the sums of the two versions that somebody has read and the reason why the difference is
 # right. It fails if any other item differs, if one of these has changed, or if one no longer differs.
 #
-# What only the compiler on a Mac reaches needs no line there: an item that is the same in both names the same others, so
-# the way to it goes through an item that differs.
+# What only the compiler on a Mac reaches needs no line there, unless one of the reasons rests on it: an item that is the
+# same in both names the same others, so the way to it goes through an item that differs.
 #
 # - The checked modules of darwin/host.sh get the line `#![dialect(Rust)]` in TREE's copies too. It only adds panics,
 #   and the proofs say that the code without them never gets there.
@@ -24,7 +24,7 @@
 #   --work DIR       by default build/same-code
 #   --image FILE     the Rust part, as rebuild.py takes it, to build same_code/src/main.rt
 #   --tool FILE      that program, if it is built already
-#   --changed        tests this script: it changes a line in copies of five of this tree's crates, and each has to be found
+#   --changed        tests this script: it changes seven lines in copies of this tree's crates, and each has to be found
 #   --show           prints the lines for same_code.txt of all that differs, without a reason
 
 import collections, os, re, shutil, subprocess, sys, tempfile, threading
@@ -37,6 +37,8 @@ CHANGES = [
     ('compiler/cli/mac/whole', 'text.rt', 'return false;', 'return start > 0;', 'mac_program::text::lacks'),
     ('compiler/backend/link', 'section.rt', '9 * aarch64::PAGE_BYTES', '8 * aarch64::PAGE_BYTES', 'link::section::overhead'),
     ('compiler/backend/codegen/baseline', 'generic.rt', 'asm.emit_ordered(Mov(Rsi, Mem(ready)));', 'asm.emit(Mov(Rsi, Mem(ready)));', 'x64_backend::generic::'),
+    ('compiler/backend/link', 'image.rt', '0x3436_414C_5454_4152', '0x0100_000C_FEED_FACF', 'link::image::write'),
+    ('library/heap', 'size.rt', 'const FIRST_SPACED: usize = 65;', 'const FIRST_SPACED: usize = 66;', 'heap::size::spaced_bin_of'),
     ('compiler/backend/runtime', 'system_library.rt', 'of("fsync", Answer::Int)', 'of("fork", Answer::Int)', 'runtime::system_library::'),
 ]
 changed = '--changed' in sys.argv
@@ -65,8 +67,10 @@ LIBRARY = 'core,os,access,heap,global,alloc,std'
 def shell(script, *arguments):
     subprocess.run(['bash', '-c', 'set -euo pipefail; source bootstrap/steps.sh; ' + script, 'same_code.py', *arguments], check=True)
 
-if not os.path.exists('build/library/darwin/std/src/lib.rt') or not os.path.exists('build/compiler/cli/source-hash/src/lib.rt'):
+if not os.path.exists('build/compiler/cli/source-hash/src/lib.rt'):
     shell('generate_sources')
+# An old copy would hide a change.
+shell('library/darwin/make-std.sh')
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work + '/built')
 shell('lay_overlay "$1"', work + '/laid')
@@ -85,6 +89,9 @@ def dependencies(tree, crate):
                 found.append(match[2])
     return found
 
+# The crate of a program defines the allocator that `alloc` calls. This one has nothing else.
+PROGRAM = 'same_code_program'
+
 def order(tree):
     done, below = [], {}
     def visit(crate):
@@ -94,15 +101,16 @@ def order(tree):
                 visit(it)
         done.append(crate)
     visit(TOP)
-    return done, below
+    below[PROGRAM] = [*(it for it in done if it.startswith('library/'))]
+    return done + [PROGRAM], below
 
 LISTINGS = 'compiler/backend/abi/tables/listings'
 def folder_of(tree, crate):
     folder = crate.partition(':')[0]
     if folder == 'library/std' and tree == own:
         return own + '/build/library/darwin/std/src'
-    if folder.startswith('library/'):
-        return '%s/%s/src' % (own, folder)
+    if crate == PROGRAM:
+        return work + '/program'
     if tree == own and folder in overlaid:
         return '%s/laid/%s/src' % (work, folder)
     if tree == proved and folder == LISTINGS:
@@ -134,10 +142,12 @@ def lay_checked():
     return changed
 
 write_listings()
+os.makedirs(work + '/program')
+open(work + '/program/lib.rt', 'w').write('fn main() {}\n')
 checked, edited = lay_checked(), {}
 for crate, file, old, new, _ in CHANGES if changed else []:
     copy = work + '/changed/' + crate
-    shutil.copytree(folder_of(own, crate), copy)
+    if crate not in edited: shutil.copytree(folder_of(own, crate), copy)
     text = open(copy + '/' + file).read()
     if text.count(old) != 1: sys.exit('same_code.py: %s/%s has %d times: %s' % (crate, file, text.count(old), old))
     open(copy + '/' + file, 'w').write(text.replace(old, new))
@@ -184,14 +194,14 @@ found = subprocess.run([tool, name(TOP), FUNCTION, *ours, '--', *theirs], stdout
 if found.returncode: sys.exit('same_code.py: the comparison failed')
 lines = found.stdout.decode().splitlines()
 same = int(lines.pop().split()[1])
-beyond = len([it for it in lines if it.startswith('first ')])
-lines = [it for it in lines if not it.startswith('first ')]
 
 known = {}
 for line in open(here + '/same_code.txt'):
     if line.strip() and line[0] != '#':
         sums, item, reason = re.split(r'  +', line.strip(), maxsplit=2)
         known[item] = (sums, reason)
+beyond = [it for it in lines if it.startswith('first ') and it.split(' ')[1] not in known]
+lines = [it for it in lines if it not in beyond]
 wrong, seen = [], set()
 for line in lines:
     kind, rest = line.split(' ', 1)
@@ -205,10 +215,10 @@ for line in lines:
     elif known[item][0] != sums:
         wrong.append('%s has changed since its difference was read: %s, not %s' % (item, sums, known[item][0]))
 wrong += ['%s no longer differs' % item for item in known if item not in seen and not show]
-print('%d items are the same. %d differ, of which %d are listed as they are. %d are only beyond those' % (same, len(lines), len(lines) - len([it for it in wrong if 'no longer' not in it]), beyond), file=sys.stderr if show else sys.stdout)
+print('%d items are the same. %d differ, of which %d are listed as they are. %d are only beyond those' % (same, len(lines), len(lines) - len([it for it in wrong if 'no longer' not in it]), len(beyond)), file=sys.stderr if show else sys.stdout)
 for it in wrong: print('WRONG: ' + it)
 if changed:
-    unseen = [item for *_, item in CHANGES if not any(it.startswith(item) for it in wrong)]
-    print('the changes in %d of %d crates are found' % (len(CHANGES) - len(unseen), len(CHANGES)))
+    unseen = [item for *_, item in CHANGES if not any(it.startswith(item) and not it.endswith('no longer differs') for it in wrong)]
+    print('%d of %d changes are found' % (len(CHANGES) - len(unseen), len(CHANGES)))
     sys.exit(1 if unseen else 0)
 sys.exit(1 if wrong else 0)
