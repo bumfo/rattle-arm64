@@ -1,0 +1,301 @@
+-- Copyright 2026 The rattle-arm64 authors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `File.antt`'s program without a barrier at its first call: once with `nop` in place of the `dmb ish` before
+-- the call, and once with `nop` where the call returns to. Each can be loaded, but a run of four instructions
+-- comes to a call that the model doesn't cover. So `IsAlwaysDefined` is false of both, and nothing here says of
+-- them that their states are on fair runs.
+
+use A64.Encoding.Field as Field
+from A64.Encoding.Instruction use decode
+use A64.Encoding.Layout as Layout
+use A64.Encoding.Part as Part
+use A64.Machine.Program as Program
+from A64.Machine.Program use Program, load, plain, ret
+from A64.Machine.State use State
+from A64.Meaning.Instruction use step
+use A64.Meaning.Integer as IntegerMeaning
+use A64.Meaning.Memory as Meanings
+from A64.Syntax.Instruction use Instruction, integer, memory
+use A64.Syntax.Integer as Integer
+use A64.Syntax.Memory as Memory
+from A64.Syntax.Operand use reg
+from MacOS.Bytes use are_bytes, bytes_at, bytes_of, number_of, text
+from MacOS.File.Plain use Plain, encode, hashes, is_valid, layout_of
+use MacOS.File.Sha256 as Sha256
+from MacOS.Function use Function
+from MacOS.Machine.Environment use change, is_some
+from MacOS.Machine.Interface use ThreadId
+from MacOS.Machine.Process use
+    IsNextDefined, IsThreadDefined, Process, Thread, absent, allowed, call, instruction,
+    may_come_back_to, next_at, ready, running, stays_fenced, verdict
+from MacOS.Machine.Run use IsAlwaysDefined
+from MacOS.Machine.Step use RawStep, access, commit, progress, start
+from MacOS.Proofs.Loading use can_be_loaded, loaded
+from MacOS.Proofs.Running use launch, launch_is_real
+from MacOS.Start use Loaded
+from MacOSOrder.Examples.Scene use Scene, at_first, gone, sound
+from MacOSOrder.Model use Serves, arm, first_memory
+from MacOSOrder.Proofs.Usable use answers_there, loads_only_first
+from MacOSOrder.Runs.Covered use Starts
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleDarwinOrder.Starting use has_only_file
+from RattleDarwinOrderTests.Handing.File use code, handing
+from native.Bool use eqb
+from native.List use drop
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, ◌++◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev nop : ℕ
+nop = 0xd503201f
+
+abbrev dmb_ish : ℕ
+dmb_ish = 0xd5033bbf
+
+-- The barriers before the first call and after it.
+code_with : (before after : ℕ) → List ℕ
+code_with before after =
+    bytes_of 4 0x10004400
+    ++ bytes_of 4 0x580003f0
+    ++ bytes_of 4 before
+    ++ bytes_of 4 0xd63f0200
+    ++ bytes_of 4 after
+    ++ drop 20 code
+
+abbrev file_with : (before after : ℕ) → Plain
+file_with before after = record handing { constants = code_with before after }
+
+is_same : code_with dmb_ish dmb_ish ≡ code
+unfolding code_with
+is_same = refl
+
+abbrev file_of : (before after : ℕ) → List ℕ
+file_of before after = encode (file_with before after)
+
+abbrev first_of : (before after : ℕ) → Process arm
+first_of before after =
+    loaded arm (layout_of (file_with before after)) (file_of before after) launch
+
+IsGood : (before after : ℕ) → Type 0
+IsGood before after =
+    (is_valid (file_with before after) ≡ true) × (are_bytes (file_of before after) ≡ true)
+
+-- Without the barrier before the call, and without the one after it.
+unfenced_is_good : IsGood nop dmb_ish
+unfolding IsGood code_with text hashes Sha256.hash_from Sha256.rounds Sha256.add_words
+unfenced_is_good = (refl, refl)
+
+unguarded_is_good : IsGood dmb_ish nop
+unfolding IsGood code_with text hashes Sha256.hash_from Sha256.rounds Sha256.add_words
+unguarded_is_good = (refl, refl)
+
+is_loaded : (before after : ℕ)
+    → IsGood before after
+    → Loaded {M = arm}
+        (layout_of (file_with before after))
+        (file_of before after)
+        launch
+        (first_of before after)
+unfolding IsGood
+is_loaded before after (is_valid, are_bytes) =
+    can_be_loaded arm (file_with before after) (file_of before after) launch is_valid are_bytes
+      launch_is_real
+
+starts : (before after : ℕ) → IsGood before after → Starts (first_of before after)
+starts before after good = record {
+  is_on = refl;
+  registers = (first_of before after).environment.first_registers 0;
+  thread = refl;
+  others = λ _ apart. rw apart refl;
+  count = refl;
+  bytes = (first_of before after).environment.code;
+  memory = refl;
+  views = λ _. refl;
+  fenced = λ _. refl;
+  only_file = has_only_file (is_loaded before after good).has_file;
+}
+
+-- ## Up to the call
+
+mod _ {first : Process arm} (it : Starts first) where
+  abbrev On : Process arm → Type 0
+  On now = Scene it now now.threads now.thread_count now.environment
+
+  onward : {now after : Process arm}
+      → On now
+      → RawStep now (record { activity = progress 0; event = none }) after
+      → after.status ≡ none
+      → On after
+  onward scene raw is_on = (gone it scene raw is_on (λ _. refl) refl refl).1
+
+  record Loaded_to (now : Process arm) (s : State) (rest : Program State) : Type 0 where
+    after : Process arm
+    scene : Scene it after (change now.threads 0 (running s rest)) now.thread_count now.environment
+    fenced : after.fenced 0 ≡ now.fenced 0
+
+  -- As in `MacOSOrder.Examples.Tiny`: nothing is stored yet, so a load gives what memory had at first.
+  loads_so :
+      {now : Process arm} {s : State} {address bytes : ℕ} {rest : ℕ → Program State} {byte : ℕ → ℕ}
+      {known : ℕ}
+      → On now
+      → now.status ≡ none
+      → now.memory ≡ first_memory byte
+      → ((time : ℕ) → (now.views 0).views.made time ≡ false)
+      → ((other : ℕ) → (now.views 0).views.forward_time other ≡ 0)
+      → now.threads 0 ≡ running s (Program.ask (load plain address bytes) rest)
+      → verdict now.environment 0 (load plain address bytes) ≡ allowed
+      → number_of (bytes_at byte address bytes) ≡ known
+      → Loaded_to now s (rest known)
+  loads_so {now} {s} {address} {bytes} {rest} on is_on is_first none_made none_kept is_there may
+        same =
+      let (given, after, view, served) =
+        answers_there {memory = now.memory} {views = now.views} (sound it on 0) 0
+          (load plain address bytes) in
+      let gives = loads_only_first {before = now.views 0} none_made none_kept (
+        subst (λ held. Serves 0 held (now.views 0) (load plain address bytes) given after view)
+          is_first served) in
+      record {
+        after = _;
+        scene =
+            (gone it on (access is_there may served) is_on
+              (λ id. ap (λ known. change now.threads 0 (running s (rest known)) id) (gives ∙ same))
+              refl refl).1;
+        fenced = refl;
+      }
+
+  -- A state whose threads are known, and whether the first is behind a `dmb ish`.
+  record Known (threads : ThreadId → Thread) (is_fenced : Bool) : Type 0 where
+    now : Process arm
+    scene : Scene it now threads first.thread_count first.environment
+    fenced : now.fenced 0 ≡ is_fenced
+
+  known : {now : Process arm} {threads : ThreadId → Thread} {is_fenced : Bool}
+      → Scene it now threads first.thread_count first.environment
+      → now.fenced 0 ≡ is_fenced
+      → Known threads is_fenced
+  known {now} scene fenced = record { now = now; scene = scene; fenced = fenced }
+
+  begins : {threads : ThreadId → Thread} {is_fenced : Bool} {s : State} (i : Instruction)
+      → Known threads is_fenced
+      → threads 0 ≡ ready s
+      → next_at first.environment 0 s.pc ≡ instruction i
+      → Known (change threads 0 (running s (step i s))) (stays_fenced i is_fenced)
+  begins {s} i known is_it is_next = record {
+    now = _;
+    scene =
+        (gone it known.scene
+          (start {id = 0} (known.scene.same_threads 0 ∙ is_it)
+            (ap (λ environment. next_at environment 0 s.pc) known.scene.same_environment ∙ is_next))
+          known.scene.is_on
+          (λ id.
+            ap (λ other. cond (eqb id 0) (running s (step i s)) other)
+              (known.scene.same_threads id))
+          known.scene.same_count known.scene.same_environment).1;
+    fenced = ap (stays_fenced i) known.fenced;
+  }
+
+  ends : {threads : ThreadId → Thread} {is_fenced : Bool} {s after : State}
+      → Known threads is_fenced
+      → threads 0 ≡ running s (ret after)
+      → Known (change threads 0 (ready after)) is_fenced
+  ends {after} known is_it = record {
+    now = _;
+    scene =
+        (gone it known.scene (commit {id = 0} (known.scene.same_threads 0 ∙ is_it))
+          known.scene.is_on
+          (λ id. ap (λ other. cond (eqb id 0) (ready after) other) (known.scene.same_threads id))
+          known.scene.same_count known.scene.same_environment).1;
+    fenced = known.fenced;
+  }
+
+  passes :
+      {threads : ThreadId → Thread} {is_fenced : Bool} {s : State} {kind : Integer.Barrier}
+      {rest : Unit {0} → Program State}
+      → Known threads is_fenced
+      → threads 0 ≡ running s (Program.ask (Program.barrier kind) rest)
+      → verdict first.environment 0 (Program.barrier kind) ≡ allowed
+      → Known (change threads 0 (running s (rest tt))) is_fenced
+  passes {s} {kind} {rest} known is_it may =
+      let now = known.now in
+      let (_, _, _, served) =
+        answers_there {memory = now.memory} {views = now.views} (sound it known.scene 0) 0
+          (Program.barrier kind) in
+      record {
+        now = _;
+        scene =
+            (gone it known.scene
+              (access {id = 0} (known.scene.same_threads 0 ∙ is_it)
+                (ap (λ environment. verdict environment 0 (Program.barrier kind))
+                    known.scene.same_environment
+                  ∙ may)
+                served)
+              known.scene.is_on
+              (λ id.
+                ap (λ other. cond (eqb id 0) (running s (rest tt)) other)
+                  (known.scene.same_threads id))
+              known.scene.same_count known.scene.same_environment).1;
+        fenced = known.fenced;
+      }
+
+  -- What `IsAlwaysDefined` says there of the first thread.
+  at_call : {threads : ThreadId → Thread} {is_fenced : Bool} {s : State} {function : Function}
+      → IsAlwaysDefined first
+      → Known threads is_fenced
+      → threads 0 ≡ ready s
+      → next_at first.environment 0 s.pc ≡ call function
+      → (is_fenced ≡ true) × (may_come_back_to (next_at first.environment 0 (s.x 30)) ≡ true)
+  at_call {s} defined known is_it is_next =
+      let now = known.now in
+      let here : IsThreadDefined now 0 (now.threads 0) =
+        defined now known.scene.reached known.scene.settled (ap is_some known.scene.is_on) 0 in
+      let there : IsNextDefined now 0 s (next_at now.environment 0 s.pc) =
+        subst (IsThreadDefined now 0) (known.scene.same_threads 0 ∙ is_it) here in
+      let (_, _, _, fenced, back) =
+        subst (IsNextDefined now 0 s)
+          (ap (λ environment. next_at environment 0 s.pc) known.scene.same_environment ∙ is_next)
+          there in
+      (sym known.fenced ∙ fenced,
+        ap (λ environment. may_come_back_to (next_at environment 0 (s.x 30)))
+            (sym known.scene.same_environment)
+          ∙ back)
+
+abbrev ldr_x16 : Instruction
+ldr_x16 = memory (Memory.literal Memory.Literal.ldr_x (reg 16) 124)
+
+abbrev blr_x16 : Instruction
+blr_x16 = integer (Integer.jump Integer.blr (reg 16))
+
+unfenced_isn't_defined : ¬ IsAlwaysDefined (first_of nop dmb_ish)
+unfolding code_with text decode step Part.decode_among Layout.read Field.read_item
+    IntegerMeaning.integer_step IntegerMeaning.move_result Meanings.memory_step Meanings.move_one
+    Meanings.with_base
+unfenced_isn't_defined defined =
+    let it = starts nop dmb_ish unfenced_is_good in
+    let adr = onward it (at_first it) (start {id = 0} refl refl) refl in
+    let after_adr = onward it adr (commit {id = 0} refl) refl in
+    let ldr = onward it after_adr (start {id = 0} {i = ldr_x16} refl refl) refl in
+    let has_loaded =
+      loads_so it {known = 2 ^ 40} ldr refl refl (λ _. refl) (λ _. refl) refl refl refl in
+    let after_ldr = ends it (known it has_loaded.scene has_loaded.fenced) refl in
+    let after_nop = ends it (begins it (integer Integer.nop) after_ldr refl refl) refl in
+    let after_blr = ends it (begins it blr_x16 after_nop refl refl) refl in
+    true≢false (sym (at_call it defined after_blr refl refl).0)
+
+unguarded_isn't_defined : ¬ IsAlwaysDefined (first_of dmb_ish nop)
+unfolding code_with text decode step Part.decode_among Layout.read Field.read_item
+    IntegerMeaning.integer_step IntegerMeaning.move_result Meanings.memory_step Meanings.move_one
+    Meanings.with_base
+unguarded_isn't_defined defined =
+    let it = starts dmb_ish nop unguarded_is_good in
+    let adr = onward it (at_first it) (start {id = 0} refl refl) refl in
+    let after_adr = onward it adr (commit {id = 0} refl) refl in
+    let ldr = onward it after_adr (start {id = 0} {i = ldr_x16} refl refl) refl in
+    let has_loaded =
+      loads_so it {known = 2 ^ 40} ldr refl refl (λ _. refl) (λ _. refl) refl refl refl in
+    let after_ldr = ends it (known it has_loaded.scene has_loaded.fenced) refl in
+    let dmb = begins it (integer (Integer.barrier Integer.all)) after_ldr refl refl in
+    let after_dmb = ends it (passes it dmb refl refl) refl in
+    let after_blr = ends it (begins it blr_x16 after_dmb refl refl) refl in
+    true≢false (sym (at_call it defined after_blr refl refl).1)
