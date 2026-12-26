@@ -15,7 +15,12 @@
 # bootstrap/proof-a64/{functions,program} exist only there: the theorem about a function on its own, and the baseline's
 # build of a whole program with an example. So do the crates that whole.py makes of the proofs about whole runs, and
 # mac_program, whose contract is about whole runs of the file, and compiler/cli/mac, which `rattle verdict` calls on a Mac
-# to write the file of a verdict. These aren't: codegen/quick, codegen/optimizing and the crates of
+# to write the file of a verdict. mac_program/verified is a program around mac_program::compile. The theorem of a crate
+# assumes the contracts below it, and this program's verdict checks it together with the crates below it:
+#
+#   .. prove.py --work OUT/proofs --verdicts //bootstrap/proof-a64/mac_program/verified:mac_verified
+#
+# These crates aren't proved there: codegen/quick, codegen/optimizing and the crates of
 # codegen/common that only they need, the other passes, and build, whose theorems are about Linux and about O3.
 
 set -euo pipefail
@@ -89,9 +94,8 @@ cut(pruned + '/lemmas/Crates.antt', 'pub pruning_builds')
 for folder in ('functions', 'functions/example', 'program', 'program/run', 'program/random', 'mac_program', 'mac_program/run', 'mac_program/verified'):
     folder = 'bootstrap/proof-a64/' + folder
     shutil.copyfile(folder + '/BUILD.a64', folder + '/BUILD.bazel')
-# How the program of mac_program/verified reads and writes is upstream's, and its neighbors are those of mac_program/run.
+# How the program of mac_program/verified reads and writes is upstream's.
 filters = 'bootstrap/proof-a64/mac_program/verified/'
-shutil.copyfile('bootstrap/proof-a64/mac_program/run/src/around.rt', filters + 'src/around.rt')
 for it in 'src/streams.rt', 'specs/Streams.antt', 'proofs/Calls.antt', 'proofs/Streams.antt', 'proofs/Invariants.antt':
     s = open('compiler/cli/verified/' + it).read()
     open(filters + it, 'w').write(s.replace('Rattle.verified.', 'Rattle.mac_verified.'))
