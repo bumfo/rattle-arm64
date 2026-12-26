@@ -5,9 +5,9 @@
 # checked.py: checks that the code that only a Mac's compiler has stops at a bad index or a number that doesn't fit in an
 # instruction's field. No proof covers what that compiler calls it with. It calls functions of two crates with arguments
 # that no caller gives, and looks at how each program ends. It also checks that every module for AArch64 or macOS alone
-# has these tests, and that a call of an imported C function keeps x8, however many are imported. Run it on a Mac after
-# ../../../bootstrap-darwin.sh, with the GNU tools first on PATH. RATTLE is the compiler (build/rattle by default), and
-# LIBRARY the folder with its crates (build/stage2).
+# has these tests, unless it is proved as it stands, and that a call of an imported C function keeps x8, however many are
+# imported. Run it on a Mac after ../../../bootstrap-darwin.sh, with the GNU tools first on PATH. RATTLE is the compiler
+# (build/rattle by default), and LIBRARY the folder with its crates (build/stage2).
 
 import os, re, subprocess, sys, tempfile
 
@@ -75,11 +75,17 @@ def is_checked(path):
             return False
         path = above + '.rt' if os.path.exists(above + '.rt') else above + '/lib.rt'
 
+# This crate, mac_program, needs no tests. ../../proof-a64 proves its code as it stands, and what other crates call there asks
+# nothing of its arguments. ../../proof-a64/same_code.py checks that the compiler on a Mac has the code that is proved.
+PROVED = 'compiler/cli/mac/whole/src'
+
 ours = 0
 for where in ('compiler', 'library/darwin'):
     for at, _, files in os.walk('%s/build/%s' % (top, where)):
         for file in files:
             path = os.path.join(at, file)
+            if at == '%s/build/%s' % (top, PROVED):
+                continue
             if '/src' in at and file.endswith('.rt') and 'The rattle-arm64 authors' in open(path).readline():
                 ours += 1
                 text = open(path).read()
