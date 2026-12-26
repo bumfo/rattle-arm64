@@ -31,7 +31,7 @@ Since 2026-12-24:
 
 ### Not included
 
-- **Theorems.** No arm64 executable gets a theorem. The models of AArch64 and macOS that one needs exist since 2026-12-25, and the proofs are being worked on ([ARM64-PROOF.md](ARM64-PROOF.md)). `--unproved` is required, and a proved build for this target is refused.
+- **Theorems.** That a file for macOS does what was proved of its program isn't claimed yet ([ARM64-PROOF.md](ARM64-PROOF.md)). `rattle build` requires `--unproved`.
 - **Vector operations, 16-byte atomics and the other operations that upstream's bootstrap backend already leaves out.** A function that uses one traps when called, as upstream does.
 - Calls from C to Rattle code (D4), and signals and sockets in `std` (D2).
 - `rattle build --incremental`.
