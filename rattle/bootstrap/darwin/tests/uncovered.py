@@ -8,10 +8,11 @@
 #
 # - text: its file has the name of `getpwuid_r`.
 # - foreign: it calls C. build-program.sh makes such a program, and foreign-calls.py tests that.
+# - tests/programs/assembly/instructions: it has functions in machine code for x86-64. Without proofs their other bodies run.
 #
-# These have no program here. The generator refuses comparisons of all lanes of a vector with one value, and vectors whose
-# type of lanes isn't known. std has functions for neither, and its intrinsics are private. An `asm fn` for x86-64 runs its
-# other body on a Mac, which is proved. The command line refuses a larger `--stack-size` than the theorem allows.
+# These have no program here. The generator refuses totals of lanes that are comparisons, and vectors whose type of lanes
+# isn't known. std has functions for neither, and its intrinsics are private. The command line refuses each `--stack-size`
+# that is larger than the theorem allows.
 #
 # WORK is a folder of prove.py --target aarch64-darwin --verdicts. RATTLE and ANTT are as for prove.py, LIBRARY is a folder
 # with the library's files for build-target.py, by default build/stage2.
@@ -54,19 +55,20 @@ def refused_foreign():
 def prove(*words):
     return run([sys.executable, 'bootstrap/darwin/prove.py', '--target', 'aarch64-darwin', '--work', work, '--threads', '2', '--cpus', '2', *words])
 
-def refused(name, expected, status):
-    package = 'tests/darwin/uncovered/' + name
+def refused(package, expected, status, advice=ADVICE):
+    name = os.path.basename(package)
     prove('--verdicts', '//%s:%s' % (package, name))
     at = '%s/%s/%s.verdict' % (work, package, name)
     said = open(at + '.log').read() if os.path.exists(at + '.log') else 'it has no verdict step'
-    check(name + ' has no verdict', expected in said and ADVICE in said and PROVED not in said and not os.path.exists(at), said)
+    check(name + ' has no verdict', expected in said and advice in said and PROVED not in said and not os.path.exists(at), said)
     with tempfile.TemporaryDirectory() as folder:
         library = ['--library', os.environ['LIBRARY']] if os.environ.get('LIBRARY') else []
         done, said = run([sys.executable, 'bootstrap/darwin/build-target.py', '--level', 'baseline', *library, '//%s:%s' % (package, name), folder + '/made'])
         found = subprocess.run([folder + '/made']).returncode if done == 0 else None
         check(name + ' built without proofs', found == status and UNPROVED in said and PROVED not in said, '%s %s' % (found, said))
 
-refused('text', 'its file names `getpwuid_r` of libSystem', 12)
+refused('tests/darwin/uncovered/text', 'its file names `getpwuid_r` of libSystem', 12)
+refused('tests/programs/assembly/instructions', "can't have an `asm fn`", 7, '')
 refused_foreign()
 print('%d are wrong' % len(wrong))
 sys.exit(1 if wrong else 0)

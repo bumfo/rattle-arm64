@@ -25,6 +25,7 @@ while words and words[0].startswith('--'):
     if word == '--by' and words: by = os.path.abspath(words.pop(0))
     elif word == '--list': only_list = True
     else: sys.exit('usage: verdicts.py [--list | --by FILE] WORK [PACKAGE..]')
+if not words and not only_list: sys.exit('usage: verdicts.py [--list | --by FILE] WORK [PACKAGE..]')
 work = None if only_list else os.path.abspath(words.pop(0))
 
 # These have no verdict for macOS.
