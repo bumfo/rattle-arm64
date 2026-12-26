@@ -18,7 +18,7 @@ kinds = dict(re.findall(r'^row_of (\w+) =\s+row (?:Result\.)?(\w+|\(\w+ \d\))', 
 symbols = {name: it[1:] for name, it in re.findall(r'^symbol (\w+) = "(\w+)"', text(table + 'Function.antt'), re.M)}
 answers = dict(re.findall(r'(?:of\(|name: )"(\w+)",(?: symbol: "\w+",)?(?: answer:)? Answer::(\w+)', library))
 answers['fcntl'] = 'Int' if re.search(r'symbol: "fcntl", answer: Answer::Int', library) else None
-right = {'zero': ['Int'], 'small': ['Int', 'Number'], 'long': ['Word'], 'used': ['Word'], 'flag': ['Number'], 'any_int': ['Number'],
+right = {'zero': ['Int'], 'small': ['Int'], 'long': ['Word'], 'used': ['Word'], 'flag': ['Number'], 'any_int': ['Number'],
          'zero_or_told': ['Told'], 'any_long': ['Plain'], 'same_as': ['Address']}
 wrong = 0
 for name, kind in kinds.items():
